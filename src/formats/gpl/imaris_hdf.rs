@@ -59,21 +59,40 @@ pub struct ImarisHdfReader {
     channel_colors_normalized: Vec<Option<[f64; 3]>>,
     instrument: ImarisInstrumentMetadata,
     path_prefix: String,
-    // Cache of the most recently decoded plane so that repeated reads of the
-    // same plane do not re-read from disk. Keyed by (resolution, t, c, z).
-    // Mirrors the per-Z-block buffer cache in ImarisHDFReader.java. The new
-    // hdf5-pure-rust crate supports hyperslab partial I/O, so we read only the
-    // requested z-plane via read_slice instead of the whole channel volume.
+    // Open `Data` dataset handles keyed by (resolution, t, c), so planes do not
+    // re-walk the group tree and reopen the dataset on every call.
+    datasets: HashMap<(usize, usize, usize), hdf5_pure_rust::Dataset>,
+    // The most recently decoded block of z-planes, one HDF5 chunk deep, so each
+    // compressed chunk is decoded once per block rather than once per plane.
+    // Mirrors the per-Z-block buffer cache in ImarisHDFReader.java.
     cache: Option<VolumeCache>,
 }
 
-/// Cached decoded plane for one (resolution, timepoint, channel, z) location.
+/// Upper bound on one cached z-block. Blocks deeper than this fall back to
+/// single-plane reads.
+const IMARIS_BLOCK_CACHE_BYTES: usize = 1 << 30;
+
+/// Cached decoded planes `z0..z0 + depth` (valid XY extent only) for one
+/// (resolution, timepoint, channel).
 struct VolumeCache {
     res: usize,
     t: usize,
     c: usize,
-    z: usize,
+    z0: usize,
+    depth: usize,
+    plane_bytes: usize,
     raw: Vec<u8>,
+}
+
+impl VolumeCache {
+    fn plane(&self, res: usize, t: usize, c: usize, z: usize) -> Option<&[u8]> {
+        if self.res != res || self.t != t || self.c != c || z < self.z0 || z >= self.z0 + self.depth
+        {
+            return None;
+        }
+        let start = (z - self.z0) * self.plane_bytes;
+        self.raw.get(start..start + self.plane_bytes)
+    }
 }
 
 impl ImarisHdfReader {
@@ -94,8 +113,121 @@ impl ImarisHdfReader {
             channel_colors_normalized: Vec::new(),
             instrument: ImarisInstrumentMetadata::default(),
             path_prefix: String::new(),
+            datasets: HashMap::new(),
             cache: None,
         }
+    }
+
+    /// Decode `plane_index` (XYZCT) into (level, z, c, t) for the active
+    /// resolution, checking the plane range.
+    fn plane_coords(&self, plane_index: u32) -> Result<(usize, usize, usize, usize)> {
+        let res = self
+            .current_imaris_level()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let meta = self
+            .resolutions
+            .get(res)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        let sz = meta.size_z as usize;
+        let sc = meta.size_c as usize;
+        let z = (plane_index as usize) % sz;
+        let c = (plane_index as usize / sz) % sc;
+        let t = (plane_index as usize) / (sz * sc);
+        Ok((res, z, c, t))
+    }
+
+    /// Open (once) and return the `Data` dataset for (resolution, t, c).
+    fn data_dataset(&mut self, res: usize, t: usize, c: usize) -> Result<&hdf5_pure_rust::Dataset> {
+        if !self.datasets.contains_key(&(res, t, c)) {
+            let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+            let (_path, ds) = ims_data_dataset(file, &self.path_prefix, res, t, c).ok_or_else(|| {
+                BioFormatsError::UnsupportedFormat(format!(
+                    "Imaris: missing DataSet/ResolutionLevel {res}/TimePoint {t}/Channel {c}/Data or DataSet/ResolutionLevel_{res}/TimePoint_{t}/Channel_{c}/Data"
+                ))
+            })?;
+            self.datasets.insert((res, t, c), ds);
+        }
+        Ok(&self.datasets[&(res, t, c)])
+    }
+
+    /// Z depth of one stored chunk of (res, t, c); 1 when not chunked.
+    fn chunk_depth(&mut self, res: usize, t: usize, c: usize) -> Result<usize> {
+        Ok(self
+            .data_dataset(res, t, c)?
+            .chunk()
+            .ok()
+            .flatten()
+            .and_then(|dims| dims.first().copied())
+            .map(|d| d.max(1) as usize)
+            .unwrap_or(1))
+    }
+
+    /// Make sure the block cache holds plane `z` of (res, t, c). Loads the
+    /// whole chunk-deep z-block containing `z` (clipped to the valid size) in
+    /// one hyperslab read, so each stored chunk is decompressed once.
+    fn ensure_plane_cached(&mut self, res: usize, t: usize, c: usize, z: usize) -> Result<()> {
+        if self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.plane(res, t, c, z).is_some())
+        {
+            return Ok(());
+        }
+        let meta = self
+            .resolutions
+            .get(res)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let (size_x, size_y, size_z) = (
+            meta.size_x as usize,
+            meta.size_y as usize,
+            meta.size_z as usize,
+        );
+        let pixel_type = meta.pixel_type;
+        let plane_bytes = size_x
+            .checked_mul(size_y)
+            .and_then(|v| v.checked_mul(self.bytes_per_sample))
+            .ok_or_else(|| BioFormatsError::Format("Imaris plane byte count overflows".into()))?;
+        // Drop the old block before allocating the next one.
+        self.cache = None;
+        let chunk_z = self.chunk_depth(res, t, c)?;
+        let fits = chunk_z
+            .checked_mul(plane_bytes)
+            .is_some_and(|bytes| bytes <= IMARIS_BLOCK_CACHE_BYTES);
+        let ds = self.data_dataset(res, t, c)?;
+        let (z0, depth) = if fits {
+            let z0 = z - z % chunk_z;
+            (z0, chunk_z.min(size_z - z0))
+        } else {
+            (z, 1)
+        };
+        let sel = Selection::Hyperslab(vec![
+            HyperslabDim::new(z0 as u64, 1, depth as u64, 1),
+            HyperslabDim::new(0, 1, size_y as u64, 1),
+            HyperslabDim::new(0, 1, size_x as u64, 1),
+        ]);
+        let raw = read_imaris_selection_bytes(ds, sel, pixel_type)?;
+        if raw.len() != depth * plane_bytes {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "Imaris ResolutionLevel {res}/TimePoint {t}/Channel {c} z {z0}..{} is shorter \
+                 than declared (need {} bytes, have {})",
+                z0 + depth,
+                depth * plane_bytes,
+                raw.len()
+            )));
+        }
+        self.cache = Some(VolumeCache {
+            res,
+            t,
+            c,
+            z0,
+            depth,
+            plane_bytes,
+            raw,
+        });
+        Ok(())
     }
 
     /// Map the active (series, resolution) coordinate to the absolute Imaris
@@ -277,6 +409,94 @@ mod tests {
             reader.metadata().series_metadata.get("channel_0_name"),
             Some(MetadataValue::String(value)) if value == "DAPI"
         ));
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Imaris pads stored `Data` to whole chunks; the image size comes from
+    /// the per-level ImageSizeX/Y/Z attributes, pixel size from the extents
+    /// over that size, and plane / region reads through the chunk-deep block
+    /// cache must return the valid region of each plane.
+    #[test]
+    fn imaris_sizes_levels_from_image_size_attrs_not_padded_shape() {
+        let path = tmp_ims_path("padded_levels");
+        let value = |z: usize, y: usize, x: usize, n: usize| ((z * n + y) * n + x) as u8;
+        {
+            let mut writable = hdf5_pure_rust::WritableFile::create(&path).unwrap();
+            let mut info = writable.create_group("DataSetInfo").unwrap();
+            {
+                let mut image = info.create_group("Image").unwrap();
+                for (name, v) in [
+                    ("X", "7"),
+                    ("Y", "5"),
+                    ("Z", "6"),
+                    ("ExtMin0", "0"),
+                    ("ExtMin1", "0"),
+                    ("ExtMin2", "0"),
+                    ("ExtMax0", "14"),
+                    ("ExtMax1", "5"),
+                    ("ExtMax2", "3"),
+                ] {
+                    image.add_fixed_ascii_attr(name, v, v.len()).unwrap();
+                }
+            }
+            info.create_group("Channel 0").unwrap();
+            drop(info);
+            let mut data_set = writable.create_group("DataSet").unwrap();
+            for (level, n, valid) in [(0usize, 8usize, [7, 5, 6]), (1, 4, [3, 2, 3])] {
+                let mut resolution = data_set
+                    .create_group(&format!("ResolutionLevel {level}"))
+                    .unwrap();
+                let mut timepoint = resolution.create_group("TimePoint 0").unwrap();
+                let mut channel = timepoint.create_group("Channel 0").unwrap();
+                for (name, v) in ["ImageSizeX", "ImageSizeY", "ImageSizeZ"].iter().zip(valid) {
+                    let v = v.to_string();
+                    channel.add_fixed_ascii_attr(name, &v, v.len()).unwrap();
+                }
+                let data: Vec<u8> = (0..n * n * n)
+                    .map(|i| value(i / (n * n), (i / n) % n, i % n, n))
+                    .collect();
+                channel
+                    .new_dataset_builder("Data")
+                    .shape(&[n as u64; 3])
+                    .chunk(&[4, 4, 4])
+                    .deflate(4)
+                    .write::<u8>(&data)
+                    .unwrap();
+            }
+            drop(data_set);
+            writable.flush().unwrap();
+        }
+
+        let mut reader = ImarisHdfReader::new();
+        reader.set_id(&path).unwrap();
+        let meta = reader.metadata().clone();
+        assert_eq!((meta.size_x, meta.size_y, meta.size_z), (7, 5, 6));
+        let level1 = &reader.resolutions[1];
+        assert_eq!((level1.size_x, level1.size_y, level1.size_z), (3, 2, 3));
+
+        let ome = reader.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.physical_size_x, Some(2.0));
+        assert_eq!(img.physical_size_y, Some(1.0));
+        assert_eq!(img.physical_size_z, Some(0.5));
+
+        // Read planes out of order so the block cache is reloaded and reused.
+        for z in [5usize, 0, 1, 4, 3, 2] {
+            let plane = reader.open_bytes(z as u32).unwrap();
+            let expected: Vec<u8> = (0..5)
+                .flat_map(|y| (0..7).map(move |x| value(z, y, x, 8)))
+                .collect();
+            assert_eq!(plane, expected, "plane {z}");
+
+            let region = reader.open_bytes_region(z as u32, 3, 1, 4, 4).unwrap();
+            let expected: Vec<u8> = (1..5)
+                .flat_map(|y| (3..7).map(move |x| value(z, y, x, 8)))
+                .collect();
+            assert_eq!(region, expected, "region of plane {z}");
+        }
+        assert!(reader.open_bytes(6).is_err());
+        assert!(reader.open_bytes_region(0, 4, 0, 4, 1).is_err());
 
         let _ = std::fs::remove_file(path);
     }
@@ -709,9 +929,9 @@ fn parse_ims(path: &Path) -> Result<ImsParse> {
     let image_description = read_str_attr(&img_group, "Description");
 
     // The DataSetInfo/Image X/Y/Z attributes are advisory and unreliable — some
-    // writers store 1/1/1 (observed in real .ims files). The authoritative pixel
-    // dimensions are the full-resolution Data dataset shape [z, y, x], so derive
-    // X/Y/Z from it instead of the attributes.
+    // writers store 1/1/1 (observed in real .ims files). Use the level's own
+    // ImageSizeX/Y/Z attributes (the valid size; the stored Data shape is padded
+    // to whole chunks), bounded by and falling back to the stored shape.
     let (size_z, size_y, size_x) = ims_level_dims(&file, &path_prefix, 0)?;
 
     // ── Count channels ──────────────────────────────────────────────────────
@@ -1029,8 +1249,7 @@ fn parse_ims(path: &Path) -> Result<ImsParse> {
     resolutions.push(base_meta.clone());
     for level in 1..n_resolutions {
         let mut lvl = base_meta.clone();
-        // Derive this level's dimensions from its own Data dataset shape rather
-        // than the ImageSize* attributes (same rationale as level 0).
+        // This level's valid size, as for level 0.
         let (lz, ly, lx) = ims_level_dims(&file, &path_prefix, level)?;
         lvl.size_z = lz;
         lvl.size_y = ly;
@@ -2780,6 +2999,21 @@ fn ims_data_dataset(
     timepoint: usize,
     channel: usize,
 ) -> Option<(String, hdf5_pure_rust::Dataset)> {
+    let (channel_path, channel_group) =
+        ims_channel_group(file, path_prefix, level, timepoint, channel)?;
+    let (data_name, ds) = imaris_child_dataset(&channel_group, &["Data"])?;
+    Some((format!("{channel_path}/{data_name}"), ds))
+}
+
+/// `DataSet/ResolutionLevel N/TimePoint T/Channel C` group (either naming
+/// style), with its path.
+fn ims_channel_group(
+    file: &hdf5_pure_rust::File,
+    path_prefix: &str,
+    level: usize,
+    timepoint: usize,
+    channel: usize,
+) -> Option<(String, hdf5_pure_rust::Group)> {
     let data_set_path = ims_path(path_prefix, "DataSet");
     let data_set = file.group(&data_set_path).ok()?;
     let (resolution_name, resolution) = imaris_child_group(
@@ -2800,10 +3034,8 @@ fn ims_data_dataset(
         &timepoint_group,
         &[format!("Channel {channel}"), format!("Channel_{channel}")],
     )?;
-    let (data_name, ds) = imaris_child_dataset(&channel_group, &["Data"])?;
-    let path =
-        format!("{data_set_path}/{resolution_name}/{timepoint_name}/{channel_name}/{data_name}");
-    Some((path, ds))
+    let path = format!("{data_set_path}/{resolution_name}/{timepoint_name}/{channel_name}");
+    Some((path, channel_group))
 }
 
 fn ims_dataset_info_channel_path(
@@ -2855,9 +3087,14 @@ fn imaris_hdf_basename(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-/// Read the (z, y, x) pixel dimensions of a resolution level from its
-/// full-resolution Channel-0 `Data` dataset shape (the authoritative source,
-/// vs. the unreliable DataSetInfo X/Y/Z and per-level ImageSize* attributes).
+/// Read the (z, y, x) pixel dimensions of a resolution level.
+///
+/// Imaris pads the stored `Data` dataset up to whole chunks, so the stored
+/// shape is usually larger than the image. The valid size is given by the
+/// `ImageSizeX/Y/Z` attributes on the level's `TimePoint 0/Channel 0` group
+/// (as Java reads it). Each axis uses that attribute when it is present and
+/// within the stored shape, and falls back to the stored shape otherwise
+/// (some writers omit the attributes or store placeholders).
 fn ims_level_dims(
     file: &hdf5_pure_rust::File,
     path_prefix: &str,
@@ -2876,11 +3113,24 @@ fn ims_level_dims(
             "Imaris: unsupported Data shape {shape:?} for {path}"
         )));
     }
+    let channel_group = ims_channel_group(file, path_prefix, level, 0, 0).map(|(_, g)| g);
+    let valid = |attr: &str, stored: u64| -> u64 {
+        channel_group
+            .as_ref()
+            .and_then(|g| read_str_attr(g, attr))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v >= 1 && v <= stored)
+            .unwrap_or(stored)
+    };
     let to_u32 = |d: u64| -> Result<u32> {
         u32::try_from(d)
             .map_err(|_| BioFormatsError::Format("Imaris dimension overflows u32".into()))
     };
-    Ok((to_u32(shape[0])?, to_u32(shape[1])?, to_u32(shape[2])?))
+    Ok((
+        to_u32(valid("ImageSizeZ", shape[0]))?,
+        to_u32(valid("ImageSizeY", shape[1]))?,
+        to_u32(valid("ImageSizeX", shape[2]))?,
+    ))
 }
 
 fn validate_ims_data_dataset(
@@ -2905,10 +3155,16 @@ fn validate_ims_data_dataset(
             "Imaris: {path} has zero dataset axis"
         )));
     }
+    // The stored shape is padded up to whole chunks, so it may exceed the
+    // declared (valid) size but never fall short of it.
     let declared = [size_z as u64, size_y as u64, size_x as u64];
-    if shape != declared {
+    if shape
+        .iter()
+        .zip(&declared)
+        .any(|(&stored, &valid)| stored < valid)
+    {
         return Err(BioFormatsError::UnsupportedFormat(format!(
-            "Imaris: {path} shape {shape:?} does not match declared {declared:?}"
+            "Imaris: {path} shape {shape:?} is smaller than declared {declared:?}"
         )));
     }
     let dtype_size = ds.dtype().map(|dt| hdf5_dtype_size(&dt)).map_err(|e| {
@@ -2999,6 +3255,7 @@ impl FormatReader for ImarisHdfReader {
         self.channel_colors_normalized.clear();
         self.instrument = ImarisInstrumentMetadata::default();
         self.path_prefix.clear();
+        self.datasets.clear();
         self.cache = None;
         Ok(())
     }
@@ -3091,67 +3348,13 @@ impl FormatReader for ImarisHdfReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let res = self
-            .current_imaris_level()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let meta = self
-            .resolutions
-            .get(res)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-
-        // Decode plane_index → (z, c, t) for XYZCT order using this level's dims
-        let sz = meta.size_z as usize;
-        let sc = meta.size_c as usize;
-        let z = (plane_index as usize) % sz;
-        let c = (plane_index as usize / sz) % sc;
-        let t = (plane_index as usize) / (sz * sc);
-        let size_x = meta.size_x as usize;
-        let size_y = meta.size_y as usize;
-        let bps = self.bytes_per_sample;
-        let plane_bytes = size_x * size_y * bps;
-
-        // Reuse the cached plane if it is for the same (resolution, t, c, z).
-        let need_load = match &self.cache {
-            Some(cache) => cache.res != res || cache.t != t || cache.c != c || cache.z != z,
-            None => true,
-        };
-        if need_load {
-            let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-            let (_data_path, ds) =
-                ims_data_dataset(file, &self.path_prefix, res, t, c).ok_or_else(|| {
-                BioFormatsError::UnsupportedFormat(format!(
-                    "Imaris: missing DataSet/ResolutionLevel {res}/TimePoint {t}/Channel {c}/Data or DataSet/ResolutionLevel_{res}/TimePoint_{t}/Channel_{c}/Data"
-                ))
-            })?;
-
-            // The dataset is shaped [z, y, x]; use a hyperslab selection to read
-            // ONLY the requested z-plane. The returned vec is exactly that plane
-            // (Y*X elements) indexed from 0, so it is cached and returned whole.
-            let sel = Selection::Hyperslab(vec![
-                HyperslabDim::new(z as u64, 1, 1, 1),      // single z slice
-                HyperslabDim::new(0, 1, size_y as u64, 1), // all rows
-                HyperslabDim::new(0, 1, size_x as u64, 1), // all cols
-            ]);
-
-            let raw = read_imaris_selection_bytes(&ds, sel, meta.pixel_type)?;
-            self.cache = Some(VolumeCache { res, t, c, z, raw });
-        }
-
-        let raw = &self.cache.as_ref().unwrap().raw;
-        // raw is now exactly plane z, indexed from offset 0.
-        if plane_bytes <= raw.len() {
-            Ok(raw[..plane_bytes].to_vec())
-        } else {
-            Err(BioFormatsError::UnsupportedFormat(format!(
-                "Imaris ResolutionLevel {res}/TimePoint {t}/Channel {c} plane {plane_index} is \
-                 shorter than declared (need {} bytes, have {})",
-                plane_bytes,
-                raw.len()
-            )))
-        }
+        let (res, z, c, t) = self.plane_coords(plane_index)?;
+        self.ensure_plane_cached(res, t, c, z)?;
+        let cache = self.cache.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let plane = cache
+            .plane(res, t, c, z)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+        Ok(plane.to_vec())
     }
 
     fn open_bytes_region(
@@ -3162,16 +3365,11 @@ impl FormatReader for ImarisHdfReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let res = self
-            .current_imaris_level()
-            .ok_or(BioFormatsError::NotInitialized)?;
+        let (res, z, c, t) = self.plane_coords(plane_index)?;
         let meta = self
             .resolutions
             .get(res)
             .ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
         let x2 = x
             .checked_add(w)
             .ok_or_else(|| BioFormatsError::Format("Imaris region width overflows".into()))?;
@@ -3183,42 +3381,53 @@ impl FormatReader for ImarisHdfReader {
                 "Imaris region is outside image bounds".into(),
             ));
         }
-
-        let sz = meta.size_z as usize;
-        let sc = meta.size_c as usize;
-        let z = (plane_index as usize) % sz;
-        let c = (plane_index as usize / sz) % sc;
-        let t = (plane_index as usize) / (sz * sc);
+        let size_x = meta.size_x as usize;
+        let pixel_type = meta.pixel_type;
         let bps = self.bytes_per_sample;
-        let expected = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|v| v.checked_mul(bps))
-            .ok_or_else(|| BioFormatsError::Format("Imaris region byte count overflows".into()))?;
+        let block_bytes = (meta.size_x as usize)
+            .saturating_mul(meta.size_y as usize)
+            .saturating_mul(bps)
+            .saturating_mul(self.chunk_depth(res, t, c)?);
+        let cached = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.plane(res, t, c, z).is_some());
 
-        let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let (_data_path, ds) =
-            ims_data_dataset(file, &self.path_prefix, res, t, c).ok_or_else(|| {
-            BioFormatsError::UnsupportedFormat(format!(
-                "Imaris: missing DataSet/ResolutionLevel {res}/TimePoint {t}/Channel {c}/Data or DataSet/ResolutionLevel_{res}/TimePoint_{t}/Channel_{c}/Data"
-            ))
-        })?;
-        let sel = Selection::Hyperslab(vec![
-            HyperslabDim::new(z as u64, 1, 1, 1),
-            HyperslabDim::new(y as u64, 1, h as u64, 1),
-            HyperslabDim::new(x as u64, 1, w as u64, 1),
-        ]);
-
-        let raw = read_imaris_selection_bytes(&ds, sel, meta.pixel_type)?;
-
-        if raw.len() == expected {
-            Ok(raw)
-        } else {
-            Err(BioFormatsError::UnsupportedFormat(format!(
-                "Imaris ResolutionLevel {res}/TimePoint {t}/Channel {c} plane {plane_index} \
-                 region is shorter than declared (need {expected} bytes, have {})",
-                raw.len()
-            )))
+        if !cached && block_bytes > IMARIS_BLOCK_CACHE_BYTES {
+            // Too large to cache a whole block: read just the region.
+            let sel = Selection::Hyperslab(vec![
+                HyperslabDim::new(z as u64, 1, 1, 1),
+                HyperslabDim::new(y as u64, 1, h as u64, 1),
+                HyperslabDim::new(x as u64, 1, w as u64, 1),
+            ]);
+            let ds = self.data_dataset(res, t, c)?;
+            let raw = read_imaris_selection_bytes(ds, sel, pixel_type)?;
+            let expected = (w as usize) * (h as usize) * bps;
+            if raw.len() != expected {
+                return Err(BioFormatsError::UnsupportedFormat(format!(
+                    "Imaris ResolutionLevel {res}/TimePoint {t}/Channel {c} plane {plane_index} \
+                     region is shorter than declared (need {expected} bytes, have {})",
+                    raw.len()
+                )));
+            }
+            return Ok(raw);
         }
+
+        // Regions are cut from the cached z-block: tiled readers then decode
+        // each stored chunk once per block, not once per tile and plane.
+        self.ensure_plane_cached(res, t, c, z)?;
+        let cache = self.cache.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let plane = cache
+            .plane(res, t, c, z)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+        let row_bytes = w * bps;
+        let mut out = Vec::with_capacity(row_bytes * h);
+        for row in y..y + h {
+            let start = (row * size_x + x) * bps;
+            out.extend_from_slice(&plane[start..start + row_bytes]);
+        }
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, _plane_index: u32) -> Result<Vec<u8>> {

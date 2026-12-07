@@ -38,7 +38,7 @@ exclude = ["bench"]
 [dependencies]
 thiserror    = "2"
 log          = "0.4"
-hdf5-pure-rust = { version = "0.3", features = ["lz4"] }
+hdf5-pure-rust = { version = "0.3.11", git = "https://github.com/henriksson-lab/hdf5-pure-rs.git", rev = "6808710078ae74b7a804b82c30f27f1de379f111", features = ["lz4"] }
 zip          = { version = "2", default-features = false, features = ["deflate", "deflate64", "lzma", "aes-crypto", "time"] }
 flate2       = "1"
 weezl        = "0.2"
