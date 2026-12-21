@@ -8,6 +8,7 @@ pub mod tag {
     pub const COMPRESSION: u16 = 259;
     pub const PHOTOMETRIC_INTERPRETATION: u16 = 262;
     pub const FILL_ORDER: u16 = 266;
+    pub const T4_OPTIONS: u16 = 292;
     pub const IMAGE_DESCRIPTION: u16 = 270;
     pub const STRIP_OFFSETS: u16 = 273;
     pub const SAMPLES_PER_PIXEL: u16 = 277;
@@ -139,6 +140,9 @@ pub enum IfdValue {
     Byte(Vec<u8>),
     Ascii(String),
     Short(Vec<u16>),
+    /// Multiple directories point to the same TIFF ColorMap. Use
+    /// as_vec_u16 for uniform access to shared and ordinary SHORT values.
+    SharedShort(std::sync::Arc<[u16]>),
     Long(Vec<u32>),
     Long8(Vec<u64>), // BigTIFF
     Rational(Vec<(u32, u32)>),
@@ -174,6 +178,7 @@ impl IfdValue {
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             IfdValue::Short(v) if !v.is_empty() => Some(v[0] as u64),
+            IfdValue::SharedShort(v) if !v.is_empty() => Some(v[0] as u64),
             IfdValue::Long(v) if !v.is_empty() => Some(v[0] as u64),
             IfdValue::Long8(v) if !v.is_empty() => Some(v[0]),
             IfdValue::Byte(v) if !v.is_empty() => Some(v[0] as u64),
@@ -192,6 +197,7 @@ impl IfdValue {
     pub fn as_u16(&self) -> Option<u16> {
         match self {
             IfdValue::Short(v) if !v.is_empty() => Some(v[0]),
+            IfdValue::SharedShort(v) if !v.is_empty() => Some(v[0]),
             IfdValue::Long(v) if !v.is_empty() => Some(v[0] as u16),
             IfdValue::Long8(v) if !v.is_empty() => Some(v[0] as u16),
             IfdValue::Byte(v) if !v.is_empty() => Some(v[0] as u16),
@@ -206,6 +212,7 @@ impl IfdValue {
     pub fn as_vec_u64(&self) -> Vec<u64> {
         match self {
             IfdValue::Short(v) => v.iter().map(|&x| x as u64).collect(),
+            IfdValue::SharedShort(v) => v.iter().map(|&x| x as u64).collect(),
             IfdValue::Long(v) => v.iter().map(|&x| x as u64).collect(),
             IfdValue::Long8(v) => v.clone(),
             IfdValue::Byte(v) => v.iter().map(|&x| x as u64).collect(),
@@ -238,6 +245,7 @@ impl IfdValue {
     pub fn as_vec_u16(&self) -> Vec<u16> {
         match self {
             IfdValue::Short(v) => v.clone(),
+            IfdValue::SharedShort(v) => v.to_vec(),
             _ => self.as_vec_u64().into_iter().map(|v| v as u16).collect(),
         }
     }
@@ -281,6 +289,7 @@ impl IfdValue {
             IfdValue::Byte(v) => v.iter().map(|&x| x as f64).collect(),
             IfdValue::SByte(v) => v.iter().map(|&x| x as f64).collect(),
             IfdValue::Short(v) => v.iter().map(|&x| x as f64).collect(),
+            IfdValue::SharedShort(v) => v.iter().map(|&x| x as f64).collect(),
             IfdValue::SShort(v) => v.iter().map(|&x| x as f64).collect(),
             IfdValue::Long(v) => v.iter().map(|&x| x as f64).collect(),
             IfdValue::SLong(v) => v.iter().map(|&x| x as f64).collect(),

@@ -64,7 +64,10 @@ fn metadata_tools_to_ome_xml_writes_pixels_big_endian_like_java() {
     let little_xml = ome.to_ome_xml(&meta);
     assert!(little_xml.contains(r#"BigEndian="false""#));
 
+    // The serializer writes the Pixels the store was populated with (Java
+    // MetadataTools.populatePixels -> setPixelsBigEndian), so repopulate.
     meta.is_little_endian = false;
+    let ome = OmeMetadata::populate_metadata(&meta);
     let big_xml = ome.to_ome_xml(&meta);
     assert!(big_xml.contains(r#"BigEndian="true""#));
 }
@@ -314,7 +317,7 @@ fn metadata_tools_project_generic_filter_and_dichroic_metadata_to_ome() {
         xml.contains(r#"<Detector ID="Detector:0:0" Manufacturer="Hamamatsu" Offset="-12.5"/>"#)
     );
     assert!(xml.contains(
-        r#"<Filter ID="Filter:0:0" Model="DAPI emission" Manufacturer="Chroma" Type="Emission" CutIn="430" CutOut="480"/>"#
+        r#"<Filter ID="Filter:0:0" Model="DAPI emission" Manufacturer="Chroma" Type="Emission"><TransmittanceRange CutIn="430" CutOut="480"/></Filter>"#
     ));
     assert!(
         xml.contains(r#"<Dichroic ID="Dichroic:0:0" Model="405/488/561" Manufacturer="Leica"/>"#)
@@ -597,15 +600,15 @@ fn metadata_tools_project_generic_roi_metadata_to_ome() {
     }
 
     let xml = ome.to_ome_xml(&meta);
-    assert!(xml.contains(r#"<ROI ID="ROI:0" Name="Cell box"><Union><Rectangle X="10" Y="20" Width="30" Height="40" TheC="1"/></Union></ROI>"#));
+    assert!(xml.contains(r#"<ROI ID="ROI:0" Name="Cell box"><Union><Rectangle ID="Shape:0:0" X="10" Y="20" Width="30" Height="40" TheC="1"/></Union></ROI>"#));
     assert!(xml.contains(
-        r#"<ROI ID="ROI:2" Name="Centroid"><Union><Point X="5.5" Y="6.5" TheT="3"/></Union></ROI>"#
+        r#"<ROI ID="ROI:2" Name="Centroid"><Union><Point ID="Shape:1:0" X="5.5" Y="6.5" TheT="3"/></Union></ROI>"#
     ));
     assert!(xml.contains(
-        r#"<ROI ID="ROI:3" Name="Nucleus"><Union><Ellipse X="12" Y="14" RadiusX="6" RadiusY="4" TheZ="2"/></Union></ROI>"#
+        r#"<ROI ID="ROI:3" Name="Nucleus"><Union><Ellipse ID="Shape:2:0" X="12" Y="14" RadiusX="6" RadiusY="4" TheZ="2"/></Union></ROI>"#
     ));
     assert!(xml.contains(
-        r#"<ROI ID="ROI:4" Name="Track"><Union><Line X1="1" Y1="2" X2="8" Y2="9" TheC="2"/></Union></ROI>"#
+        r#"<ROI ID="ROI:4" Name="Track"><Union><Line ID="Shape:3:0" X1="1" Y1="2" X2="8" Y2="9" TheC="2"/></Union></ROI>"#
     ));
 }
 
@@ -761,7 +764,7 @@ fn ome_metadata_parser_handles_gt_inside_quoted_start_tag_attribute() {
 }
 
 #[test]
-fn ome_metadata_serializer_writes_only_image_described_by_single_core_metadata() {
+fn ome_metadata_serializer_writes_every_image_in_the_store() {
     let meta = populated_meta();
     let ome = OmeMetadata {
         images: vec![
@@ -787,9 +790,11 @@ fn ome_metadata_serializer_writes_only_image_described_by_single_core_metadata()
 
     let xml = ome.to_ome_xml(&meta);
 
-    assert_eq!(xml.matches("<Image ").count(), 1);
+    // Like Java's OME-XML serializer, every Image in the store is written;
+    // images without their own Pixels fall back to the supplied core metadata.
+    assert_eq!(xml.matches("<Image ").count(), 2);
     assert!(xml.contains(r#"Name="first""#));
-    assert!(!xml.contains(r#"Name="second""#));
+    assert!(xml.contains(r#"Name="second""#));
 }
 
 #[test]

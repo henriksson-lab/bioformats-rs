@@ -51,16 +51,6 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.SlideBook7Reader" => {
             Box::new(crate::formats::flim2::SlideBook7Reader::new())
         }
-        "loci.formats.in.ZarrReader" => {
-            #[cfg(feature = "zarr")]
-            {
-                Box::new(crate::formats::zarr::OmeZarrReader::new())
-            }
-            #[cfg(not(feature = "zarr"))]
-            {
-                return None;
-            }
-        }
         "loci.formats.in.PGMReader" => Box::new(crate::formats::raster::pnm_reader()),
         "loci.formats.in.FitsReader" => Box::new(crate::formats::bsd::fits::FitsReader::new()),
         "loci.formats.in.PCXReader" => Box::new(crate::formats::bsd::pcx::PcxReader::new()),
@@ -753,7 +743,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.MicroCTReader" => {
             #[cfg(feature = "gpl")]
             {
-                Box::new(crate::formats::flim2::MicroCtReader::new())
+                Box::new(crate::formats::gpl::bruker::MicroCtVffReader::new())
             }
             #[cfg(not(feature = "gpl"))]
             {
@@ -1461,7 +1451,11 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
                 return None;
             }
         }
-        "loci.formats.in.TiffDelegateReader" => Box::new(crate::tiff::TiffReader::new()),
+        "loci.formats.in.TiffDelegateReader" => {
+            let mut tiff = crate::tiff::TiffReader::new();
+            tiff.set_thumbnail_ifds_hidden(true);
+            Box::new(tiff)
+        }
         "loci.formats.in.TextReader" => Box::new(crate::formats::misc::TextReader::new()),
         "loci.formats.in.BurleighReader" => {
             #[cfg(feature = "gpl")]
@@ -1569,7 +1563,8 @@ fn append_rust_extra_readers(readers: &mut Vec<Box<dyn FormatReader>>) {
         crate::formats::gpl::perkinelmer::PhotonDynamicsReader::new(),
     ));
     #[cfg(feature = "gpl")]
-    readers.push(Box::new(
-        crate::formats::gpl::bruker::MicroCtVffReader::new(),
-    ));
+    {
+        readers.push(Box::new(crate::formats::gpl::camera2::PcoB16Reader::new()));
+        readers.push(Box::new(crate::formats::gpl::norpix::NorpixReader::new()));
+    }
 }

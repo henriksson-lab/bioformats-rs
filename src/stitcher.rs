@@ -130,31 +130,24 @@ impl FileStitcher {
         pattern: Option<FilePattern>,
         options: crate::registry::ImageReaderOptions,
     ) -> Result<Self> {
-        let mut first = crate::registry::ImageReader::open_with_options(&files[0], options)?;
+        let mut first = crate::registry::open_reader_boxed_with_options(&files[0], options)?;
         let flattened_resolutions = first.has_flattened_resolutions();
         if files.len() == 1 {
             let mut metas = Vec::with_capacity(first.series_count());
-            let mut plane_maps = Vec::with_capacity(first.series_count());
             for series in 0..first.series_count() {
                 first.set_series(series)?;
-                let meta = first.metadata().clone();
-                plane_maps.push(
-                    (0..meta.image_count)
-                        .map(|plane| (0, series, plane))
-                        .collect(),
-                );
-                metas.push(meta);
+                metas.push(first.metadata().clone());
             }
-            let _ = first.close();
+            first.set_series(0)?;
             return Ok(FileStitcher {
                 files,
                 metas,
-                plane_maps,
+                plane_maps: Vec::new(),
                 current_series: 0,
                 current_resolution: 0,
                 resolution_meta: None,
                 no_stitch: true,
-                current_reader: None,
+                current_reader: Some((0, first)),
                 reader_options: options,
                 flattened_resolutions,
             });
@@ -168,7 +161,6 @@ impl FileStitcher {
         }
         let base_meta = first.metadata().clone();
         let (meta, plane_map) = stitch_layout(&files, &base_meta, pattern.as_ref())?;
-        let _ = first.close();
         Ok(FileStitcher {
             files,
             metas: vec![meta],
@@ -177,7 +169,7 @@ impl FileStitcher {
             current_resolution: 0,
             resolution_meta: None,
             no_stitch: false,
-            current_reader: None,
+            current_reader: Some((0, first)),
             reader_options: options,
             flattened_resolutions,
         })
@@ -192,6 +184,9 @@ impl FileStitcher {
         if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
+        if self.no_stitch {
+            return Ok((0, self.current_series, plane_index));
+        }
         self.plane_maps
             .get(self.current_series)
             .ok_or(BioFormatsError::NotInitialized)?
@@ -205,8 +200,43 @@ impl FileStitcher {
         local_series: usize,
         resolution: usize,
     ) -> Result<()> {
-        reader.set_series(local_series)?;
-        reader.set_resolution(resolution)
+        if reader.series() != local_series {
+            reader.set_series(local_series)?;
+        }
+        if reader.resolution() != resolution {
+            reader.set_resolution(resolution)?;
+        }
+        Ok(())
+    }
+
+    fn with_plane_reader<T>(
+        &self,
+        plane: u32,
+        f: impl FnOnce(&dyn FormatReader, u32) -> Result<T>,
+    ) -> Result<T> {
+        let (file, series, local) = self.resolve_plane(plane)?;
+        if let Some((index, reader)) = &self.current_reader {
+            if *index == file
+                && reader.series() == series
+                && reader.resolution() == self.current_resolution
+            {
+                return f(reader.as_ref(), local);
+            }
+        }
+        let mut reader = crate::registry::open_reader_boxed_with_options(
+            &self.files[file],
+            self.reader_options,
+        )?;
+        Self::set_reader_position(&mut reader, series, self.current_resolution)?;
+        f(reader.as_ref(), local)
+    }
+
+    fn plane_reader(&mut self, plane: u32) -> Result<(&mut dyn FormatReader, u32)> {
+        let (file, series, local) = self.resolve_plane(plane)?;
+        let level = self.current_resolution;
+        let reader = self.ensure_reader(file)?;
+        Self::set_reader_position(reader, series, level)?;
+        Ok((reader.as_mut(), local))
     }
 
     /// Ensure the reader for `file_idx` is open.
@@ -720,6 +750,16 @@ fn zct_to_plane(z: u32, c: u32, t: u32, meta: &ImageMetadata) -> Option<u32> {
 }
 
 impl FormatReader for FileStitcher {
+    fn axis_orientations(&self) -> [Option<crate::Orientation>; 5] {
+        if let Some((_, reader)) = &self.current_reader {
+            return crate::common::orientation::reorder_axes(
+                reader.axis_orientations(),
+                reader.metadata().dimension_order,
+                self.metadata().dimension_order,
+            );
+        }
+        [None; 5]
+    }
     fn has_flattened_resolutions(&self) -> bool {
         self.flattened_resolutions
     }
@@ -790,7 +830,7 @@ impl FormatReader for FileStitcher {
         }
         self.metas
             .get(self.current_series)
-            .expect("FileStitcher not initialized")
+            .unwrap_or(crate::common::reader::uninitialized_metadata())
     }
 
     fn resolution_count(&self) -> usize {
@@ -809,9 +849,6 @@ impl FormatReader for FileStitcher {
         if level >= self.resolution_count() {
             return Err(BioFormatsError::PlaneOutOfRange(level as u32));
         }
-        self.current_resolution = level;
-        self.resolution_meta = None;
-
         if self.no_stitch {
             let current_series = self.current_series;
             let reader = self.ensure_reader(0)?;
@@ -835,6 +872,7 @@ impl FormatReader for FileStitcher {
             meta.size_y = child_meta.size_y;
             self.resolution_meta = Some(meta);
         }
+        self.current_resolution = level;
         Ok(())
     }
 
@@ -842,11 +880,55 @@ impl FormatReader for FileStitcher {
         self.current_resolution
     }
 
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.with_plane_reader(plane, |reader, local| reader.tile_grid(local))
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        let (reader, local) = self.plane_reader(plane)?;
+        reader.open_compressed_bytes(local, col, row)
+    }
+    fn open_compressed_bytes_into(
+        &mut self,
+        plane: u32,
+        col: u32,
+        row: u32,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        let (reader, local) = self.plane_reader(plane)?;
+        reader.open_compressed_bytes_into(local, col, row, buf)
+    }
+    fn compressed_level_info(
+        &self,
+        plane: u32,
+        level: u32,
+    ) -> Result<crate::CompressedExtractionSupport> {
+        let mut info = self.with_plane_reader(plane, |reader, local| {
+            reader.compressed_level_info(local, level)
+        })?;
+        if let crate::CompressedExtractionSupport::Supported(info) = &mut info {
+            info.plane_index = plane;
+        }
+        Ok(info)
+    }
+    fn read_compressed_tile(
+        &mut self,
+        plane: u32,
+        level: u32,
+        col: u64,
+        row: u64,
+        modes: &[crate::CompressedTileMode],
+    ) -> Result<crate::CompressedTile> {
+        let (reader, local) = self.plane_reader(plane)?;
+        let mut tile = reader.read_compressed_tile(local, level, col, row, modes)?;
+        tile.plane_index = plane;
+        Ok(tile)
+    }
+    fn lookup_table(&mut self, plane: u32) -> Result<Option<crate::LookupTable>> {
+        let (reader, local) = self.plane_reader(plane)?;
+        reader.lookup_table(local)
+    }
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let (file_idx, local_series, local_plane) = self.resolve_plane(plane_index)?;
-        let resolution = self.current_resolution;
-        let reader = self.ensure_reader(file_idx)?;
-        Self::set_reader_position(reader, local_series, resolution)?;
+        let (reader, local_plane) = self.plane_reader(plane_index)?;
         reader.open_bytes(local_plane)
     }
 
@@ -858,23 +940,21 @@ impl FormatReader for FileStitcher {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let (file_idx, local_series, local_plane) = self.resolve_plane(plane_index)?;
-        let resolution = self.current_resolution;
-        let reader = self.ensure_reader(file_idx)?;
-        Self::set_reader_position(reader, local_series, resolution)?;
+        let (reader, local_plane) = self.plane_reader(plane_index)?;
         reader.open_bytes_region(local_plane, x, y, w, h)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let (file_idx, local_series, local_plane) = self.resolve_plane(plane_index)?;
-        let resolution = self.current_resolution;
-        let reader = self.ensure_reader(file_idx)?;
-        Self::set_reader_position(reader, local_series, resolution)?;
+        let (reader, local_plane) = self.plane_reader(plane_index)?;
         reader.open_thumb_bytes(local_plane)
     }
 
     fn ome_metadata(&self) -> Option<OmeMetadata> {
-        let meta = self.metas.get(self.current_series)?;
+        self.metas.get(self.current_series)?;
+        if self.no_stitch {
+            return self.current_reader.as_ref()?.1.ome_metadata();
+        }
+        let meta = self.metadata();
         let mut ome = OmeMetadata::from_image_metadata(meta);
         let image = ome.images.get_mut(0)?;
         if let Some(MetadataValue::Float(value)) = meta.series_metadata.get("PhysicalSizeX") {
@@ -3354,6 +3434,50 @@ mod tests {
 
         let guess = AxisGuesser::guess(&fp);
         assert_eq!(guess, vec![AxisType::Channel, AxisType::Time]);
+    }
+
+    #[test]
+    fn single_file_forwards_rich_metadata_and_orientation() {
+        with_temp_dir("orientation", |dir| {
+            let path = dir.join("image.fake.ini");
+            std::fs::write(&path,"sizeX=3\nsizeY=2\n[series_0]\nAxisOrientationType_0=anatomical\nAxisOrientationTerm_0=left-to-right\n").unwrap();
+            let mut r = FileStitcher::from_files(vec![path.clone()]).unwrap();
+            assert!(r.axis_orientations()[0].is_some());
+            assert!(r.plane_maps.is_empty());
+            assert_eq!(r.open_bytes(0).unwrap().len(), 6);
+            r.close().unwrap();
+            assert_eq!(r.axis_orientations(), [None; 5]);
+            assert!(r.ome_metadata().is_none());
+        });
+    }
+
+    #[test]
+    fn file_stitcher_maps_compressed_tiles_to_local_planes() {
+        with_temp_dir("compressed", |dir| {
+            let files: Vec<_> = (0..2)
+                .map(|i| dir.join(format!("img_t{i}&sizeX=16&sizeY=12&tileRows=2.fake")))
+                .collect();
+            for file in &files {
+                touch(file);
+            }
+            for n in 1..=2 {
+                let mut reader = FileStitcher::from_files(files[..n].to_vec()).unwrap();
+                let plane = (n - 1) as u32;
+                assert_eq!(reader.tile_grid(plane).unwrap().rows, 2);
+                let mut buf = [0; 96];
+                assert_eq!(
+                    reader
+                        .open_compressed_bytes_into(plane, 0, 1, &mut buf)
+                        .unwrap(),
+                    Some(96)
+                );
+                assert_eq!(
+                    reader.open_compressed_bytes(plane, 0, 1).unwrap().unwrap(),
+                    buf
+                );
+                assert_eq!(reader.open_bytes_region(plane, 0, 6, 16, 6).unwrap(), buf);
+            }
+        });
     }
 
     #[test]

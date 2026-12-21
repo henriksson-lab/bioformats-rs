@@ -46,14 +46,15 @@ fn obf_real_sample_v6() {
     r.set_id(sample).expect("OBF set_id should succeed");
 
     // The sample holds 7 stacks (= series), each 381 x 339, sizeZ=2,
-    // sizeC=18, INT16, zlib-compressed and stored in chunks.
+    // INT16, zlib-compressed and stored in chunks. Java OBFReader reports the
+    // 18-long third axis as T (sizeC=1, sizeT=18, XYZTC).
     assert_eq!(r.series_count(), 7);
     let meta = r.metadata();
     assert_eq!(meta.size_x, 381);
     assert_eq!(meta.size_y, 339);
     assert_eq!(meta.size_z, 2);
-    assert_eq!(meta.size_c, 18);
-    assert_eq!(meta.size_t, 1);
+    assert_eq!(meta.size_c, 1);
+    assert_eq!(meta.size_t, 18);
     assert_eq!(meta.pixel_type, PixelType::Int16);
     assert_eq!(meta.image_count, 2 * 18);
     assert!(meta.is_little_endian);

@@ -22,6 +22,7 @@ include = [
     "/src/**/*.txt",
     "/src/metakit/tests/data/test.mk",
     "/tests/**/*.rs",
+    "/tests/fixtures/jpeg2000/shift.j2k",
     "/examples/lossless_jpeg_crop.rs",
     "/benches/read_ome_tiff.rs",
     "/README.md",
@@ -37,6 +38,7 @@ exclude = ["bench"]
 
 [dependencies]
 thiserror    = "2"
+tempfile     = { version = "3", default-features = false }
 log          = "0.4"
 hdf5-pure-rust = { version = "0.3.11", git = "https://github.com/henriksson-lab/hdf5-pure-rs.git", rev = "6808710078ae74b7a804b82c30f27f1de379f111", features = ["lz4"] }
 zip          = { version = "2", default-features = false, features = ["deflate", "deflate64", "lzma", "aes-crypto", "time"] }
@@ -51,14 +53,13 @@ encoding_rs  = "0.8"
 cfb          = "0.14"
 byteorder    = "1"
 image        = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "tga", "webp", "pnm", "hdr", "exr", "dds", "ff"] }
-openjp2      = { package = "openjpeg2-pure-rs", version = "0.1.1" }
+openjp2      = { package = "openjpeg2-pure-rs", version = "0.2.0" }
 serde         = { version = "1", features = ["derive"] }
 bincode       = "1"
 jpegxr = { package = "jpegxr-pure-rs", version = "0.1", optional = true }
 openslide-pure-rs = { git = "https://github.com/henriksson-lab/openslide-pure-rs", optional = true }
 mdbtools      = { package = "mdbtools-pure-rs", version = "0.1" }
 bzip2 = "0.6"
-zarrs         = { version = "0.23", features = ["filesystem"], optional = true }
 serde_json    = { version = "1", features = ["preserve_order"] }
 rusqlite      = { version = "0.40", features = ["bundled"], optional = true }
 
@@ -104,10 +105,9 @@ needless_late_init = "allow"
 items_after_test_module = "allow"
 
 [features]
-default = ["jpegxr", "zarr", "tissuefaxs", "tecan", "gpl"]
+default = ["jpegxr", "tissuefaxs", "tecan", "gpl"]
 jpegxr = ["dep:jpegxr"]
 openslide = ["dep:openslide-pure-rs"]
-zarr = ["dep:zarrs"]
 # TissueFAXS (.aqproj/.tfcyto) reads SQLite project databases.
 tissuefaxs = ["dep:rusqlite"]
 # Tecan Spark Cyto (.db) reads SQLite plate databases (GPL reader; also needs `gpl`).
@@ -151,6 +151,11 @@ name = "stub_cellworx_test"
 path = "tests/stub_cellworx_test.rs"
 
 [[test]]
+name = "stub_extended_test"
+path = "tests/stub_extended_test.rs"
+required-features = ["gpl"]
+
+[[test]]
 name = "xlef_metadata_test"
 path = "tests/xlef_metadata_test.rs"
 
@@ -163,12 +168,68 @@ name = "slidebook7_yaml_metadata_test"
 path = "tests/slidebook7_yaml_metadata_test.rs"
 
 [[test]]
-name = "zarr_test"
-path = "tests/zarr_test.rs"
-
-[[test]]
 name = "picoquant_ptu_metadata_test"
 path = "tests/picoquant_ptu_metadata_test.rs"
+
+[[test]]
+name = "external_fixtures_test"
+path = "tests/external_fixtures_test.rs"
+
+[[test]]
+name = "format_tests"
+path = "tests/format_tests.rs"
+
+[[test]]
+name = "integration_test"
+path = "tests/integration_test.rs"
+
+[[test]]
+name = "ivision_xml_metadata_test"
+path = "tests/ivision_xml_metadata_test.rs"
+
+[[test]]
+name = "metadata_tools_test"
+path = "tests/metadata_tools_test.rs"
+
+[[test]]
+name = "ome_bindata_compression_test"
+path = "tests/ome_bindata_compression_test.rs"
+
+[[test]]
+name = "placeholder_readers_test"
+path = "tests/placeholder_readers_test.rs"
+
+[[test]]
+name = "quicktime_cinepak_test"
+path = "tests/quicktime_cinepak_test.rs"
+
+[[test]]
+name = "real_data_test"
+path = "tests/real_data_test.rs"
+
+[[test]]
+name = "stub_flim2_test"
+path = "tests/stub_flim2_test.rs"
+
+[[test]]
+name = "stub_imod_test"
+path = "tests/stub_imod_test.rs"
+
+[[test]]
+name = "stub_misc4b_test"
+path = "tests/stub_misc4b_test.rs"
+
+[[test]]
+name = "stub_misc4_test"
+path = "tests/stub_misc4_test.rs"
+
+[[test]]
+name = "stub_misc_test"
+path = "tests/stub_misc_test.rs"
+
+[[test]]
+name = "tillvision_fragment_inference_test"
+path = "tests/tillvision_fragment_inference_test.rs"
 
 [[bench]]
 name = "read_ome_tiff"

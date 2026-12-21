@@ -3,19 +3,20 @@
 //! Bio-Formats' Java `ZeissXRMReader` reads these files as CFB/OLE2 compound
 //! documents.  This Rust reader implements the same bounded core path:
 //! dimensions and datatype from `Root Entry/ImageInfo/*`, and uncompressed
-//! plane streams from `Root Entry/ImageData/ImageN`.
+//! plane streams from `Root Entry/ImageData/ImageN` and numbered ImageData stores.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, HashMap};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::ole::{cfb_path_without_root, OleFile};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::validate_region;
 
-const IMAGE_DATA: &str = "/ImageData/";
+const IMAGE_DATA: &str = "/ImageData";
 const IMAGE_INFO: &str = "/ImageInfo/";
 const RECON_SETTINGS: &str = "/ReconSettings/";
 const AUTORECON: &str = "/AutoRecon/";
@@ -23,17 +24,17 @@ const REFERENCE: &str = "/ReferenceData/";
 const OLE2_MAGIC: &[u8; 8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
 pub struct ZeissXrmReader {
-    path: Option<PathBuf>,
+    ole: Option<OleFile>,
     meta: Option<ImageMetadata>,
-    image_paths: Vec<Option<String>>,
+    image_paths: BTreeMap<u32, String>,
 }
 
 impl ZeissXrmReader {
     pub fn new() -> Self {
         ZeissXrmReader {
-            path: None,
+            ole: None,
             meta: None,
-            image_paths: Vec::new(),
+            image_paths: BTreeMap::new(),
         }
     }
 }
@@ -50,8 +51,8 @@ impl FormatReader for ZeissXrmReader {
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
-        // Java ZeissXRMReader registers only "txm" and "txrm".
-        matches!(ext.as_deref(), Some("txrm") | Some("txm"))
+        // Also recognize .xrm containers using the shared ImageInfo layout.
+        matches!(ext.as_deref(), Some("txrm") | Some("txm") | Some("xrm"))
     }
 
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
@@ -62,15 +63,16 @@ impl FormatReader for ZeissXrmReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let (meta, image_paths) = parse_xrm(path)?;
-        self.path = Some(path.to_path_buf());
+        let mut ole = OleFile::open(path)?;
+        let (meta, image_paths) = parse_xrm(path, &mut ole)?;
+        self.ole = Some(ole);
         self.meta = Some(meta);
         self.image_paths = image_paths;
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.ole = None;
         self.meta = None;
         self.image_paths.clear();
         Ok(())
@@ -100,27 +102,7 @@ impl FormatReader for ZeissXrmReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let stream_path = self
-            .image_paths
-            .get(plane_index as usize)
-            .and_then(|path| path.as_ref())
-            .ok_or_else(|| {
-                BioFormatsError::Format(format!("XRM plane {plane_index} has no ImageData stream"))
-            })?
-            .clone();
-        let path = self
-            .path
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?
-            .clone();
-
-        let mut ole = OleFile::open(&path)?;
-        let raw = ole.document_bytes(&stream_path)?;
-
-        xrm_flip_rows(&raw, meta)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -131,9 +113,45 @@ impl FormatReader for ZeissXrmReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("XRM", &full, meta, 1, x, y, w, h)
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("XRM", meta.size_x, meta.size_y, x, y, w, h)?;
+        let stream_path = self.image_paths.get(&plane_index).ok_or_else(|| {
+            BioFormatsError::Format(format!("XRM plane {plane_index} has no ImageData stream"))
+        })?;
+        let mut stream = self
+            .ole
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?
+            .open_document_stream(stream_path)?;
+        // XRM rows are bottom-up. Start at the bottom of the requested
+        // rectangle, including its Y offset, then read in storage order.
+        let bpp = meta.pixel_type.bytes_per_sample() as u64;
+        let stride = u64::from(meta.size_x) * bpp;
+        let row_bytes = u64::from(w) * bpp;
+        let length = row_bytes
+            .checked_mul(u64::from(h))
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| BioFormatsError::Format("XRM region size overflows".into()))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(length)
+            .map_err(|_| BioFormatsError::Format("XRM region too large".into()))?;
+        out.resize(length, 0);
+        let first = meta.size_y - y - h;
+        for (i, dst) in out.rchunks_exact_mut(row_bytes as usize).enumerate() {
+            let at = (u64::from(first) + i as u64)
+                .checked_mul(stride)
+                .and_then(|v| v.checked_add(u64::from(x) * bpp))
+                .ok_or_else(|| BioFormatsError::Format("XRM stream offset overflows".into()))?;
+
+            if x != 0 || w != meta.size_x || i == 0 {
+                stream.seek(SeekFrom::Start(at))?;
+            }
+            stream.read_exact(dst)?;
+        }
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -173,9 +191,7 @@ impl FormatReader for ZeissXrmReader {
     }
 }
 
-fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
-    let mut ole = OleFile::open(path)?;
-
+fn parse_xrm(path: &Path, ole: &mut OleFile) -> Result<(ImageMetadata, BTreeMap<u32, String>)> {
     // Java keys metadata emission off the .txm/.txrm suffix (initFile: isTXM/isTXRM).
     let suffix = path
         .extension()
@@ -194,7 +210,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
     let mut size_y = None;
     let mut pixel_type = None;
     let mut metadata = HashMap::new();
-    let mut image_paths = Vec::new();
+    let mut image_paths = BTreeMap::new();
     let mut pixel_size = None;
     let mut exposure_times: Option<Vec<f64>> = None;
     let mut current: Option<Vec<f64>> = None;
@@ -204,14 +220,19 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
     let mut z_pos: Option<Vec<f64>> = None;
     let mut datestamps: Option<Vec<String>> = None;
 
-    let paths: Vec<String> = ole
+    let mut paths: Vec<String> = ole
         .document_list()
         .into_iter()
         .map(|path| normalize_cfb_path(&path))
         .collect();
 
+    paths.sort_unstable();
     for path in paths {
-        if path.starts_with(IMAGE_DATA) {
+        if path
+            .strip_prefix(IMAGE_DATA)
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(suffix, _)| suffix.bytes().all(|b| b.is_ascii_digit()))
+        {
             let index = xrm_image_index(&path).ok_or_else(|| {
                 BioFormatsError::Format(format!("Zeiss XRM/TXRM invalid image stream path: {path}"))
             })?;
@@ -220,15 +241,13 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
                     "Zeiss XRM/TXRM invalid one-based image stream index in {path}"
                 )));
             }
-            let slot = (index - 1) as usize;
-            if slot >= image_paths.len() {
-                image_paths.resize(slot + 1, None);
-            }
-            image_paths[slot] = Some(path);
-        } else if is_txm && handle_txm_metadata(&mut ole, &path, &mut metadata, &mut voltage)? {
+            // Sparse global stream indices should not require an allocation
+            // proportional to the highest plane number.
+            image_paths.insert(index - 1, path);
+        } else if is_txm && handle_txm_metadata(ole, &path, &mut metadata, &mut voltage)? {
         } else if is_txrm
             && handle_txrm_metadata(
-                &mut ole,
+                ole,
                 &path,
                 &mut metadata,
                 &mut current,
@@ -239,21 +258,21 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
             )?
         {
         } else if path == "/ImageInfo/ImageWidth" {
-            let v = read_xrm_i32(&mut ole, &path)?;
+            let v = read_xrm_i32(ole, &path)?;
             size_x = Some(v);
             metadata.insert(
                 "Image Details: Image width (pixels)".into(),
                 MetadataValue::Int(v as i64),
             );
         } else if path == "/ImageInfo/ImageHeight" {
-            let v = read_xrm_i32(&mut ole, &path)?;
+            let v = read_xrm_i32(ole, &path)?;
             size_y = Some(v);
             metadata.insert(
                 "Image Details: Image height (pixels)".into(),
                 MetadataValue::Int(v as i64),
             );
         } else if path == "/ImageInfo/DataType" {
-            let code = read_xrm_i32(&mut ole, &path)?;
+            let code = read_xrm_i32(ole, &path)?;
             let (ty, label) = xrm_pixel_type(code)?;
             pixel_type = Some(ty);
             if is_txm {
@@ -267,14 +286,14 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
                 MetadataValue::String(label.into()),
             );
         } else if path == "/ImageInfo/FileType" {
-            if let Ok(value) = read_xrm_string(&mut ole, &path) {
+            if let Ok(value) = read_xrm_string(ole, &path) {
                 metadata.insert(
                     "Image Details: File type".into(),
                     MetadataValue::String(value),
                 );
             }
         } else if path == "/ImageInfo/PixelSize" {
-            if let Ok(value) = read_xrm_f32(&mut ole, &path) {
+            if let Ok(value) = read_xrm_f32(ole, &path) {
                 pixel_size = Some(value as f64);
                 metadata.insert(
                     "Image Details: Pixel size (µm)".into(),
@@ -282,7 +301,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
                 );
             }
         } else if path == "/ImageInfo/AcquisitionMode" {
-            let mode = read_xrm_i32(&mut ole, &path)?;
+            let mode = read_xrm_i32(ole, &path)?;
             let mode_value = match mode {
                 0 => "Tomography".to_string(),
                 10 => "Recon".to_string(),
@@ -293,7 +312,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
                 MetadataValue::String(mode_value),
             );
         } else if path == "/ImageInfo/Current" && current.is_none() {
-            let values = read_xrm_f32_array(&mut ole, &path)?;
+            let values = read_xrm_f32_array(ole, &path)?;
             if let Some(&value) = values.first() {
                 metadata.insert(
                     "Source Assembly Info: Current (µA)".into(),
@@ -308,7 +327,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
             }
             current = Some(values);
         } else if path == "/ImageInfo/XrayVoltage" && voltage.is_none() {
-            let values = read_xrm_f32_array(&mut ole, &path)?;
+            let values = read_xrm_f32_array(ole, &path)?;
             add_xrm_metadata_list(
                 &mut metadata,
                 &format!("{params_prefix}X-ray voltage (kV)"),
@@ -317,7 +336,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
             );
             voltage = Some(values);
         } else if path == "/ImageInfo/SourceFilterName" {
-            if let Ok(value) = read_xrm_string(&mut ole, &path) {
+            if let Ok(value) = read_xrm_string(ole, &path) {
                 metadata.insert(
                     "Source Assembly Info: Source Filter Name".into(),
                     MetadataValue::String(value.clone()),
@@ -328,40 +347,40 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
                 );
             }
         } else if path == "/ImageInfo/Voltage" {
-            if let Ok(value) = read_xrm_f32(&mut ole, &path) {
+            if let Ok(value) = read_xrm_f32(ole, &path) {
                 metadata.insert(
                     "Source Assembly Info: Voltage (kV)".into(),
                     MetadataValue::Float(value as f64),
                 );
             }
         } else if path == "/exeVersion" {
-            if let Ok(value) = read_xrm_string(&mut ole, &path) {
+            if let Ok(value) = read_xrm_string(ole, &path) {
                 metadata.insert(
                     "Dataset Info: Executable version".into(),
                     MetadataValue::String(value),
                 );
             }
         } else if path == "/DetAssemblyInfo/LensInfo/LensName" {
-            if let Ok(value) = read_xrm_string(&mut ole, &path) {
+            if let Ok(value) = read_xrm_string(ole, &path) {
                 metadata.insert(
                     format!("{params_prefix}Objective name"),
                     MetadataValue::String(value),
                 );
             }
         } else if path == "/ImageInfo/CameraNumberOfFramesPerImage" {
-            let v = read_xrm_i32(&mut ole, &path)?;
+            let v = read_xrm_i32(ole, &path)?;
             metadata.insert(
                 format!("{params_prefix}Frames per image"),
                 MetadataValue::Int(v as i64),
             );
         } else if path == "/ImageInfo/NoOfImagesAveraged" {
-            let v = read_xrm_i32(&mut ole, &path)?;
+            let v = read_xrm_i32(ole, &path)?;
             metadata.insert(
                 format!("{params_prefix}Images per projection"),
                 MetadataValue::Int(v as i64),
             );
         } else if path == "/ImageInfo/ExpTimes" {
-            let values = read_xrm_f32_array(&mut ole, &path)?;
+            let values = read_xrm_f32_array(ole, &path)?;
             if values.len() > 1 {
                 metadata.insert(
                     format!("{params_prefix}Exposure time (s)"),
@@ -370,7 +389,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
             }
             exposure_times = Some(values);
         } else if path == "/ImageInfo/CameraBinning" {
-            let v = read_xrm_i32(&mut ole, &path)?;
+            let v = read_xrm_i32(ole, &path)?;
             metadata.insert(
                 format!("{params_prefix}Camera binning"),
                 MetadataValue::Int(v as i64),
@@ -378,7 +397,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
         }
     }
 
-    if image_paths.iter().all(Option::is_none) {
+    if image_paths.is_empty() {
         return Err(BioFormatsError::UnsupportedFormat(
             "Zeiss XRM/TXRM contains no Root Entry/ImageData/ImageN streams".into(),
         ));
@@ -402,7 +421,7 @@ fn parse_xrm(path: &Path) -> Result<(ImageMetadata, Vec<Option<String>>)> {
     })?;
 
     let bits = (pixel_type.bytes_per_sample() * 8) as u8;
-    let image_count = image_paths.len() as u32;
+    let image_count = image_paths.last_key_value().unwrap().0 + 1;
     add_derived_xrm_metadata(
         &mut metadata,
         path,
@@ -787,10 +806,11 @@ fn handle_txrm_metadata(
         }
         p if p == xrm_path(IMAGE_INFO, "Date") => {
             let values = read_xrm_date_array(ole, path)?;
-            for value in &values {
+            for (i, value) in values.iter().enumerate() {
                 add_xrm_metadata_list_value(
                     metadata,
                     "Projection Info: Date",
+                    i,
                     MetadataValue::String(value.clone()),
                 );
             }
@@ -842,6 +862,7 @@ fn add_derived_xrm_metadata(
                 add_xrm_metadata_list_value(
                     metadata,
                     "Projection Info: X-ray power (W)",
+                    i,
                     MetadataValue::String(format_xrm_double((current[i] * voltage[i]) / 1000.0)),
                 );
             }
@@ -862,7 +883,13 @@ fn add_derived_xrm_metadata(
         );
     }
 
-    for plane in 0..image_count as usize {
+    let plane_values = [exposure_times, x_pos, y_pos, z_pos]
+        .into_iter()
+        .flatten()
+        .map(<[f64]>::len)
+        .max()
+        .unwrap_or_default();
+    for plane in 0..plane_values.min(image_count as usize) {
         let prefix = format!("plane.{plane}");
         if let Some(values) = exposure_times {
             if let Some(&value) = values.get(plane) {
@@ -902,7 +929,7 @@ fn add_derived_xrm_metadata(
                     if let Some(ms) = xrm_datestamp_millis(stamp) {
                         metadata.insert(
                             format!("plane.{plane}.delta_t"),
-                            MetadataValue::Float(ms - first_ms),
+                            MetadataValue::Float((ms - first_ms) / 1000.0),
                         );
                     }
                 }
@@ -973,55 +1000,40 @@ fn add_xrm_metadata_list(
     values: &[f64],
     format_doubles: bool,
 ) {
-    if values.is_empty() {
-        return;
-    }
-    let single_value = values
-        .iter()
-        .all(|value| (*value - values[0]).abs() <= f64::EPSILON);
-    if single_value {
+    let Some(&first) = values.first() else { return };
+    let values = if values.iter().all(|v| (*v - first).abs() <= f64::EPSILON) {
+        &values[..1]
+    } else {
+        values
+    };
+    for (i, &value) in values.iter().enumerate() {
         add_xrm_metadata_list_value(
             metadata,
             key,
+            i,
             if format_doubles {
-                MetadataValue::String(format_xrm_double(values[0]))
+                MetadataValue::String(format_xrm_double(value))
             } else {
-                MetadataValue::Float(values[0])
+                MetadataValue::Float(value)
             },
         );
-    } else {
-        for value in values {
-            add_xrm_metadata_list_value(
-                metadata,
-                key,
-                if format_doubles {
-                    MetadataValue::String(format_xrm_double(*value))
-                } else {
-                    MetadataValue::Float(*value)
-                },
-            );
-        }
     }
 }
 
+// Use the projection index directly instead of rescanning every previous
+// key when appending a sample to a long acquisition.
 fn add_xrm_metadata_list_value(
     metadata: &mut HashMap<String, MetadataValue>,
     key: &str,
+    index: usize,
     value: MetadataValue,
 ) {
-    if !metadata.contains_key(key) {
-        metadata.insert(key.into(), value);
-        return;
-    }
-    let mut index = 2;
-    loop {
-        let next_key = format!("{key} #{index}");
-        if let std::collections::hash_map::Entry::Vacant(slot) = metadata.entry(next_key) {
-            slot.insert(value);
-            return;
-        }
-        index += 1;
-    }
+    let name = if index == 0 {
+        key.to_string()
+    } else {
+        format!("{key} #{}", index + 1)
+    };
+    metadata.insert(name, value);
 }
 
 fn format_xrm_double(value: f64) -> String {
@@ -1124,33 +1136,12 @@ fn xrm_image_index(path: &str) -> Option<u32> {
     digits.parse().ok()
 }
 
-fn xrm_flip_rows(raw: &[u8], meta: &ImageMetadata) -> Result<Vec<u8>> {
-    let row_len = meta
-        .size_x
-        .checked_mul(meta.pixel_type.bytes_per_sample() as u32)
-        .ok_or_else(|| BioFormatsError::Format("XRM row size overflows".into()))?
-        as usize;
-    let expected = row_len
-        .checked_mul(meta.size_y as usize)
-        .ok_or_else(|| BioFormatsError::Format("XRM plane size overflows".into()))?;
-    let mut out = vec![0; expected];
-    for row in (0..meta.size_y as usize).rev() {
-        let start = row * row_len;
-        let dest = (meta.size_y as usize - 1 - row) * row_len;
-        if start >= raw.len() {
-            continue;
-        }
-        let available = (raw.len() - start).min(row_len);
-        out[dest..dest + available].copy_from_slice(&raw[start..start + available]);
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::common::reader::FormatReader;
     use std::io::Write;
+    use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn temp_path(name: &str) -> PathBuf {
@@ -1214,12 +1205,12 @@ mod tests {
     }
 
     #[test]
-    fn xrm_name_detection_matches_java_suffixes() {
+    fn xrm_name_detection_includes_numbered_store_extension() {
         let reader = ZeissXrmReader::new();
         assert!(reader.is_this_type_by_name(Path::new("sample.txm")));
         assert!(reader.is_this_type_by_name(Path::new("sample.txrm")));
         assert!(reader.is_this_type_by_name(Path::new("sample.TXRM")));
-        assert!(!reader.is_this_type_by_name(Path::new("sample.xrm")));
+        assert!(reader.is_this_type_by_name(Path::new("sample.XRM")));
     }
 
     #[test]
@@ -1251,6 +1242,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn xrm_numbered_stores_use_global_indices_and_bottom_up_crops() {
+        let path = temp_path("numbered.xrm");
+        {
+            let mut comp = cfb::create(&path).unwrap();
+            write_i32_stream(&mut comp, "/ImageInfo/ImageWidth", 3);
+            write_i32_stream(&mut comp, "/ImageInfo/ImageHeight", 4);
+            write_i32_stream(&mut comp, "/ImageInfo/DataType", 3);
+            write_stream(&mut comp, "/ImageData1/Image1", &[1; 12]);
+            write_stream(
+                &mut comp,
+                "/ImageData2/Image101",
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+            );
+            write_stream(&mut comp, "/ImageDataBackup/Image102", &[2; 12]);
+        }
+        let mut routed = crate::ImageReader::open(&path).unwrap();
+        assert_eq!(
+            routed.open_bytes_region(100, 1, 1, 2, 2).unwrap(),
+            [8, 9, 5, 6]
+        );
+        drop(routed);
+        let mut reader = ZeissXrmReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 101);
+        assert!(reader.open_bytes(99).is_err());
+        assert_eq!(
+            reader.open_bytes_region(100, 1, 1, 2, 2).unwrap(),
+            [8, 9, 5, 6]
+        );
+        assert_eq!(
+            reader.open_bytes_region(100, 0, 0, 3, 1).unwrap(),
+            [10, 11, 12]
+        );
+        assert_eq!(reader.open_bytes(0).unwrap(), [1; 12]);
+        reader.close().unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1358,6 +1388,16 @@ mod tests {
     }
 
     #[test]
+    fn txrm_projection_lists_preserve_numbered_keys() {
+        let mut metadata = HashMap::new();
+        let values = (0..2048).map(f64::from).collect::<Vec<_>>();
+        add_xrm_metadata_list(&mut metadata, "reading", &values, false);
+        assert_eq!(metadata.len(), 2048);
+        assert_eq!(metadata["reading"].to_string(), "0");
+        assert_eq!(metadata["reading #2048"].to_string(), "2047");
+    }
+
+    #[test]
     fn txrm_projects_java_plane_and_modulo_metadata() {
         let path = temp_path("plane_meta.txrm");
         {
@@ -1460,7 +1500,11 @@ mod tests {
         assert_eq!(ome.images[0].planes[1].position_x, Some(2.0));
         assert_eq!(ome.images[0].planes[1].position_y, Some(4.0));
         assert_eq!(ome.images[0].planes[1].position_z, Some(6.0));
-        assert_eq!(ome.images[0].planes[1].delta_t, Some(1250.0));
+        // The source records milliseconds, while OmePlane and XML use seconds.
+        assert_eq!(ome.images[0].planes[1].delta_t, Some(1.25));
+        assert!(ome
+            .to_ome_xml(reader.metadata())
+            .contains(r#"DeltaT="1.25""#));
         assert_eq!(
             ome.images[0]
                 .modulo_z
@@ -1578,7 +1622,7 @@ mod tests {
     }
 
     #[test]
-    fn xrm_short_image_stream_zero_fills_like_java() {
+    fn xrm_short_image_stream_rejects_missing_pixels() {
         let path = temp_path("short_stream.txrm");
         {
             let mut comp = cfb::create(&path).unwrap();
@@ -1590,12 +1634,9 @@ mod tests {
 
         let mut reader = ZeissXrmReader::new();
         reader.set_id(&path).unwrap();
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![3, 0, 1, 2]);
-        assert_eq!(
-            reader.open_bytes_region(0, 0, 0, 2, 2).unwrap(),
-            vec![3, 0, 1, 2]
-        );
-
+        assert!(reader.open_bytes(0).is_err());
+        assert!(reader.open_bytes_region(0, 0, 0, 2, 2).is_err());
+        assert_eq!(reader.open_bytes_region(0, 0, 1, 2, 1).unwrap(), [1, 2]);
         let _ = std::fs::remove_file(path);
     }
 

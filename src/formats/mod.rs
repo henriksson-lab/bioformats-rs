@@ -20,5 +20,3 @@ pub mod raster;
 pub mod simfcs;
 pub(crate) mod stack_writer;
 pub mod v3draw;
-#[cfg(feature = "zarr")]
-pub mod zarr;

@@ -700,10 +700,7 @@ impl FormatReader for BrukerReader {
 // `key=value;` lines (terminated by a `0x0c 0x0a` line), then raw big-endian
 // pixel data stored with the origin in the **lower-left** corner.
 //
-// This port lives alongside the Bruker MRI reader because both are Bruker /
-// medical-domain microscopy companion-file readers; it is a separate public
-// type (`MicroCtVffReader`) and does not collide with the unrelated `.ctf`
-// TIFF-delegating `MicroCtReader` in `formats::flim2`.
+// The public flim2::MicroCtReader delegates to this implementation.
 
 /// `EEE, MMM dd, yyyy HH:mm:ss a` — the Java `MicroCTReader.DATE_FORMAT`.
 /// Mirrored as a named constant for parity; the parse in `format_microct_date`
@@ -873,30 +870,63 @@ impl MicroCtVffReader {
         }
     }
 
-    /// Port of `MicroCTReader.skipHeader`: advance past the LF-terminated header
-    /// lines (the final header line is `0x0c0a`, i.e. blank after trimming).
-    /// Returns the byte offset of the first pixel.
-    fn skip_header(file: &mut fs::File) -> Result<u64> {
+    // Stop at the header terminator. VFF slices may contain entire 3D
+    // volumes, so reading the whole file as text is particularly expensive.
+    fn read_header(file: &mut fs::File) -> Result<(u64, String)> {
+        use std::io::BufRead;
         let mut reader = std::io::BufReader::new(file);
+        let mut bytes = Vec::new();
         loop {
-            let mut line = Vec::new();
-            let n = read_line_bytes(&mut reader, &mut line)?;
-            if n == 0 {
-                break;
-            }
-            // Java: while (readLine().trim().length() > 0)
-            let trimmed = String::from_utf8_lossy(&line);
-            if trimmed.trim().is_empty() {
+            let start = bytes.len();
+            if reader.read_until(b'\n', &mut bytes)? == 0
+                || bytes[start..].iter().all(u8::is_ascii_whitespace)
+            {
                 break;
             }
         }
-        Ok(reader.stream_position()?)
+        if !bytes.starts_with(VFF_MAGIC) {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "Missing MicroCT VFF magic".into(),
+            ));
+        }
+        Ok((
+            bytes.len() as u64,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    }
+
+    fn sidecar(path: &Path) -> Option<String> {
+        // Java tries all siblings as single-value metadata. Ignore unrelated
+        // binary data and unreadable siblings, while retaining text keys.
+        if !path.symlink_metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut file = fs::File::open(path).ok()?;
+        // Reject binary files as soon as a block contains a control byte,
+        // without truncating valid text at an arbitrary file size.
+        let mut block = [0; 8192];
+        let mut data = Vec::new();
+        loop {
+            let n = file.read(&mut block).ok()?;
+            if n == 0 {
+                break;
+            }
+            if block[..n]
+                .iter()
+                .any(|b| b.is_ascii_control() && !b.is_ascii_whitespace())
+            {
+                return None;
+            }
+            data.extend_from_slice(&block[..n]);
+        }
+        Some(String::from_utf8_lossy(&data).into_owned())
     }
 
     /// Port of `MicroCTReader.initFile`.
     fn init_file(&mut self, id: &Path) -> Result<()> {
         let original = abs(id);
 
+        let (header_size, header) = Self::read_header(&mut fs::File::open(&original)?)?;
         // FilePattern: find any other .vff files in the same dataset.
         self.vffs = match crate::stitcher::FilePattern::from_file(&original) {
             Ok(p) => {
@@ -910,6 +940,9 @@ impl MicroCtVffReader {
             Err(_) => vec![original.clone()],
         };
         self.header_size = vec![0u64; self.vffs.len()];
+        if let Some(i) = self.vffs.iter().position(|p| p == &original) {
+            self.header_size[i] = header_size;
+        }
 
         // Find all non-vff metadata files in the same directory.
         let parent = original
@@ -936,48 +969,31 @@ impl MicroCtVffReader {
         self.meta.size_z = self.vffs.len() as u32;
 
         // Parse the VFF header of the opened file.
-        let header = read_text(&original)?;
+
         let mut dim_count = 0i64;
+        let mut dimensions = Vec::new();
         for raw in header.split('\n') {
             let line = raw.trim();
             if line.is_empty() {
                 break;
             }
             if let Some(eq) = line.find('=') {
-                let key = &line[..eq];
-                // Java: value = line.substring(eq + 1, line.length() - 1)
-                // (drops the trailing ';'). Use the trimmed line so the dropped
-                // character is the ';' rather than a stray '\r'.
-                let after = &line[eq + 1..];
-                // substring works on characters, not bytes: drop the last char.
-                let value = {
-                    let mut chars = after.chars();
-                    chars.next_back();
-                    chars.as_str()
-                };
-
+                let key = line[..eq].trim();
+                let after = line[eq + 1..].trim();
+                let value = after.strip_suffix(';').unwrap_or(after).trim();
                 self.process_key(key, value);
 
                 match key {
                     "rank" => dim_count = parse_i64(value),
                     "size" => {
-                        let dims: Vec<&str> = value.split(' ').collect();
-                        if dim_count > 0 {
-                            if let Some(d) = dims.first() {
-                                self.meta.size_x = parse_i64(d).max(0) as u32;
-                            }
-                        }
-                        if dim_count > 1 {
-                            if let Some(d) = dims.get(1) {
-                                self.meta.size_y = parse_i64(d).max(0) as u32;
-                            }
-                        }
-                        if dim_count > 2 {
-                            if let Some(d) = dims.get(2) {
-                                self.meta.size_z =
-                                    self.meta.size_z.saturating_mul(parse_i64(d).max(0) as u32);
-                            }
-                        }
+                        dimensions = value
+                            .split_whitespace()
+                            .map(|d| {
+                                d.parse::<u32>().map_err(|_| {
+                                    BioFormatsError::Format("Invalid VFF dimension".into())
+                                })
+                            })
+                            .collect::<Result<Vec<_>>>()?;
                     }
                     "bits" => {
                         let bits = parse_i64(value);
@@ -994,6 +1010,21 @@ impl MicroCtVffReader {
             }
         }
 
+        if !(2..=3).contains(&dim_count)
+            || dimensions.len() != dim_count as usize
+            || dimensions.contains(&0)
+        {
+            return Err(BioFormatsError::Format(
+                "Expected positive VFF dimensions matching rank 2 or 3".into(),
+            ));
+        }
+        self.meta.size_x = dimensions[0];
+        self.meta.size_y = dimensions[1];
+        self.meta.size_z = self
+            .meta
+            .size_z
+            .checked_mul(dimensions.get(2).copied().unwrap_or(1))
+            .ok_or_else(|| BioFormatsError::Format("VFF plane count overflows".into()))?;
         self.meta.size_t = 1;
         self.meta.size_c = 1;
         self.meta.image_count = self.meta.size_z * self.meta.size_t * self.meta.size_c;
@@ -1007,19 +1038,21 @@ impl MicroCtVffReader {
 
         // Parse extra values from metadata files.
         let metadata_files = std::mem::take(&mut self.metadata_files);
-        for file in &metadata_files {
+        for file in metadata_files {
             let name = file
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_string();
-            let data = read_text(file)?;
+            let Some(data) = Self::sidecar(&file) else {
+                continue;
+            };
             let data = data.trim();
             if has_suffix(&name, "protocol") || has_suffix(&name, "log") || name == "Parameters.txt"
             {
                 // key/value pairs separated by '=' or ':'.
                 let separator = if name == "Parameters.txt" { ':' } else { '=' };
-                for pair in data.split("\r\n") {
+                for pair in data.lines() {
                     if let Some(sep) = pair.find(separator) {
                         let k = pair[..sep].trim().to_string();
                         let v = pair[sep + 1..].trim().to_string();
@@ -1030,8 +1063,8 @@ impl MicroCtVffReader {
                 // assume a single value; the file name is the key.
                 self.process_key(&name, data);
             }
+            self.metadata_files.push(file);
         }
-        self.metadata_files = metadata_files;
 
         self.initialized = true;
         Ok(())
@@ -1051,38 +1084,36 @@ impl MicroCtVffReader {
         let mut file = fs::File::open(&path)?;
 
         if self.header_size[vff_index] == 0 {
-            self.header_size[vff_index] = Self::skip_header(&mut file)?;
+            self.header_size[vff_index] = Self::read_header(&mut file)?.0;
         }
         let header = self.header_size[vff_index];
 
-        let bpp = self.meta.pixel_type.bytes_per_sample();
-        let sx = self.meta.size_x as usize;
-        let plane_size = sx * self.meta.size_y as usize * bpp;
-        let row_bytes = w as usize * bpp;
-        let mut buf = vec![0u8; h as usize * row_bytes];
+        let bpp = self.meta.pixel_type.bytes_per_sample() as u64;
+        let stride = u64::from(self.meta.size_x) * bpp;
+        let height = u64::from(self.meta.size_y);
+        let plane = (no as usize / n) as u64;
+        let row_bytes = u64::from(w) * bpp;
+        let overflow = || BioFormatsError::Format("VFF region size or offset overflows".into());
+        let size = row_bytes
+            .checked_mul(h.into())
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(overflow)?;
+        let mut buf = vec![0; size];
 
-        let plane_offset = header + plane_size as u64 * (no as usize / n) as u64;
-        let len = file.metadata()?.len();
+        // Coordinates refer to the displayed plane. Convert the crop's y
+        // before reading and place each row directly at its flipped index.
+        let first = plane * height + u64::from(self.meta.size_y - y - h);
+        for (row, dst) in buf.rchunks_exact_mut(row_bytes as usize).enumerate() {
+            let offset = (first + row as u64)
+                .checked_mul(stride)
+                .and_then(|n| n.checked_add(header))
+                .and_then(|n| n.checked_add(u64::from(x) * bpp))
+                .ok_or_else(overflow)?;
 
-        for row in 0..h as usize {
-            let offset = plane_offset + (((y as usize + row) * sx + x as usize) * bpp) as u64;
-            if offset >= len {
-                break;
+            if x != 0 || w != self.meta.size_x || row == 0 {
+                file.seek(SeekFrom::Start(offset))?;
             }
-            let avail = ((len - offset) as usize).min(row_bytes);
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut buf[row * row_bytes..row * row_bytes + avail])?;
-        }
-
-        // Reverse the rows: origin is in the lower-left corner.
-        if row_bytes > 0 {
-            for yy in 0..h as usize / 2 {
-                let top = (h as usize - 1 - yy) * row_bytes;
-                let bottom = yy * row_bytes;
-                for b in 0..row_bytes {
-                    buf.swap(bottom + b, top + b);
-                }
-            }
+            file.read_exact(dst)?;
         }
         Ok(buf)
     }
@@ -1192,7 +1223,14 @@ impl FormatReader for MicroCtVffReader {
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        self.open_bytes(plane_index)
+        let (w, h) = (self.meta.size_x.min(256), self.meta.size_y.min(256));
+        self.open_bytes_region(
+            plane_index,
+            (self.meta.size_x - w) / 2,
+            (self.meta.size_y - h) / 2,
+            w,
+            h,
+        )
     }
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
@@ -1233,28 +1271,6 @@ impl FormatReader for MicroCtVffReader {
             ..Default::default()
         })
     }
-}
-
-/// `loci.common.RandomAccessInputStream.readLine` analogue: read up to and
-/// including the next `\n`, appending bytes (sans the trailing `\n`) to `out`.
-/// Returns the number of bytes consumed from the stream.
-fn read_line_bytes<R: Read>(reader: &mut R, out: &mut Vec<u8>) -> Result<usize> {
-    let mut consumed = 0usize;
-    let mut byte = [0u8; 1];
-    loop {
-        match reader.read(&mut byte) {
-            Ok(0) => break,
-            Ok(_) => {
-                consumed += 1;
-                if byte[0] == b'\n' {
-                    break;
-                }
-                out.push(byte[0]);
-            }
-            Err(e) => return Err(e.into()),
-        }
-    }
-    Ok(consumed)
 }
 
 /// `loci.formats.FormatReader.checkSuffix(name, suffix)` — case-insensitive
@@ -1408,6 +1424,24 @@ mod tests {
     }
 
     #[test]
+    fn microct_checks_dimensions_and_short_samples() {
+        let root = unique_dir();
+        let path = root.join("bad.vff");
+        let mut reader = MicroCtVffReader::new();
+        fs::write(&path, b"ncaa\nsize=0 2;\nrank=2;\nbits=16;\n\x0c\n").unwrap();
+        assert!(reader.set_id(&path).is_err());
+        fs::write(
+            &path,
+            b"ncaa\nsize=2 1;\nrank=2;\nbits=16;\n\x0c\n\x01\x02\x03",
+        )
+        .unwrap();
+        reader.set_id(&path).unwrap();
+        assert!(reader.open_bytes(0).is_err());
+        assert_eq!(reader.open_bytes_region(0, 0, 0, 1, 1).unwrap(), [1, 2]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn microct_date_format() {
         assert_eq!(
             format_microct_date("Mon, Jan 05, 2015", "03:14:00 PM"),
@@ -1487,10 +1521,9 @@ mod tests {
         assert_eq!(&bytes[0..sx], &[2u8, 2, 2, 2]);
         assert_eq!(&bytes[2 * sx..3 * sx], &[0u8, 0, 0, 0]);
 
-        // Java reads the requested raw rectangle first, then reverses only the
-        // returned rows.  This differs from cropping a fully row-reversed plane.
         let region = reader.open_bytes_region(0, 1, 0, 2, 2).unwrap();
-        assert_eq!(region, vec![1, 1, 0, 0]);
+        assert_eq!(region, vec![2, 2, 1, 1]);
+        assert_eq!(reader.open_bytes_region(0, 1, 2, 2, 1).unwrap(), [0, 0]);
 
         // OME metadata: description, physical size (mm -> um), exposure, date.
         let ome = reader.ome_metadata().unwrap();
@@ -1503,6 +1536,37 @@ mod tests {
         assert_eq!(img.planes[0].exposure_time, Some(0.5)); // 500 ms -> 0.5 s
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn microct_routes_vff_and_ignores_non_text_siblings() {
+        let root = unique_dir();
+        let path = root.join("single.vff");
+        fs::write(&path, b"ncaa\nsize=1  2;\nrank=2;\nbits=8\n\x0c\n\x12\x34").unwrap();
+        fs::write(root.join("scan.log"), "A=12\nB=13\n").unwrap();
+        fs::write(root.join("scan.bin"), [1, 0, 3]).unwrap();
+        fs::File::create(root.join("large.bin"))
+            .unwrap()
+            .set_len(1 << 28)
+            .unwrap();
+        let large_text = "A".repeat(1024 * 1024 + 1);
+        fs::write(root.join("extra.txt"), &large_text).unwrap();
+        fs::write(root.join("Description.txt"), "CT data").unwrap();
+        let mut reader = crate::ImageReader::open(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [0x34, 0x12]);
+        let m = &reader.metadata().series_metadata;
+        assert!(m.contains_key("A") && m.contains_key("B"));
+        assert!(
+            matches!(m.get("extra.txt"), Some(MetadataValue::String(value)) if value == &large_text)
+        );
+        assert!(!m.contains_key("scan.bin") && !m.contains_key("large.bin"));
+        assert_eq!(
+            reader.ome_metadata().unwrap().images[0]
+                .description
+                .as_deref(),
+            Some("CT data")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

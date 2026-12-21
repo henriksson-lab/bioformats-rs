@@ -4,9 +4,14 @@ A pure-Rust translation of [Bio-Formats](https://www.openmicroscopy.org/bio-form
 — a library for reading (and writing) scientific image formats used in microscopy, medical imaging, and astronomy.
 
 The Bio-Formats translation tracks [`ome/bioformats`](https://github.com/ome/bioformats)
-at commit [`d54bf462e3cbe07715c6002eb614e2ced2278189`](https://github.com/ome/bioformats/commit/d54bf462e3cbe07715c6002eb614e2ced2278189),
+at commit [`06a96f3988b0c99b3846853006e34b5617c2b92b`](https://github.com/ome/bioformats/commit/06a96f3988b0c99b3846853006e34b5617c2b92b),
 the revision in the local `java-bioformats/` reference checkout.
-See the [upstream update record](audit/upstream-2026-10-26.md) for translated changes and validation.
+See the [upstream update record](audit/upstream-2026-12-20.md) and [reader corrections](audit/translation-fixes-2026-12-20.md) for translated changes and validation.
+
+Native JPEG 2000 pyramid decoding requires `openjpeg2-pure-rs` 0.2.0. Until the release is available on crates.io, use the [local Cargo override](audit/translation-fixes-2026-12-20.md#jpeg-2000) with the matching decoder checkout.
+
+For OME-Zarr datasets, use a dedicated array API such as [zarrs](https://crates.io/crates/zarrs).
+The `zarr` feature and `OmeZarrReader` have been removed.
 
 The internal Metakit table reader used for Volocity is translated from
 `ome.metakit.MetakitReader` in
@@ -14,6 +19,7 @@ The internal Metakit table reader used for Volocity is translated from
 `b8b3a629a6dd9bf422949f6b175b9e310ba6e252`.
 
 
+* 2026-12-20: Updated to Bio-Formats 9.0.0, including file reopening, DICOM tag providers, physical size scaling, SlideBook7 annotations, complex OBF samples and compressed tile access.
 * 2026-10-26: Added incucyte support (experimental, not in upstream)
 * 2026-10-26: Updated the Bio-Formats translation to `d54bf462e3`: channel targets, CellSens stacks and pyramid metadata, anatomical orientations, MINC/FDF handling, and Operetta paths.
 * 2026-10-25: resolution translation error corrected
@@ -207,6 +213,7 @@ counterpart. Rows combining several readers list each license once.
 | OME-XML | `.ome` | ✅ | BSD | |
 | Zeiss LSM | `.lsm` | ✅ | GPL | |
 | Olympus FV1000 OIF/OIB | `.oif` `.oib` | ✅ | GPL | |
+| Leica LOF | `.lof` | ✅ | GPL | Synthetic coverage for padded rows, short planes and RGB ordering. |
 | Leica LEI | `.lei` | ✅ | GPL | |
 | Leica TCS | `.xml` | ✅ | GPL | |
 | MicroManager | `metadata.txt` `.json` | ✅ | BSD | |
@@ -309,11 +316,13 @@ All readers in this category are GPL upstream.
 | Format | Extensions | Status | License | Rust-specific notes |
 |--------|-----------|:------:|:---:|-------|
 | FEI/Philips XL SEM | `.img` | ✅ | GPL | |
+| Alicona AL3D | `.al3d` | ✅ | GPL | Synthetic depth and texture tests. |
 | INRIMAGE-4 | `.inr` | ✅ | GPL | |
 | Veeco/Nanoscope AFM | `.afm` | ✅ | GPL | |
 | Seiko / UBM / VG SAM / WA-Top SPM | `.xqd` `.pr3` `.dti` `.wat` | ✅ | GPL | |
 | Unisoku STM/AFM | `.hdr` `.dat` | ✅ | GPL | |
 | JPK AFM | `.jpk` | ✅ | GPL | |
+| GE MicroCT VFF | `.vff` | ✅ | GPL | |
 | Scanco AIM/ISQ micro-CT | `.aim` `.isq` | ✅ | GPL | |
 | Zeiss TIFF SEM | `.tif` | ✅ | GPL | |
 | Hitachi SEM | `.txt` | ✅ | GPL | |
@@ -356,21 +365,19 @@ of a Bio-Formats reader. They are listed separately because there is no Java
 reader to be faithful to; confidence comes from local synthetic tests, optional
 real fixtures, or the wrapped upstream library.
 
-None of these are part of the upstream BSD/GPL split (License = N/A), except
-OME-Zarr, whose upstream `ome/ZarrReader` is its own separate BSD-2-Clause
-project. A few are nevertheless only *compiled* under the `gpl` feature because
+None of these are part of the upstream BSD/GPL split (License = N/A).
+A few are only compiled under the `gpl` feature because
 they happen to live in a file whose other readers are GPL (noted below).
 
 | Reader | Extensions | License | Validation | Note |
 |--------|-----------|:---:|------------|------|
+| FEI SER | `.ser` | N/A | Synthetic 2D series tests with both offset widths. | Requires the `gpl` feature. |
 | MetaImage (ITK) | `.mha` `.mhd` | N/A | Synthetic round-trip plus optional real fixture. | ITK/MetaIO volume. |
-| OME-Zarr / NGFF | `.zarr` | BSD | Synthetic NGFF/plain-Zarr tests. | Ported from the separate `ome/ZarrReader`. |
 | OpenSlide | `.mrxs` | N/A | Covered by OpenSlide and optional local feature tests. | Wraps the OpenSlide library (itself LGPL-2.1) only as a fallback for MRXS. Overlapping OpenSlide formats such as BIF, CZI, DICOM, NDPI, SCN, SVS, TIFF, and VMS/VMU are intentionally handled by native bioformats-rs readers first because they provide fuller Bio-Formats metadata and format semantics. |
-| SimFCS | `.b64` `.r64` `.i64` | N/A | Synthetic raw-frame tests. | Globals SimFCS raw FLIM frames. |
-| Norpix StreamPix | `.seq` | N/A | Synthetic header, timestamp, and pixel tests. | Bio-Formats' `SEQReader` is unrelated Image-Pro Sequence (GPL). Only compiled under `gpl`: lives alongside GPL readers in `formats::gpl::norpix`. |
-| Bruker MicroCT | `.ctf` | N/A | Needs a real fixture before claiming support. | Bio-Formats' translated MicroCT reader is the separate `.vff` reader. Only compiled under `gpl`: lives alongside GPL readers in `formats::gpl::bruker`. |
-| PCO B16 | `.b16` | N/A | Synthetic header and pixel tests. | Raw uint16 PCO camera files. Only compiled under `gpl`: lives alongside GPL readers in `formats::gpl::camera2`. |
-| PicoQuant PTU/PHU | `.ptu` `.phu` `.pqres` | N/A | Synthetic metadata/reconstruction tests plus optional real fixture. | Set `BIOFORMATS_RS_PICOQUANT_FIXTURE` for local PTU/PQRes coverage. Only compiled under `gpl`: lives alongside GPL readers in `formats::gpl::spm`. |
+| SimFCS | `.b64` `.r64` `.i64` | N/A | Synthetic raw and compressed tests. | Legacy raw frames, dimensioned B64 and zlib-compressed R64/I64. |
+| Norpix StreamPix | `.seq` | N/A | Synthetic ASCII and UTF-16LE headers, timestamps and pixels. | Bio-Formats' `SEQReader` is unrelated Image-Pro Sequence (GPL). Only compiled under `gpl`: lives alongside GPL readers in `formats::gpl::norpix`. |
+| PCO B16 | `.b16` | N/A | Synthetic header and pixel tests. | Raw uint16 PCO camera files with fixed or variable headers. Only compiled under `gpl`: lives alongside GPL readers in `formats::gpl::camera2`. |
+| PicoQuant PTU/PHU | `.ptu` `.phu` `.pqres` | N/A | Synthetic metadata and raster tests including PicoHarp T3. T2 is metadata only. | Set `BIOFORMATS_RS_PICOQUANT_FIXTURE` for local PTU/PQRes coverage. Only compiled under `gpl`: lives alongside GPL readers in `formats::gpl::spm`. |
 
 ## API overview
 
@@ -400,6 +407,21 @@ let tile = reader.open_bytes_region(
 println!("{} resolution levels", reader.resolution_count());
 reader.set_resolution(1)?; // switch to half-resolution
 ```
+
+### Reopening files and reading compressed tiles
+
+Use `close_file()` on `ImageReader` or `Memoizer` to release file handles while
+keeping metadata and the selected series and resolution. Call `reopen_file()`
+before reading again. Reopening can reparse metadata.
+
+For the active resolution, `tile_grid(plane)` reports the grid and codec.
+Use `tile_bounding_box(plane, col, row)` for the tile origin and dimensions,
+including shifted CellSens grids. `open_compressed_bytes(plane, col, row)`
+returns `Ok(None)` for a missing tile. The `open_compressed_bytes_into` variant
+leaves the caller's buffer unchanged in that case. Rust excludes neighboring payloads and
+DICOM delimiters that some Java 9.0.0 readers include. See the [translation
+audit](audit/translation-review-9.0.0.md) for verified differences. Use the
+extraction API below for source block ranges.
 
 ### Lossless access to compressed source blocks
 
@@ -467,9 +489,7 @@ bytes without pixel-domain decode/recompress.
 Current implementations include TIFF/OME-TIFF and TIFF wrappers such as SVS,
 NDPI and SCN, DICOM encapsulated JPEG/JPEG 2000, AVI Motion-JPEG, QuickTime
 plain JPEG samples, Norpix SEQ JPEG frames, Zeiss CZI JPEG/JPEG-XR subblocks,
-Nikon ND2 JPEG 2000 frames, and cellSens/ETS JPEG/JPEG 2000 chunks. OME-Zarr
-explicitly reports `NotSupported` because its chunks are array chunks rather
-than source JPEG/JPEG 2000/JPEG-XR tiles.
+Nikon ND2 JPEG 2000 frames, and cellSens/ETS JPEG/JPEG 2000 chunks.
 
 There is also a complete example that extracts one compressed JPEG tile without
 loss:
@@ -856,7 +876,7 @@ excludes all GPL-derived reader source from compilation, not just from the forma
 registry:
 
 ```bash
-cargo build --no-default-features --features "jpegxr,zarr,tissuefaxs"
+cargo build --no-default-features --features "jpegxr,tissuefaxs"
 ```
 
 This produces a BSD-2-Clause-only binary, at the cost of most format coverage (the

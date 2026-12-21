@@ -23,6 +23,34 @@ fn round_trip(path: &std::path::Path, meta: &ImageMetadata, plane: Vec<u8>) -> V
 }
 
 #[test]
+fn metaimage_head_mr_crops_match_raw_volume_when_available() {
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/mha/HeadMRVolume.mhd");
+    if !path.is_file() || !path.with_extension("raw").is_file() {
+        return;
+    }
+    let raw = std::fs::read(path.with_extension("raw")).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(
+        (
+            reader.metadata().size_x,
+            reader.metadata().size_y,
+            reader.metadata().image_count
+        ),
+        (48, 62, 42)
+    );
+    assert_eq!(raw.len(), 48 * 62 * 42);
+    for (z, plane) in raw.as_chunks::<{ 48 * 62 }>().0.iter().enumerate() {
+        assert_eq!(reader.open_bytes(z as u32).unwrap(), plane.as_slice());
+        let crop = reader.open_bytes_region(z as u32, 13, 29, 17, 7).unwrap();
+        for row in 0..7 {
+            let start = (29 + row) * 48 + 13;
+            assert_eq!(crop[row * 17..(row + 1) * 17], plane[start..start + 17]);
+        }
+    }
+}
+
+#[test]
 fn metaimage_mha_and_mhd_round_trip() {
     let mut meta = ImageMetadata {
         size_x: 8,
@@ -164,4 +192,21 @@ fn pco_b16_reads_declared_dimensions_and_pixels() {
             .flat_map(u16::to_le_bytes)
             .collect::<Vec<_>>()
     );
+}
+
+#[cfg(feature = "gpl")]
+#[test]
+fn norpix_raw_bgr_matches_rgb_region() {
+    let path = tmp("colors.seq");
+    let mut data = norpix_seq_header(1, 2, 1, 2, 6);
+    data.extend([0, 0, 255, 255, 0, 0]);
+    std::fs::write(&path, data).unwrap();
+    let mut reader = bioformats::formats::gpl::norpix::NorpixReader::new();
+    reader.set_id(&path).unwrap();
+    assert_eq!(reader.open_bytes(0).unwrap(), [255, 0, 0, 0, 0, 255]);
+    assert_eq!(
+        reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+        [0, 0, 255]
+    );
+    let _ = std::fs::remove_file(path);
 }

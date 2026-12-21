@@ -2129,6 +2129,8 @@ impl FormatReader for Im3Reader {
 /// 3i SlideBook 7 format reader (`.sld`, `.sldy`, `.sldyz`).
 pub struct SlideBook7Reader {
     state: Option<SlideBook7State>,
+    decoded_plane: Option<(usize, u32, Vec<u8>)>,
+    streams: std::collections::VecDeque<SlideBookStream>,
     current_series: usize,
 }
 
@@ -2138,6 +2140,8 @@ enum SlideBook7State {
 }
 
 struct SlideBook7NativeState {
+    source: PathBuf,
+    root: PathBuf,
     series: Vec<SlideBook7Series>,
     extracted_dir: Option<PathBuf>,
 }
@@ -2164,9 +2168,11 @@ struct SlideBook7PlaneFile {
     z_planes: u32,
     timepoint: u32,
     channel: u32,
-    compressed: bool,
+    compression: Option<SlideBookCompression>,
+    header: SlideBook7NpyHeader,
 }
 
+#[derive(Clone)]
 struct SlideBook7NpyHeader {
     header_len: u64,
     pixel_type: PixelType,
@@ -2532,10 +2538,159 @@ enum Sb7Node {
 // block mappings, block/flow scalar sequences, and nested mappings that the
 // SlideBook 7 record files use. Duplicate keys (`StartClass`/`EndClass`) are
 // preserved in order, matching snakeyaml's `MappingNode.getValue()` list.
+#[cfg(test)]
 fn slidebook7_yaml_compose(text: &str) -> Sb7Node {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut pos = 0usize;
-    slidebook7_yaml_compose_block(&lines, &mut pos, 0)
+    slidebook7_decode_yaml(text).unwrap()
+}
+
+// ClassDecoder.DetectYamlEncoding and ConvertTo* use the current file only.
+// Normalize typed scalars before the existing class loaders consume them.
+fn slidebook7_decode_yaml(text: &str) -> Result<Sb7Node> {
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty() && l.trim() != "---")
+        .collect();
+    let encoded = if let Some(value) = lines
+        .first()
+        .and_then(|line| line.strip_prefix("Encoding:"))
+    {
+        lines.remove(0);
+        match value.trim().trim_matches('"').to_ascii_lowercase().as_str() {
+            "base64" => true,
+            "ascii" => false,
+            _ => {
+                return Err(BioFormatsError::Format(format!(
+                    "Unknown SlideBook encoding {value}"
+                )))
+            }
+        }
+    } else {
+        false
+    };
+    let mut node = slidebook7_yaml_compose_block(&lines, &mut 0, 0);
+    fn convert(node: &mut Sb7Node, key: &str, encoded: bool) -> Result<()> {
+        match node {
+            Sb7Node::Mapping(entries) => {
+                let mut aux = "theAuxSInt32DataTablesSize";
+                for (field, child) in entries {
+                    if field.starts_with("theAux") && field.ends_with("DataTablesSize") {
+                        aux = field;
+                    }
+                    let name = if field == "theAuxData" {
+                        match aux {
+                            "theAuxFloatDataTablesSize" => "mFloatData",
+                            "theAuxDoubleDataTablesSize" => "mDoubleData",
+                            _ => "theAuxData",
+                        }
+                    } else if field == "StructArrayValues" && key.is_empty() {
+                        "mFloatData"
+                    } else {
+                        field.as_str()
+                    };
+                    convert(child, name, encoded)?;
+                }
+            }
+            Sb7Node::Sequence(values) => {
+                for child in values {
+                    convert(child, key, encoded)?;
+                }
+            }
+            Sb7Node::Scalar(value) => {
+                if value.len() >= 2
+                    && ((value.starts_with('"') && value.ends_with('"'))
+                        || (value.starts_with('\'') && value.ends_with('\'')))
+                {
+                    *value = value[1..value.len() - 1].to_owned();
+                }
+                if matches!(
+                    key,
+                    "mName"
+                        | "mInfo"
+                        | "mCameraName"
+                        | "mUniqueId"
+                        | "mText"
+                        | "mFRAPDevice"
+                        | "mXML"
+                        | "mCentroidFeature"
+                        | "mEquationString"
+                        | "theXmlAuxData"
+                        | "theXMLDescriptor"
+                ) {
+                    if !encoded && (value.contains("_#") || value.contains("__empty")) {
+                        *value = slidebook7_restore_special_characters(value);
+                    }
+                    return Ok(());
+                }
+                if !encoded
+                    || value.is_empty()
+                    || matches!(key, "ClassName" | "StartClass" | "EndClass")
+                {
+                    return Ok(());
+                }
+                // Numeric scalars are at most eight bytes. Avoid cloning
+                // already padded values and leave unsupported fields untouched.
+                if value.len() > 12 {
+                    return Ok(());
+                }
+                let mut padded = [b'='; 12];
+                padded[..value.len()].copy_from_slice(value.as_bytes());
+                let padded = std::str::from_utf8(&padded[..value.len().next_multiple_of(4)])
+                    .expect("padding an existing UTF-8 scalar with ASCII preserves UTF-8");
+                let bytes = crate::formats::bsd::ome_xml::base64_decode(padded);
+                let integer = match bytes.as_slice() {
+                    [a] => i8::from_le_bytes([*a]) as i64,
+                    [a, b] => i16::from_le_bytes([*a, *b]) as i64,
+                    [a, b, c, d] => i32::from_le_bytes([*a, *b, *c, *d]) as i64,
+                    b if b.len() == 8 => i64::from_le_bytes(b.try_into().unwrap()),
+                    _ => return Ok(()),
+                };
+                *value = match key {
+                    "mDefault" | "mBuiltTable" | "mIsFRAP" | "mIsBackground" => {
+                        (integer != 0).to_string()
+                    }
+                    "mNA"
+                    | "mMicronPerPixel"
+                    | "mActualMagnification"
+                    | "mMagnification"
+                    | "mGamma"
+                    | "mExcitationLambda"
+                    | "mLambda"
+                    | "mInterplaneSpacing"
+                    | "mZStartPosition"
+                    | "mLowDesired"
+                    | "mHighDesired"
+                    | "mXOffset"
+                    | "mYOffset"
+                    | "mZOffset"
+                    | "mKd"
+                    | "mRmin"
+                    | "mRmax"
+                    | "mBeta"
+                    | "mFdDd"
+                    | "mFaAa"
+                    | "mMean"
+                    | "mFloatData"
+                        if bytes.len() == 4 =>
+                    {
+                        f32::from_bits(integer as u32).to_string()
+                    }
+                    "mDoubleData"
+                    | "mStageOffsetMicrons.mX"
+                    | "mStageOffsetMicrons.mY"
+                    | "mFieldOffsetMicrons.mX"
+                    | "mFieldOffsetMicrons.mY"
+                        if bytes.len() == 8 =>
+                    {
+                        f64::from_bits(integer as u64).to_string()
+                    }
+                    _ => integer.to_string(),
+                };
+            }
+        }
+        Ok(())
+    }
+    convert(&mut node, "", encoded)?;
+    Ok(node)
 }
 
 fn slidebook7_yaml_compose_block(lines: &[&str], pos: &mut usize, indent: usize) -> Sb7Node {
@@ -2792,11 +2947,9 @@ impl Sb7ImageRecord70 {
                     "mNumChannels" => record.num_channels = text.parse::<i64>().ok(),
                     "mNumTimepoints" => record.num_timepoints = text.parse::<i64>().ok(),
                     "mNumMasks" => record.num_masks = text.parse::<i64>().ok(),
-                    "mName" => record.name = Some(slidebook7_restore_special_characters(text)),
-                    "mInfo" => record.info = Some(slidebook7_restore_special_characters(text)),
-                    "mUniqueId" => {
-                        record.unique_id = Some(slidebook7_restore_special_characters(text))
-                    }
+                    "mName" => record.name = Some(text.to_owned()),
+                    "mInfo" => record.info = Some(text.to_owned()),
+                    "mUniqueId" => record.unique_id = Some(text.to_owned()),
                     _ => {}
                 }
             } else if name == "mThumbNail" {
@@ -2808,15 +2961,13 @@ impl Sb7ImageRecord70 {
             if let Sb7Node::Scalar(text) = value {
                 let text = text.trim();
                 match name {
-                    "mName" => record.lens.name = Some(slidebook7_restore_special_characters(text)),
+                    "mName" => record.lens.name = Some(text.to_owned()),
                     "mNA" => record.lens.na = text.parse::<f64>().ok(),
                     "mMicronPerPixel" => record.lens.micron_per_pixel = text.parse::<f64>().ok(),
                     "mActualMagnification" => {
                         record.lens.actual_magnification = text.parse::<f64>().ok()
                     }
-                    "mCameraName" => {
-                        record.lens.camera_name = Some(slidebook7_restore_special_characters(text))
-                    }
+                    "mCameraName" => record.lens.camera_name = Some(text.to_owned()),
                     _ => {}
                 }
             }
@@ -2826,9 +2977,7 @@ impl Sb7ImageRecord70 {
             if let Sb7Node::Scalar(text) = value {
                 let text = text.trim();
                 match name {
-                    "mName" => {
-                        record.optovar.name = Some(slidebook7_restore_special_characters(text))
-                    }
+                    "mName" => record.optovar.name = Some(text.to_owned()),
                     "mMagnification" => record.optovar.magnification = text.parse::<f64>().ok(),
                     "mDefault" => record.optovar.default = Some(text == "true"),
                     _ => {}
@@ -2903,10 +3052,8 @@ impl Sb7ChannelDef70 {
                 if let Sb7Node::Scalar(text) = value {
                     let text = text.trim();
                     match name {
-                        "mName" => record.name = Some(slidebook7_restore_special_characters(text)),
-                        "mCameraName" => {
-                            record.camera_name = Some(slidebook7_restore_special_characters(text))
-                        }
+                        "mName" => record.name = Some(text.to_owned()),
+                        "mCameraName" => record.camera_name = Some(text.to_owned()),
                         _ => {}
                     }
                 }
@@ -2915,9 +3062,7 @@ impl Sb7ChannelDef70 {
             if let Sb7Node::Scalar(text) = value {
                 let text = text.trim();
                 match name {
-                    "mName" => {
-                        record.fluor.name = Some(slidebook7_restore_special_characters(text))
-                    }
+                    "mName" => record.fluor.name = Some(text.to_owned()),
                     "mExcitationLambda" => {
                         record.fluor.excitation_lambda = text.parse::<f64>().ok()
                     }
@@ -3071,7 +3216,6 @@ fn slidebook7_get_string_value(
     node: &Sb7Node,
     start_index: usize,
     key_name: &str,
-    restore: bool,
 ) -> (String, i64) {
     let Sb7Node::Mapping(tuples) = node else {
         return (String::new(), -1);
@@ -3081,12 +3225,7 @@ fn slidebook7_get_string_value(
         let (key, value) = &tuples[index];
         if key == key_name {
             if let Sb7Node::Scalar(text) = value {
-                let out = if restore {
-                    slidebook7_restore_special_characters(text)
-                } else {
-                    text.clone()
-                };
-                return (out, index as i64 + 1);
+                return (text.clone(), index as i64 + 1);
             }
             return (String::new(), -1);
         }
@@ -3098,7 +3237,7 @@ fn slidebook7_get_string_value(
 // Translation of Java `ClassDecoder.GetIntegerValue`: as above but parsed to an
 // integer. Returns `(value, next_index)` or `(-1, -1)`.
 fn slidebook7_get_integer_value(node: &Sb7Node, start_index: usize, key_name: &str) -> (i64, i64) {
-    let (text, next) = slidebook7_get_string_value(node, start_index, key_name, false);
+    let (text, next) = slidebook7_get_string_value(node, start_index, key_name);
     if next >= 0 {
         if let Ok(value) = text.trim().parse::<i64>() {
             return (value, next);
@@ -3122,11 +3261,9 @@ impl Sb7MaskRecord70 {
             if let Sb7Node::Scalar(text) = value {
                 let text = text.trim();
                 match name {
-                    "mName" => record.name = Some(slidebook7_restore_special_characters(text)),
+                    "mName" => record.name = Some(text.to_owned()),
                     "mPersistentSubmasks" => record.persistent_submasks = text.parse::<i64>().ok(),
-                    "mCentroidFeature" => {
-                        record.centroid_feature = Some(slidebook7_restore_special_characters(text))
-                    }
+                    "mCentroidFeature" => record.centroid_feature = Some(text.to_owned()),
                     "mCentroidChannel" => record.centroid_channel = text.parse::<i64>().ok(),
                     _ => {}
                 }
@@ -3205,9 +3342,7 @@ impl Sb7Annotation70 {
                             "mDependencyType70" => {
                                 record.dependency_type = text.parse::<i64>().ok()
                             }
-                            "mText" => {
-                                record.text = Some(slidebook7_restore_special_characters(text))
-                            }
+                            "mText" => record.text = Some(text.to_owned()),
                             "mGroupId" => record.group_id = text.parse::<i64>().ok(),
                             "mPlaneId" => record.plane_id = text.parse::<i64>().ok(),
                             "mSequenceId" => record.sequence_id = text.parse::<i64>().ok(),
@@ -3300,9 +3435,7 @@ impl Sb7CubeAnnotation70 {
                         "mIsBackground" => record.is_background = Some(text == "true"),
                         "mRegionIndex" => record.region_index = text.parse::<i64>().ok(),
                         "mIsFRAP" => record.is_frap = Some(text == "true"),
-                        "mFRAPDevice" => {
-                            record.frap_device = Some(slidebook7_restore_special_characters(text))
-                        }
+                        "mFRAPDevice" => record.frap_device = Some(text.to_owned()),
                         _ => {}
                     }
                 }
@@ -3332,7 +3465,7 @@ impl Sb7FrapRegionAnnotation70 {
             |name, value| {
                 if let Sb7Node::Scalar(text) = value {
                     if name == "mXML" {
-                        record.xml = Some(slidebook7_restore_special_characters(text.trim()));
+                        record.xml = Some(text.trim().to_owned());
                     }
                 }
             },
@@ -3521,10 +3654,7 @@ impl Sb7RemapChannelLut70 {
                         "mLowGiven" => record.low_given = text.parse::<i64>().ok(),
                         "mHighGiven" => record.high_given = text.parse::<i64>().ok(),
                         "mBuiltTable" => record.built_table = Some(text == "true"),
-                        "mEquationString" => {
-                            record.equation_string =
-                                Some(slidebook7_restore_special_characters(text))
-                        }
+                        "mEquationString" => record.equation_string = Some(text.to_owned()),
                         _ => {}
                     }
                 }
@@ -3934,7 +4064,45 @@ fn slidebook7_annotation_rois(
 
     let mut rois = Vec::new();
     for cube in timepoints.iter().flat_map(|tp| tp.cube.iter()) {
-        let Some(shape) = slidebook7_annotation_shape(&cube.ann) else {
+        let shapes = if cube.ann.graphic_type == Some(6) {
+            let Some(&(x, y, _)) = cube.ann.vertexes.first() else {
+                continue;
+            };
+            // eCrossHair: parallel strokes and endpoint pixels for each arm.
+            let (x, y) = (x as f64, y as f64);
+            let mut lines = Vec::with_capacity(16);
+            for (vertical, start, end, dot, outer) in [
+                (false, -4., -10., -3., -10.),
+                (true, -4., -10., -3., -10.),
+                (false, 3., 9., 3., 9.5),
+                (true, 3., 9., 3., 9.5),
+            ] {
+                for (a, b, offset) in [
+                    (start, end, -1.),
+                    (start, end, 1.),
+                    (dot - 0.5, dot + 0.5, 0.),
+                    (outer - 0.5, outer + 0.5, 0.),
+                ] {
+                    let (x1, y1, x2, y2) = if vertical {
+                        (x + offset, y + a, x + offset, y + b)
+                    } else {
+                        (x + a, y + offset, x + b, y + offset)
+                    };
+                    lines.push(crate::common::ome_metadata::OmeShape::Line {
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        the_z: None,
+                        the_t: None,
+                        the_c: None,
+                    });
+                }
+            }
+            lines
+        } else if let Some(shape) = slidebook7_annotation_shape(&cube.ann) {
+            vec![shape]
+        } else {
             continue;
         };
         let roi_index = start_index + rois.len();
@@ -3942,7 +4110,7 @@ fn slidebook7_annotation_rois(
         rois.push(OmeROI {
             id: Some(create_lsid("ROI", &[roi_index])),
             name: Some(format!("ROI {region_index}")),
-            shapes: vec![shape],
+            shapes,
         });
     }
     rois
@@ -3992,7 +4160,7 @@ fn slidebook7_load_aux_data(node: &Sb7Node) -> Sb7AuxData {
     for _ in 0..count.max(0) {
         let (_header, after_header) = Sb7DataTableHeader70::decode(node, last_index as usize);
         let (descriptor, after_desc) =
-            slidebook7_get_string_value(node, after_header, "theXMLDescriptor", true);
+            slidebook7_get_string_value(node, after_header, "theXMLDescriptor");
         if after_desc < 0 {
             return aux;
         }
@@ -4020,7 +4188,7 @@ fn slidebook7_load_aux_data(node: &Sb7Node) -> Sb7AuxData {
     for _ in 0..count.max(0) {
         let (_header, after_header) = Sb7DataTableHeader70::decode(node, last_index as usize);
         let (descriptor, after_desc) =
-            slidebook7_get_string_value(node, after_header, "theXMLDescriptor", true);
+            slidebook7_get_string_value(node, after_header, "theXMLDescriptor");
         if after_desc < 0 {
             return aux;
         }
@@ -4048,7 +4216,7 @@ fn slidebook7_load_aux_data(node: &Sb7Node) -> Sb7AuxData {
     for _ in 0..count.max(0) {
         let (_header, after_header) = Sb7DataTableHeader70::decode(node, last_index as usize);
         let (descriptor, after_desc) =
-            slidebook7_get_string_value(node, after_header, "theXMLDescriptor", true);
+            slidebook7_get_string_value(node, after_header, "theXMLDescriptor");
         if after_desc < 0 {
             return aux;
         }
@@ -4076,7 +4244,7 @@ fn slidebook7_load_aux_data(node: &Sb7Node) -> Sb7AuxData {
     for _ in 0..count.max(0) {
         let (_header, after_header) = Sb7DataTableHeader70::decode(node, last_index as usize);
         let (descriptor, after_desc) =
-            slidebook7_get_string_value(node, after_header, "theXMLDescriptor", true);
+            slidebook7_get_string_value(node, after_header, "theXMLDescriptor");
         if after_desc < 0 {
             return aux;
         }
@@ -4104,7 +4272,7 @@ fn slidebook7_load_aux_data(node: &Sb7Node) -> Sb7AuxData {
     for _ in 0..count.max(0) {
         let (_header, after_header) = Sb7DataTableHeader70::decode(node, last_index as usize);
         let (descriptor, after_desc) =
-            slidebook7_get_string_value(node, after_header, "theXMLDescriptor", true);
+            slidebook7_get_string_value(node, after_header, "theXMLDescriptor");
         if after_desc < 0 {
             return aux;
         }
@@ -4114,7 +4282,7 @@ fn slidebook7_load_aux_data(node: &Sb7Node) -> Sb7AuxData {
             return aux;
         }
         let (xml_data, after_xml) =
-            slidebook7_get_string_value(node, after_size as usize, "theXmlAuxData", true);
+            slidebook7_get_string_value(node, after_size as usize, "theXmlAuxData");
         if after_xml < 0 {
             return aux;
         }
@@ -4293,10 +4461,6 @@ fn slidebook7_filename_fixed_number(name: &str, marker: &str, digits: usize) -> 
     value.parse::<u32>().ok()
 }
 
-fn slidebook7_java_filename_channel_index(name: &str) -> Option<u32> {
-    slidebook7_filename_fixed_number(name, "_Ch", 1)
-}
-
 fn slidebook7_npy_zyx_shape(shape: &[u32], _declared_z: u32) -> Result<(u32, u32, u32)> {
     match shape {
         [y, x] => Ok((1, *y, *x)),
@@ -4308,7 +4472,9 @@ fn slidebook7_npy_zyx_shape(shape: &[u32], _declared_z: u32) -> Result<(u32, u32
 }
 
 fn slidebook7_npy_pixel_type(descr: &str) -> Result<(PixelType, bool)> {
-    let (endian, dtype) = descr.split_at(1);
+    let (endian, dtype) = descr
+        .split_at_checked(1)
+        .ok_or_else(|| BioFormatsError::Format("Invalid SlideBook 7 dtype descriptor".into()))?;
     let little_endian = match endian {
         "<" | "|" => true,
         ">" => false,
@@ -4392,29 +4558,102 @@ fn slidebook7_header_shape(header: &str) -> Result<Vec<u32>> {
     Ok(shape)
 }
 
-fn slidebook7_npyz_decode(data: &[u8], path: &Path) -> Result<Vec<u8>> {
+#[derive(Clone, Copy)]
+enum SlideBookCompression {
+    Gzip,
+    Zlib,
+    Deflate,
+}
+
+impl SlideBookCompression {
+    fn decoder(self, path: &Path) -> Result<Box<dyn Read + Send + Sync>> {
+        let f = File::open(path)?;
+        Ok(match self {
+            Self::Gzip => Box::new(flate2::read::GzDecoder::new(f)),
+            Self::Zlib => Box::new(flate2::read::ZlibDecoder::new(f)),
+            Self::Deflate => Box::new(flate2::read::DeflateDecoder::new(f)),
+        })
+    }
+}
+
+// Consecutive planes can alternate channels. Retain a bounded set of
+// forward-only streams so crossing a channel boundary need not rewind Z.
+const SLIDEBOOK_STREAM_LIMIT: usize = 8;
+const SLIDEBOOK_PLANE_LIMIT: usize = 16 * 1024 * 1024;
+struct SlideBookStream {
+    file: usize,
+    decoder: Box<dyn Read + Send + Sync>,
+    position: u64,
+}
+
+impl SlideBookStream {
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let skip = offset - self.position;
+        if skip != 0
+            && std::io::copy(&mut self.decoder.by_ref().take(skip), &mut std::io::sink())? != skip
+        {
+            return Err(BioFormatsError::InvalidData(
+                "SlideBook 7 compressed ImageData plane is truncated".into(),
+            ));
+        }
+        self.decoder.read_exact(buf)?;
+        self.position = offset.checked_add(buf.len() as u64).ok_or_else(|| {
+            BioFormatsError::Format("SlideBook 7 compressed offset overflow".into())
+        })?;
+        Ok(())
+    }
+}
+
+fn slidebook7_read_header(mut input: impl Read, path: &Path) -> Result<SlideBook7NpyHeader> {
+    let mut prefix = [0; 12];
+    input.read_exact(&mut prefix[..10])?;
+    if &prefix[..6] != b"\x93NUMPY" {
+        return Err(BioFormatsError::UnsupportedFormat(format!(
+            "SlideBook 7 image data is not a NPY file: {}",
+            path.display()
+        )));
+    }
+    let (start, len) = match prefix[6] {
+        2 | 3 => {
+            input.read_exact(&mut prefix[10..])?;
+            (
+                12,
+                u32::from_le_bytes(prefix[8..].try_into().unwrap()) as usize,
+            )
+        }
+        _ => (10, u16::from_le_bytes([prefix[8], prefix[9]]) as usize),
+    };
+    if len > 1024 * 1024 {
+        return Err(BioFormatsError::Format(
+            "SlideBook 7 NPY header too large".into(),
+        ));
+    }
+    let mut header = prefix[..start].to_vec();
+    header.resize(start + len, 0);
+    input.read_exact(&mut header[start..])?;
+    parse_slidebook7_npy_header_bytes(&header, path)
+}
+
+fn parse_slidebook7_npy_header(
+    path: &Path,
+    compressed: bool,
+) -> Result<(SlideBook7NpyHeader, Option<SlideBookCompression>)> {
+    if !compressed {
+        return Ok((slidebook7_read_header(File::open(path)?, path)?, None));
+    }
     let mut probes = Vec::new();
-    for kind in 0..3 {
-        let mut decoded = Vec::new();
-        let result = match kind {
-            0 => flate2::read::GzDecoder::new(data).read_to_end(&mut decoded),
-            1 => flate2::read::ZlibDecoder::new(data).read_to_end(&mut decoded),
-            _ => flate2::read::DeflateDecoder::new(data).read_to_end(&mut decoded),
-        };
-        let label = match kind {
-            0 => "gzip",
-            1 => "zlib",
-            _ => "deflate",
-        };
-        match &result {
-            Ok(_) if decoded.starts_with(b"\x93NUMPY") => return Ok(decoded),
-            Ok(_) => probes.push(format!(
-                "{label}: inflated {} bytes but not a NPY payload",
-                decoded.len()
-            )),
+    for (label, kind) in [
+        ("gzip", SlideBookCompression::Gzip),
+        ("zlib", SlideBookCompression::Zlib),
+        ("deflate", SlideBookCompression::Deflate),
+    ] {
+        match slidebook7_read_header(kind.decoder(path)?, path) {
+            Ok(header) => return Ok((header, Some(kind))),
             Err(err) => probes.push(format!("{label}: {err}")),
         }
     }
+    let mut data = Vec::new();
+    File::open(path)?.take(8).read_to_end(&mut data)?;
     let container = if data.starts_with(b"PK\x03\x04") {
         "ZIP container"
     } else if data.starts_with(b"\x1f\x8b") {
@@ -4433,19 +4672,6 @@ fn slidebook7_npyz_decode(data: &[u8], path: &Path) -> Result<Vec<u8>> {
         path.display(),
         probes.join(", ")
     )))
-}
-
-fn slidebook7_npy_bytes(path: &Path) -> Result<(Vec<u8>, bool)> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-    if path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("npyz"))
-    {
-        Ok((slidebook7_npyz_decode(&data, path)?, true))
-    } else {
-        Ok((data, false))
-    }
 }
 
 fn parse_slidebook7_npy_header_bytes(data: &[u8], path: &Path) -> Result<SlideBook7NpyHeader> {
@@ -4519,14 +4745,11 @@ fn parse_slidebook7_npy_header_bytes(data: &[u8], path: &Path) -> Result<SlideBo
     })
 }
 
-fn parse_slidebook7_npy_header(path: &Path) -> Result<SlideBook7NpyHeader> {
-    let (data, _) = slidebook7_npy_bytes(path)?;
-    parse_slidebook7_npy_header_bytes(&data, path)
-}
-
 impl SlideBook7Reader {
     pub fn new() -> Self {
         Self {
+            decoded_plane: None,
+            streams: Default::default(),
             state: None,
             current_series: 0,
         }
@@ -4608,6 +4831,38 @@ impl SlideBook7Reader {
         result
     }
 
+    /// SlideBook7Reader.getUsedFiles, excluding lock files and temporary copies.
+    pub fn used_files(&self, no_pixels: bool) -> Result<Vec<PathBuf>> {
+        let Some(SlideBook7State::Native(state)) = &self.state else {
+            return Err(BioFormatsError::NotInitialized);
+        };
+        let mut files = vec![state.source.clone()];
+        let mut directories = vec![state.root.clone()];
+        while let Some(dir) = directories.pop() {
+            for entry in std::fs::read_dir(dir)? {
+                let entry = entry?;
+                let kind = entry.file_type()?;
+                if kind.is_dir() {
+                    directories.push(entry.path());
+                    continue;
+                }
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if !kind.is_file()
+                    || name.ends_with("lck")
+                    || name.ends_with("copy")
+                    || name.ends_with("dat")
+                    || (no_pixels && (name.ends_with("npy") || name.ends_with("npyz")))
+                {
+                    continue;
+                }
+                files.push(std::path::absolute(entry.path())?);
+            }
+        }
+        files[1..].sort();
+        Ok(files)
+    }
+
     fn native_root(path: &Path) -> Result<SlideBook7NativeRoot> {
         let ext = path
             .extension()
@@ -4672,6 +4927,8 @@ impl SlideBook7Reader {
             }
         }
         Ok(SlideBook7NativeState {
+            source: path.to_owned(),
+            root,
             series,
             extracted_dir: native_root.extracted_dir,
         })
@@ -4684,7 +4941,7 @@ impl SlideBook7Reader {
         // decoded by CImageRecord70 (the faithful upstream path). Files that do
         // not carry a CImageRecord70 class leave these fields unset, and the
         // bounded line-scan fallback recovers the dimensions instead.
-        let typed = Sb7ImageRecord70::decode(&slidebook7_yaml_compose(&record));
+        let typed = Sb7ImageRecord70::decode(&slidebook7_decode_yaml(&record)?);
         let typed_dim = |value: Option<i64>| -> Option<u32> {
             value.and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0)
         };
@@ -4737,7 +4994,7 @@ impl SlideBook7Reader {
                     "SlideBook 7 image data filename lacks timepoint index: {name}"
                 ))
             })?;
-            let npy = parse_slidebook7_npy_header(&path)?;
+            let (npy, compression) = parse_slidebook7_npy_header(&path, is_npyz)?;
             if npy.fortran_order {
                 return Err(BioFormatsError::UnsupportedFormat(format!(
                     "SlideBook 7 Fortran-order NPY image data is unsupported: {}",
@@ -4760,7 +5017,8 @@ impl SlideBook7Reader {
                 z_planes: npy_z,
                 timepoint,
                 channel,
-                compressed: is_npyz,
+                compression,
+                header: npy,
             });
         }
         if files.is_empty() {
@@ -4769,7 +5027,9 @@ impl SlideBook7Reader {
                 group.display()
             )));
         }
-        files.sort_by_key(|f| (f.timepoint, f.channel, f.path.clone()));
+        files.sort_by(|a, b| {
+            (a.timepoint, a.channel, &a.path).cmp(&(b.timepoint, b.channel, &b.path))
+        });
 
         // CompressionDictionary.yaml maps each ImageData payload to its declared
         // compression; a `.npyz` payload must name a supported compressed
@@ -4807,20 +5067,12 @@ impl SlideBook7Reader {
             }
         }
 
-        let first = parse_slidebook7_npy_header(&files[0].path)?;
-        // Java SlideBook7Reader.initFile derives the reported pixel type from
-        // CImageGroup.GetBytesPerPixel(), which is hard-coded to return 2, then
-        // calls FormatTools.pixelTypeFromBytes(2, false, true) -> UINT16, and sets
-        // ms.littleEndian = true unconditionally. So the reader always reports
-        // unsigned little-endian 16-bit samples regardless of the NPY descriptor
-        // (e.g. an "i2" descriptor is still surfaced as UINT16). The actual NPY
-        // byte width still drives the on-disk plane stride (Java ReadPlane uses
-        // mNpyHeader.mBytesPerPixel), which we preserve via `bytes_per_sample`.
-        let pixel_type = PixelType::Uint16;
+        let first = &files[0].header;
+        let pixel_type = first.pixel_type;
         let bits_per_pixel = (pixel_type.bytes_per_sample() * 8) as u8;
         let bytes_per_sample = first.pixel_type.bytes_per_sample();
         for file in &files[1..] {
-            let npy = parse_slidebook7_npy_header(&file.path)?;
+            let npy = &file.header;
             if npy.pixel_type != first.pixel_type {
                 return Err(BioFormatsError::UnsupportedFormat(format!(
                     "SlideBook 7 mixed NPY pixel types are unsupported in {}: {} has descriptor {:?} ({:?}), {} has descriptor {:?} ({:?})",
@@ -4849,30 +5101,32 @@ impl SlideBook7Reader {
 
         let max_c_from_files = files
             .iter()
-            .filter_map(|f| {
-                f.path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .and_then(slidebook7_java_filename_channel_index)
-                    .map(|channel| channel + 1)
-            })
+            .map(|f| f.channel)
             .max()
-            .unwrap_or(declared_c);
+            .unwrap()
+            .checked_add(1)
+            .ok_or_else(|| BioFormatsError::Format("SlideBook 7 channel index overflows".into()))?;
         let max_t_from_files = files
             .iter()
             .map(|f| f.timepoint + 1)
             .max()
             .unwrap_or(declared_t);
-        let all_declared_files_present =
-            files.len() as u32 == declared_c.saturating_mul(declared_t);
-        let single_file_timepoints = files.len() as u32 == declared_c && size_z == 1;
-        let (size_c, size_t) = if all_declared_files_present {
-            (declared_c, declared_t)
-        } else if single_file_timepoints {
-            let max_file_z = files.iter().map(|f| f.z_planes).max().unwrap_or(1).max(1);
-            (declared_c, max_file_z)
+        // A stopped acquisition may have one file per nominal channel but
+        // actually contain multiple timepoints from only a subset of channels.
+        // Packed time requires a genuine TP0 stack and one file per channel.
+        let max_file_z = files.iter().map(|f| f.z_planes).max().unwrap_or(1);
+        let single_file_timepoints = size_z == 1
+            && max_file_z > 1
+            && files.len() == declared_c as usize
+            && files
+                .iter()
+                .enumerate()
+                .all(|(c, f)| f.timepoint == 0 && f.channel as usize == c);
+        let size_c = declared_c.max(max_c_from_files);
+        let size_t = if single_file_timepoints {
+            max_file_z
         } else {
-            (max_c_from_files, max_t_from_files)
+            max_t_from_files
         };
         let image_count = size_z
             .checked_mul(size_c)
@@ -4893,8 +5147,7 @@ impl SlideBook7Reader {
             pixel_type,
             bits_per_pixel: bits_per_pixel.into(),
             image_count,
-            // Java sets ms.littleEndian = true unconditionally in initFile.
-            is_little_endian: true,
+            is_little_endian: first.little_endian,
             is_interleaved: true,
             ..ImageMetadata::default()
         };
@@ -5010,7 +5263,7 @@ impl SlideBook7Reader {
         // name / camera / exposure / fluor wavelengths.
         let channel_record_path = group.join("ChannelRecord.yaml");
         if let Ok(channel_text) = std::fs::read_to_string(&channel_record_path) {
-            let channel_node = slidebook7_yaml_compose(&channel_text);
+            let channel_node = slidebook7_decode_yaml(&channel_text)?;
             let (channel_records, extras) =
                 slidebook7_load_channel_records(&channel_node, declared_c as usize);
             channel_exposures = channel_records
@@ -5257,7 +5510,7 @@ impl SlideBook7Reader {
         // position tables (Java CImageGroup.LoadMaks).
         if let Ok(mask_text) = std::fs::read_to_string(group.join("MaskRecord.yaml")) {
             let (masks, position_tables) =
-                slidebook7_load_masks(&slidebook7_yaml_compose(&mask_text));
+                slidebook7_load_masks(&slidebook7_decode_yaml(&mask_text)?);
             meta.series_metadata.insert(
                 "slidebook7.mask.count".into(),
                 crate::common::metadata::MetadataValue::Int(masks.len() as i64),
@@ -5300,7 +5553,7 @@ impl SlideBook7Reader {
         // CImageGroup.LoadAnnotations).
         if let Ok(annotation_text) = std::fs::read_to_string(group.join("AnnotationRecord.yaml")) {
             let (header, timepoints) =
-                slidebook7_load_annotations(&slidebook7_yaml_compose(&annotation_text));
+                slidebook7_load_annotations(&slidebook7_decode_yaml(&annotation_text)?);
             rois = slidebook7_annotation_rois(&timepoints, 0);
             meta.series_metadata.insert(
                 "slidebook7.annotation.timepoint_count".into(),
@@ -5468,7 +5721,7 @@ impl SlideBook7Reader {
         // count-prefixed numeric arrays (Java LoadElapsedTimes / LoadSAPositions /
         // LoadStagePosition).
         if let Ok(text) = std::fs::read_to_string(group.join("ElapsedTimes.yaml")) {
-            elapsed_times = slidebook7_load_elapsed_times(&slidebook7_yaml_compose(&text));
+            elapsed_times = slidebook7_load_elapsed_times(&slidebook7_decode_yaml(&text)?);
             if !elapsed_times.is_empty() {
                 meta.series_metadata.insert(
                     "slidebook7.elapsed_times.count".into(),
@@ -5483,7 +5736,7 @@ impl SlideBook7Reader {
             }
         }
         if let Ok(text) = std::fs::read_to_string(group.join("SAPositionData.yaml")) {
-            let sa_positions = slidebook7_load_sa_positions(&slidebook7_yaml_compose(&text));
+            let sa_positions = slidebook7_load_sa_positions(&slidebook7_decode_yaml(&text)?);
             if !sa_positions.is_empty() {
                 meta.series_metadata.insert(
                     "slidebook7.sa_positions.image_count".into(),
@@ -5496,7 +5749,7 @@ impl SlideBook7Reader {
             }
         }
         if let Ok(text) = std::fs::read_to_string(group.join("StagePositionData.yaml")) {
-            stage_positions = slidebook7_load_stage_positions(&slidebook7_yaml_compose(&text));
+            stage_positions = slidebook7_load_stage_positions(&slidebook7_decode_yaml(&text)?);
             if let Some((x, y, z)) = stage_positions.first().copied() {
                 meta.series_metadata.insert(
                     "slidebook7.stage_positions.count".into(),
@@ -5520,7 +5773,7 @@ impl SlideBook7Reader {
         // AuxData.yaml carries the typed multi-section aux data tables (Java
         // LoadAuxData).
         if let Ok(text) = std::fs::read_to_string(group.join("AuxData.yaml")) {
-            let aux = slidebook7_load_aux_data(&slidebook7_yaml_compose(&text));
+            let aux = slidebook7_load_aux_data(&slidebook7_decode_yaml(&text)?);
             for (key, count) in [
                 ("slidebook7.aux.float_tables", aux.float_tables.len()),
                 ("slidebook7.aux.double_tables", aux.double_tables.len()),
@@ -5590,6 +5843,9 @@ impl SlideBook7Reader {
                 crate::common::metadata::MetadataValue::Int(dictionary_entries as i64),
             );
         }
+        // A stopped acquisition may end partway through a montage. Java
+        // rounds SizeT down to whole montages here, hiding valid image files.
+        // Keep all recorded planes and map their stage positions in ome_metadata.
         Ok(SlideBook7Series {
             meta,
             files,
@@ -5603,44 +5859,58 @@ impl SlideBook7Reader {
         })
     }
 
-    fn native_series(&self) -> Result<&SlideBook7Series> {
-        match self.state.as_ref() {
-            Some(SlideBook7State::Native(state)) => state
-                .series
-                .get(self.current_series)
-                .ok_or(BioFormatsError::NotInitialized),
-            _ => Err(BioFormatsError::NotInitialized),
-        }
-    }
-
-    fn native_open_bytes(&self, p: u32) -> Result<Vec<u8>> {
-        let series = self.native_series()?;
+    fn native_region(&mut self, p: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
+        let Some(SlideBook7State::Native(state)) = &self.state else {
+            return Err(BioFormatsError::NotInitialized);
+        };
+        let series = state
+            .series
+            .get(self.current_series)
+            .ok_or(BioFormatsError::NotInitialized)?;
         if p >= series.meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(p));
+        }
+        let meta = &series.meta;
+        crate::common::region::validate_region(
+            "SlideBook 7",
+            meta.size_x,
+            meta.size_y,
+            x,
+            y,
+            w,
+            h,
+        )?;
+        if let Some((s, plane, bytes)) = &self.decoded_plane {
+            if *s == self.current_series && *plane == p {
+                return crop_full_plane("SlideBook 7", bytes, meta, 1, x, y, w, h);
+            }
         }
         let size_z = series.meta.size_z;
         let size_c = series.meta.size_c;
         let c = p % size_c;
         let z = (p / size_c) % size_z;
         let t = p / (size_z * size_c);
-        let file = series
+        let (file_t, file_z) = if series.single_file_timepoints {
+            (0, t)
+        } else {
+            (t, z)
+        };
+        // Files are sorted by (timepoint, channel, path) at initialization.
+        let index = series
+            .files
+            .partition_point(|f| (f.timepoint, f.channel) < (file_t, c));
+        let (index, file) = series
             .files
             .iter()
-            .find(|f| {
-                f.channel == c
-                    && ((f.timepoint == t && z < f.z_planes)
-                        || (series.single_file_timepoints && f.timepoint == 0 && t < f.z_planes))
-            })
+            .enumerate()
+            .skip(index)
+            .take_while(|(_, f)| (f.timepoint, f.channel) == (file_t, c))
+            .find(|(_, f)| file_z < f.z_planes)
             .ok_or_else(|| {
                 BioFormatsError::UnsupportedFormat(format!(
                     "SlideBook 7 missing ImageData plane for T={t} C={c} Z={z}"
                 ))
             })?;
-        let file_z = if series.single_file_timepoints && file.timepoint == 0 && t < file.z_planes {
-            t
-        } else {
-            z
-        };
         let offset = file
             .header_len
             .checked_add(
@@ -5651,24 +5921,66 @@ impl SlideBook7Reader {
                     })?,
             )
             .ok_or_else(|| BioFormatsError::Format("SlideBook 7 plane offset overflows".into()))?;
-        if file.compressed {
-            let (data, _) = slidebook7_npy_bytes(&file.path)?;
-            let start = offset as usize;
-            let end = start.checked_add(series.plane_len).ok_or_else(|| {
-                BioFormatsError::Format("SlideBook 7 plane range overflows".into())
-            })?;
-            return data
-                .get(start..end)
-                .map(|plane| plane.to_vec())
-                .ok_or_else(|| {
-                    BioFormatsError::InvalidData(format!(
-                        "SlideBook 7 compressed ImageData plane is truncated: {}",
-                        file.path.display()
-                    ))
-                });
+        let bpp = meta.pixel_type.bytes_per_sample();
+        let stride = meta.size_x as usize * bpp;
+        let row = w as usize * bpp;
+        let start = offset
+            .checked_add((y as usize * stride + x as usize * bpp) as u64)
+            .ok_or_else(|| BioFormatsError::Format("SlideBook 7 crop offset overflow".into()))?;
+        if let Some(kind) = file.compression {
+            let cache_plane = series.plane_len <= SLIDEBOOK_PLANE_LIMIT;
+            let first = if cache_plane { offset } else { start };
+            let cached = self
+                .streams
+                .iter()
+                .position(|s| s.file == index)
+                .and_then(|i| self.streams.remove(i))
+                .filter(|s| s.position <= first);
+            let mut stream = match cached {
+                Some(stream) => stream,
+                None => SlideBookStream {
+                    file: index,
+                    decoder: kind.decoder(&file.path)?,
+                    position: 0,
+                },
+            };
+            let out = if cache_plane {
+                let mut bytes = vec![0; series.plane_len];
+                stream.read_at(offset, &mut bytes)?;
+                let out = crop_full_plane("SlideBook 7", &bytes, meta, 1, x, y, w, h)?;
+                self.decoded_plane = Some((self.current_series, p, bytes));
+                out
+            } else {
+                let mut out = vec![0; row * h as usize];
+                if row == stride {
+                    stream.read_at(start, &mut out)?;
+                } else {
+                    for (i, dst) in out.chunks_exact_mut(row).enumerate() {
+                        let pos = start.checked_add((i * stride) as u64).ok_or_else(|| {
+                            BioFormatsError::Format("SlideBook 7 row offset overflow".into())
+                        })?;
+                        stream.read_at(pos, dst)?;
+                    }
+                }
+                out
+            };
+            if file_z + 1 < file.z_planes || (!cache_plane && y + h < meta.size_y) {
+                if self.streams.len() >= SLIDEBOOK_STREAM_LIMIT {
+                    self.streams.pop_front();
+                }
+                self.streams.push_back(stream);
+            }
+            return Ok(out);
         }
-        let mut reader = BufReader::new(File::open(&file.path).map_err(BioFormatsError::Io)?);
-        read_bytes_at(&mut reader, offset, series.plane_len)
+        let mut out = vec![0; row * h as usize];
+        crate::common::io::read_raw_rows(
+            &mut File::open(&file.path)?,
+            start,
+            stride as u64,
+            row,
+            &mut out,
+        )?;
+        Ok(out)
     }
 }
 
@@ -5678,7 +5990,17 @@ impl Default for SlideBook7Reader {
     }
 }
 
+impl Drop for SlideBook7Reader {
+    fn drop(&mut self) {
+        let _ = self.close();
+    }
+}
+
 impl FormatReader for SlideBook7Reader {
+    fn suffix_necessary(&self) -> bool {
+        true
+    }
+
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         Self::spec().matches_name(path)
             || path
@@ -5708,11 +6030,13 @@ impl FormatReader for SlideBook7Reader {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.streams.clear();
         if let Some(SlideBook7State::Native(state)) = self.state.as_mut() {
             if let Some(dir) = state.extracted_dir.take() {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+        self.decoded_plane = None;
         self.state = None;
         self.current_series = 0;
         Ok(())
@@ -5733,6 +6057,10 @@ impl FormatReader for SlideBook7Reader {
                 Ok(())
             }
             Some(SlideBook7State::Native(state)) if s < state.series.len() => {
+                if s != self.current_series {
+                    self.streams.clear();
+                    self.decoded_plane = None;
+                }
                 self.current_series = s;
                 Ok(())
             }
@@ -5762,7 +6090,9 @@ impl FormatReader for SlideBook7Reader {
             Some(SlideBook7State::Synthetic(state)) => {
                 synthetic_raw_open_bytes(state, Self::spec(), p)
             }
-            Some(SlideBook7State::Native(_)) => self.native_open_bytes(p),
+            Some(SlideBook7State::Native(_)) => {
+                self.native_region(p, 0, 0, self.metadata().size_x, self.metadata().size_y)
+            }
             None => Err(BioFormatsError::NotInitialized),
         }
     }
@@ -5772,11 +6102,7 @@ impl FormatReader for SlideBook7Reader {
             Some(SlideBook7State::Synthetic(state)) => {
                 synthetic_raw_open_bytes_region(state, Self::spec(), p, x, y, w, h)
             }
-            Some(SlideBook7State::Native(_)) => {
-                let full = self.native_open_bytes(p)?;
-                let meta = self.metadata().clone();
-                crop_full_plane("SlideBook 7", &full, &meta, 1, x, y, w, h)
-            }
+            Some(SlideBook7State::Native(_)) => self.native_region(p, x, y, w, h),
             None => Err(BioFormatsError::NotInitialized),
         }
     }
@@ -5940,6 +6266,9 @@ pub struct NdpisReader {
     current_series: usize,
     current_resolution: usize,
     resolution_meta: Option<ImageMetadata>,
+    /// Java FormatReader.flattenedResolutions (default true), forwarded to
+    /// each NDPI delegate via readers[index].setFlattenedResolutions(...).
+    flattened_resolutions: bool,
 }
 
 #[cfg(feature = "gpl")]
@@ -6017,6 +6346,7 @@ impl NdpisReader {
             current_series: 0,
             current_resolution: 0,
             resolution_meta: None,
+            flattened_resolutions: true,
         }
     }
 
@@ -6039,7 +6369,7 @@ impl NdpisReader {
     fn select_ndpi_band(
         &self,
         reader: &crate::formats::gpl::tiff_wrappers::NdpiReader,
-        channel: usize,
+        band: usize,
         data: Vec<u8>,
         width: u32,
         height: u32,
@@ -6052,7 +6382,6 @@ impl NdpisReader {
         if rgb_channels <= 1 {
             return data;
         }
-        let band = self.band_used.get(channel).copied().unwrap_or(0);
         let band = if band < rgb_channels { band } else { 0 };
         let bytes_per_sample = meta.pixel_type.bytes_per_sample();
         let plane_len = width as usize * height as usize * bytes_per_sample;
@@ -6060,7 +6389,8 @@ impl NdpisReader {
         let expected_interleaved_len = pixel_count
             .saturating_mul(rgb_channels)
             .saturating_mul(bytes_per_sample);
-        if expected_interleaved_len <= data.len() {
+        // NDPI levels read through TiffParser are channel-separated.
+        if meta.is_interleaved && expected_interleaved_len <= data.len() {
             let mut out = Vec::with_capacity(plane_len);
             for pixel in 0..pixel_count {
                 let start = (pixel * rgb_channels + band) * bytes_per_sample;
@@ -6151,6 +6481,7 @@ impl FormatReader for NdpisReader {
         let mut band_used = Vec::with_capacity(files.len());
         for file in &files {
             let mut r = crate::formats::gpl::tiff_wrappers::NdpiReader::new();
+            r.set_flattened_resolutions(self.flattened_resolutions)?;
             r.set_id(file)?;
             // Channel name and RGB band selection from the first IFD.
             let (name, band) = ndpis_channel_info(file);
@@ -6171,12 +6502,26 @@ impl FormatReader for NdpisReader {
         let mut pyramid_series = vec![false; metas.len()];
         // Java NDPISReader only adjusts channel and image counts for pyramid
         // resolutions. Macro/mask/label extras are read from the first NDPI file.
+        // isPyramidResolution(0, i): coreIndex < pyramidHeight. Flattened, each
+        // core is a series; unflattened, the pyramid cores are series 0.
+        let pyramid_height = readers[0].pyramid_height() as usize;
         for (series_index, m) in metas.iter_mut().enumerate() {
-            if series_index == 0 {
+            let is_pyramid = if self.flattened_resolutions {
+                series_index < pyramid_height
+            } else {
+                series_index == 0
+            };
+            if is_pyramid {
                 pyramid_series[series_index] = true;
                 m.size_c = files.len() as u32;
                 m.is_rgb = false;
                 m.image_count = m.size_c * m.size_z.max(1) * m.size_t.max(1);
+            } else if m.is_rgb && !m.is_indexed {
+                // readers[] are ChannelSeparator(NDPIReader): the extras keep
+                // the separated core (one plane per RGB channel).
+                m.image_count *= m.size_c.max(1);
+                m.is_rgb = false;
+                m.is_interleaved = false;
             }
         }
 
@@ -6239,7 +6584,24 @@ impl FormatReader for NdpisReader {
         }
         if !self.is_pyramid_series() {
             self.readers[0].set_series(self.current_series)?;
-            return self.readers[0].open_bytes(p);
+            // ChannelSeparator.openBytes: source = getOriginalIndex(no),
+            // channel = no % c.
+            let (split, c, width, height) = {
+                let meta = self.readers[0].metadata();
+                let split = meta.is_rgb && !meta.is_indexed;
+                (split, meta.size_c.max(1), meta.size_x, meta.size_y)
+            };
+            if !split {
+                return self.readers[0].open_bytes(p);
+            }
+            let data = self.readers[0].open_bytes(p / c)?;
+            return Ok(self.select_ndpi_band(
+                &self.readers[0],
+                (p % c) as usize,
+                data,
+                width,
+                height,
+            ));
         }
         let (channel, inner_plane) = self.zct_channel_plane(p)?;
         self.readers[channel].set_series(self.current_series)?;
@@ -6249,7 +6611,8 @@ impl FormatReader for NdpisReader {
             (meta.size_x, meta.size_y)
         };
         let data = self.readers[channel].open_bytes(inner_plane)?;
-        Ok(self.select_ndpi_band(&self.readers[channel], channel, data, width, height))
+        let band = self.band_used.get(channel).copied().unwrap_or(0);
+        Ok(self.select_ndpi_band(&self.readers[channel], band, data, width, height))
     }
     fn open_bytes_region(&mut self, p: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
         if self.readers.is_empty() {
@@ -6257,13 +6620,22 @@ impl FormatReader for NdpisReader {
         }
         if !self.is_pyramid_series() {
             self.readers[0].set_series(self.current_series)?;
-            return self.readers[0].open_bytes_region(p, x, y, w, h);
+            let (split, c) = {
+                let meta = self.readers[0].metadata();
+                (meta.is_rgb && !meta.is_indexed, meta.size_c.max(1))
+            };
+            if !split {
+                return self.readers[0].open_bytes_region(p, x, y, w, h);
+            }
+            let data = self.readers[0].open_bytes_region(p / c, x, y, w, h)?;
+            return Ok(self.select_ndpi_band(&self.readers[0], (p % c) as usize, data, w, h));
         }
         let (channel, inner_plane) = self.zct_channel_plane(p)?;
         self.readers[channel].set_series(self.current_series)?;
         self.readers[channel].set_resolution(self.current_resolution)?;
         let data = self.readers[channel].open_bytes_region(inner_plane, x, y, w, h)?;
-        Ok(self.select_ndpi_band(&self.readers[channel], channel, data, w, h))
+        let band = self.band_used.get(channel).copied().unwrap_or(0);
+        Ok(self.select_ndpi_band(&self.readers[channel], band, data, w, h))
     }
     fn open_thumb_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
         if self.readers.is_empty() {
@@ -6271,7 +6643,27 @@ impl FormatReader for NdpisReader {
         }
         if !self.is_pyramid_series() {
             self.readers[0].set_series(self.current_series)?;
-            return self.readers[0].open_thumb_bytes(p);
+            let (split, c, width, height) = {
+                let meta = self.readers[0].metadata();
+                let split = meta.is_rgb && !meta.is_indexed;
+                (
+                    split,
+                    meta.size_c.max(1),
+                    meta.size_x.min(256),
+                    meta.size_y.min(256),
+                )
+            };
+            if !split {
+                return self.readers[0].open_thumb_bytes(p);
+            }
+            let thumb = self.readers[0].open_thumb_bytes(p / c)?;
+            return Ok(self.select_ndpi_band(
+                &self.readers[0],
+                (p % c) as usize,
+                thumb,
+                width,
+                height,
+            ));
         }
         let (channel, inner_plane) = self.zct_channel_plane(p)?;
         self.readers[channel].set_series(self.current_series)?;
@@ -6280,7 +6672,8 @@ impl FormatReader for NdpisReader {
         let meta = self.readers[channel].metadata();
         let width = meta.size_x.min(256);
         let height = meta.size_y.min(256);
-        Ok(self.select_ndpi_band(&self.readers[channel], channel, thumb, width, height))
+        let band = self.band_used.get(channel).copied().unwrap_or(0);
+        Ok(self.select_ndpi_band(&self.readers[channel], band, thumb, width, height))
     }
     fn resolution_count(&self) -> usize {
         if self.is_pyramid_series() {
@@ -6314,6 +6707,18 @@ impl FormatReader for NdpisReader {
     }
     fn resolution(&self) -> usize {
         self.current_resolution
+    }
+    fn has_flattened_resolutions(&self) -> bool {
+        self.flattened_resolutions
+    }
+    fn set_flattened_resolutions(&mut self, flattened: bool) -> Result<()> {
+        if !self.readers.is_empty() {
+            return Err(BioFormatsError::Format(
+                "set_flattened_resolutions must be called before set_id".into(),
+            ));
+        }
+        self.flattened_resolutions = flattened;
+        Ok(())
     }
 }
 
@@ -13857,6 +14262,9 @@ struct EtsVolume {
     dim_t: Option<usize>,
     /// (coordinate vector, file offset, byte count) for each used chunk.
     tiles: Vec<(Vec<i32>, u64, u32)>,
+    tile_index: std::sync::OnceLock<HashMap<Vec<i32>, usize>>,
+    offsets: std::sync::OnceLock<Vec<u64>>,
+    file: std::sync::Arc<std::sync::Mutex<Option<File>>>,
     /// per-resolution geometry (index 0 = full resolution).
     levels: Vec<EtsLevel>,
     /// Exact full-resolution width/height parsed from the VSI `Pyramid` tag-tree
@@ -14320,16 +14728,13 @@ impl EtsVolume {
         }
     }
 
-    fn plane_fill_byte(&self) -> u8 {
-        if self
-            .background
-            .first()
-            .copied()
-            .is_some_and(|value| value != 0xff)
-        {
-            self.background[0]
+    fn filled_region(&self, pixel: usize, len: usize) -> Vec<u8> {
+        // ETS stores one background pixel. Only an entirely white sentinel
+        // selects the VSI fill byte. The low byte alone may legitimately be FF.
+        if self.background.len() == pixel && self.background.iter().any(|&v| v != 0xff) {
+            self.background.repeat(len / pixel)
         } else {
-            self.meta.fill_color.unwrap_or(0)
+            vec![self.meta.fill_color.unwrap_or(0); len]
         }
     }
 
@@ -14398,12 +14803,9 @@ impl EtsVolume {
                 else {
                     return Ok(false);
                 };
-                let (_, offset, n_bytes) = self.tiles[index];
-                if n_bytes == 0
-                    || offset
-                        .checked_add(u64::from(n_bytes))
-                        .is_none_or(|end| end > file_len)
-                {
+                let offset = self.tiles[index].1;
+                let n_bytes = self.chunk_size(index, file_len);
+                if n_bytes == 0 || offset.checked_add(n_bytes).is_none_or(|end| end > file_len) {
                     return Ok(false);
                 }
             }
@@ -14466,7 +14868,16 @@ impl EtsVolume {
         if self.use_pyramid && ndim >= 1 {
             coord[ndim - 1] = resolution as i32;
         }
-        self.tiles.iter().position(|(co, _, _)| co == &coord)
+        self.tile_index
+            .get_or_init(|| {
+                let mut index = HashMap::with_capacity(self.tiles.len());
+                for (i, (coords, _, _)) in self.tiles.iter().enumerate() {
+                    index.entry(coords.clone()).or_insert(i);
+                }
+                index
+            })
+            .get(&coord)
+            .copied()
     }
 
     fn compressed_tile(
@@ -14508,15 +14919,12 @@ impl EtsVolume {
                 "cellSens ETS requested compressed tile is missing from the chunk table".into(),
             ));
         };
-        let (_, offset, n_bytes) = self.tiles[index];
+        let offset = self.tiles[index].1;
         let file_len = std::fs::metadata(&self.path)
             .map_err(BioFormatsError::Io)?
             .len();
-        if n_bytes == 0
-            || offset
-                .checked_add(u64::from(n_bytes))
-                .is_none_or(|end| end > file_len)
-        {
+        let n_bytes = self.chunk_size(index, file_len);
+        if n_bytes == 0 || offset.checked_add(n_bytes).is_none_or(|end| end > file_len) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "cellSens ETS requested compressed tile has an invalid offset/byte count".into(),
             ));
@@ -14542,9 +14950,56 @@ impl EtsVolume {
             bytes: CompressedBytes::FileRange {
                 path: self.path.clone(),
                 offset,
-                length: u64::from(n_bytes),
+                length: n_bytes,
             },
         })
+    }
+
+    /// Encoded sizes vary independently of the decoded pixel count. Use
+    /// the chunk table for both direct access and decoding. Some older
+    /// files omit byte counts, so bound their decode by the next offset.
+    fn chunk_size(&self, index: usize, file_len: u64) -> u64 {
+        let (_, offset, count) = self.tiles[index];
+        if count != 0 {
+            return count as u64;
+        }
+        let offsets = self.offsets.get_or_init(|| {
+            let mut offsets: Vec<_> = self.tiles.iter().map(|t| t.1).collect();
+            offsets.sort_unstable();
+            offsets
+        });
+        let next = offsets.partition_point(|&v| v <= offset);
+        offsets
+            .get(next)
+            .copied()
+            .unwrap_or(file_len)
+            .saturating_sub(offset)
+    }
+
+    fn read_chunk(&self, index: usize, decode: bool) -> Result<Vec<u8>> {
+        let offset = self.tiles[index].1;
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let file = match &mut *guard {
+            Some(file) => file,
+            slot => slot.insert(File::open(&self.path)?),
+        };
+        let file_len = file.metadata()?.len();
+        let size = self.chunk_size(index, file_len);
+        if !decode && size == 0 {
+            return Err(BioFormatsError::Format("Empty ETS chunk range".into()));
+        }
+        // A short raw tile may be zero-filled by decode_tile. Direct
+        // access requires the complete stored payload.
+        let length = if decode && self.compression == ETS_RAW {
+            size.min(file_len.saturating_sub(offset))
+                .min(self.tile_size()? as u64)
+        } else {
+            size
+        };
+        if offset.checked_add(length).is_none_or(|end| end > file_len) || length > i32::MAX as u64 {
+            return Err(BioFormatsError::Format("Invalid ETS chunk range".into()));
+        }
+        read_bytes_at(file, offset, length as usize)
     }
 
     /// Decode one tile at (resolution,row,col,z,c,t), returning exactly
@@ -14575,28 +15030,7 @@ impl EtsVolume {
             return Ok(tile);
         };
 
-        let (_, offset, n_bytes) = self.tiles[index];
-        let mut reader = BufReader::new(File::open(&self.path).map_err(BioFormatsError::Io)?);
-        let file_len = reader
-            .seek(std::io::SeekFrom::End(0))
-            .map_err(BioFormatsError::Io)?;
-        let read_len = match self.compression {
-            // Java CellSensReader.decodeTile allocates tileSize bytes for RAW
-            // and JPEG-family codecs, ignoring the chunk-table nBytes field.
-            ETS_RAW | ETS_JPEG | ETS_JPEG_2000 | ETS_JPEG_LOSSLESS => tile_size,
-            ETS_PNG | ETS_BMP => self
-                .tiles
-                .get(index + 1)
-                .map(|(_, next_offset, _)| next_offset.saturating_sub(offset) as usize)
-                .unwrap_or_else(|| file_len.saturating_sub(offset) as usize),
-            _ => n_bytes as usize,
-        };
-        let available = file_len.saturating_sub(offset).min(read_len as u64) as usize;
-        let mut raw = read_bytes_at(&mut reader, offset, available)?;
-        if raw.len() < read_len {
-            raw.resize(read_len, 0);
-        }
-
+        let raw = self.read_chunk(index, true)?;
         let mut buf = match self.compression {
             ETS_RAW => raw,
             ETS_JPEG => crate::common::codec::decompress_jpeg(&raw)?,
@@ -14661,19 +15095,7 @@ impl EtsVolume {
             ));
         };
 
-        let tile_size = self.tile_size()?;
-        let (_, offset, _) = self.tiles[index];
-        let mut reader = BufReader::new(File::open(&self.path).map_err(BioFormatsError::Io)?);
-        let file_len = reader
-            .seek(std::io::SeekFrom::End(0))
-            .map_err(BioFormatsError::Io)?;
-        let read_len = tile_size;
-        let available = file_len.saturating_sub(offset).min(read_len as u64) as usize;
-        let mut raw = read_bytes_at(&mut reader, offset, available)?;
-        if raw.len() < read_len {
-            raw.resize(read_len, 0);
-        }
-
+        let raw = self.read_chunk(index, true)?;
         let bpp = self.pixel_type()?.bytes_per_sample();
         let channels = self.rgb_channels() as usize;
         let pixel = bpp * channels;
@@ -14683,8 +15105,22 @@ impl EtsVolume {
             .ok_or_else(|| {
                 BioFormatsError::Codec("cellSens ETS JPEG 2000 region is too large".into())
             })?;
+        // A tile's JPEG 2000 reference grid can start at a nonzero origin,
+        // independently of its placement in the ETS pyramid.
+        let format = openjp2::Format::detect(&raw).unwrap_or(openjp2::Format::J2k);
+        let info = openjp2::Decoder::new()
+            .format(format)
+            .inspect(&raw)
+            .map_err(|e| BioFormatsError::Codec(format!("cellSens ETS JPEG 2000: {e:?}")))?;
+        let overflow = || BioFormatsError::Codec("cellSens ETS JPEG 2000 origin overflow".into());
         let mut buf = crate::common::codec::decompress_jpeg2000_region_with_endianness(
-            &raw, false, x, y, w, h,
+            &raw,
+            false,
+            info.x0.checked_add(x).ok_or_else(overflow)?,
+            info.y0.checked_add(y).ok_or_else(overflow)?,
+            w,
+            h,
+            0,
         )?;
         if buf.len() < expected {
             buf.resize(expected, 0);
@@ -14705,84 +15141,23 @@ impl EtsVolume {
         Ok(buf)
     }
 
-    /// Assemble a full plane for the given resolution level and z/c/t plane
-    /// coordinates by tiling. Mirrors `openBytes` tile-stitching
-    /// (CellSensReader.java:533-598).
+    fn origin(&self, resolution: usize) -> (i64, i64) {
+        let scale = 1i64 << resolution.min(32);
+        (
+            i64::from(self.tile_origin_x.unwrap_or(0)) / scale,
+            i64::from(self.tile_origin_y.unwrap_or(0)) / scale,
+        )
+    }
+
     fn assemble_plane(&self, resolution: usize, z: i32, c: i32, t: i32) -> Result<Vec<u8>> {
         let level = self
             .levels
             .get(resolution)
             .ok_or(BioFormatsError::PlaneOutOfRange(0))?;
-        let bpp = self.pixel_type()?.bytes_per_sample();
-        let channels = self.rgb_channels() as usize;
-        let pixel = bpp * channels;
-        let out_w = level.size_x as usize;
-        let out_h = level.size_y as usize;
-        let out_row_len = out_w * pixel;
-        let mut out = vec![self.plane_fill_byte(); out_row_len * out_h];
-
-        let width = self.tile_x as i64;
-        let height = self.tile_y as i64;
-
-        // Image region is the full plane [0,0,W,H]. Java shifts each tile by
-        // tileOrigin / 2^resolution, intersects with the image rect, and copies
-        // the intersecting rows into the output buffer in a compacting fashion
-        // (CellSensReader.java:537-592). The row-band / column accumulation
-        // (outputRow/outputCol) reproduces Java's `System.arraycopy` exactly.
-        let img = (0i64, 0i64, out_w as i64, out_h as i64);
-        let res_scale = 1i64 << resolution;
-        let origin_x = self.tile_origin_x.map_or(0, |v| v as i64) / res_scale;
-        let origin_y = self.tile_origin_y.map_or(0, |v| v as i64) / res_scale;
-
-        let mut output_row: usize = 0;
-        let mut output_col: usize = 0;
-        for row in 0..level.rows {
-            let mut last_height: Option<i64> = None;
-            for col in 0..level.cols {
-                // Tile placement in image coordinates, after the origin shift.
-                let tx = col as i64 * width + origin_x;
-                let ty = row as i64 * height + origin_y;
-                // Intersection of [tx,tx+width) x [ty,ty+height) with the image.
-                let ix0 = tx.max(img.0);
-                let iy0 = ty.max(img.1);
-                let ix1 = (tx + width).min(img.0 + img.2);
-                let iy1 = (ty + height).min(img.1 + img.3);
-                if ix1 <= ix0 || iy1 <= iy0 {
-                    continue;
-                }
-                let inter_w = ix1 - ix0;
-                let inter_h = iy1 - iy0;
-                let intersection_x = if tx < img.0 { (img.0 - tx) as usize } else { 0 };
-
-                let tile = self.decode_tile(resolution, row as i32, col as i32, z, c, t)?;
-                let row_len = pixel * inter_w.min(width) as usize;
-
-                let mut output_offset = output_row * out_row_len + output_col;
-                for trow in 0..inter_h {
-                    let real_row = (trow + iy0 - ty) as usize;
-                    let input_offset = pixel * (real_row * width as usize + intersection_x);
-                    if input_offset + row_len <= tile.len() && output_offset + row_len <= out.len()
-                    {
-                        out[output_offset..output_offset + row_len]
-                            .copy_from_slice(&tile[input_offset..input_offset + row_len]);
-                    }
-                    output_offset += out_row_len;
-                }
-                output_col += row_len;
-                last_height = Some(inter_h);
-            }
-            if let Some(h) = last_height {
-                output_row += h as usize;
-                output_col = 0;
-            }
-        }
-        Ok(out)
+        self.assemble_region(resolution, z, c, t, 0, 0, level.size_x, level.size_y)
     }
 
-    /// Assemble only a rectangular region from the ETS tile grid. Mirrors Java
-    /// `CellSensReader.openBytes`: the requested rectangle is the intersection
-    /// target, while `outputRow`/`outputCol` compact copied tile spans into the
-    /// caller's output buffer.
+    /// Keep uncovered bands at the grid origin so every crop matches its plane.
     fn assemble_region(
         &self,
         resolution: usize,
@@ -14815,8 +15190,10 @@ impl EtsVolume {
         let pixel = bpp * channels;
         let out_w = w as usize;
         let out_h = h as usize;
-        let out_row_len = out_w * pixel;
-        let mut out = vec![self.plane_fill_byte(); out_row_len * out_h];
+        let overflow = || BioFormatsError::Format("cellSens ETS region size overflow".into());
+        let out_row_len = out_w.checked_mul(pixel).ok_or_else(overflow)?;
+        let mut out =
+            self.filled_region(pixel, out_row_len.checked_mul(out_h).ok_or_else(overflow)?);
 
         if w == 0 || h == 0 {
             return Ok(out);
@@ -14828,19 +15205,16 @@ impl EtsVolume {
         let req_y0 = y as i64;
         let req_x1 = req_x0 + w as i64;
         let req_y1 = req_y0 + h as i64;
-        let res_scale = 1i64 << resolution;
-        let (origin_x, origin_y) = match (self.tile_origin_x, self.tile_origin_y) {
-            (Some(ox), Some(oy)) => (ox as i64 / res_scale, oy as i64 / res_scale),
-            _ => (0, 0),
+        let (origin_x, origin_y) = self.origin(resolution);
+        let range = |lo: i64, hi: i64, origin: i64, tile: i64, total: u32| {
+            let start = (lo - origin).div_euclid(tile).clamp(0, i64::from(total));
+            let end = ((hi - 1 - origin).div_euclid(tile) + 1).clamp(0, i64::from(total));
+            start..end
         };
-
-        let mut output_row: usize = 0;
-        let mut output_col: usize = 0;
-        for row in 0..level.rows {
-            let mut last_height: Option<i64> = None;
-            for col in 0..level.cols {
-                let tx = col as i64 * tile_w + origin_x;
-                let ty = row as i64 * tile_h + origin_y;
+        for row in range(req_y0, req_y1, origin_y, tile_h, level.rows) {
+            for col in range(req_x0, req_x1, origin_x, tile_w, level.cols) {
+                let tx = col * tile_w + origin_x;
+                let ty = row * tile_h + origin_y;
                 let ix0 = tx.max(req_x0);
                 let iy0 = ty.max(req_y0);
                 let ix1 = (tx + tile_w).min(req_x1);
@@ -14851,16 +15225,13 @@ impl EtsVolume {
 
                 let inter_w = ix1 - ix0;
                 let inter_h = iy1 - iy0;
-                let intersection_x = if tx < req_x0 {
-                    (req_x0 - tx) as usize
-                } else {
-                    0
-                };
+                let intersection_x = (ix0 - tx) as usize;
                 let intersection_y = (iy0 - ty) as usize;
-
-                let row_len = pixel * inter_w.min(tile_w) as usize;
-                let tile_region = self
-                    .decode_jpeg2000_tile_region(
+                let row_len = pixel * inter_w as usize;
+                let cropped = if self.compression == ETS_JPEG_2000
+                    && (inter_w < tile_w || inter_h < tile_h)
+                {
+                    self.decode_jpeg2000_tile_region(
                         resolution,
                         row as i32,
                         col as i32,
@@ -14872,42 +15243,25 @@ impl EtsVolume {
                         inter_w as u32,
                         inter_h as u32,
                     )
-                    .or_else(|_| {
-                        let tile = self.decode_tile(resolution, row as i32, col as i32, z, c, t)?;
-                        let mut region =
-                            Vec::with_capacity(row_len.saturating_mul(inter_h as usize));
-                        for trow in 0..inter_h {
-                            let real_row = intersection_y + trow as usize;
-                            let input_offset =
-                                pixel * (real_row * tile_w as usize + intersection_x);
-                            if input_offset + row_len <= tile.len() {
-                                region
-                                    .extend_from_slice(&tile[input_offset..input_offset + row_len]);
-                            } else {
-                                region.resize(region.len() + row_len, self.plane_fill_byte());
-                            }
-                        }
-                        Ok::<Vec<u8>, BioFormatsError>(region)
-                    })?;
-
-                let mut output_offset = output_row * out_row_len + output_col;
-                for trow in 0..inter_h {
-                    let input_offset = trow as usize * row_len;
-                    if input_offset + row_len <= tile_region.len()
-                        && output_offset + row_len <= out.len()
-                    {
-                        out[output_offset..output_offset + row_len]
-                            .copy_from_slice(&tile_region[input_offset..input_offset + row_len]);
-                    }
-                    output_offset += out_row_len;
+                    .ok()
+                } else {
+                    None
+                };
+                let (data, mut src, stride) = match cropped {
+                    Some(region) => (region, 0, row_len),
+                    None => (
+                        self.decode_tile(resolution, row as i32, col as i32, z, c, t)?,
+                        pixel * (intersection_y * tile_w as usize + intersection_x),
+                        pixel * tile_w as usize,
+                    ),
+                };
+                let mut dst =
+                    (iy0 - req_y0) as usize * out_row_len + (ix0 - req_x0) as usize * pixel;
+                for _ in 0..inter_h {
+                    out[dst..dst + row_len].copy_from_slice(&data[src..src + row_len]);
+                    src += stride;
+                    dst += out_row_len;
                 }
-
-                output_col += row_len;
-                last_height = Some(inter_h);
-            }
-            if let Some(height) = last_height {
-                output_row += height as usize;
-                output_col = 0;
             }
         }
         Ok(out)
@@ -14935,10 +15289,9 @@ impl EtsVolume {
             is_rgb: channels > 1,
             is_interleaved: channels > 1,
             is_indexed: false,
-            // Java: ms.littleEndian = compressionType.get(index) == RAW
-            // (CellSensReader.java:800). Compressed tiles (JPEG/JPEG2000/etc.)
-            // report littleEndian = false.
-            is_little_endian: self.compression == ETS_RAW,
+            // Our PNG decoder emits multi-byte samples in little-endian order.
+            is_little_endian: self.compression == ETS_RAW
+                || (self.compression == ETS_PNG && pt.bytes_per_sample() > 1),
             resolution_count: self.levels.len().max(1) as u32,
             ..ImageMetadata::default()
         };
@@ -16455,6 +16808,9 @@ impl CellSensReader {
             dim_c: None,
             dim_t: None,
             tiles,
+            tile_index: Default::default(),
+            offsets: Default::default(),
+            file: Default::default(),
             levels: Vec::new(),
             pyramid_width: None,
             pyramid_height: None,
@@ -17553,6 +17909,66 @@ impl FormatReader for CellSensReader {
                 self.open_bytes_region(p, tx, ty, tw, th)
             }
         }
+    }
+
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        let CellSensTarget::Ets { volume, resolution } = self.target else {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "No ETS grid for embedded overview".into(),
+            ));
+        };
+        let vol = self
+            .ets
+            .get(volume)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        vol.plane_coords(resolution, plane)?;
+        let level = &vol.levels[resolution];
+        let (x, y) = vol.origin(resolution);
+        let codec = match vol.compression {
+            ETS_PNG => crate::TileCodec::Png,
+            ETS_BMP => crate::TileCodec::Bmp,
+            ETS_RAW => crate::TileCodec::Passthrough,
+            ETS_JPEG => crate::TileCodec::Jpeg,
+            ETS_JPEG_2000 => crate::TileCodec::Jpeg2000,
+            ETS_JPEG_LOSSLESS => crate::TileCodec::LosslessJpeg,
+            _ => {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "Unsupported ETS tile codec".into(),
+                ))
+            }
+        };
+        Ok(crate::TileGrid {
+            last_size: None,
+            columns: level.cols,
+            rows: level.rows,
+            first: crate::TileBounds {
+                x,
+                y,
+                width: vol.tile_x,
+                height: vol.tile_y,
+            },
+            codec,
+        })
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        let CellSensTarget::Ets { volume, resolution } = self.target else {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "No ETS grid for embedded overview".into(),
+            ));
+        };
+        let vol = self
+            .ets
+            .get(volume)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let (z, c, t) = vol.plane_coords(resolution, plane)?;
+        let level = &vol.levels[resolution];
+        if col >= level.cols || row >= level.rows {
+            return Err(BioFormatsError::PlaneOutOfRange(plane));
+        }
+        let Some(index) = vol.find_tile(resolution, row as i32, col as i32, z, c, t) else {
+            return Ok(None);
+        };
+        vol.read_chunk(index, false).map(Some)
     }
 
     fn compressed_level_info(
@@ -20195,6 +20611,36 @@ mod tests {
     }
 
     #[test]
+    fn slidebook7_encoding_is_per_file_and_crosshairs_have_four_arms() {
+        let yaml = "---\nEncoding: \"base64\"\nStartClass:\n  ClassName: CImageRecord70\n  mWidth: QAEAAA==\n  mHeight: 8AAAAA==\n  mName: Test_#32;A\nEndClass: 0";
+        let record = Sb7ImageRecord70::decode(&slidebook7_decode_yaml(yaml).unwrap());
+        assert_eq!((record.width, record.height), (Some(320), Some(240)));
+        assert_eq!(record.name.as_deref(), Some("Test_#32;A"));
+        let stage=slidebook7_decode_yaml("Encoding: base64\nStructArraySize: AQAAAA==\nStructArrayValues: [AACAPw==,AAAAQA==,AABAQA==]").unwrap();
+        assert_eq!(slidebook7_load_stage_positions(&stage), vec![(1., 2., 3.)]);
+        assert!(slidebook7_decode_yaml("Encoding: invalid").is_err());
+        let ascii = slidebook7_decode_yaml("Encoding: ascii\ntheElapsedTimes: [1,100]").unwrap();
+        assert_eq!(slidebook7_load_elapsed_times(&ascii), vec![100.]);
+        let mut tp = Sb7Annotations::default();
+        let mut cube = Sb7CubeAnnotation70::default();
+        cube.ann.graphic_type = Some(6);
+        cube.ann.vertexes.push((20, 30, 0));
+        tp.cube.push(cube);
+        let rois = slidebook7_annotation_rois(&[tp], 0);
+        assert_eq!(rois[0].shapes.len(), 16);
+        assert!(matches!(
+            rois[0].shapes[0],
+            crate::common::ome_metadata::OmeShape::Line {
+                x1: 16.,
+                y1: 29.,
+                x2: 10.,
+                y2: 29.,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn slidebook7_typed_decoder_matches_java_classdecoder() {
         // Real SlideBook 7 record layout: StartClass/EndClass-delimited typed
         // classes, ClassName-gated, with count-prefixed numeric arrays.
@@ -21941,6 +22387,63 @@ EndClass: 0
     }
 
     #[test]
+    fn slidebook7_incomplete_channels_do_not_hide_later_timepoints() {
+        let path = temp_flim2_path("sparse-channels.sldy");
+        write_native_slidebook7(
+            &path,
+            "Capture",
+            (2, 2, 1, 2, 2),
+            &[((0, 0), vec![10; 4]), ((0, 1), vec![20; 4])],
+        );
+        let mut reader = SlideBook7Reader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!((reader.metadata().size_c, reader.metadata().size_t), (2, 2));
+        assert_eq!(reader.open_bytes(2).unwrap(), 20u16.to_le_bytes().repeat(4));
+        assert!(reader.open_bytes(1).is_err());
+        assert!(reader.open_bytes(3).is_err());
+        reader.close().unwrap();
+        std::fs::remove_dir_all(path.with_extension("dir")).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn slidebook7_reuses_interleaved_compressed_stacks_and_restarts_backwards() {
+        let path = temp_flim2_path("compressed-stacks.sldy");
+        write_native_slidebook7(&path, "Capture", (1, 1, 1, 2, 3), &[]);
+        let group = path.with_extension("dir").join("Capture.imgdir");
+        let files = [0, 1].map(|c| group.join(format!("ImageData_Ch{c}_TP0000000.npyz")));
+        for (c, file) in files.iter().enumerate() {
+            write_slidebook7_npyz(
+                file,
+                "|u1",
+                &[3, 1, 1],
+                &[10 + c as u8, 20 + c as u8, 30 + c as u8],
+            );
+        }
+        let mut reader = SlideBook7Reader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [10]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [11]);
+        assert_eq!(reader.streams.len(), 2);
+        #[cfg(unix)]
+        for file in &files {
+            std::fs::rename(file, file.with_extension("moved")).unwrap();
+        }
+        assert_eq!(reader.open_bytes(2).unwrap(), [20]);
+        assert_eq!(reader.open_bytes(3).unwrap(), [21]);
+        #[cfg(unix)]
+        for file in &files {
+            std::fs::rename(file.with_extension("moved"), file).unwrap();
+        }
+        assert_eq!(reader.open_bytes(0).unwrap(), [10]);
+        assert_eq!(reader.open_bytes(5).unwrap(), [31]);
+        reader.close().unwrap();
+        assert!(reader.streams.is_empty());
+        std::fs::remove_dir_all(path.with_extension("dir")).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn slidebook7_sparse_timepoints_do_not_reuse_tp0_npy_like_java() {
         let path = temp_flim2_path("native-sparse-timepoints.sldy");
         write_native_slidebook7(
@@ -22334,7 +22837,45 @@ theUnknownAnnotation70ListSize: 0
     }
 
     #[test]
-    fn slidebook7_sparse_fallback_counts_only_one_channel_digit_like_java() {
+    fn slidebook7_npy_sample_layout_controls_metadata_and_crops() {
+        for (descr, pt, le) in [
+            (">u2", PixelType::Uint16, false),
+            ("<f4", PixelType::Float32, true),
+            ("<u4", PixelType::Uint32, true),
+        ] {
+            let path = temp_flim2_path("typed.sldy");
+            std::fs::write(&path, b"SlideBook 7").unwrap();
+            let root = path.with_extension("dir");
+            let group = root.join("Capture.imgdir");
+            std::fs::create_dir_all(&group).unwrap();
+            std::fs::write(
+                group.join("ImageRecord.yaml"),
+                "mWidth: 2\nmHeight: 2\nmNumPlanes: 1\nmNumChannels: 1\nmNumTimepoints: 1\n",
+            )
+            .unwrap();
+            let bpp = pt.bytes_per_sample();
+            let data = (0..4 * bpp as u8).collect::<Vec<_>>();
+            write_slidebook7_npy(
+                &group.join("ImageData_Ch0_TP0000000.npy"),
+                descr,
+                &[2, 2],
+                &data,
+            );
+            let mut reader = SlideBook7Reader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.metadata().pixel_type, pt);
+            assert_eq!(reader.metadata().is_little_endian, le);
+            assert_eq!(
+                reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
+                [&data[bpp..2 * bpp], &data[3 * bpp..]].concat()
+            );
+            std::fs::remove_dir_all(root).unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn slidebook7_sparse_fallback_counts_all_channel_digits() {
         let path = temp_flim2_path("native-ch10.sldy");
         std::fs::write(&path, b"SlideBook 7 native placeholder").unwrap();
         let root = path.with_extension("dir");
@@ -22360,8 +22901,9 @@ theUnknownAnnotation70ListSize: 0
         reader
             .set_id(&path)
             .expect("native SlideBook 7 Ch10 fixture");
-        assert_eq!(reader.metadata().size_c, 2);
-        assert_eq!(reader.metadata().image_count, 2);
+        assert_eq!(reader.metadata().size_c, 11);
+        assert_eq!(reader.metadata().image_count, 11);
+        assert_eq!(reader.open_bytes(10).unwrap(), payload);
         assert!(matches!(
             reader.open_bytes(1),
             Err(BioFormatsError::UnsupportedFormat(ref message))
@@ -25476,7 +26018,7 @@ RecordingDate=2024-01-02 03:04:05.678\n",
     #[test]
     fn ets_assemble_plane_applies_tile_origin_crop() {
         // Single 4x4 RAW grayscale tile, origin (1,1), declared image 3x3.
-        // The output should be the tile's sub-rectangle [1..4, 1..4].
+        // Only the upper left 2x2 of the tile falls inside the image.
         let mut tile = vec![0u8; 16];
         for (i, b) in tile.iter_mut().enumerate() {
             *b = i as u8; // row-major values 0..15
@@ -25508,28 +26050,22 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         };
         vol.compute_levels();
         let plane = vol.assemble_plane(0, 0, 0, 0).unwrap();
-        // Mirrors Java openBytes compaction (CellSensReader.java:537-592): the
-        // tile is shifted by tileOrigin (1,1) so it covers image rect (1,1,2,2);
-        // the 2x2 intersecting region (tile rows 0..2 cols 0..2 -> values 0,1 /
-        // 4,5) is copied compacting from output column 0 of each row band.
-        // Output buffer is 3x3; untouched cells stay 0.
-        // row band starts at output_row 0: out[0..2]=[0,1], out[3..5]=[4,5].
-        assert_eq!(plane, vec![0, 1, 0, 4, 5, 0, 0, 0, 0]);
-        // Requested-region reads are assembled directly like Java, not cropped
-        // from the synthetic full-plane output. Request (0,0,2,2) intersects
-        // only the shifted tile's top-left stored pixel.
+        assert_eq!(plane, vec![0, 0, 0, 0, 0, 1, 0, 4, 5]);
+        for y in 0..2 {
+            for x in 0..2 {
+                let i = (3 * y + x) as usize;
+                assert_eq!(
+                    vol.assemble_region(0, 0, 0, 0, x, y, 2, 2).unwrap(),
+                    [plane[i], plane[i + 1], plane[i + 3], plane[i + 4]]
+                );
+            }
+        }
+        vol.tile_origin_x = Some(-1);
+        vol.tile_origin_y = Some(-1);
         assert_eq!(
-            vol.assemble_region(0, 0, 0, 0, 0, 0, 2, 2).unwrap(),
-            vec![0, 0, 0, 0]
+            vol.assemble_plane(0, 0, 0, 0).unwrap(),
+            [5, 6, 7, 9, 10, 11, 13, 14, 15]
         );
-        // Direct Java region assembly intersects the shifted tile with request
-        // (1,0,2,2), producing one copied row from tile row 0 and leaving the
-        // second output row untouched.
-        assert_eq!(
-            vol.assemble_region(0, 0, 0, 0, 1, 0, 2, 2).unwrap(),
-            vec![0, 1, 0, 0]
-        );
-
         let _ = std::fs::remove_file(path);
     }
 
@@ -25570,13 +26106,13 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         vol.compute_levels();
         assert_eq!(
             vol.assemble_plane(0, 0, 0, 0).unwrap(),
-            vec![1, 2, 9, 3, 4, 9, 9, 9, 9]
+            vec![9, 9, 9, 9, 1, 2, 9, 3, 4]
         );
 
         vol.background = vec![5];
         assert_eq!(
             vol.assemble_plane(0, 0, 0, 0).unwrap(),
-            vec![1, 2, 5, 3, 4, 5, 5, 5, 5]
+            vec![5, 5, 5, 5, 1, 2, 5, 3, 4]
         );
 
         let _ = std::fs::remove_file(path);
@@ -25769,6 +26305,27 @@ RecordingDate=2024-01-02 03:04:05.678\n",
 
     #[cfg(feature = "gpl")]
     #[test]
+    fn cellsens_ets_infers_unknown_counts_for_stored_image_tiles() {
+        for (code, codec) in [
+            (ETS_PNG, crate::TileCodec::Png),
+            (ETS_BMP, crate::TileCodec::Bmp),
+        ] {
+            let path = temp_flim2_path("countless.ets");
+            let bytes = build_synthetic_ets_with_compression(2, ETS_PT_UCHAR, 1, code, 4, 3, 0, 6);
+            std::fs::write(&path, bytes).unwrap();
+            let mut reader = CellSensReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.tile_grid(0).unwrap().codec, codec);
+            assert_eq!(
+                reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+                [0, 1, 2, 3, 4, 5]
+            );
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[cfg(feature = "gpl")]
+    #[test]
     fn cellsens_ets_exposes_clean_jpeg_chunk_as_compressed_file_range() {
         let path = temp_flim2_path("compressed-jpeg.ets");
         let payload = [0xff, 0xd8, 0xff, 0xd9, 0xaa, 0xbb];
@@ -25784,10 +26341,15 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         );
         let payload_offset = bytes.len() - payload.len();
         bytes[payload_offset..].copy_from_slice(&payload);
+        bytes.extend_from_slice(b"adjacent");
         std::fs::write(&path, bytes).unwrap();
 
         let mut reader = CellSensReader::new();
         reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+            payload
+        );
         let support = reader.compressed_level_info(0, 0).unwrap();
         let CompressedExtractionSupport::Supported(info) = support else {
             panic!("expected supported compressed ETS chunks");
@@ -25826,6 +26388,15 @@ RecordingDate=2024-01-02 03:04:05.678\n",
 
         let mut reader = CellSensReader::new();
         reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.tile_grid(0).unwrap().codec,
+            crate::TileCodec::Passthrough
+        );
+        assert!(reader.open_compressed_bytes(0, 0, 0).unwrap().is_some());
+        reader.ets[0].tile_origin_x = Some(-2);
+        reader.ets[0].tile_origin_y = Some(3);
+        let bounds = reader.tile_bounding_box(0, 0, 0).unwrap();
+        assert_eq!((bounds.x, bounds.y), (-2, 3));
         let support = reader.compressed_level_info(0, 0).unwrap();
         assert!(
             matches!(support, CompressedExtractionSupport::NotSupported { ref reason } if reason.contains("not a supported JPEG/JPEG2000")),
@@ -25876,6 +26447,86 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         let vol = CellSensReader::parse_ets(&zero_count).unwrap();
         assert_eq!(vol.decode_tile(0, 0, 0, 0, 0, 0).unwrap(), vec![0]);
         let _ = std::fs::remove_file(zero_count);
+    }
+
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn ets_shifted_jpeg2000_region_uses_tile_reference_grid() {
+        let data = include_bytes!("../../tests/fixtures/jpeg2000/shift.j2k");
+        let mut bytes = build_synthetic_ets_with_compression(
+            2,
+            ETS_PT_UCHAR,
+            1,
+            ETS_JPEG_2000,
+            17,
+            13,
+            data.len() as u32,
+            data.len(),
+        );
+        let offset = bytes.len() - data.len();
+        bytes[offset..].copy_from_slice(data);
+        let path = temp_flim2_path("shifted-j2k.ets");
+        std::fs::write(&path, bytes).unwrap();
+        let vol = CellSensReader::parse_ets(&path).unwrap();
+        let full = vol.decode_tile(0, 0, 0, 0, 0, 0).unwrap();
+        let expected = [&full[6 * 17 + 4..6 * 17 + 6], &full[7 * 17 + 4..7 * 17 + 6]].concat();
+        assert_eq!(
+            vol.decode_jpeg2000_tile_region(0, 0, 0, 0, 0, 0, 4, 6, 2, 2)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            vol.assemble_region(0, 0, 0, 0, 4, 6, 2, 2).unwrap(),
+            expected
+        );
+        drop(vol);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn ets_png_uint16_order_and_shifted_background_match_sample_bytes() {
+        let png_path = temp_flim2_path("ushort.png");
+        let image =
+            image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(2, 1, vec![0x1234, 0xabcd])
+                .unwrap();
+        image
+            .save_with_format(&png_path, image::ImageFormat::Png)
+            .unwrap();
+        let data = std::fs::read(&png_path).unwrap();
+        std::fs::remove_file(png_path).unwrap();
+        let mut bytes = build_synthetic_ets_with_compression(
+            2,
+            ETS_PT_USHORT,
+            1,
+            ETS_PNG,
+            2,
+            1,
+            data.len() as u32,
+            data.len(),
+        );
+        let offset = bytes.len() - data.len();
+        bytes[offset..].copy_from_slice(&data);
+        let path = temp_flim2_path("ushort.ets");
+        std::fs::write(&path, bytes).unwrap();
+        let mut vol = CellSensReader::parse_ets(&path).unwrap();
+        assert!(vol.level_metadata(0).unwrap().is_little_endian);
+        assert_eq!(
+            vol.assemble_plane(0, 0, 0, 0).unwrap(),
+            [0x34, 0x12, 0xcd, 0xab]
+        );
+        vol.tile_origin_x = Some(1);
+        vol.background = vec![0xff, 0x56];
+        assert_eq!(
+            vol.assemble_plane(0, 0, 0, 0).unwrap(),
+            [0xff, 0x56, 0x34, 0x12]
+        );
+        assert_eq!(
+            vol.assemble_region(0, 0, 0, 0, 0, 0, 1, 1).unwrap(),
+            [0xff, 0x56]
+        );
+        drop(vol);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(feature = "gpl")]

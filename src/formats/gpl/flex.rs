@@ -83,10 +83,6 @@ pub struct FlexReader {
     plate_barcode: Option<String>,
     /// True when running in single-file fallback mode.
     single_file: bool,
-    /// When true (single-file mode with multiple fields stored inside the one
-    /// `.flex` file), the file's IFDs are split across `field_count` series.
-    /// FLEX (series s, plane p) maps to inner IFD `s * image_count + p`.
-    fields_in_file: bool,
     /// Channel names parsed from the FLEX `<Array Name=...>` elements (one per
     /// IFD/plane in document order). Used for OME channel naming.
     channel_names: Vec<String>,
@@ -96,6 +92,9 @@ pub struct FlexReader {
     // ── Instrument / plane data members (mirror of FlexReader.java fields) ──
     /// Camera binning values from the most recent `<Image>` (Java `binX`/`binY`).
     bin_x: u32,
+    /// Java `core.get(0).sizeZ` while the first file's XML is parsed: the
+    /// FlexHandler bumps it for each `<Plane No>` above the current value.
+    size_z: u32,
     bin_y: u32,
     /// effectiveFieldCount cached by `populate_metadata_store` (Java
     /// `effectiveFieldCount`, set in `lookupFile(int)`); 1 when
@@ -174,10 +173,10 @@ impl FlexReader {
             plate_name: None,
             plate_barcode: None,
             single_file: true,
-            fields_in_file: false,
             channel_names: Vec::new(),
             physical_size: None,
             bin_x: 0,
+            size_z: 0,
             bin_y: 0,
             effective_field_count: 0,
             binnings: Vec::new(),
@@ -243,7 +242,7 @@ impl FlexReader {
     /// {fieldCount, wellCount, plateCount}, raster-to-position, then look up by
     /// (row, col, field).
     fn file_index_for_series(&self, series: usize) -> usize {
-        if self.fields_in_file || self.flex_files.len() == 1 {
+        if self.flex_files.len() == 1 {
             return 0;
         }
         let field_count = self.field_count.max(1);
@@ -393,16 +392,26 @@ impl FlexReader {
 
     /// Map a FLEX (current series, plane) to the inner TIFF plane index.
     ///
-    /// When fields are stored within a single file (`fields_in_file`), the IFDs
-    /// of the one file are split across series: inner IFD = series*imageCount + p
-    /// (Java `imageNumber = getImageCount() * pos[0] + no`, pos[0] == series).
-    /// Otherwise each series binds its own file and the plane maps directly.
+    /// Java `openBytes`: lengths = {fieldCount / effectiveFieldCount,
+    /// wellCount, plateCount}; `imageNumber = getImageCount() * pos[0] + no`.
+    /// pos[0] is the field within the well, so it is non-zero only when the
+    /// fields of a well are stored inside one file (effectiveFieldCount 1).
     fn inner_plane(&self, plane: u32) -> u32 {
-        if self.fields_in_file {
-            self.series as u32 * self.image_count + plane
+        let field_count = self.field_count.max(1);
+        let well_count = self.well_count.max(1);
+        let plate_count = self.plate_count.max(1);
+        let effective_field_count = if self.effective_field_count > 0 {
+            self.effective_field_count
         } else {
-            plane
-        }
+            self.effective_field_count(field_count, well_count, plate_count)
+        };
+        let lengths = [
+            (field_count / effective_field_count.max(1)).max(1) as usize,
+            well_count as usize,
+            plate_count as usize,
+        ];
+        let pos = raster_to_position(&lengths, self.series);
+        pos[0] as u32 * self.image_count + plane
     }
 
     fn series_factor(&self, file_index: usize, plane: u32) -> f64 {
@@ -740,7 +749,12 @@ impl FlexReader {
         self.channel_names = image_names.clone();
         self.physical_size = first_xml.as_deref().and_then(parse_physical_size);
 
-        let n_files = flex_files.len();
+        // Java nFiles: files.size() of the well being parsed when firstFile
+        // runs populateCoreMetadata, i.e. the first well's file count.
+        let n_files = flex_files
+            .iter()
+            .filter(|f| f.row == flex_files[0].row && f.column == flex_files[0].column)
+            .count();
 
         // FlexHandler (first file): populate the instrument / plane data members
         // (binnings, camera/objective refs, positions, plane times, acquisition
@@ -811,7 +825,11 @@ impl FlexReader {
                 } else {
                     t.to_string()
                 };
-                let this_field = flex_files[i].field as i64;
+                let this_field = if n_files == 1 {
+                    -1
+                } else {
+                    flex_files[i].field as i64
+                };
                 let well = well_indices[i];
                 self.run_flex_handler(&xml, well, this_field, /*populate_core=*/ false);
             }
@@ -834,12 +852,16 @@ impl FlexReader {
         n_planes: u32,
         n_files: usize,
     ) -> Result<ImageMetadata> {
-        let core =
-            compute_core_metadata(image_names, initial_field_count, n_planes, n_files as u32);
+        let core = compute_core_metadata(
+            image_names,
+            initial_field_count,
+            self.size_z,
+            n_planes,
+            n_files as u32,
+        );
         let field_count = core.field_count.max(1);
         self.field_count = field_count;
         self.image_count = core.image_count.max(1);
-        self.fields_in_file = n_files == 1 && field_count > 1;
 
         self.plate_count = 1;
 
@@ -986,6 +1008,12 @@ impl FlexReader {
                         }
                         "Plane" => {
                             parent_qname = qname.clone();
+                            if let Some(no) = attr("No").and_then(|s| s.trim().parse::<u32>().ok())
+                            {
+                                if no > self.size_z && populate_core {
+                                    self.size_z += 1;
+                                }
+                            }
                         }
                         "Image" => {
                             parent_qname = qname.clone();
@@ -1586,6 +1614,7 @@ struct FlexCore {
 fn compute_core_metadata(
     image_names: &[String],
     initial_field_count: u32,
+    initial_size_z: u32,
     n_planes: u32,
     n_files: u32,
 ) -> FlexCore {
@@ -1622,7 +1651,7 @@ fn compute_core_metadata(
         field_count = 1;
     }
     size_c = (unique_channels.len() as u32).max(1);
-    size_z = 1;
+    size_z = initial_size_z.max(1);
     size_t = (n_names as u32 / (field_count * size_c * size_z)).max(1);
 
     if field_count == 0 {
@@ -1651,7 +1680,7 @@ fn compute_core_metadata(
         }
     }
 
-    if field_count == 1 && n_files == 1 {
+    if field_count == 1 {
         field_count *= n_files.max(1);
     }
 
@@ -1948,10 +1977,10 @@ impl FormatReader for FlexReader {
         self.plate_barcode = None;
         self.series = 0;
         self.single_file = true;
-        self.fields_in_file = false;
         self.channel_names.clear();
         self.physical_size = None;
         self.bin_x = 0;
+        self.size_z = 0;
         self.bin_y = 0;
         self.effective_field_count = 0;
         self.binnings.clear();
@@ -2347,7 +2376,7 @@ mod tests {
             .take(6)
             .map(|s| s.to_string())
             .collect();
-        let core = compute_core_metadata(&names, 3, 6, 1);
+        let core = compute_core_metadata(&names, 3, 0, 6, 1);
         assert_eq!(core.size_c, 2);
         assert_eq!(core.size_z, 1);
         assert_eq!(core.size_t, 1);

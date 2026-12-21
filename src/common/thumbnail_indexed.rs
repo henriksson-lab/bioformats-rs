@@ -15,59 +15,31 @@ pub(super) struct IndexedThumbnail {
 
 impl IndexedThumbnail {
     pub(super) fn new(table: &LookupTable) -> Self {
+        // TIFF ColorMap retains 16-bit components even for 8-bit indices.
+        // BMP and PCX palettes already use the byte range. Choose one
+        // scale for the entire table so dark entries keep their intensity.
+        let wide = [&table.red, &table.green, &table.blue]
+            .iter()
+            .any(|channel| channel.iter().take(256).any(|&v| v > 255));
+        let component = |value: u16| {
+            if wide {
+                (value >> 8) as u8
+            } else {
+                value as u8
+            }
+        };
         let colors: Vec<[u8; 3]> = (0..table.red.len().min(256))
             .map(|i| {
                 [
-                    table.red[i] as u8,
-                    table.green.get(i).copied().unwrap_or(0) as u8,
-                    table.blue.get(i).copied().unwrap_or(0) as u8,
+                    component(table.red[i]),
+                    component(table.green.get(i).copied().unwrap_or(0)),
+                    component(table.blue.get(i).copied().unwrap_or(0)),
                 ]
             })
             .collect();
-        let mut inverse = vec![0; 32 * 32 * 32];
-        let mut seen = vec![false; inverse.len()];
-        let mut frontier = Vec::new();
-        // initCubemap alternates the palette's ends; duplicate cells retain the
-        // first seed. Successive distance shells visit the prior shell backwards.
-        for i in 0..colors.len().div_ceil(2) {
-            for index in [i, colors.len() - 1 - i] {
-                let [r, g, b] = colors[index];
-                let cell = ((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3);
-                if !seen[cell] {
-                    seen[cell] = true;
-                    inverse[cell] = index as u8;
-                    frontier.push(cell);
-                }
-            }
-        }
-        while !frontier.is_empty() {
-            let mut next = Vec::new();
-            for &cell in frontier.iter().rev() {
-                let r = cell >> 10;
-                let g = (cell >> 5) & 31;
-                let b = cell & 31;
-                // Neighbor order determines equal-distance palette ties.
-                for (inside, delta) in [
-                    (r < 31, 1024),
-                    (r > 0, -1024),
-                    (g < 31, 32),
-                    (g > 0, -32),
-                    (b < 31, 1),
-                    (b > 0, -1),
-                ] {
-                    if inside {
-                        let adjacent = (cell as isize + delta) as usize;
-                        if !seen[adjacent] {
-                            seen[adjacent] = true;
-                            inverse[adjacent] = inverse[cell];
-                            next.push(adjacent);
-                        }
-                    }
-                }
-            }
-            frontier = next;
-        }
-        let gray = if !colors.is_empty() && colors.iter().all(|&[r, g, b]| r == g && g == b) {
+        // A grayscale destination never consults the RGB inverse cubemap.
+        // Skip all 32³ cells, even for a two-entry monochrome PCX palette.
+        if !colors.is_empty() && colors.iter().all(|&[r, g, b]| r == g && g == b) {
             let mut entries = [-1i16; 256];
             // Native inverse-gray initialization replaces earlier duplicates.
             for (i, &[value, _, _]) in colors.iter().enumerate() {
@@ -92,10 +64,56 @@ impl IndexedThumbnail {
                     gap = false;
                 }
             }
-            Some(entries.map(|v| v.max(0) as u8))
-        } else {
-            None
-        };
+            return Self {
+                inverse: Vec::new(),
+                gray: Some(entries.map(|v| v.max(0) as u8)),
+                represents_primaries: false,
+            };
+        }
+        let mut inverse = vec![0; 32 * 32 * 32];
+        let mut seen = vec![false; inverse.len()];
+        let mut frontier = Vec::new();
+        // initCubemap alternates the palette's ends; duplicate cells retain the
+        // first seed. Successive distance shells visit the prior shell backwards.
+        for i in 0..colors.len().div_ceil(2) {
+            for index in [i, colors.len() - 1 - i] {
+                let [r, g, b] = colors[index];
+                let cell = ((r as usize >> 3) << 10) | ((g as usize >> 3) << 5) | (b as usize >> 3);
+                if !seen[cell] {
+                    seen[cell] = true;
+                    inverse[cell] = index as u8;
+                    frontier.push(cell);
+                }
+            }
+        }
+        let mut next = Vec::new();
+        while !frontier.is_empty() {
+            next.clear();
+            for &cell in frontier.iter().rev() {
+                let r = cell >> 10;
+                let g = (cell >> 5) & 31;
+                let b = cell & 31;
+                // Neighbor order determines equal-distance palette ties.
+                for (inside, delta) in [
+                    (r < 31, 1024),
+                    (r > 0, -1024),
+                    (g < 31, 32),
+                    (g > 0, -32),
+                    (b < 31, 1),
+                    (b > 0, -1),
+                ] {
+                    if inside {
+                        let adjacent = (cell as isize + delta) as usize;
+                        if !seen[adjacent] {
+                            seen[adjacent] = true;
+                            inverse[adjacent] = inverse[cell];
+                            next.push(adjacent);
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut frontier, &mut next);
+        }
         let represents_primaries = (0..8).all(|corner| {
             colors.contains(&[
                 if corner & 4 != 0 { 255 } else { 0 },
@@ -105,7 +123,7 @@ impl IndexedThumbnail {
         });
         Self {
             inverse,
-            gray,
+            gray: None,
             represents_primaries,
         }
     }
@@ -144,6 +162,32 @@ const BLUE: [i8; 64] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiff_palette_components_use_the_high_byte_for_all_entries() {
+        let values = vec![0x0030, 0x8000, 0xff00];
+        let indexed = IndexedThumbnail::new(&LookupTable {
+            red: values.clone(),
+            green: values.clone(),
+            blue: values,
+        });
+        for (gray, expected) in [(0, 0), (128, 1), (255, 2)] {
+            assert_eq!(indexed.index(gray, 0, 0), expected);
+        }
+    }
+
+    #[test]
+    fn monochrome_palette_never_allocates_rgb_cubemap() {
+        let table = LookupTable {
+            red: vec![0, 255],
+            green: vec![0, 255],
+            blue: vec![0, 255],
+        };
+        let indexed = IndexedThumbnail::new(&table);
+        assert_eq!(indexed.inverse.capacity(), 0);
+        assert_eq!(indexed.index(0, 0, 0), 0);
+        assert_eq!(indexed.index(255, 7, 7), 1);
+    }
 
     #[test]
     fn indexed_destination_matches_java_all_gray_values_and_dither_positions() {

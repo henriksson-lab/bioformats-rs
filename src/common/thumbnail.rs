@@ -2,7 +2,7 @@
 //! Java's area filter averages rendered 8-bit sRGB, not the original samples.
 
 use super::error::BioFormatsError;
-use super::metadata::{ImageMetadata, MetadataValue};
+use super::metadata::ImageMetadata;
 use super::pixel_type::PixelType;
 use super::reader::FormatReader;
 use crate::error::Result;
@@ -27,6 +27,23 @@ pub fn thumbnail_dimensions(meta: &ImageMetadata) -> (u32, u32) {
     )
 }
 
+// Only retain fields used during rendering. Cloning the whole metadata
+// can copy a large XML acquisition history or a 16-bit palette per thumbnail.
+fn rendering_metadata(meta: &ImageMetadata) -> (ImageMetadata, usize) {
+    let channels = super::ome_metadata::rgb_channel_count(meta) as usize;
+    let layout = ImageMetadata {
+        size_x: meta.size_x,
+        size_y: meta.size_y,
+        pixel_type: meta.pixel_type,
+        is_interleaved: meta.is_interleaved,
+        is_little_endian: meta.is_little_endian,
+        is_indexed: meta.is_indexed,
+        image_count: meta.image_count,
+        ..Default::default()
+    };
+    (layout, channels)
+}
+
 /// Java FormatTools.openThumbBytes. Explicit dimensions correspond to the
 /// reader's optional CoreMetadata.thumbSizeX/thumbSizeY overrides.
 pub fn open_thumb_bytes(
@@ -37,42 +54,18 @@ pub fn open_thumb_bytes(
     if reader.series_count() == 0 {
         return Err(BioFormatsError::NotInitialized);
     }
-    let mut meta = reader.metadata().clone();
+    let (mut meta, channels) = rendering_metadata(reader.metadata());
     if plane_index >= meta.image_count {
         return Err(BioFormatsError::PlaneOutOfRange(plane_index));
     }
-    let channels = if meta.is_rgb {
-        match meta.series_metadata.get("rgb_channel_count") {
-            Some(MetadataValue::Int(v)) if *v > 0 => *v as usize,
-            _ => {
-                (meta.size_c / (meta.image_count / meta.size_z.max(1) / meta.size_t.max(1)).max(1))
-                    .max(1) as usize
-            }
-        }
-    } else {
-        1
-    };
     let plane_size = u128::from(meta.size_x)
         * u128::from(meta.size_y)
         * channels as u128
         * meta.pixel_type.bytes_per_sample() as u128;
     let dimensions = dimensions.unwrap_or_else(|| thumbnail_dimensions(&meta));
-    if (plane_size as u32 as i32) < 0 {
-        // FormatTools reads this centered crop when its signed plane size
-        // overflows, but still passes the full dimensions to openImage. AWT
-        // cannot construct a raster from that short buffer. Do not allocate a
-        // multi-gigabyte full plane or silently substitute another thumbnail.
-        let (w, h) = (
-            dimensions.0.saturating_mul(4),
-            dimensions.1.saturating_mul(4),
-        );
-        let _ = reader.open_bytes_region(
-            plane_index,
-            meta.size_x.saturating_sub(w) / 2,
-            meta.size_y.saturating_sub(h) / 2,
-            w,
-            h,
-        )?;
+    if plane_size > i32::MAX as u128 {
+        // AWT needs the full plane in one Java array. A centered crop cannot
+        // supply that raster, and narrowing first can wrap 4 GiB to zero.
         return Err(BioFormatsError::Format(
             "Java thumbnail raster exceeds its cropped source buffer".into(),
         ));
@@ -384,86 +377,358 @@ const SRGB_TO_LINEAR_GRAY_DOUBLE: [u64; 256] = [
     0x3ff0000000000000,
 ];
 
+// Coordinates in the scaled grid are products of two u32 dimensions.
+// A 32-bit process can read a 4 MiB packed row whose grid exceeds usize.
+#[inline]
+pub(crate) fn source_center(dst: usize, source: usize, target: usize) -> usize {
+    let source = source as u64;
+    ((dst as u64 * source + source / 2) / target as u64) as usize
+}
+
+#[inline]
+fn area_overlaps(src: usize, source: usize, target: usize) -> impl Iterator<Item = (usize, u64)> {
+    let (source, target) = (source as u64, target as u64);
+    let start = src as u64 * target;
+    let end = start + target;
+    (start / source..end.div_ceil(source)).map(move |dst| {
+        let overlap = end.min((dst + 1) * source) - start.max(dst * source);
+        (dst as usize, overlap)
+    })
+}
+
+/// Readers with efficient region access need only a band of source pixels
+/// and the destination accumulators. Floating data needs a first pass for
+/// the normalization range across the entire plane.
+pub(crate) fn region_thumbnail(reader: &mut dyn FormatReader, plane: u32) -> Result<Vec<u8>> {
+    render_region_thumbnail(reader, plane, false, None)
+}
+
+/// Packed BMP and PCX samples are unpacked into bytes but still represent
+/// low-bit-depth palette indices. Rendering index 1 as 1/255 gray would
+/// collapse a black-and-white palette to black. Sample those indices directly.
+pub(crate) fn region_thumbnail_with_packing(
+    reader: &mut dyn FormatReader,
+    plane: u32,
+    packed_indices: bool,
+) -> Result<Vec<u8>> {
+    if packed_indices {
+        native_region_thumbnail(reader, plane)
+    } else {
+        region_thumbnail(reader, plane)
+    }
+}
+
+/// Keep the original samples for layouts without an AWT color model.
+pub(crate) fn native_region_thumbnail(
+    reader: &mut dyn FormatReader,
+    plane: u32,
+) -> Result<Vec<u8>> {
+    render_region_thumbnail(reader, plane, true, None)
+}
+
+/// When even a one-pixel request decodes the whole strip, allow a larger
+/// bounded row before falling back to individual samples.
+pub(crate) fn strip_thumbnail(
+    reader: &mut dyn FormatReader,
+    plane: u32,
+    native_samples: bool,
+    rows_per_strip: u32,
+) -> Result<Vec<u8>> {
+    render_region_thumbnail(
+        reader,
+        plane,
+        native_samples,
+        Some(rows_per_strip.max(1) as usize),
+    )
+}
+
+pub(crate) const SPARSE_PREVIEW_ROW_BYTES: usize = 8 * 1024 * 1024;
+
+/// Keep the decoding workspace near one MiB, with at least one full row.
+pub(crate) fn thumbnail_band_rows(stride: usize) -> usize {
+    (1024 * 1024 / stride).max(1)
+}
+
+fn render_region_thumbnail(
+    reader: &mut dyn FormatReader,
+    plane: u32,
+    native_samples: bool,
+    strip_rows: Option<usize>,
+) -> Result<Vec<u8>> {
+    if reader.series_count() == 0 {
+        return Err(BioFormatsError::NotInitialized);
+    }
+    let meta = reader.metadata();
+    if plane >= meta.image_count {
+        return Err(BioFormatsError::PlaneOutOfRange(plane));
+    }
+    let (mut meta, channels) = rendering_metadata(meta);
+    if meta.is_indexed && !native_samples {
+        meta.lookup_table = reader.lookup_table(plane)?;
+    }
+    let dimensions = thumbnail_dimensions(&meta);
+    let bps = meta.pixel_type.bytes_per_sample();
+    let w = meta.size_x as usize;
+    let h = meta.size_y as usize;
+    let stride = w
+        .checked_mul(channels)
+        .and_then(|v| v.checked_mul(bps))
+        .filter(|&n| n > 0)
+        .ok_or_else(|| BioFormatsError::Format("Invalid thumbnail stride".into()))?;
+    // AWT rejects extra channels and floating RGB, and returns all zeros
+    // for 32-bit integers. Preserve original samples in these cases.
+    let oversized_row = stride > 512 * 1024 * 1024;
+    // Keep individual strips together when practical. Otherwise each
+    // requested thumbnail row can trigger the same full decompression.
+    let strip_budget = (8 * 1024 * 1024 / stride).max(1);
+    let row_limit = if strip_rows.is_some() {
+        32 * 1024 * 1024
+    } else {
+        SPARSE_PREVIEW_ROW_BYTES
+    };
+    if native_samples
+        || oversized_row
+        || channels > 4
+        || (channels >= 3 && meta.pixel_type == PixelType::Int8)
+        || (channels > 1 && bps >= 4)
+        || matches!(meta.pixel_type, PixelType::Int32 | PixelType::Uint32)
+    {
+        let (tw, th) = (dimensions.0 as usize, dimensions.1 as usize);
+        if (w, h) == (tw, th) {
+            return reader.open_bytes(plane);
+        }
+        let len = (tw * th)
+            .checked_mul(channels)
+            .and_then(|n| n.checked_mul(bps))
+            .ok_or_else(|| BioFormatsError::Format("Thumbnail size overflow".into()))?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| BioFormatsError::Format("Thumbnail size overflow".into()))?;
+        out.resize(len, 0);
+        let mut band = Vec::new();
+        let mut band_y = 0;
+        let mut band_height = 0;
+        for dy in 0..th {
+            let y = source_center(dy, h, th);
+            // Very wide rows can dwarf the preview. Gather only the
+            // selected pixels. A single-pixel crop has adjacent samples
+            // even when the source has separate color planes.
+            if stride > row_limit {
+                for dx in 0..tw {
+                    let x = source_center(dx, w, tw);
+                    let pixel = reader.open_bytes_region(plane, x as u32, y as u32, 1, 1)?;
+                    if pixel.len() < channels * bps {
+                        return Err(BioFormatsError::Format("Short thumbnail pixel".into()));
+                    }
+                    for c in 0..channels {
+                        let dst = if meta.is_interleaved {
+                            (dy * tw + dx) * channels + c
+                        } else {
+                            (c * th + dy) * tw + dx
+                        } * bps;
+                        out[dst..dst + bps].copy_from_slice(&pixel[c * bps..(c + 1) * bps]);
+                    }
+                }
+                continue;
+            }
+            if y >= band_y + band_height {
+                band_y = y;
+                band_height = 1;
+                if let Some(rows) = strip_rows {
+                    let available = (rows - y % rows).min(strip_budget);
+                    for next in dy + 1..th {
+                        let distance = source_center(next, h, th) - y;
+                        if distance >= available {
+                            break;
+                        }
+                        band_height = distance + 1;
+                    }
+                }
+                // Release the previous band before the next decompression.
+                drop(band);
+                band = reader.open_bytes_region(
+                    plane,
+                    0,
+                    y as u32,
+                    meta.size_x,
+                    band_height as u32,
+                )?;
+                if band.len() / stride < band_height {
+                    return Err(BioFormatsError::Format("Short thumbnail row".into()));
+                }
+            }
+            let sy = y - band_y;
+            for dx in 0..tw {
+                let x = source_center(dx, w, tw);
+                for c in 0..channels {
+                    let src = if meta.is_interleaved {
+                        (sy * w + x) * channels + c
+                    } else {
+                        (c * band_height + sy) * w + x
+                    } * bps;
+                    let dst = if meta.is_interleaved {
+                        (dy * tw + dx) * channels + c
+                    } else {
+                        (c * th + dy) * tw + dx
+                    } * bps;
+                    out[dst..dst + bps].copy_from_slice(&band[src..src + bps]);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    let mut rows = thumbnail_band_rows(stride);
+    if let Some(strip) = strip_rows {
+        // Batch small strips in whole multiples. Cap the expanded band
+        // even when a single strip covers a large acquisition.
+        rows = (rows / strip)
+            .max(1)
+            .saturating_mul(strip)
+            .min(strip_budget);
+    }
+    if h <= rows {
+        return scale_plane(&meta, &reader.open_bytes(plane)?, channels, dimensions);
+    }
+    scale_bands(&meta, channels, dimensions, rows, |y, n| {
+        reader.open_bytes_region(plane, 0, y as u32, meta.size_x, n as u32)
+    })
+}
+
 fn scale_plane(
     meta: &ImageMetadata,
     bytes: &[u8],
     channels: usize,
     dimensions: (u32, u32),
 ) -> Result<Vec<u8>> {
+    scale_bands(meta, channels, dimensions, meta.size_y as usize, |_, _| {
+        Ok(bytes)
+    })
+}
+
+// JDK converts gray through a 16-bit linear-light index. For large planes,
+// reuse this finite transfer function across all pixels and reader instances.
+fn gray_srgb(index: u16) -> u8 {
+    let linear = index as f32 / 65535.0;
+    let srgb = if linear <= 0.0031308 {
+        linear * 12.92
+    } else {
+        (1.055 * (linear as f64).powf(1.0 / 2.4) - 0.055) as f32
+    };
+    (srgb * 255.0 + 0.5) as u8
+}
+
+fn gray_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| (0..=u16::MAX).map(gray_srgb).collect())
+}
+
+fn scale_bands<B: AsRef<[u8]>>(
+    meta: &ImageMetadata,
+    channels: usize,
+    dimensions: (u32, u32),
+    rows: usize,
+    mut read: impl FnMut(usize, usize) -> Result<B>,
+) -> Result<Vec<u8>> {
     let (w, h) = (meta.size_x as usize, meta.size_y as usize);
     let (tw, th) = (dimensions.0 as usize, dimensions.1 as usize);
     let bps = meta.pixel_type.bytes_per_sample();
-    let count = w
-        .checked_mul(h)
-        .and_then(|v| v.checked_mul(channels))
-        .ok_or_else(|| BioFormatsError::Format("Thumbnail dimensions overflow".into()))?;
-    if w == 0 || h == 0 || tw == 0 || th == 0 || bytes.len() < count * bps {
+
+    if w == 0 || h == 0 || tw == 0 || th == 0 || rows == 0 || channels == 0 {
         return Err(BioFormatsError::Format(
-            "Invalid thumbnail source dimensions or byte count".into(),
+            "Invalid thumbnail dimensions".into(),
         ));
     }
-    let floating = matches!(meta.pixel_type, PixelType::Float32 | PixelType::Float64);
-    let mut normalized = Vec::new();
-    if floating {
-        // loci.common.DataTools.normalizeFloats/normalizeDoubles deliberately
-        // initialize max to MIN_VALUE (smallest positive subnormal), not -MAX.
-        let mut min = if bps == 4 { f32::MAX as f64 } else { f64::MAX };
-        let mut max = if bps == 4 {
-            f32::from_bits(1) as f64
-        } else {
-            f64::from_bits(1)
-        };
-        for sample in bytes[..count * bps].chunks_exact(bps) {
-            let value = if bps == 4 {
-                let v: [u8; 4] = sample.try_into().unwrap();
-                (if meta.is_little_endian {
-                    f32::from_le_bytes(v)
-                } else {
-                    f32::from_be_bytes(v)
-                }) as f64
-            } else {
-                let v: [u8; 8] = sample.try_into().unwrap();
-                if meta.is_little_endian {
-                    f64::from_le_bytes(v)
-                } else {
-                    f64::from_be_bytes(v)
-                }
-            };
-            if value.is_finite() {
-                if value < min {
-                    min = value;
-                }
-                if value > max {
-                    max = value;
-                }
-            }
-            normalized.push(value);
+    // Explicit thumbnail dimensions can come from the input file. Check
+    // both the Java output array and the Rust area-filter workspace.
+    let pixels = tw as u128 * th as u128;
+    if pixels * channels as u128 * bps as u128 > i32::MAX as u128
+        || pixels * std::mem::size_of::<[f32; 4]>() as u128 > isize::MAX as u128
+    {
+        return Err(BioFormatsError::Format("Thumbnail size overflow".into()));
+    }
+    let stride = w
+        .checked_mul(channels)
+        .and_then(|n| n.checked_mul(bps))
+        .ok_or_else(|| BioFormatsError::Format("Thumbnail stride overflow".into()))?;
+    let mut band = |y: usize| {
+        let n = rows.min(h - y);
+        let bytes = read(y, n)?;
+        if bytes.as_ref().len() / stride < n {
+            return Err(BioFormatsError::Format("Short thumbnail band".into()));
         }
-        for value in &mut normalized {
-            if *value == f64::INFINITY {
-                *value = max;
-            }
-            if *value == f64::NEG_INFINITY {
-                *value = min;
-            }
-            *value = if bps == 4 {
-                (((*value as f32) - min as f32) / (max as f32 - min as f32)) as f64
+        Ok((n, bytes))
+    };
+    let floating = matches!(meta.pixel_type, PixelType::Float32 | PixelType::Float64);
+    // loci.common.DataTools.normalizeFloats/normalizeDoubles deliberately
+    // initialize max to MIN_VALUE (smallest positive subnormal), not -MAX.
+    let mut min = if bps == 4 { f32::MAX as f64 } else { f64::MAX };
+    let mut max = if bps == 4 {
+        f32::from_bits(1) as f64
+    } else {
+        f64::from_bits(1)
+    };
+
+    let float_value = |sample: &[u8]| {
+        if bps == 4 {
+            let v: [u8; 4] = sample.try_into().unwrap();
+            (if meta.is_little_endian {
+                f32::from_le_bytes(v)
             } else {
-                (*value - min) / (max - min)
-            };
+                f32::from_be_bytes(v)
+            }) as f64
+        } else {
+            let v: [u8; 8] = sample.try_into().unwrap();
+            if meta.is_little_endian {
+                f64::from_le_bytes(v)
+            } else {
+                f64::from_be_bytes(v)
+            }
+        }
+    };
+    if floating {
+        for y in (0..h).step_by(rows) {
+            let (n, bytes) = band(y)?;
+            for sample in bytes.as_ref()[..n * stride].chunks_exact(bps) {
+                let value = float_value(sample);
+                if value.is_finite() {
+                    if value < min {
+                        min = value;
+                    }
+                    if value > max {
+                        max = value;
+                    }
+                }
+            }
         }
     }
+    let normalize = |sample: &[u8]| {
+        let mut value = float_value(sample);
+        if value == f64::INFINITY {
+            value = max;
+        }
+        if value == f64::NEG_INFINITY {
+            value = min;
+        }
+        if bps == 4 {
+            (((value as f32) - min as f32) / (max as f32 - min as f32)) as f64
+        } else {
+            (value - min) / (max - min)
+        }
+    };
     if channels >= 3 && matches!(meta.pixel_type, PixelType::Int8 | PixelType::Int32) {
         return Err(BioFormatsError::Format(
             "Java AWT signed RGB color model is incompatible with its packed integer raster".into(),
         ));
     }
-    if (w, h) == (tw, th) {
+
+    if (w, h) == (tw, th) && rows >= h {
+        let (_, bytes) = band(0)?;
+        let bytes = &bytes.as_ref()[..h * stride];
         if !floating {
-            return Ok(bytes[..count * bps].to_vec());
+            return Ok(bytes.to_vec());
         }
-        let mut out = Vec::with_capacity(count * bps);
-        for value in normalized {
+        let mut out = Vec::with_capacity(bytes.len());
+        for value in bytes.chunks_exact(bps).map(normalize) {
             if bps == 4 {
                 let value = if value.is_nan() {
                     f32::from_bits(0x7fc00000)
@@ -510,50 +775,64 @@ fn scale_plane(
     } else {
         None
     };
-    let mut rendered = vec![[0.0f32; 4]; w * h];
-    for (pixel, rgba) in rendered.iter_mut().enumerate() {
-        rgba[3] = 255.0;
-        for channel in 0..channels {
-            let index = if meta.is_interleaved {
-                pixel * channels + channel
-            } else {
-                channel * w * h + pixel
-            };
-            let value = if floating {
-                normalized[index]
-            } else if bps == 1 {
-                bytes[index] as f64 / 255.0
-            } else {
-                let sample: [u8; 2] = bytes[index * 2..index * 2 + 2].try_into().unwrap();
-                f64::from(if meta.is_little_endian {
-                    u16::from_le_bytes(sample)
-                } else {
-                    u16::from_be_bytes(sample)
-                }) / 65535.0
-            };
-            let encoded = if channels == 1 {
-                let linear =
-                    ((value as f32 * 65535.0 + 0.5) as i32).clamp(0, 65535) as f32 / 65535.0;
-                let srgb = if linear <= 0.0031308 {
-                    linear * 12.92
-                } else {
-                    (1.055 * (linear as f64).powf(1.0 / 2.4) - 0.055) as f32
-                };
-                (srgb * 255.0 + 0.5) as i32
-            } else {
-                (value as f32 * 255.0 + 0.5) as i32
-            }
-            .clamp(0, 255) as f32;
-            rgba[channel] = encoded;
-            if channels == 1 {
-                rgba[1] = encoded;
-                rgba[2] = encoded;
-            }
-        }
-        if rgba[3] != 255.0 {
-            let alpha = rgba[3] / 255.0;
-            for value in &mut rgba[..3] {
-                *value *= alpha;
+
+    let table = (channels == 1 && w.saturating_mul(h) >= 65536).then(gray_table);
+    let mut accum = vec![[0.0f32; 4]; tw * th];
+    for y in (0..h).step_by(rows) {
+        let (n, bytes) = band(y)?;
+        let bytes = bytes.as_ref();
+        for sy in y..y + n {
+            for sx in 0..w {
+                let pixel = (sy - y) * w + sx;
+                let mut rgba = [0.0f32; 4];
+                rgba[3] = 255.0;
+                for channel in 0..channels {
+                    let index = if meta.is_interleaved {
+                        pixel * channels + channel
+                    } else {
+                        channel * w * n + pixel
+                    };
+                    let value = if floating {
+                        normalize(&bytes[index * bps..(index + 1) * bps])
+                    } else if bps == 1 {
+                        bytes[index] as f64 / 255.0
+                    } else {
+                        let sample: [u8; 2] = bytes[index * 2..index * 2 + 2].try_into().unwrap();
+                        f64::from(if meta.is_little_endian {
+                            u16::from_le_bytes(sample)
+                        } else {
+                            u16::from_be_bytes(sample)
+                        }) / 65535.0
+                    };
+                    let encoded = if channels == 1 {
+                        let index = (value as f32 * 65535.0 + 0.5) as u16;
+                        table.map_or_else(|| gray_srgb(index), |lut| lut[index as usize]) as i32
+                    } else {
+                        (value as f32 * 255.0 + 0.5) as i32
+                    }
+                    .clamp(0, 255) as f32;
+                    rgba[channel] = encoded;
+                    if channels == 1 {
+                        rgba[1] = encoded;
+                        rgba[2] = encoded;
+                    }
+                }
+                if rgba[3] != 255.0 {
+                    let alpha = rgba[3] / 255.0;
+                    for value in &mut rgba[..3] {
+                        *value *= alpha;
+                    }
+                }
+
+                for (dy, wy) in area_overlaps(sy, h, th) {
+                    for (dx, wx) in area_overlaps(sx, w, tw) {
+                        let sums = &mut accum[dy * tw + dx];
+                        let weight = wx as f32 * wy as f32;
+                        for channel in 0..4 {
+                            sums[channel] += weight * rgba[channel];
+                        }
+                    }
+                }
             }
         }
     }
@@ -563,17 +842,7 @@ fn scale_plane(
     let area = w as f32 * h as f32;
     for dy in 0..th {
         for dx in 0..tw {
-            let mut sums = [0.0f32; 4];
-            for sy in dy * h / th..((dy + 1) * h).div_ceil(th) {
-                let wy = ((sy + 1) * th).min((dy + 1) * h) - (sy * th).max(dy * h);
-                for sx in dx * w / tw..((dx + 1) * w).div_ceil(tw) {
-                    let wx = ((sx + 1) * tw).min((dx + 1) * w) - (sx * tw).max(dx * w);
-                    let weight = wx as f32 * wy as f32;
-                    for channel in 0..4 {
-                        sums[channel] += weight * rendered[sy * w + sx][channel];
-                    }
-                }
-            }
+            let sums = accum[dy * tw + dx];
             let alpha = (sums[3] / area + 0.5).floor().clamp(0.0, 255.0);
             let divisor = if alpha > 0.0 && alpha < 255.0 {
                 sums[3] / 255.0
@@ -653,6 +922,18 @@ fn scale_plane(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_packed_and_area_thumbnail_coordinates_do_not_wrap() {
+        let width = 1usize << 25;
+        assert_eq!(source_center(127, width, 128), width - (1 << 17));
+        assert_eq!(
+            area_overlaps(width - 1, width, 128).collect::<Vec<_>>(),
+            [(127, 128)]
+        );
+        assert_eq!(area_overlaps(1, 3, 4).collect::<Vec<_>>(), [(1, 2), (2, 2)]);
+        assert_eq!(source_center(1, 3, 2), 2);
+    }
 
     #[test]
     fn java_thumbnail_oracle_integer_float_gray_rgb_and_planar() {
@@ -836,6 +1117,135 @@ mod tests {
                 (v ^ u64::from(*b)).wrapping_mul(0x100000001b3)
             });
             assert_eq!(hash, expected, "Java thumbnail mismatch for {name}");
+        }
+    }
+
+    #[test]
+    fn oversized_thumbnail_and_wrapping_source_return_errors() {
+        let mut reader = crate::formats::bsd::fake::FakeReader::new();
+        reader
+            .set_id(std::path::Path::new("tiny&sizeX=2&sizeY=2.fake"))
+            .unwrap();
+        assert!(open_thumb_bytes(&mut reader, 0, Some((u32::MAX, u32::MAX))).is_err());
+        reader
+            .set_id(std::path::Path::new(
+                "large&sizeX=65536&sizeY=65536&pixelType=uint8.fake",
+            ))
+            .unwrap();
+        assert!(matches!(
+            open_thumb_bytes(&mut reader, 0, None),
+            Err(BioFormatsError::Format(_))
+        ));
+    }
+
+    #[test]
+    fn sparse_preview_preserves_planar_sample_order() {
+        let mut reader = crate::formats::bsd::fake::FakeReader::new();
+        reader
+            .set_id(std::path::Path::new(
+                "sparse&sizeX=4000001&sizeY=1&sizeC=3&rgb=3&pixelType=int8&interleaved=false.fake",
+            ))
+            .unwrap();
+        let thumb = region_thumbnail(&mut reader, 0).unwrap();
+        assert_eq!(thumb.len(), 384);
+        for dx in [0, 29, 127] {
+            let x = source_center(dx, 4000001, 128);
+            let sample = reader.open_bytes_region(0, x as u32, 0, 1, 1).unwrap();
+            for c in 0..3 {
+                assert_eq!(thumb[c * 128 + dx], sample[c]);
+            }
+        }
+    }
+
+    #[test]
+    fn region_thumbnail_keeps_signed_rgb_in_native_layout() {
+        for width in [4usize, 256] {
+            let id = format!("signed&sizeX={width}&sizeY=1&sizeC=3&rgb=3&pixelType=int8.fake");
+            let mut reader = crate::formats::bsd::fake::FakeReader::new();
+            reader.set_id(std::path::Path::new(&id)).unwrap();
+            let raw = reader.open_bytes(0).unwrap();
+            let thumb = region_thumbnail(&mut reader, 0).unwrap();
+            if width == 4 {
+                assert_eq!(thumb, raw);
+            } else {
+                assert_eq!(thumb.len(), 128 * 3);
+                let interleaved = reader.metadata().is_interleaved;
+                for c in 0..3 {
+                    for x in 0..128 {
+                        let src = if interleaved {
+                            (x * 2 + 1) * 3 + c
+                        } else {
+                            c * 256 + x * 2 + 1
+                        };
+                        let dst = if interleaved { x * 3 + c } else { c * 128 + x };
+                        assert_eq!(thumb[dst], raw[src]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_gray_transfer_and_rgb_override_match_small_plane_path() {
+        let mut meta = ImageMetadata {
+            size_x: 256,
+            size_y: 256,
+            size_c: 6,
+            is_rgb: true,
+            pixel_type: PixelType::Uint8,
+            ..Default::default()
+        };
+        meta.series_metadata.insert(
+            "rgb_channel_count".into(),
+            super::super::metadata::MetadataValue::Int(3),
+        );
+        let (layout, samples) = rendering_metadata(&meta);
+        assert_eq!(samples, 3);
+        assert!(layout.series_metadata.is_empty());
+        meta.is_rgb = false;
+        meta.size_c = 1;
+        let row: Vec<_> = (0..=255u8).collect();
+        let data = row.repeat(256);
+        let large = scale_plane(&meta, &data, 1, (128, 128)).unwrap();
+        meta.size_y = 2;
+        let small = scale_plane(&meta, &data[..512], 1, (128, 1)).unwrap();
+        assert_eq!(large, small.repeat(128));
+    }
+
+    #[test]
+    fn bands_preserve_normalization_and_planar_offsets() {
+        for (pixel_type, channels) in [(PixelType::Float32, 1), (PixelType::Uint16, 3)] {
+            let meta = ImageMetadata {
+                size_x: 17,
+                size_y: 13,
+                size_c: channels as u32,
+                pixel_type,
+                is_rgb: channels > 1,
+                is_interleaved: false,
+                is_little_endian: true,
+                ..Default::default()
+            };
+            let mut data = Vec::new();
+            for i in 0..17 * 13 * channels {
+                if channels == 1 {
+                    data.extend((i as f32 - 50.).to_le_bytes());
+                } else {
+                    data.extend(((i * 97) as u16).to_le_bytes());
+                }
+            }
+            let stride = 17 * pixel_type.bytes_per_sample();
+            let expected = scale_plane(&meta, &data, channels, (7, 5)).unwrap();
+            let actual = scale_bands(&meta, channels, (7, 5), 3, |y, n| {
+                assert!(n <= 3);
+                let mut out = Vec::new();
+                for c in 0..channels {
+                    let start = (c * 13 + y) * stride;
+                    out.extend(&data[start..start + n * stride]);
+                }
+                Ok(out)
+            })
+            .unwrap();
+            assert_eq!(actual, expected);
         }
     }
 

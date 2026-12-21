@@ -220,7 +220,7 @@ impl PicoQuantReader {
                 "tttr_t3",
                 "picoharp",
                 false,
-                false,
+                true,
             ),
             PTU_RECORD_HYDRAHARP_T2 => (
                 "HydraHarp T2",
@@ -389,7 +389,9 @@ impl PicoQuantReader {
                 "ptu.tttr_record_layout".into(),
                 MetadataValue::String(record_kind.record_layout.into()),
             );
-            let layout_provenance = if record_kind.family == "PicoHarp" {
+            let layout_provenance = if record_type == PTU_RECORD_PICOHARP_T3 {
+                "PicoHarp T3 record layout from TTResultFormat_TTTRRecType, with 16-bit sync and 12-bit lifetime"
+            } else if record_kind.family == "PicoHarp" {
                 "recognized from TTResultFormat_TTTRRecType metadata; PicoHarp marker-raster pixel reconstruction is disabled pending original-code evidence"
             } else if record_kind.marker_raster_layout {
                 "recognized from TTResultFormat_TTTRRecType metadata; marker-raster reconstruction uses the supported local HydraHarp-compatible record path"
@@ -1104,6 +1106,38 @@ impl PicoQuantReader {
         }
     }
 
+    fn cached_plane(&self, plane_index: u32) -> Result<&[u8]> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        let pixels = self
+            .pixels
+            .as_ref()
+            .ok_or_else(|| {
+                BioFormatsError::UnsupportedFormat(
+                    self.reconstruction_error
+                        .clone()
+                        .unwrap_or_else(|| {
+                            "PicoQuant TTTR image reconstruction unavailable: no supported TTTR reconstruction path was initialized".into()
+                        }),
+                )
+            })?;
+        let plane_bytes = (meta.size_x as usize)
+            .checked_mul(meta.size_y as usize)
+            .and_then(|n| n.checked_mul(meta.pixel_type.bytes_per_sample()))
+            .ok_or_else(|| BioFormatsError::Format("PicoQuant plane size overflows".into()))?;
+        let start = (plane_index as usize)
+            .checked_mul(plane_bytes)
+            .ok_or_else(|| BioFormatsError::Format("PicoQuant plane offset overflows".into()))?;
+        let end = start
+            .checked_add(plane_bytes)
+            .ok_or_else(|| BioFormatsError::Format("PicoQuant plane end overflows".into()))?;
+        pixels.get(start..end).ok_or_else(|| {
+            BioFormatsError::InvalidData("PicoQuant cached plane is truncated".into())
+        })
+    }
+
     fn reconstruct_tttr_marker_raster(
         data: &[u8],
         data_offset: usize,
@@ -1128,7 +1162,7 @@ impl PicoQuantReader {
         if !record_kind.marker_raster_layout {
             if record_kind.family == "PicoHarp" {
                 return Err(picoquant_event_stream_unsupported(&format!(
-                    "{record_label} record layout is recognized for metadata only; PicoHarp T2/T3 marker-raster pixel reconstruction is not present in the local Bio-Formats Java reader set and is not inferred from HydraHarp-compatible bit packing"
+                    "{record_label} record layout is recognized for metadata only; PicoHarp T2 marker-raster pixel reconstruction is not present in the local Bio-Formats Java reader set and is not inferred from HydraHarp-compatible bit packing"
                 )));
             }
             return Err(picoquant_event_stream_unsupported(&format!(
@@ -1136,6 +1170,7 @@ impl PicoQuantReader {
             )));
         }
         let is_t2 = record_kind.acquisition_mode == "tttr_t2";
+        let pico_t3 = record_type == PTU_RECORD_PICOHARP_T3;
         let line_start_marker =
             Self::int_tag(tags, &["ImgHdr_LineStart", "ImgHdr_LineStartMarker"]).ok_or_else(
                 || {
@@ -1153,6 +1188,29 @@ impl PicoQuantReader {
         if record_count < 0 || line_start_marker <= 0 || line_stop_marker <= 0 {
             return Err(picoquant_event_stream_unsupported(
                 "record count and line marker values must be positive",
+            ));
+        }
+        // ImgHdr_LineStart/Stop name the physical marker inputs (1..4).
+        if !(1..=4).contains(&line_start_marker)
+            || !(1..=4).contains(&line_stop_marker)
+            || line_start_marker == line_stop_marker
+        {
+            return Err(picoquant_event_stream_unsupported(
+                "TTTR requires distinct line marker inputs 1 through 4",
+            ));
+        }
+        let line_start_marker = 1i64 << (line_start_marker - 1);
+        let line_stop_marker = 1i64 << (line_stop_marker - 1);
+        if tags.iter().any(|tag| {
+            tag.ident == "ImgHdr_SinCorrection"
+                && tag.index < 0
+                && match tag.tag_type {
+                    PTU_TAG_FLOAT8 => f64::from_bits(tag.value as u64) != 0.0,
+                    _ => tag.value != 0,
+                }
+        }) {
+            return Err(picoquant_event_stream_unsupported(
+                "sinusoidal scanner correction is unsupported",
             ));
         }
         let explicit_detector_channels = Self::int_tag(
@@ -1257,24 +1315,57 @@ impl PicoQuantReader {
 
         for record in data[data_offset..records_end].as_chunks::<4>().0 {
             let raw = u32::from_le_bytes([record[0], record[1], record[2], record[3]]);
-            let (nsync, dtime, channel) = if is_t2 {
-                (u64::from(raw & 0x01ff_ffff), 0, ((raw >> 25) & 0x3f) as u8)
+            // PicoQuant Read_PTU.py readPT3 uses one-based detectors
+            // and channel 15 for both markers and 16-bit counter wraps.
+            let (nsync, dtime, channel, special) = if pico_t3 {
+                let input = raw >> 28;
+                let microtime = (raw >> 16) & 0xfff;
+                if input == 15 && microtime == 0 {
+                    sync_overflow = sync_overflow.checked_add(1 << 16).ok_or_else(|| {
+                        picoquant_event_stream_unsupported("PicoHarp T3 sync time overflows")
+                    })?;
+                    continue;
+                }
+                let channel = match input {
+                    1..=4 => (input - 1) as u8,
+                    15 => (microtime & 15) as u8,
+                    _ => {
+                        return Err(picoquant_event_stream_unsupported(
+                            "PicoHarp T3 invalid detector channel",
+                        ))
+                    }
+                };
+                (u64::from(raw & 0xffff), microtime, channel, input == 15)
+            } else if is_t2 {
+                (
+                    u64::from(raw & 0x01ff_ffff),
+                    0,
+                    ((raw >> 25) & 0x3f) as u8,
+                    raw >> 31 != 0,
+                )
             } else {
                 (
                     u64::from(raw & 0x03ff),
                     (raw >> 10) & 0x7fff,
                     ((raw >> 25) & 0x3f) as u8,
+                    raw >> 31 != 0,
                 )
             };
-            let special = (raw & 0x8000_0000) != 0;
             let absolute_sync = sync_overflow
                 .checked_add(nsync)
                 .ok_or_else(|| picoquant_event_stream_unsupported("TTTR sync time overflows"))?;
 
             if special {
                 if channel == 0x3f {
-                    let overflow_count = if nsync == 0 { 1 } else { nsync };
-                    let overflow_period = if is_t2 {
+                    // HydraHarp v1 records always represent a single wrap.
+                    let v1 = matches!(
+                        record_type,
+                        PTU_RECORD_HYDRAHARP_T2 | PTU_RECORD_HYDRAHARP_T3
+                    );
+                    let overflow_count = if v1 || nsync == 0 { 1 } else { nsync };
+                    let overflow_period = if record_type == PTU_RECORD_HYDRAHARP_T2 {
+                        33_552_000
+                    } else if is_t2 {
                         PTU_T2_SYNC_PERIOD
                     } else {
                         PTU_T3_SYNC_PERIOD
@@ -1289,10 +1380,17 @@ impl PicoQuantReader {
                     continue;
                 }
 
+                if !(1..=15).contains(&channel) {
+                    continue;
+                }
                 let marker = i64::from(channel);
                 if marker & line_start_marker != 0 {
+                    if line_start_sync.is_some() {
+                        return Err(picoquant_event_stream_unsupported(
+                            "repeated line-start marker before line-stop",
+                        ));
+                    }
                     line_start_sync = Some(absolute_sync);
-                    line_photons.clear();
                 }
                 if marker & line_stop_marker != 0 {
                     let Some(start_sync) = line_start_sync else {
@@ -1320,7 +1418,8 @@ impl PicoQuantReader {
                         if photon_sync < start_sync || photon_sync >= absolute_sync {
                             continue;
                         }
-                        let x = ((photon_sync - start_sync) * u64::from(width)) / line_ticks;
+                        let x = ((u128::from(photon_sync - start_sync) * u128::from(width))
+                            / u128::from(line_ticks)) as u64;
                         if x >= u64::from(width) {
                             continue;
                         }
@@ -1385,6 +1484,11 @@ impl PicoQuantReader {
             ));
         }
 
+        if frame != frames || line != 0 {
+            return Err(picoquant_event_stream_unsupported(
+                "TTTR missing complete marker-delimited lines",
+            ));
+        }
         let mut out = Vec::with_capacity(pixel_count * 4);
         for count in counts {
             out.extend_from_slice(&count.to_le_bytes());
@@ -1475,7 +1579,48 @@ impl FormatReader for PicoQuantReader {
                     "PicoQuant PTU missing explicit image height".into(),
                 )
             })?;
-        let frames = Self::int_tag(&tags, &["ImgHdr_Frames", "ImgHdr_Frame"]).unwrap_or(1);
+        // ImgHdr_Frame selects the frame trigger. Only the plural tag is a
+        // count. Without it, infer the number of full marker-delimited rasters.
+        let frames = Self::int_tag(&tags, &["ImgHdr_Frames"]).unwrap_or_else(|| {
+            if height <= 0 || histogram_acquisition {
+                return 1;
+            }
+            let Some(stop @ 1..=4) =
+                Self::int_tag(&tags, &["ImgHdr_LineStop", "ImgHdr_LineStopMarker"])
+            else {
+                return 1;
+            };
+            let Some(kind) = Self::int_tag(&tags, &["TTResultFormat_TTTRRecType"])
+                .and_then(Self::tttr_record_kind)
+                .filter(|k| k.marker_raster_layout)
+            else {
+                return 1;
+            };
+            let limit = Self::int_tag(&tags, &["TTResult_NumberOfRecords"])
+                .unwrap_or(0)
+                .max(0) as usize;
+            let lines = data[data_offset..]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .take(limit)
+                .filter(|record| {
+                    let marker = if kind.family == "PicoHarp" {
+                        if record[3] >> 4 != 15 {
+                            return false;
+                        }
+                        record[2] & 15
+                    } else {
+                        if record[3] & 128 == 0 {
+                            return false;
+                        }
+                        (record[3] >> 1) & 63
+                    };
+                    marker <= 15 && marker & (1 << (stop - 1)) != 0
+                })
+                .count();
+            (lines as i64 / height).max(1)
+        });
         if width <= 0 || height <= 0 || frames <= 0 {
             return Err(BioFormatsError::UnsupportedFormat(
                 "PicoQuant PTU image dimensions must be positive".into(),
@@ -2044,38 +2189,7 @@ impl FormatReader for PicoQuantReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let pixels = self
-            .pixels
-            .as_ref()
-            .ok_or_else(|| {
-                BioFormatsError::UnsupportedFormat(
-                    self.reconstruction_error
-                        .clone()
-                        .unwrap_or_else(|| {
-                            "PicoQuant TTTR image reconstruction unavailable: no supported TTTR reconstruction path was initialized".into()
-                        }),
-                )
-            })?;
-        let plane_bytes = (meta.size_x as usize)
-            .checked_mul(meta.size_y as usize)
-            .and_then(|n| n.checked_mul(meta.pixel_type.bytes_per_sample()))
-            .ok_or_else(|| BioFormatsError::Format("PicoQuant plane size overflows".into()))?;
-        let start = (plane_index as usize)
-            .checked_mul(plane_bytes)
-            .ok_or_else(|| BioFormatsError::Format("PicoQuant plane offset overflows".into()))?;
-        let end = start
-            .checked_add(plane_bytes)
-            .ok_or_else(|| BioFormatsError::Format("PicoQuant plane end overflows".into()))?;
-        pixels
-            .get(start..end)
-            .map(|plane| plane.to_vec())
-            .ok_or_else(|| {
-                BioFormatsError::InvalidData("PicoQuant cached plane is truncated".into())
-            })
+        Ok(self.cached_plane(plane_index)?.to_vec())
     }
 
     fn open_bytes_region(
@@ -2091,9 +2205,16 @@ impl FormatReader for PicoQuantReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         validate_region("PicoQuant", meta.size_x, meta.size_y, x, y, w, h)?;
-        let meta = meta.clone();
-        let full = self.open_bytes(plane_index)?;
-        crop_full_plane("PicoQuant", &full, &meta, 1, x, y, w, h)
+        crop_full_plane(
+            "PicoQuant",
+            self.cached_plane(plane_index)?,
+            meta,
+            1,
+            x,
+            y,
+            w,
+            h,
+        )
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {

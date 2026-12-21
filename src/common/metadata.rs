@@ -153,3 +153,46 @@ impl Default for ImageMetadata {
         }
     }
 }
+
+/// FormatTools.getScaledPhysicalSize. The unit stays with the original axis.
+pub fn scaled_physical_size(original: Option<f64>, scale: f64) -> Option<f64> {
+    original.map(|v| v * scale)
+}
+
+pub fn scaled_physical_size_by_pixel_count(
+    original: Option<f64>,
+    start: u32,
+    end: u32,
+) -> Option<f64> {
+    if end == 0 {
+        return None;
+    }
+    scaled_physical_size(original, f64::from(start) / f64::from(end))
+}
+
+#[test]
+fn scaled_physical_sizes_follow_format_tools() {
+    for (original, scale, expected) in [
+        (None, 1., None),
+        (Some(2.), 1., Some(2.)),
+        (Some(2.), 0.5, Some(1.)),
+        (Some(3.), 0.25, Some(0.75)),
+        (Some(0.3), 2., Some(0.6)),
+    ] {
+        assert_eq!(scaled_physical_size(original, scale), expected);
+    }
+    for (original, start, end, expected) in [
+        (None, 1, 1, None),
+        (Some(1.), 1024, 0, None),
+        (Some(1.), 0, 1, Some(0.)),
+        (Some(2.), 500, 500, Some(2.)),
+        (Some(2.), 1024, 512, Some(4.)),
+        (Some(1.75), 2048, 512, Some(7.)),
+        (Some(0.6), 1000, 2000, Some(0.3)),
+    ] {
+        assert_eq!(
+            scaled_physical_size_by_pixel_count(original, start, end),
+            expected
+        );
+    }
+}

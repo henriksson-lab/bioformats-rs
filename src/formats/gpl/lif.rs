@@ -19,7 +19,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use quick_xml::events::Event;
@@ -111,26 +111,17 @@ impl LifReader {
             .ok_or(BioFormatsError::SeriesOutOfRange(self.current_series))
     }
 
-    /// Returns one `SeriesInfo` per original `<Image>` element (deduplicated
-    /// from the expanded per-tile list).
-    fn tile_groups(&self) -> Vec<&SeriesInfo> {
-        let mut groups: Vec<&SeriesInfo> = Vec::new();
-        let mut i = 0usize;
-        while i < self.series.len() {
-            groups.push(&self.series[i]);
-            i += self.series[i].tile_count.max(1) as usize;
-        }
-        groups
-    }
-
+    /// One block per image, shared by its expanded tile series.
     fn tile_position(&self, series: usize) -> (usize, usize) {
-        let mut count = 0usize;
-        for (group, info) in self.tile_groups().iter().enumerate() {
-            let tiles = info.tile_count.max(1) as usize;
-            if series < count + tiles {
-                return (group, series - count);
+        let mut first = 0;
+        let mut group = 0;
+        while let Some(info) = self.series.get(first) {
+            let next = first + info.tile_count.max(1) as usize;
+            if series < next {
+                return (group, series - first);
             }
-            count += tiles;
+            first = next;
+            group += 1;
         }
         (0, 0)
     }
@@ -376,7 +367,7 @@ impl LifReader {
             &self.memory_blocks,
             mapping_status,
         );
-        annotate_lif_compression_payloads_from_file(path, &mut series, &self.memory_blocks)?;
+        annotate_lif_compression_payloads_from_file(&mut file, &mut series, &self.memory_blocks)?;
         self.series = series;
         Ok(())
     }
@@ -501,22 +492,42 @@ impl FormatReader for LifReader {
             None => return blank_lif_region(m, &info.layout, w, h),
         };
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if info.layout.compression.is_none() {
-            let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-            return decode_lif_uncompressed_region_from_file(
-                &mut file,
-                block,
-                info,
-                tile as u64,
-                plane_index,
-                x,
-                y,
-                w,
-                h,
-            );
+        let mut file = File::open(path)?;
+        decode_lif_region_from_file(&mut file, block, info, tile as u64, plane_index, x, y, w, h)
+    }
+
+    fn lookup_table(&mut self, plane_index: u32) -> Result<Option<crate::LookupTable>> {
+        let info = self.cur()?;
+        let meta = &info.meta;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        decode_lif_region(&data, block, info, tile as u64, plane_index, x, y, w, h)
+        let max = match meta.pixel_type {
+            PixelType::Uint8 => 255u16,
+            PixelType::Uint16 => u16::MAX,
+            _ => return Ok(None),
+        };
+        if !meta.is_indexed {
+            return Ok(None);
+        }
+        let (_, c, _) = zct_for_plane(plane_index, meta);
+        let Some(color) = info.ome.channels.get(c as usize).and_then(|ch| ch.color) else {
+            return Ok(None);
+        };
+        // Leica LUTName specifies a combination of full-intensity primary ramps.
+        let [red, green, blue, _] = color.to_be_bytes();
+        let ramp = |value| {
+            if value == 0 {
+                vec![0; usize::from(max) + 1]
+            } else {
+                (0..=max).collect()
+            }
+        };
+        Ok(Some(crate::LookupTable {
+            red: ramp(red),
+            green: ramp(green),
+            blue: ramp(blue),
+        }))
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -565,159 +576,7 @@ impl FormatReader for LifReader {
     }
 }
 
-fn decode_lif_region(
-    data: &[u8],
-    block: &MemoryBlock,
-    info: &SeriesInfo,
-    tile: u64,
-    plane_index: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-) -> Result<Vec<u8>> {
-    let meta = &info.meta;
-    let bps = meta.pixel_type.bytes_per_sample() as u64;
-    let plane_layout = lif_plane_layout(meta, &info.layout)?;
-    let rgb_samples = lif_rgb_channel_count(meta);
-    let samples = match plane_layout {
-        LifPlaneLayout::InterleavedColor => rgb_samples as u64,
-        LifPlaneLayout::Scalar
-        | LifPlaneLayout::PlanarColor
-        | LifPlaneLayout::PaddedPlanarColor => 1,
-    };
-    let pixel_stride = checked_mul_u64(bps, samples, "Leica LIF pixel stride")?;
-    let layout = &info.layout;
-    if layout.x_stride != bps {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "Leica LIF unsupported X stride {}; expected {bps} bytes for {:?}",
-            layout.x_stride, meta.pixel_type
-        )));
-    }
-    let min_row = u64::from(meta.size_x)
-        .checked_mul(pixel_stride)
-        .ok_or_else(|| BioFormatsError::Format("Leica LIF row size overflows".into()))?;
-    if layout.y_stride < min_row {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "Leica LIF unsupported Y stride {}; expected at least {min_row}",
-            layout.y_stride
-        )));
-    }
-
-    let (z, c, t) = zct_for_plane(plane_index, meta);
-    let tile_offset = if tile == 0 {
-        0
-    } else {
-        let stride = info.layout.tile_stride.ok_or_else(|| {
-            BioFormatsError::UnsupportedFormat(format!(
-                "Leica LIF missing tile byte stride for {} tiles",
-                info.tile_count.max(1)
-            ))
-        })?;
-        checked_mul_u64(tile, stride, "Leica LIF tile offset")?
-    };
-    let plane_base = tile_offset;
-    let plane_base = if meta.is_rgb {
-        plane_base
-    } else {
-        checked_add_u64(
-            plane_base,
-            axis_offset(c, meta.size_c, layout.c_stride, "channel")?,
-            "Leica LIF channel offset",
-        )?
-    };
-    let plane_base = checked_add_u64(
-        plane_base,
-        axis_offset(z, meta.size_z, layout.z_stride, "Z")?,
-        "Leica LIF Z offset",
-    )?;
-    let plane_base = checked_add_u64(
-        plane_base,
-        axis_offset(t, meta.size_t, layout.t_stride, "T")?,
-        "Leica LIF T offset",
-    )?;
-
-    if matches!(
-        plane_layout,
-        LifPlaneLayout::PlanarColor | LifPlaneLayout::PaddedPlanarColor
-    ) {
-        return decode_lif_planar_color_region(
-            data,
-            block,
-            info,
-            plane_base,
-            c,
-            plane_index,
-            x,
-            y,
-            w,
-            h,
-        );
-    }
-
-    let row_start_delta = checked_add_u64(
-        checked_mul_u64(u64::from(y), layout.y_stride, "Leica LIF row offset")?,
-        checked_mul_u64(u64::from(x), pixel_stride, "Leica LIF column offset")?,
-        "Leica LIF region offset",
-    )?;
-    let rgb_group_base = if matches!(plane_layout, LifPlaneLayout::InterleavedColor) {
-        lif_rgb_group_offsets(layout, c, rgb_samples)?[0]
-    } else {
-        0
-    };
-    let out_row = checked_mul_u64(u64::from(w), pixel_stride, "Leica LIF output row")? as usize;
-    let mut row_ranges = Vec::with_capacity(h as usize);
-    for row in 0..u64::from(h) {
-        let src = checked_add_u64(
-            checked_add_u64(plane_base, rgb_group_base, "Leica LIF RGB group offset")?,
-            checked_add_u64(
-                row_start_delta,
-                checked_mul_u64(row, layout.y_stride, "Leica LIF row offset")?,
-                "Leica LIF row offset",
-            )?,
-            "Leica LIF source offset",
-        )?;
-        let end = checked_add_u64(src, out_row as u64, "Leica LIF source end")?;
-        row_ranges.push((src, end));
-    }
-
-    let mut out = Vec::with_capacity(
-        (h as usize)
-            .checked_mul(out_row)
-            .ok_or_else(|| BioFormatsError::Format("Leica LIF output size overflows".into()))?,
-    );
-
-    if let Some(compression) = &info.layout.compression {
-        copy_lif_compressed_ranges(data, block, compression, &row_ranges, plane_index, &mut out)?;
-        // color planes are stored in BGR order (Java openBytes); only for
-        // three-sample RGB groups, matching the getRGBChannelCount() == 3 gate.
-        if matches!(plane_layout, LifPlaneLayout::InterleavedColor) && rgb_samples == 3 {
-            bgr_to_rgb(&mut out, true, bps as usize, rgb_samples as usize);
-        }
-        return Ok(out);
-    }
-
-    for (src, end) in row_ranges {
-        let block_end = block
-            .file_offset
-            .checked_add(block.byte_len)
-            .ok_or_else(|| BioFormatsError::Format("Leica LIF block end overflows".into()))?;
-        let abs_src = checked_add_u64(block.file_offset, src, "Leica LIF source offset")?;
-        let abs_end = checked_add_u64(block.file_offset, end, "Leica LIF source end")?;
-        if abs_end > block_end || abs_end as usize > data.len() {
-            return blank_lif_region(meta, layout, w, h);
-        }
-        out.extend_from_slice(&data[abs_src as usize..abs_end as usize]);
-    }
-    // color planes are stored in BGR order (Java openBytes); only for
-    // three-sample RGB groups, matching the getRGBChannelCount() == 3 gate.
-    if matches!(plane_layout, LifPlaneLayout::InterleavedColor) && rgb_samples == 3 {
-        bgr_to_rgb(&mut out, true, bps as usize, rgb_samples as usize);
-    }
-    Ok(out)
-}
-
-fn decode_lif_uncompressed_region_from_file(
+fn decode_lif_region_from_file(
     file: &mut File,
     block: &MemoryBlock,
     info: &SeriesInfo,
@@ -791,8 +650,17 @@ fn decode_lif_uncompressed_region_from_file(
         plane_layout,
         LifPlaneLayout::PlanarColor | LifPlaneLayout::PaddedPlanarColor
     ) {
-        return decode_lif_uncompressed_planar_color_region_from_file(
-            file, block, info, plane_base, c, x, y, w, h,
+        return decode_lif_planar_color_region_from_file(
+            file,
+            block,
+            info,
+            plane_base,
+            c,
+            plane_index,
+            x,
+            y,
+            w,
+            h,
         );
     }
 
@@ -827,7 +695,14 @@ fn decode_lif_uncompressed_region_from_file(
             .checked_mul(out_row)
             .ok_or_else(|| BioFormatsError::Format("Leica LIF output size overflows".into()))?,
     );
-    if !copy_lif_uncompressed_file_ranges(file, block, &row_ranges, &mut out)? {
+    if !copy_lif_file_ranges(
+        file,
+        block,
+        layout.compression.as_deref(),
+        plane_index,
+        &row_ranges,
+        &mut out,
+    )? {
         return blank_lif_region(meta, layout, w, h);
     }
     if matches!(plane_layout, LifPlaneLayout::InterleavedColor) && rgb_samples == 3 {
@@ -836,12 +711,13 @@ fn decode_lif_uncompressed_region_from_file(
     Ok(out)
 }
 
-fn decode_lif_uncompressed_planar_color_region_from_file(
+fn decode_lif_planar_color_region_from_file(
     file: &mut File,
     block: &MemoryBlock,
     info: &SeriesInfo,
     plane_base: u64,
     c: u32,
+    plane_index: u32,
     x: u32,
     y: u32,
     w: u32,
@@ -894,7 +770,14 @@ fn decode_lif_uncompressed_planar_color_region_from_file(
             row_ranges.push((src, end));
         }
     }
-    if !copy_lif_uncompressed_file_ranges(file, block, &row_ranges, &mut out)? {
+    if !copy_lif_file_ranges(
+        file,
+        block,
+        layout.compression.as_deref(),
+        plane_index,
+        &row_ranges,
+        &mut out,
+    )? {
         return blank_lif_region(meta, layout, w, h);
     }
     if rgb_samples == 3 {
@@ -903,9 +786,11 @@ fn decode_lif_uncompressed_planar_color_region_from_file(
     Ok(out)
 }
 
-fn copy_lif_uncompressed_file_ranges(
+fn copy_lif_file_ranges(
     file: &mut File,
     block: &MemoryBlock,
+    compression: Option<&str>,
+    plane_index: u32,
     row_ranges: &[(u64, u64)],
     out: &mut Vec<u8>,
 ) -> Result<bool> {
@@ -914,6 +799,15 @@ fn copy_lif_uncompressed_file_ranges(
         .checked_add(block.byte_len)
         .ok_or_else(|| BioFormatsError::Format("Leica LIF block end overflows".into()))?;
     let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+    if let Some(compression) = compression {
+        if block_end > file_len {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "Leica LIF compressed memory block {} exceeds file length (end {block_end}, file {file_len})",block.id
+            )));
+        }
+        copy_lif_compressed_ranges(file, block, compression, row_ranges, plane_index, out)?;
+        return Ok(true);
+    }
     if let (Some(&(first_src, _)), Some(&(_, last_end))) = (row_ranges.first(), row_ranges.last()) {
         if row_ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0) {
             let abs_src = checked_add_u64(block.file_offset, first_src, "Leica LIF source offset")?;
@@ -923,7 +817,17 @@ fn copy_lif_uncompressed_file_ranges(
             }
             let span_len = usize::try_from(abs_end - abs_src)
                 .map_err(|_| BioFormatsError::Format("Leica LIF row span is too large".into()))?;
-            if span_len <= 64 * 1024 * 1024 {
+            // Avoid reading large gaps for narrow crops. For contiguous rows
+            // read straight into the caller's output without a second copy.
+            let requested: u64 = row_ranges.iter().map(|(src, end)| end - src).sum();
+            if requested == span_len as u64 {
+                file.seek(SeekFrom::Start(abs_src))?;
+                let start = out.len();
+                out.resize(start + span_len, 0);
+                file.read_exact(&mut out[start..])?;
+                return Ok(true);
+            }
+            if span_len <= 64 * 1024 * 1024 && span_len as u64 <= requested.saturating_mul(4) {
                 let mut span = vec![0; span_len];
                 file.seek(SeekFrom::Start(abs_src))
                     .map_err(BioFormatsError::Io)?;
@@ -1082,96 +986,6 @@ fn is_ordered_non_overlapping_planar_color(
     Ok(true)
 }
 
-fn decode_lif_planar_color_region(
-    data: &[u8],
-    block: &MemoryBlock,
-    info: &SeriesInfo,
-    plane_base: u64,
-    c: u32,
-    plane_index: u32,
-    x: u32,
-    y: u32,
-    w: u32,
-    h: u32,
-) -> Result<Vec<u8>> {
-    let meta = &info.meta;
-    let layout = &info.layout;
-    let bps = meta.pixel_type.bytes_per_sample() as u64;
-    let out_row = checked_mul_u64(u64::from(w), bps, "Leica LIF output row")? as usize;
-    let mut out = Vec::with_capacity(
-        (h as usize)
-            .checked_mul(out_row)
-            .and_then(|n| n.checked_mul(meta.size_c as usize))
-            .ok_or_else(|| BioFormatsError::Format("Leica LIF output size overflows".into()))?,
-    );
-    let row_start_delta = checked_add_u64(
-        checked_mul_u64(u64::from(y), layout.y_stride, "Leica LIF row offset")?,
-        checked_mul_u64(u64::from(x), bps, "Leica LIF column offset")?,
-        "Leica LIF region offset",
-    )?;
-    let block_end = block
-        .file_offset
-        .checked_add(block.byte_len)
-        .ok_or_else(|| BioFormatsError::Format("Leica LIF block end overflows".into()))?;
-
-    let mut row_ranges = Vec::with_capacity(meta.size_c as usize * h as usize);
-    let rgb_samples = lif_rgb_channel_count(meta) as usize;
-    let first_channel = (c as usize)
-        .checked_mul(rgb_samples)
-        .ok_or_else(|| BioFormatsError::Format("Leica LIF RGB channel index overflows".into()))?;
-    let group_offsets = layout
-        .channel_offsets
-        .get(first_channel..first_channel + rgb_samples)
-        .ok_or_else(|| {
-            BioFormatsError::UnsupportedFormat(format!(
-                "Leica LIF RGB channel group {c} is not described by channel offsets {:?}",
-                layout.channel_offsets
-            ))
-        })?;
-    for &channel_offset in group_offsets {
-        let channel_base =
-            checked_add_u64(plane_base, channel_offset, "Leica LIF RGB channel offset")?;
-        for row in 0..u64::from(h) {
-            let src = checked_add_u64(
-                channel_base,
-                checked_add_u64(
-                    row_start_delta,
-                    checked_mul_u64(row, layout.y_stride, "Leica LIF row offset")?,
-                    "Leica LIF row offset",
-                )?,
-                "Leica LIF source offset",
-            )?;
-            let end = checked_add_u64(src, out_row as u64, "Leica LIF source end")?;
-            row_ranges.push((src, end));
-        }
-    }
-
-    if let Some(compression) = &info.layout.compression {
-        copy_lif_compressed_ranges(data, block, compression, &row_ranges, plane_index, &mut out)?;
-        // color planes are stored in BGR order (Java openBytes); only for
-        // three-sample RGB groups, matching the getRGBChannelCount() == 3 gate.
-        if rgb_samples == 3 {
-            bgr_to_rgb(&mut out, false, bps as usize, rgb_samples);
-        }
-        return Ok(out);
-    }
-
-    for (src, end) in row_ranges {
-        let abs_src = checked_add_u64(block.file_offset, src, "Leica LIF source offset")?;
-        let abs_end = checked_add_u64(block.file_offset, end, "Leica LIF source end")?;
-        if abs_end > block_end || abs_end as usize > data.len() {
-            return blank_lif_region(meta, layout, w, h);
-        }
-        out.extend_from_slice(&data[abs_src as usize..abs_end as usize]);
-    }
-    // color planes are stored in BGR order (Java openBytes); only for
-    // three-sample RGB groups, matching the getRGBChannelCount() == 3 gate.
-    if rgb_samples == 3 {
-        bgr_to_rgb(&mut out, false, bps as usize, rgb_samples);
-    }
-    Ok(out)
-}
-
 /// Mirror of Java `ImageTools.bgrToRgb`: Leica stores colour samples in BGR
 /// order, so swap the first and third samples to obtain RGB. Buffers with
 /// fewer than three samples (`c < 3`) are left untouched, matching Java. For
@@ -1196,7 +1010,7 @@ fn bgr_to_rgb(buf: &mut [u8], interleaved: bool, bpp: usize, c: usize) {
             i += pixel;
         }
     } else {
-        let channel_len = buf.len() / (bpp * c);
+        let channel_len = buf.len() / c;
         if channel_len == 0 {
             return;
         }
@@ -1240,26 +1054,18 @@ impl LifCompression {
     }
 }
 
-fn copy_lif_compressed_ranges(
-    data: &[u8],
+fn copy_lif_compressed_ranges<R: Read + Seek>(
+    file: &mut R,
     block: &MemoryBlock,
     compression: &str,
     row_ranges: &[(u64, u64)],
     plane_index: u32,
     out: &mut Vec<u8>,
 ) -> Result<()> {
-    let block_end = block
-        .file_offset
-        .checked_add(block.byte_len)
-        .ok_or_else(|| BioFormatsError::Format("Leica LIF block end overflows".into()))?;
-    if block_end as usize > data.len() {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "Leica LIF compressed memory block {} exceeds file length (end {block_end}, file {})",
-            block.id,
-            data.len()
-        )));
-    }
-    let compressed = &data[block.file_offset as usize..block_end as usize];
+    file.seek(SeekFrom::Start(block.file_offset))?;
+    // The decoder may read ahead, but never into a neighboring memory block.
+    let mut source = BufReader::new(file.take(block.byte_len));
+    let compressed = source.fill_buf()?;
     let kind = lif_compression_kind_for_payload(compression, compressed).ok_or_else(|| {
         BioFormatsError::UnsupportedFormat(format!(
             "Leica LIF compressed pixel payload declares unsupported compression hint: {compression}; payload signature {}; first bytes [{}]; only zlib/deflate/gzip memory blocks are supported",
@@ -1267,7 +1073,7 @@ fn copy_lif_compressed_ranges(
             lif_payload_first_bytes(compressed)
         ))
     })?;
-    stream_lif_compressed_ranges(compressed, kind, row_ranges, &block.id, plane_index, out)
+    stream_lif_compressed_ranges(source, kind, row_ranges, &block.id, plane_index, out)
 }
 
 fn lif_compression_kind(compression: &str) -> Option<LifCompression> {
@@ -1358,7 +1164,7 @@ fn lif_payload_first_bytes(payload: &[u8]) -> String {
 }
 
 fn stream_lif_compressed_ranges(
-    compressed: &[u8],
+    compressed: impl Read,
     kind: LifCompression,
     row_ranges: &[(u64, u64)],
     block_id: &str,
@@ -2031,11 +1837,10 @@ fn annotate_lif_compression_payloads(
 }
 
 fn annotate_lif_compression_payloads_from_file(
-    path: &Path,
+    file: &mut File,
     series: &mut [SeriesInfo],
     memory_blocks: &[MemoryBlock],
 ) -> Result<()> {
-    let mut file: Option<File> = None;
     let mut series_index = 0usize;
     let mut group_index = 0usize;
     while series_index < series.len() {
@@ -2044,21 +1849,11 @@ fn annotate_lif_compression_payloads_from_file(
 
         if series[series_index].layout.compression.is_some() {
             if let Some(block) = memory_blocks.get(group_index) {
-                let len = usize::try_from(block.byte_len).map_err(|_| {
-                    BioFormatsError::Format("Leica LIF compressed block is too large".into())
-                })?;
-                let f = match file.as_mut() {
-                    Some(f) => f,
-                    None => {
-                        file = Some(File::open(path).map_err(BioFormatsError::Io)?);
-                        file.as_mut().unwrap()
-                    }
-                };
-                f.seek(SeekFrom::Start(block.file_offset))
-                    .map_err(BioFormatsError::Io)?;
-                let mut payload = vec![0; len];
-                f.read_exact(&mut payload).map_err(BioFormatsError::Io)?;
-                annotate_lif_compression_payload(&mut series[series_index..end], &payload);
+                let mut prefix = [0; 8];
+                let len = block.byte_len.min(prefix.len() as u64) as usize;
+                file.seek(SeekFrom::Start(block.file_offset))?;
+                file.read_exact(&mut prefix[..len])?;
+                annotate_lif_compression_payload(&mut series[series_index..end], &prefix[..len]);
             }
         }
 
@@ -4293,7 +4088,7 @@ fn pixel_type_from_bytes(n_bytes: u64) -> PixelType {
 
 #[cfg(test)]
 mod tests {
-    use super::LifReader;
+    use super::{bgr_to_rgb, copy_lif_compressed_ranges, LifReader, MemoryBlock};
     use crate::common::error::BioFormatsError;
     use crate::common::metadata::{DimensionOrder, MetadataValue};
     use crate::common::pixel_type::PixelType;
@@ -4382,7 +4177,7 @@ mod tests {
     }
 
     fn synthetic_lif_bytes() -> Vec<u8> {
-        let xml = r#"<LMSDataContainerHeader><Element Name="Experiment"><Element Name="Scan"><Memory MemoryBlockID="Mem1"/><Data><Image Name="Image A"><ImageDescription><Channels><ChannelDescription BytesInc="0"><Detector><MultiBand DyeName="DAPI"/></Detector></ChannelDescription><ChannelDescription BytesInc="24"><Detector><MultiBand DyeName="FITC"/></Detector></ChannelDescription></Channels><Dimensions><DimensionDescription DimID="1" NumberOfElements="4" BytesInc="2" Length="0.000003" Unit="m"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="8" Length="0.000002" Unit="m"/><DimensionDescription DimID="3" NumberOfElements="2" BytesInc="48" Length="0.000004" Unit="m"/><DimensionDescription DimID="4" NumberOfElements="2" BytesInc="96"/></Dimensions></ImageDescription></Image></Data></Element></Element></LMSDataContainerHeader>"#;
+        let xml = r#"<LMSDataContainerHeader><Element Name="Experiment"><Element Name="Scan"><Memory MemoryBlockID="Mem1"/><Data><Image Name="Image A"><ImageDescription><Channels><ChannelDescription BytesInc="0" LUTName="Red"><Detector><MultiBand DyeName="DAPI"/></Detector></ChannelDescription><ChannelDescription BytesInc="24" LUTName="Green"><Detector><MultiBand DyeName="FITC"/></Detector></ChannelDescription></Channels><Dimensions><DimensionDescription DimID="1" NumberOfElements="4" BytesInc="2" Length="0.000003" Unit="m"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="8" Length="0.000002" Unit="m"/><DimensionDescription DimID="3" NumberOfElements="2" BytesInc="48" Length="0.000004" Unit="m"/><DimensionDescription DimID="4" NumberOfElements="2" BytesInc="96"/></Dimensions></ImageDescription></Image></Data></Element></Element></LMSDataContainerHeader>"#;
         let xml = utf16le(xml);
 
         let mut bytes = vec![0x70, 0, 0, 0x70, 0, 0, 0, 0, 0x2a];
@@ -4954,6 +4749,60 @@ mod tests {
         assert_eq!(reader.open_bytes(0).unwrap(), vec![0; 24]);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn lif_compressed_crop_reads_only_selected_block() {
+        let data = zlib_stored(&[1, 2, 3, 4]);
+        let block = MemoryBlock {
+            file_offset: 31,
+            byte_len: data.len() as u64,
+            id: "Mem2".into(),
+        };
+        let mut bytes = vec![0; 31];
+        bytes.extend_from_slice(&data);
+        bytes.extend([99; 100]);
+        let mut source = std::io::Cursor::new(bytes);
+        let mut out = vec![];
+        copy_lif_compressed_ranges(
+            &mut source,
+            &block,
+            "compressed",
+            &[(1, 2), (3, 4)],
+            0,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [2, 4]);
+        assert_eq!(source.position(), block.file_offset + block.byte_len);
+    }
+
+    #[test]
+    fn lif_palette_uses_plane_channel_and_native_sample_range() {
+        let path = temp_lif_path("palettes");
+        std::fs::write(&path, synthetic_lif_bytes()).unwrap();
+        let mut reader = LifReader::new();
+        reader.set_id(&path).unwrap();
+        let red = reader.lookup_table(0).unwrap().unwrap();
+        let green = reader.lookup_table(5).unwrap().unwrap();
+        assert_eq!(red.red.len(), 65536);
+        assert_eq!(
+            (red.red[1234], red.green[1234], red.blue[1234]),
+            (1234, 0, 0)
+        );
+        assert_eq!(
+            (green.red[65535], green.green[65535], green.blue[65535]),
+            (0, 65535, 0)
+        );
+        assert!(reader.lookup_table(8).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn lif_planar_bgr_swap_preserves_entire_uint16_samples() {
+        let mut samples = [1, 2, 3, 4, 5, 6];
+        bgr_to_rgb(&mut samples, false, 2, 3);
+        assert_eq!(samples, [5, 6, 3, 4, 1, 2]);
     }
 
     #[test]

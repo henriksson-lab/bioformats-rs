@@ -1,7 +1,7 @@
 //! Gatan DM3 / DM4 format reader (electron microscopy).
 //!
 //! Supports DM3 (version 3) and DM4 (version 4) Digital Micrograph files.
-//! Reads the tag tree to find the primary image data (ImageList entry 1).
+//! Reads the tag tree to find the primary image data (last ImageList entry, as Java).
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -9,24 +9,28 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{BioFormatsError, Result};
-use crate::common::io::read_bytes_at;
-use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
+use crate::common::io::read_raw_rows;
+use crate::common::metadata::{
+    DimensionOrder, ImageMetadata, MetadataLevel, MetadataOptions, MetadataValue,
+};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::validate_region;
 
 // ── DM image data types ───────────────────────────────────────────────────────
 fn dm_pixel_type_and_bytes(dm_type: i32) -> Result<(PixelType, usize)> {
     match dm_type {
         1 => Ok((PixelType::Int16, 2)),
         2 => Ok((PixelType::Float32, 4)),
-        6 => Ok((PixelType::Uint8, 1)),
+        // DataType 14 is a one-byte binary mask. Java has no case for it
+        // and reads the payload through its one-byte default.
+        6 | 14 => Ok((PixelType::Uint8, 1)),
         7 => Ok((PixelType::Int32, 4)),
         9 => Ok((PixelType::Int8, 1)),
         10 => Ok((PixelType::Uint16, 2)),
         11 => Ok((PixelType::Uint32, 4)),
         12 => Ok((PixelType::Float64, 8)),
-        23 => Ok((PixelType::Uint8, 1)),
+        8 | 23 => Ok((PixelType::Uint8, 4)),
         other => Err(BioFormatsError::UnsupportedFormat(format!(
             "Gatan DM unsupported data type {other}"
         ))),
@@ -86,11 +90,13 @@ const DM_TYPE_CHAR: u32 = 10;
 const DM_TYPE_INT64: u32 = 11;
 const DM_TYPE_UINT64: u32 = 12;
 const DM_TYPE_STRUCT: u32 = 15;
+const DM_TYPE_STRING: u32 = 18;
 const DM_TYPE_ARRAY: u32 = 20;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 enum DmValue {
+    Skipped,
     Int(i64),
     Uint(u64),
     Float(f64),
@@ -106,6 +112,7 @@ impl DmValue {
         match self {
             DmValue::Int(v) => Some(*v),
             DmValue::Uint(v) => Some(*v as i64),
+            DmValue::Str(s) => s.trim().parse().ok(),
             _ => None,
         }
     }
@@ -114,6 +121,7 @@ impl DmValue {
         match self {
             DmValue::Uint(v) => Some(*v),
             DmValue::Int(v) => Some(*v as u64),
+            DmValue::Str(s) => s.trim().parse().ok(),
             _ => None,
         }
     }
@@ -123,6 +131,9 @@ impl DmValue {
             DmValue::Float(v) => Some(*v),
             DmValue::Int(v) => Some(*v as f64),
             DmValue::Uint(v) => Some(*v as f64),
+            // GatanReader interprets named properties after reading their
+            // text, including values encoded as DM strings or UTF-16 arrays.
+            DmValue::Str(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
             _ => None,
         }
     }
@@ -155,7 +166,7 @@ const SHAPE_TEXT: i32 = 13;
 /// Annotation geometry collected from the DM tag tree under an
 /// "AnnotationGroupList"/"DocumentObjectList" group. The `text`, `font_size`
 /// and `stroke_color` fields mirror the Java members; they are captured for
-/// fidelity even though the repo's `OmeShape` model carries only geometry.
+/// fidelity, including the text and font size of OME labels.
 #[derive(Debug, Clone, Default)]
 struct RoiShape {
     /// Annotation type code (LINE / RECTANGLE / ELLIPSE / TEXT).
@@ -173,17 +184,21 @@ struct RoiShape {
 
 // ── Binary reader helpers ─────────────────────────────────────────────────────
 struct DmReader<R: Read + Seek> {
+    capture_overlays: bool,
+    /// GatanReader global metadata (`addGlobalMeta(labelString, value)` for
+    /// every tag with a value). `None` at the minimal metadata level.
+    global: Option<HashMap<String, MetadataValue>>,
     r: R,
+    file_len: u64,
     dm4: bool,
-    le: bool, // declared file byte order (m.littleEndian in Java)
-    // Java: when adjust_endianness is true, 4/8-byte structural scalars and the
-    // Dimensions ints are read with the opposite byte order (in.order(!le)).
-    adjust_endianness: bool,
+    le: bool, // payload byte order, independent of big-endian tag headers
     // Physical pixel sizes (and matching units), collected in tree order from
     // "Scale"/"Units" leaves whose parent group is "Dimension" — mirroring
     // GatanReader.parseTags. Used to derive OME PhysicalSize{X,Y,Z}.
     pixel_sizes: Vec<f64>,
     units: Vec<String>,
+    // Flat legacy calibration tags must stay with their own pixel data.
+    image_scales: Vec<(u64, std::ops::Range<usize>)>,
     // Scalar data fields captured from named leaf tags, mirroring the
     // `addGlobalMeta`/special-case dispatch in GatanReader.parseTags. Each
     // corresponds to a Java member variable; populated where Java populates it.
@@ -208,6 +223,8 @@ struct DmReader<R: Read + Seek> {
     timestamp: Option<i64>,
     /// `foundMontage` — set when a "Montage" group is encountered.
     found_montage: bool,
+    /// Includes explicitly empty tile groups, even after the last coordinate.
+    stage_count: usize,
     /// `stageX`/`stageY`/`stageZ` — per-tile "Stage X/Y/Z" leaves collected
     /// under a "Stage Position" group while inside a montage.
     stage_x: Vec<f64>,
@@ -225,83 +242,31 @@ impl<R: Read + Seek> DmReader<R> {
         self.r.read_exact(&mut b)?;
         Ok(b[0])
     }
-    #[allow(dead_code)]
     fn read_be_u16(&mut self) -> std::io::Result<u16> {
         let mut b = [0u8; 2];
         self.r.read_exact(&mut b)?;
         Ok(u16::from_be_bytes(b))
     }
-    #[allow(dead_code)]
     fn read_be_u32(&mut self) -> std::io::Result<u32> {
         let mut b = [0u8; 4];
         self.r.read_exact(&mut b)?;
         Ok(u32::from_be_bytes(b))
     }
-    #[allow(dead_code)]
     fn read_be_u64(&mut self) -> std::io::Result<u64> {
         let mut b = [0u8; 8];
         self.r.read_exact(&mut b)?;
         Ok(u64::from_be_bytes(b))
     }
-    // Structural integers (tag length/type, n_info, data_type, array/struct
-    // counts) are read in the file's declared byte order. Java sets
-    // in.order(isLittleEndian()) before parseTags and reads these with
-    // readShort/readInt/readLong. Standard DM3/DM4 are big-endian (le=false),
-    // so these match read_be_*; for LE-declared files they read little-endian.
-    fn read_struct_u16(&mut self) -> std::io::Result<u16> {
-        let mut b = [0u8; 2];
-        self.r.read_exact(&mut b)?;
-        Ok(if self.le {
-            u16::from_le_bytes(b)
-        } else {
-            u16::from_be_bytes(b)
-        })
-    }
-    fn read_struct_u32(&mut self) -> std::io::Result<u32> {
-        let mut b = [0u8; 4];
-        self.r.read_exact(&mut b)?;
-        Ok(if self.le {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        })
-    }
-    fn read_struct_u64(&mut self) -> std::io::Result<u64> {
-        let mut b = [0u8; 8];
-        self.r.read_exact(&mut b)?;
-        Ok(if self.le {
-            u64::from_le_bytes(b)
-        } else {
-            u64::from_be_bytes(b)
-        })
-    }
     fn skip_dm4_padding(&mut self) -> std::io::Result<()> {
         if self.dm4 {
-            self.r.seek(SeekFrom::Current(4))?;
+            self.r.seek_relative(4)?;
         }
         Ok(())
     }
 
     fn skip_bytes(&mut self, n: u64) -> std::io::Result<()> {
-        self.r.seek(SeekFrom::Current(n as i64))?;
+        self.r.seek_relative(n as i64)?;
         Ok(())
-    }
-
-    fn stream_len(&mut self) -> std::io::Result<u64> {
-        let pos = self.r.stream_position()?;
-        let len = self.r.seek(SeekFrom::End(0))?;
-        self.r.seek(SeekFrom::Start(pos))?;
-        Ok(len)
-    }
-
-    /// Effective endianness for a 4/8-byte structural scalar value: Java flips
-    /// the byte order (in.order(!le)) when adjust_endianness is set.
-    fn flipped_le(&self) -> bool {
-        if self.adjust_endianness {
-            !self.le
-        } else {
-            self.le
-        }
     }
 
     // Data values respect the file's declared endianness
@@ -314,7 +279,6 @@ impl<R: Read + Seek> DmReader<R> {
             i16::from_be_bytes(b)
         })
     }
-    #[allow(dead_code)]
     fn read_data_i32(&mut self) -> std::io::Result<i32> {
         let mut b = [0u8; 4];
         self.r.read_exact(&mut b)?;
@@ -333,7 +297,6 @@ impl<R: Read + Seek> DmReader<R> {
             u16::from_be_bytes(b)
         })
     }
-    #[allow(dead_code)]
     fn read_data_u32(&mut self) -> std::io::Result<u32> {
         let mut b = [0u8; 4];
         self.r.read_exact(&mut b)?;
@@ -343,7 +306,6 @@ impl<R: Read + Seek> DmReader<R> {
             u32::from_be_bytes(b)
         })
     }
-    #[allow(dead_code)]
     fn read_data_f32(&mut self) -> std::io::Result<f32> {
         let mut b = [0u8; 4];
         self.r.read_exact(&mut b)?;
@@ -353,7 +315,6 @@ impl<R: Read + Seek> DmReader<R> {
             f32::from_be_bytes(b)
         })
     }
-    #[allow(dead_code)]
     fn read_data_f64(&mut self) -> std::io::Result<f64> {
         let mut b = [0u8; 8];
         self.r.read_exact(&mut b)?;
@@ -370,66 +331,23 @@ impl<R: Read + Seek> DmReader<R> {
         Ok(self.read_u8()? as i8)
     }
 
-    /// Read a scalar value given its DM type code, matching Java readValue().
-    /// 1/2-byte values use the base byte order; 4/8-byte values are read with
-    /// the flipped order when adjust_endianness is set.
+    /// Read a scalar value given its DM type code, using the declared payload byte order.
     fn read_scalar(&mut self, type_code: u32) -> std::io::Result<DmValue> {
-        let flip = self.flipped_le();
         match type_code {
-            // 2-byte: base order (no flip)
             DM_TYPE_INT16 => Ok(DmValue::Int(self.read_data_i16()? as i64)),
             DM_TYPE_UINT16 => Ok(DmValue::Uint(self.read_data_u16()? as u64)),
-            // 4-byte: flipped order
-            DM_TYPE_INT32 => {
-                let mut b = [0u8; 4];
-                self.r.read_exact(&mut b)?;
-                let v = if flip {
-                    i32::from_le_bytes(b)
-                } else {
-                    i32::from_be_bytes(b)
-                };
-                Ok(DmValue::Int(v as i64))
-            }
-            DM_TYPE_UINT32 => {
-                let mut b = [0u8; 4];
-                self.r.read_exact(&mut b)?;
-                let v = if flip {
-                    u32::from_le_bytes(b)
-                } else {
-                    u32::from_be_bytes(b)
-                };
-                Ok(DmValue::Uint(v as u64))
-            }
-            DM_TYPE_FLOAT32 => {
-                let mut b = [0u8; 4];
-                self.r.read_exact(&mut b)?;
-                let v = if flip {
-                    f32::from_le_bytes(b)
-                } else {
-                    f32::from_be_bytes(b)
-                };
-                Ok(DmValue::Float(v as f64))
-            }
-            // 8-byte: flipped order
-            DM_TYPE_FLOAT64 => {
-                let mut b = [0u8; 8];
-                self.r.read_exact(&mut b)?;
-                let v = if flip {
-                    f64::from_le_bytes(b)
-                } else {
-                    f64::from_be_bytes(b)
-                };
-                Ok(DmValue::Float(v))
-            }
-            // 1-byte: base order (no flip)
+
+            DM_TYPE_INT32 => Ok(DmValue::Int(self.read_data_i32()? as i64)),
+            DM_TYPE_UINT32 => Ok(DmValue::Uint(self.read_data_u32()? as u64)),
+            DM_TYPE_FLOAT32 => Ok(DmValue::Float(self.read_data_f32()? as f64)),
+            DM_TYPE_FLOAT64 => Ok(DmValue::Float(self.read_data_f64()?)),
             DM_TYPE_INT8 => Ok(DmValue::Int(self.read_data_i8()? as i64)),
             DM_TYPE_UINT8 => Ok(DmValue::Uint(self.read_data_u8()? as u64)),
             DM_TYPE_CHAR => Ok(DmValue::Uint(self.read_data_u8()? as u64)),
-            // 8-byte unknown types: flipped order
             DM_TYPE_INT64 => {
                 let mut b = [0u8; 8];
                 self.r.read_exact(&mut b)?;
-                Ok(DmValue::Int(if flip {
+                Ok(DmValue::Int(if self.le {
                     i64::from_le_bytes(b)
                 } else {
                     i64::from_be_bytes(b)
@@ -438,7 +356,7 @@ impl<R: Read + Seek> DmReader<R> {
             DM_TYPE_UINT64 => {
                 let mut b = [0u8; 8];
                 self.r.read_exact(&mut b)?;
-                Ok(DmValue::Uint(if flip {
+                Ok(DmValue::Uint(if self.le {
                     u64::from_le_bytes(b)
                 } else {
                     u64::from_be_bytes(b)
@@ -461,8 +379,37 @@ impl<R: Read + Seek> DmReader<R> {
         }
     }
 
+    // Keep UTF-16 decoding restricted to properties consumed by the reader.
+    // Other arrays can contain large, unrelated binary datasets.
+    fn uses_string_value(&self, label: &str) -> bool {
+        matches!(
+            label,
+            "Units"
+                | "Scale"
+                | "Microscope Info"
+                | "Name"
+                | "DataType"
+                | "Stage X"
+                | "Stage Y"
+                | "Stage Z"
+                | "LowLimit"
+                | "Acquisition Start Time (epoch)"
+                | "Voltage"
+                | "Indicated Magnification"
+                | "Gamma"
+                | "Sample Time"
+        ) || label.starts_with("xPos")
+            || label.starts_with("yPos")
+            || label.starts_with("Specimen position")
+            || (self.capture_overlays
+                && matches!(
+                    label,
+                    "Text" | "AnnotationType" | "Rectangle" | "ForegroundColor" | "FontSize"
+                ))
+    }
+
     /// Parse a tag leaf data block.
-    fn parse_tag_data(&mut self, label: &str) -> std::io::Result<DmValue> {
+    fn parse_tag_data(&mut self, label: &str, dimension: bool) -> std::io::Result<DmValue> {
         self.skip_dm4_padding()?;
         self.skip_dm4_padding()?;
 
@@ -471,27 +418,47 @@ impl<R: Read + Seek> DmReader<R> {
         self.r.read_exact(&mut delim)?;
 
         self.skip_dm4_padding()?;
-        let n_info = self.read_struct_u32()?;
+        let n_info = self.read_be_u32()?;
         self.skip_dm4_padding()?;
-        let data_type = self.read_struct_u32()?;
+        let data_type = self.read_be_u32()?;
 
         match n_info {
-            0 => Ok(DmValue::Int(0)),
+            0 => Ok(DmValue::Skipped),
             1 => self.read_scalar(data_type),
             2 => {
-                let len = self.read_struct_u32()? as usize;
+                self.skip_dm4_padding()?;
+                let len = self.read_be_u32()? as usize;
+                if len as u64 > self.file_len.saturating_sub(self.r.stream_position()?) {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                // Java reads every string for global metadata. Bound unused
+                // text by Java's 8192-character original-metadata limit.
+                if !dimension
+                    && !self.uses_string_value(label)
+                    && !(self.global.is_some() && len <= 8192)
+                {
+                    self.skip_bytes(len as u64)?;
+                    return Ok(DmValue::Skipped);
+                }
                 let mut bytes = vec![0u8; len];
                 self.r.read_exact(&mut bytes)?;
-                Ok(DmValue::Str(String::from_utf8_lossy(&bytes).to_string()))
+                // GatanReader removes NULs before interpreting tag values.
+                // A padded "nm" must still be converted to micrometres.
+                bytes.retain(|&b| b != 0);
+                let text = String::from_utf8(bytes).unwrap_or_else(|e| {
+                    if label == "Units" {
+                        // Older strings use single-byte µ and Å.
+                        e.into_bytes().into_iter().map(char::from).collect()
+                    } else {
+                        String::from_utf8_lossy(e.as_bytes()).into_owned()
+                    }
+                });
+                Ok(DmValue::Str(text))
             }
             3 if data_type == DM_TYPE_ARRAY => {
                 self.skip_dm4_padding()?;
-                let elem_type = self.read_struct_u32()?;
-                let elem_count = if self.dm4 {
-                    self.read_struct_u64()?
-                } else {
-                    self.read_struct_u32()? as u64
-                };
+                let elem_type = self.read_be_u32()?;
+                let elem_count = self.read_count()?;
                 let total_bytes = elem_count
                     .checked_mul(Self::type_size(elem_type) as u64)
                     .ok_or_else(|| {
@@ -501,7 +468,7 @@ impl<R: Read + Seek> DmReader<R> {
                         )
                     })?;
                 let pos = self.r.stream_position()?;
-                let len = self.stream_len()?;
+                let len = self.file_len;
                 if total_bytes > len.saturating_sub(pos) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidData,
@@ -516,32 +483,30 @@ impl<R: Read + Seek> DmReader<R> {
                         offset,
                         len: total_bytes,
                     })
+                } else if elem_type == DM_TYPE_UINT16
+                    && (dimension
+                        || self.uses_string_value(label)
+                        || (self.global.is_some() && elem_count <= 8192))
+                {
+                    // DigitalMicrograph encodes strings as arrays of UTF-16 code units.
+
+                    let mut words = (0..elem_count)
+                        .map(|_| self.read_data_u16())
+                        .collect::<std::io::Result<Vec<_>>>()?;
+                    words.retain(|&word| word != 0);
+                    Ok(DmValue::Str(String::from_utf16_lossy(&words)))
                 } else {
                     self.skip_bytes(total_bytes)?;
-                    Ok(DmValue::Int(0))
+                    Ok(DmValue::Skipped)
                 }
             }
             _ if data_type == DM_TYPE_STRUCT => {
                 self.skip_bytes(4)?;
                 self.skip_dm4_padding()?;
                 self.skip_dm4_padding()?;
-                let n_fields = self.read_struct_u32()? as usize;
-                let start_fp = self.r.stream_position()?;
-                self.skip_bytes(4)?;
-                self.skip_dm4_padding()?;
-                let mut base_fp = self.r.stream_position()?;
-                if self.dm4 {
-                    base_fp += 4;
-                }
-                let width = if self.dm4 { 16 } else { 8 };
-                let mut field_types = Vec::with_capacity(n_fields);
-                for i in 0..n_fields {
-                    self.r.seek(SeekFrom::Start(base_fp + i as u64 * width))?;
-                    field_types.push(self.read_struct_u32()?);
-                }
-                self.r
-                    .seek(SeekFrom::Start(start_fp + n_fields as u64 * width))?;
-                let mut fields = Vec::with_capacity(n_fields);
+
+                let field_types = self.read_field_types()?;
+                let mut fields = Vec::with_capacity(field_types.len());
                 for (i, type_code) in field_types.into_iter().enumerate() {
                     let val = self.read_scalar(type_code)?;
                     fields.push((format!("field{}", i), val));
@@ -550,49 +515,88 @@ impl<R: Read + Seek> DmReader<R> {
             }
             _ if data_type == DM_TYPE_ARRAY => {
                 self.skip_dm4_padding()?;
-                let nested_type = self.read_struct_u32()?;
-                if nested_type == DM_TYPE_STRUCT {
-                    self.skip_bytes(4)?;
-                    self.skip_dm4_padding()?;
-                    self.skip_dm4_padding()?;
-                    let n_fields = self.read_struct_u32()? as usize;
-                    let mut field_types = Vec::with_capacity(n_fields);
-                    let mut base_fp = self.r.stream_position()? + 12;
-                    if self.dm4 {
-                        base_fp = self.r.stream_position()? + 12;
+                let nested_type = self.read_be_u32()?;
+                // Unused structured metadata must still be consumed before
+                // reading the next tag, which may contain the image itself.
+                let width = match nested_type {
+                    DM_TYPE_STRUCT => {
+                        self.skip_bytes(if self.dm4 { 12 } else { 4 })?;
+                        self.read_field_types()?
+                            .into_iter()
+                            .map(|t| Self::type_size(t) as u64)
+                            .sum()
                     }
-                    for i in 0..n_fields {
-                        self.skip_bytes(4)?;
-                        if self.dm4 {
-                            self.r.seek(SeekFrom::Start(base_fp + i as u64 * 16))?;
-                        }
-                        field_types.push(self.read_struct_u32()?);
+                    DM_TYPE_STRING => self.read_count()?,
+                    DM_TYPE_ARRAY => {
+                        self.skip_dm4_padding()?;
+                        let element = self.read_be_u32()?;
+                        self.read_count()?
+                            .checked_mul(Self::type_size(element) as u64)
+                            .ok_or(std::io::ErrorKind::InvalidData)?
                     }
-                    self.skip_dm4_padding()?;
-                    let len = self.read_struct_u32()? as usize;
-                    for _ in 0..len {
-                        for &type_code in &field_types {
-                            let _ = self.read_scalar(type_code)?;
-                        }
-                    }
+                    _ => return Err(std::io::ErrorKind::InvalidData.into()),
+                };
+                let bytes = width
+                    .checked_mul(self.read_count()?)
+                    .ok_or(std::io::ErrorKind::InvalidData)?;
+                let offset = self.r.stream_position()?;
+                if bytes > self.file_len.saturating_sub(offset) {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
-                Ok(DmValue::Int(0))
+                self.skip_bytes(bytes)?;
+                if label == "Data" {
+                    Ok(DmValue::Bytes { offset, len: bytes })
+                } else {
+                    Ok(DmValue::Skipped)
+                }
             }
-            _ => Ok(DmValue::Int(0)),
+            _ => Ok(DmValue::Skipped),
         }
+    }
+
+    fn read_count(&mut self) -> std::io::Result<u64> {
+        if self.dm4 {
+            self.read_be_u64()
+        } else {
+            self.read_be_u32().map(u64::from)
+        }
+    }
+
+    fn read_field_types(&mut self) -> std::io::Result<Vec<u32>> {
+        let n = self.read_be_u32()?;
+        let width = if self.dm4 { 16 } else { 8 };
+        if u64::from(n) * width > self.file_len.saturating_sub(self.r.stream_position()?) {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        (0..n)
+            .map(|_| {
+                self.skip_bytes(width - 4)?;
+                self.read_be_u32()
+            })
+            .collect()
     }
 
     /// Parse a TagGroup (branch node). `parent` is the name of the enclosing
     /// group (for Scale/Units physical-size detection), like Java's `parent`.
-    fn parse_tag_group(&mut self, depth: usize, parent: &str) -> std::io::Result<DmValue> {
-        if depth > 20 {
-            return Ok(DmValue::Group(vec![]));
+    fn parse_tag_group(
+        &mut self,
+        depth: usize,
+        parent: &str,
+        in_montage: bool,
+    ) -> std::io::Result<DmValue> {
+        // A DM3 group has no byte length. Returning a placeholder here
+        // leaves its body at the cursor and corrupts all following siblings.
+        // Allow deeply nested acquisition metadata while bounding recursion.
+        if depth > 64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Gatan tag group nesting exceeds 64 levels",
+            ));
         }
         // Java GatanReader.parseTags: a group whose parent is "Montage" marks the
         // file as a montage (foundMontage = true).
-        if parent == "Montage" {
-            self.found_montage = true;
-        }
+        let in_montage = in_montage || parent == "Montage";
+        self.found_montage |= in_montage;
         let _is_sorted = self.read_u8()?;
         let _is_open = self.read_u8()?;
         self.skip_dm4_padding()?;
@@ -600,20 +604,16 @@ impl<R: Read + Seek> DmReader<R> {
             self.skip_dm4_padding()?;
             self.skip_dm4_padding()?;
         }
-        let n_tags = self.read_struct_u32()? as u64;
+        let n_tags = self.read_be_u32()? as u64;
 
-        // Java: if numTags > in.length() the declared byte order is wrong, so
-        // flip m.littleEndian and disable adjust_endianness.
-        if depth == 0 {
-            let len = self.stream_len()?;
-            if n_tags > len {
-                self.le = !self.le;
-                self.adjust_endianness = false;
-            }
-        }
-
-        let stream_len = self.stream_len()?;
+        let stream_len = self.file_len;
         let mut entries = Vec::new();
+        // Scale and Units are siblings in each calibration group. A unit
+        // preceding its scale must never fill a missing unit on another axis.
+        let first_scale = self.pixel_sizes.len();
+        let stage_start = (in_montage && parent == "Stage Position").then_some(self.stage_count);
+        let mut pending_unit = None;
+        let mut pending_scale = None;
         // Java uses a `for (int i; i<numTags; i++)` loop where type-23 tags do
         // `i--` to re-read the index; mirror that with an explicit counter.
         let mut i: u64 = 0;
@@ -632,10 +632,13 @@ impl<R: Read + Seek> DmReader<R> {
                 continue;
             }
 
-            let name_len = self.read_struct_u16()? as usize;
+            let name_len = self.read_be_u16()? as usize;
             let mut name_bytes = vec![0u8; name_len];
             self.r.read_exact(&mut name_bytes)?;
-            let name = String::from_utf8_lossy(&name_bytes).to_string();
+            // Java readByteToString maps each byte to a char, so legacy
+            // labels such as "Emission Current (\xb5A)" use Latin-1.
+            let name = String::from_utf8(name_bytes)
+                .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect());
 
             let val = match tag_type {
                 // Java passes the group's label as the new parent, but keeps the
@@ -646,39 +649,89 @@ impl<R: Read + Seek> DmReader<R> {
                     } else {
                         name.as_str()
                     };
-                    self.parse_tag_group(depth + 1, child_parent)?
+                    self.parse_tag_group(depth + 1, child_parent, in_montage)?
                 }
-                21 => self.parse_tag_data(&name)?, // leaf
-                _ => DmValue::Int(0),
+                21 => self.parse_tag_data(&name, parent == "Dimensions")?, // leaf
+                _ => DmValue::Skipped,
             };
+
+            // Java dispatches only tags with a value. A "Microscope Info"
+            // group must not erase a preceding text leaf, and skipping a
+            // binary array must not synthesize a zero-valued property.
+            if tag_type != 21 || matches!(val, DmValue::Skipped) {
+                entries.push((name, val));
+                i += 1;
+                continue;
+            }
 
             // Capture annotation ROI shapes, mirroring the first if/else-if
             // chain in GatanReader.parseTags (GatanReader.java:651-688). This is
             // an independent dispatch from the named-field one below — Java runs
             // both for the same leaf — so it is called separately here.
-            self.capture_roi_shape(parent, &name, &val);
+            if self.capture_overlays {
+                self.capture_roi_shape(parent, &name, &val);
+            }
 
             // Capture named scalar/string leaf data fields, mirroring the
             // special-case label dispatch in GatanReader.parseTags
             // (GatanReader.java:719-749, 689-704). Java keys off the leaf's
             // stringified `value`; we read the typed DmValue directly.
-            self.capture_named_field(parent, &name, &val);
+            self.capture_named_field(&name, &val, stage_start);
+
+            // GatanReader.parseTags: addGlobalMeta(labelString, value) with
+            // NULs removed. Dimension sizes have no value. Like Java's
+            // original-metadata filter, keys need a letter and string
+            // values must not be blank.
+            if let Some(global) = &mut self.global {
+                let value = match &val {
+                    _ if parent == "Dimensions" && name.is_empty() => None,
+                    DmValue::Int(v) => Some(MetadataValue::Int(*v)),
+                    DmValue::Uint(v) => Some(match i64::try_from(*v) {
+                        Ok(v) => MetadataValue::Int(v),
+                        Err(_) => MetadataValue::Float(*v as f64),
+                    }),
+                    DmValue::Float(v) => Some(MetadataValue::Float(*v)),
+                    DmValue::Str(text) if !text.trim().is_empty() => {
+                        Some(MetadataValue::String(text.clone()))
+                    }
+                    DmValue::Group(fields) => Some(MetadataValue::String(
+                        fields
+                            .iter()
+                            .filter_map(|(_, v)| v.as_f64())
+                            .map(|v| v.to_string())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    )),
+                    _ => None,
+                };
+                if let Some(value) = value {
+                    if name.chars().any(|c| c.is_ascii_alphabetic()) {
+                        global.insert(name.trim().to_owned(), value);
+                    }
+                }
+            }
 
             // Physical pixel sizes: GatanReader collects "Scale" leaves whose
             // parent group is "Dimension" (validPhysicalSize), then "Units"
-            // leaves, keeping units no longer than the size list. The OME value
-            // is the raw scale, so no unit conversion is applied here.
+            // leaves, keeping units aligned with each axis.
             let valid_physical_size = parent == "Dimension"
-                || ((self.pixel_sizes.len() == 4 || self.units.len() == 4) && parent == "2");
+                || ((self.pixel_sizes.len() == 4
+                    || self.units.len() == 4
+                    || pending_scale.is_some())
+                    && parent == "2");
             if valid_physical_size {
                 if name == "Scale" {
                     if let Some(v) = val.as_f64() {
+                        pending_scale = pending_unit.is_none().then_some(self.pixel_sizes.len());
+                        self.units.push(pending_unit.take().unwrap_or_default());
                         self.pixel_sizes.push(v);
                     }
                 } else if name == "Units" {
-                    if self.pixel_sizes.len() == self.units.len() + 1 {
-                        if let DmValue::Str(s) = &val {
-                            self.units.push(s.clone());
+                    if let DmValue::Str(s) = &val {
+                        if let Some(index) = pending_scale.take() {
+                            self.units[index] = s.clone();
+                        } else {
+                            pending_unit = Some(s.clone());
                         }
                     }
                 }
@@ -687,7 +740,24 @@ impl<R: Read + Seek> DmReader<R> {
             entries.push((name, val));
             i += 1;
         }
-        Ok(DmValue::Group(entries))
+        if let Some(start) = stage_start {
+            // Count an empty tile once, but don't count the enclosing
+            // Stage Position container again after its unnamed children.
+            self.stage_count = self
+                .stage_count
+                .max(start + 1)
+                .max(self.stage_x.len())
+                .max(self.stage_y.len())
+                .max(self.stage_z.len());
+        }
+        let group = DmValue::Group(entries);
+        if parent == "ImageData" && first_scale < self.pixel_sizes.len() {
+            if let Some(DmValue::Bytes { offset, .. }) = group.get("Data") {
+                self.image_scales
+                    .push((*offset, first_scale..self.pixel_sizes.len()));
+            }
+        }
+        Ok(group)
     }
 
     /// Stringify a leaf value the way GatanReader does before `addGlobalMeta`
@@ -695,7 +765,7 @@ impl<R: Read + Seek> DmReader<R> {
     /// Info") and as a uniform source for numeric parsing.
     fn leaf_string(val: &DmValue) -> Option<String> {
         match val {
-            DmValue::Str(s) => Some(s.replace('\0', "")),
+            DmValue::Str(s) => Some(s.clone()),
             DmValue::Int(v) => Some(v.to_string()),
             DmValue::Uint(v) => Some(v.to_string()),
             DmValue::Float(v) => Some(v.to_string()),
@@ -784,17 +854,27 @@ impl<R: Read + Seek> DmReader<R> {
     /// (GatanReader.java:719-749 and the montage Stage Position block at
     /// 689-704). One Rust branch per Java `else if` branch; field names match
     /// the Java member variables.
-    fn capture_named_field(&mut self, parent: &str, label: &str, val: &DmValue) {
+    fn capture_named_field(&mut self, label: &str, val: &DmValue, stage_start: Option<usize>) {
         // Montage stage positions: "Stage X/Y/Z" leaves under a "Stage Position"
-        // group, only while a montage has been detected.
-        if self.found_montage && parent == "Stage Position" {
+        // group within the montage. A separate microscope Stage Position
+        // group can occur either before or after the montage.
+        // Only these three labels belong to the tile coordinates. Other
+        // properties in this group still go through Java's named dispatch.
+        let stage_values = match label {
+            "Stage X" => Some(&mut self.stage_x),
+            "Stage Y" => Some(&mut self.stage_y),
+            "Stage Z" => Some(&mut self.stage_z),
+            _ => None,
+        };
+        if let (Some(stage_start), Some(values)) = (stage_start, stage_values) {
             if let Some(v) = val.as_f64() {
-                match label {
-                    "Stage X" => self.stage_x.push(v),
-                    "Stage Y" => self.stage_y.push(v),
-                    "Stage Z" => self.stage_z.push(v),
-                    _ => {}
+                // A missing coordinate in an earlier Stage Position
+                // group must not shift this value to the previous tile.
+                // Repeated coordinates within one group still append.
+                if values.len() < stage_start {
+                    values.resize(stage_start, f64::NAN);
                 }
+                values.push(v);
             }
             return;
         }
@@ -858,6 +938,8 @@ struct DmImage {
     width: u32,
     height: u32,
     depth: u32, // Z planes
+    axis_count: usize,
+    axis_sizes: Option<[Option<f64>; 3]>,
     dm_data_type: i32,
     pixel_data_offset: u64,
     pixel_data_len: u64,
@@ -865,7 +947,7 @@ struct DmImage {
 }
 
 fn find_image_data(root: &DmValue) -> Result<DmImage> {
-    // Navigate: root → "ImageList" → entry 1 (or first if 1 is absent)
+    // Navigate: root → "ImageList" → last entry with image data.
     let image_list = root
         .get("ImageList")
         .ok_or_else(|| BioFormatsError::Format("DM3/DM4: ImageList missing".into()))?;
@@ -873,19 +955,12 @@ fn find_image_data(root: &DmValue) -> Result<DmImage> {
         .as_group()
         .ok_or_else(|| BioFormatsError::Format("DM3/DM4: ImageList is not a group".into()))?;
 
-    // Try entry at index 1 first (index 0 is often a thumbnail/reference)
-    // entries are in order, try index 1 (if present) then 0
-    let candidates: Vec<usize> = if entries.len() > 1 {
-        vec![1, 0]
-    } else {
-        vec![0]
-    };
-
-    for &idx in &candidates {
-        if let Some((_, image_entry)) = entries.get(idx) {
-            if let Some(result) = extract_image(image_entry)? {
-                return Ok(result);
-            }
+    // GatanReader keeps the last "Data" tag (and the last Dimensions and
+    // DataType) it parses, so the last ImageList entry wins; entry 0 is
+    // usually the thumbnail. Search from the end.
+    for (_, image_entry) in entries.iter().rev() {
+        if let Some(result) = extract_image(image_entry)? {
+            return Ok(result);
         }
     }
     Err(BioFormatsError::Format(
@@ -914,10 +989,14 @@ fn extract_image(entry: &DmValue) -> Result<Option<DmImage>> {
         .get(1)
         .and_then(|(_, v)| v.as_u64())
         .ok_or_else(|| BioFormatsError::UnsupportedFormat("Gatan DM height missing".into()))?;
-    let depth = dim_entries
-        .get(2)
-        .and_then(|(_, v)| v.as_u64())
-        .unwrap_or(1);
+    // Every dimension after XY indexes a separate plane. Discarding a
+    // fourth dimension makes the byte-count heuristic widen each sample.
+    // Flatten these axes in storage order without inventing time units.
+    let depth = dim_entries.iter().skip(2).try_fold(1u64, |n, (_, dim)| {
+        dim.as_u64()
+            .and_then(|d| n.checked_mul(d))
+            .ok_or_else(|| BioFormatsError::Format("Gatan DM invalid stack dimensions".into()))
+    })?;
     if width == 0 || height == 0 || depth == 0 {
         return Err(BioFormatsError::UnsupportedFormat(
             "Gatan DM image has non-positive dimensions".into(),
@@ -966,6 +1045,8 @@ fn extract_image(entry: &DmValue) -> Result<Option<DmImage>> {
         width,
         height,
         depth,
+        axis_count: dim_entries.len(),
+        axis_sizes: image_axis_sizes(img_data),
         dm_data_type,
         pixel_data_offset,
         pixel_data_len,
@@ -973,13 +1054,43 @@ fn extract_image(entry: &DmValue) -> Result<Option<DmImage>> {
     }))
 }
 
+/// A structured Dimension list belongs to one ImageData. Its order is
+/// authoritative even if a scale is missing, Y and Z have the same value,
+/// or a different ImageList entry supplies thumbnail calibrations.
+fn image_axis_sizes(image: &DmValue) -> Option<[Option<f64>; 3]> {
+    let axes = image
+        .get("Calibrations")
+        .and_then(|c| c.get("Dimension"))
+        .or_else(|| image.get("Dimension"))?
+        .as_group()?;
+    if axes.is_empty() || axes.iter().any(|(_, axis)| axis.as_group().is_none()) {
+        // Flat Scale/Units leaves need the legacy heuristic.
+        return None;
+    }
+    let mut sizes = [None; 3];
+    for (index, (label, axis)) in axes.iter().enumerate() {
+        let index = label.parse::<usize>().unwrap_or(index);
+        if let Some(size) = sizes.get_mut(index) {
+            let unit = match axis.get("Units") {
+                Some(DmValue::Str(s)) => s.as_str(),
+                _ => "",
+            };
+            *size = axis
+                .get("Scale")
+                .and_then(DmValue::as_f64)
+                .and_then(|v| dm_length_um(v, unit));
+        }
+    }
+    Some(sizes)
+}
+
 /// Select the physical pixel sizes (X, Y, Z) from the collected `Scale` values,
 /// porting GatanReader.initFile's index heuristic (GatanReader.java:282-330).
 ///
-/// The reported OME value is the raw scale (the Java unit conversion only
-/// changes the unit, not `Length.value()`), so this returns the chosen scalars.
+/// Convert selected scales to the crate's OME convention of micrometres.
 fn select_physical_sizes(
     pixel_sizes: &[f64],
+    units: &[String],
     size_y: u32,
 ) -> (Option<f64>, Option<f64>, Option<f64>) {
     const EPSILON: f64 = 1e-10; // loci.common.Constants.EPSILON
@@ -996,17 +1107,42 @@ fn select_physical_sizes(
         }
     }
 
-    let mut psx = None;
-    let mut psy = None;
-    let mut psz = None;
-    if index + 1 < n {
-        psx = Some(pixel_sizes[index]);
-        psy = Some(pixel_sizes[index + 1]);
-        if index + 2 < n {
-            psz = Some(pixel_sizes[index + 2]);
-        }
+    if index + 1 >= n {
+        return (None, None, None);
     }
-    (psx, psy, psz)
+    ordered_physical_sizes(
+        &pixel_sizes[index..],
+        units.get(index..).unwrap_or_default(),
+    )
+}
+
+fn ordered_physical_sizes(
+    pixel_sizes: &[f64],
+    units: &[String],
+) -> (Option<f64>, Option<f64>, Option<f64>) {
+    let size = |i: usize| {
+        dm_length_um(
+            *pixel_sizes.get(i)?,
+            units.get(i).map(String::as_str).unwrap_or_default(),
+        )
+    };
+    (size(0), size(1), size(2))
+}
+
+fn dm_length_um(v: f64, unit: &str) -> Option<f64> {
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
+    // Keep the legacy micrometre default for absent units. A supplied
+    // unit must identify a length, since diffraction, spectrum and time
+    // axes can have arbitrary non-spatial calibrations.
+    let factor = match unit.trim() {
+        "" | "um" | "μm" => 1.0,
+        "Å" | "Angstrom" => 1e-4,
+        unit => crate::common::ome_metadata::microns_per_unit(unit)?,
+    };
+    let size = v * factor;
+    (size.is_finite() && size > 0.).then_some(size)
 }
 
 /// Derive the channel acquisition mode from the "Microscope Info" string,
@@ -1014,25 +1150,49 @@ fn select_physical_sizes(
 /// split on '(' and the token starting with "Mode" yields the mode word; "TEM"
 /// is remapped to "Other". Returns `None` when no Mode token is present.
 fn acquisition_mode_from_info(info: Option<&str>) -> Option<String> {
-    let info = info.unwrap_or("");
-    for token in info.split('(') {
-        let token = token.trim();
-        if token.starts_with("Mode") {
-            // strip leading "Mode" word
-            let mut mode = match token.find(' ') {
-                Some(sp) => token[sp..].trim().to_string(),
-                None => token.to_string(),
-            };
-            if let Some(sp) = mode.find(' ') {
-                mode = mode[..sp].trim().to_string();
-            }
-            if mode == "TEM" {
-                mode = "Other".to_string();
-            }
-            return Some(mode);
+    // As in Java the last mode wins. A "Model" field is unrelated.
+    info?.rsplit('(').find_map(|token| {
+        let mut words = token.split(')').next()?.split_whitespace();
+        if words.next()? != "Mode" {
+            return None;
         }
-    }
-    None
+        let mode = words.next()?;
+        Some(if mode == "TEM" { "Other" } else { mode }.to_owned())
+    })
+}
+
+// OME-XML 2016-06 AcquisitionMode has no electron microscopy values
+// such as STEM. Keep the vendor mode on the reader and in Microscope Info.
+fn ome_acquisition_mode(mode: &str) -> &'static str {
+    const MODES: &[&str] = &[
+        "WideField",
+        "LaserScanningConfocalMicroscopy",
+        "SpinningDiskConfocal",
+        "SlitScanConfocal",
+        "MultiPhotonMicroscopy",
+        "StructuredIllumination",
+        "SingleMoleculeImaging",
+        "TotalInternalReflection",
+        "FluorescenceLifetime",
+        "SpectralImaging",
+        "FluorescenceCorrelationSpectroscopy",
+        "NearFieldScanningOpticalMicroscopy",
+        "SecondHarmonicGenerationImaging",
+        "PALM",
+        "STORM",
+        "STED",
+        "TIRF",
+        "FSM",
+        "LCM",
+        "BrightField",
+        "SweptFieldConfocal",
+        "SPIM",
+    ];
+    MODES
+        .iter()
+        .copied()
+        .find(|m| m.eq_ignore_ascii_case(mode))
+        .unwrap_or("Other")
 }
 
 /// Convert the parsed annotation `RoiShape`s into OME ROIs, porting the ROI
@@ -1040,8 +1200,7 @@ fn acquisition_mode_from_info(info: Option<&str>) -> Option<String> {
 ///
 /// Each shape becomes one `OmeROI` containing a single shape. The mapping is:
 /// LINE→Line, RECTANGLE→Rectangle (width/height = x2-x1, y2-y1), ELLIPSE→
-/// Ellipse (centre = x1+rx, y1+ry; radii = (x2-x1)/2, (y2-y1)/2), TEXT→Point
-/// (a label at x1,y1 — the repo `OmeShape` model has no Label/text variant).
+/// Ellipse (centre = x1+rx, y1+ry; radii = (x2-x1)/2, (y2-y1)/2), TEXT→Label.
 /// Unknown type codes are skipped, exactly as Java logs and skips them.
 fn roi_shapes_to_ome_rois(shapes: &[RoiShape]) -> Vec<crate::common::ome_metadata::OmeROI> {
     use crate::common::ome_metadata::{create_lsid, OmeROI, OmeShape};
@@ -1060,7 +1219,10 @@ fn roi_shapes_to_ome_rois(shapes: &[RoiShape]) -> Vec<crate::common::ome_metadat
                 the_t: None,
                 the_c: None,
             },
-            SHAPE_TEXT => OmeShape::Point {
+            SHAPE_TEXT => OmeShape::Label {
+                text: shape.text.clone(),
+                font_size: shape.font_size,
+                stroke_width: None,
                 x: shape.x1,
                 y: shape.y1,
                 the_z: None,
@@ -1105,6 +1267,8 @@ fn roi_shapes_to_ome_rois(shapes: &[RoiShape]) -> Vec<crate::common::ome_metadat
 // ── Reader ────────────────────────────────────────────────────────────────────
 
 pub struct GatanReader {
+    file: Option<File>,
+    level: MetadataLevel,
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     pixel_data_offset: u64,
@@ -1151,6 +1315,8 @@ pub struct GatanReader {
 impl GatanReader {
     pub fn new() -> Self {
         GatanReader {
+            file: None,
+            level: MetadataLevel::All,
             path: None,
             meta: None,
             pixel_data_offset: 0,
@@ -1218,7 +1384,8 @@ impl GatanReader {
     pub fn found_montage(&self) -> bool {
         self.found_montage
     }
-    /// Per-tile montage stage positions (X, Y, Z lists).
+    /// Per-tile montage stage positions (X, Y, Z lists). Missing entries
+    /// within a list are NaN. Trailing missing entries are omitted.
     pub fn stage_positions(&self) -> (&[f64], &[f64], &[f64]) {
         (&self.stage_x, &self.stage_y, &self.stage_z)
     }
@@ -1252,17 +1419,17 @@ impl FormatReader for GatanReader {
         matches!(v, 3 | 4)
     }
 
+    fn set_metadata_options(&mut self, options: MetadataOptions) {
+        self.level = options.level;
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let f = File::open(path).map_err(BioFormatsError::Io)?;
-        let r = BufReader::new(f);
-
-        // Read header
+        let file_len = f.metadata()?.len();
+        let mut r = BufReader::new(f);
         let mut header = [0u8; 16];
-        {
-            let mut rf = File::open(path).map_err(BioFormatsError::Io)?;
-            rf.read_exact(&mut header).map_err(BioFormatsError::Io)?;
-        }
+        r.read_exact(&mut header)?;
 
         let version = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
         if version != 3 && version != 4 {
@@ -1270,8 +1437,7 @@ impl FormatReader for GatanReader {
         }
         let dm4 = version == 4;
 
-        // Byte order field: Java does `m.littleEndian = in.readInt() != 1`.
-        // So a value of 1 means big-endian; anything else means little-endian.
+        // The flag describes payloads only. Structural fields stay big-endian.
         let bo_off = if dm4 { 12 } else { 8 };
         let byte_order = u32::from_be_bytes([
             header[bo_off],
@@ -1279,18 +1445,19 @@ impl FormatReader for GatanReader {
             header[bo_off + 2],
             header[bo_off + 3],
         ]);
-        let le = byte_order != 1;
 
-        // `adjustEndianness` is true unless the tag count looks invalid (see Java
-        // GatanReader.initFile). When set, 4/8-byte structural scalars and the
-        // Dimensions ints are read with the opposite byte order via flip helpers.
+        let le = byte_order != 0;
         let mut dm = DmReader {
+            stage_count: 0,
+            capture_overlays: self.level == MetadataLevel::All,
+            global: (self.level != MetadataLevel::Minimal).then(HashMap::new),
             r,
+            file_len,
             dm4,
             le,
-            adjust_endianness: true,
             pixel_sizes: Vec::new(),
             units: Vec::new(),
+            image_scales: Vec::new(),
             signed: false,
             gamma: None,
             mag: None,
@@ -1308,16 +1475,14 @@ impl FormatReader for GatanReader {
             shapes: Vec::new(),
         };
 
-        // Seek past the file header to the root tag group
-        let _root_offset = if dm4 { 24u64 } else { 16u64 }; // version(4) + size(4/8) + byteorder(4)
-                                                            // Actually:
-                                                            // DM3: version(4) + filesize(4) + byteorder(4) = 12 bytes → root at 12
-                                                            // DM4: version(4) + filesize(8) + byteorder(4) = 16 bytes → root at 16
+        // DM4 uses an eight-byte file length in place of DM3's four.
         let root_off = if dm4 { 16u64 } else { 12u64 };
         dm.r.seek(SeekFrom::Start(root_off))
             .map_err(BioFormatsError::Io)?;
 
-        let root = dm.parse_tag_group(0, "").map_err(BioFormatsError::Io)?;
+        let root = dm
+            .parse_tag_group(0, "", false)
+            .map_err(BioFormatsError::Io)?;
         let pixel_sizes = std::mem::take(&mut dm.pixel_sizes);
         let units = std::mem::take(&mut dm.units);
         // Captured data fields (mirroring GatanReader member variables).
@@ -1358,7 +1523,15 @@ impl FormatReader for GatanReader {
                 "Gatan DM image has zero pixels".into(),
             ));
         }
-        let derived_bytes = img.pixel_data_len as usize / pixel_count;
+        if !img.pixel_data_len.is_multiple_of(pixel_count as u64) {
+            return Err(BioFormatsError::InvalidData(
+                "Gatan DM pixel payload does not contain whole samples".into(),
+            ));
+        }
+        let derived_bytes = (img.pixel_data_len / pixel_count as u64) as usize;
+        // DigitalMicrograph stores color pixels as B,G,R,A bytes.
+        // Preserve the scalar fallback for legacy one-byte type 23 arrays.
+        let bgra = matches!(img.dm_data_type, 8 | 23) && derived_bytes == 4;
         if derived_bytes != bytes_per_pixel {
             // Java sources `signed` from the LowLimit tag (GatanReader.java:258).
             // We now capture that tag; fall back to the DataType's own
@@ -1379,66 +1552,65 @@ impl FormatReader for GatanReader {
             )));
         }
 
-        let mut meta_map: HashMap<String, MetadataValue> = HashMap::new();
-        if !img.name.is_empty() {
-            meta_map.insert("name".into(), MetadataValue::String(img.name));
-        }
-        meta_map.insert("dm_version".into(), MetadataValue::Int(version as i64));
-        meta_map.insert(
-            "dm_data_type".into(),
-            MetadataValue::Int(img.dm_data_type as i64),
-        );
-        // Surface the captured scalar data fields into series metadata, mirroring
-        // GatanReader's addGlobalMeta of these named tags. Keys use the Java tag
-        // label so downstream consumers see the same names.
-        if let Some(v) = gamma {
-            meta_map.insert("Gamma".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = mag {
-            meta_map.insert("Indicated Magnification".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = voltage {
-            meta_map.insert("Voltage".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = sample_time {
-            meta_map.insert("Sample Time".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = timestamp {
+        let mut meta_map: HashMap<String, MetadataValue> = dm.global.take().unwrap_or_default();
+        if self.level != MetadataLevel::Minimal {
+            if !img.name.is_empty() {
+                meta_map.insert("name".into(), MetadataValue::String(img.name));
+            }
+            meta_map.insert("dm_version".into(), MetadataValue::Int(version as i64));
             meta_map.insert(
-                "Acquisition Start Time (epoch)".into(),
-                MetadataValue::Int(v),
+                "dm_data_type".into(),
+                MetadataValue::Int(img.dm_data_type as i64),
             );
+            // Surface the captured scalar data fields into series metadata, mirroring
+            // GatanReader's addGlobalMeta of these named tags. Keys use the Java tag
+            // label so downstream consumers see the same names.
+            if let Some(v) = gamma {
+                meta_map.insert("Gamma".into(), MetadataValue::Float(v));
+            }
+            if let Some(v) = mag {
+                meta_map.insert("Indicated Magnification".into(), MetadataValue::Float(v));
+            }
+            if let Some(v) = voltage {
+                meta_map.insert("Voltage".into(), MetadataValue::Float(v));
+            }
+            if let Some(v) = sample_time {
+                meta_map.insert("Sample Time".into(), MetadataValue::Float(v));
+            }
+            if let Some(v) = timestamp {
+                meta_map.insert(
+                    "Acquisition Start Time (epoch)".into(),
+                    MetadataValue::Int(v),
+                );
+            }
+            if let Some(s) = &info {
+                meta_map.insert("Microscope Info".into(), MetadataValue::String(s.clone()));
+            }
+            if let Some(v) = pos_x {
+                meta_map.insert("xPos".into(), MetadataValue::Float(v));
+            }
+            if let Some(v) = pos_y {
+                meta_map.insert("yPos".into(), MetadataValue::Float(v));
+            }
+            if let Some(v) = pos_z {
+                meta_map.insert("Specimen position".into(), MetadataValue::Float(v));
+            }
         }
-        if let Some(s) = &info {
-            meta_map.insert("Microscope Info".into(), MetadataValue::String(s.clone()));
-        }
-        if let Some(v) = pos_x {
-            meta_map.insert("xPos".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = pos_y {
-            meta_map.insert("yPos".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = pos_z {
-            meta_map.insert("Specimen position".into(), MetadataValue::Float(v));
-        }
-
         let mut meta = ImageMetadata {
             size_x: img.width,
             size_y: img.height,
             size_z: image_count,
-            size_c: 1,
+            size_c: if bgra { 4 } else { 1 },
             size_t: 1,
             pixel_type,
-            bits_per_pixel: (bytes_per_pixel * 8) as u16,
+            bits_per_pixel: (pixel_type.bytes_per_sample() * 8) as u16,
             image_count,
             // GatanReader hard-codes dimensionOrder = "XYZTC" (GatanReader.java:253).
             dimension_order: DimensionOrder::XYZTC,
-            is_rgb: false,
-            is_interleaved: false,
+            is_rgb: bgra,
+            is_interleaved: bgra,
             is_indexed: false,
-            // Java forces m.littleEndian = true before populating pixels
-            // (GatanReader.initFile line 242); pixel data is always little-endian.
-            is_little_endian: true,
+            is_little_endian: le,
             resolution_count: 1,
             thumbnail: false,
             series_metadata: meta_map,
@@ -1449,19 +1621,40 @@ impl FormatReader for GatanReader {
         };
 
         let mut montage_series_count = 1usize;
-        if found_montage && stage_x.len() > 1 && meta.size_z > 1 {
-            montage_series_count = stage_x.len();
+        // Only split complete montages. Integer division would otherwise
+        // discard trailing planes or even leave every series empty.
+        let tiles = dm.stage_count;
+        if found_montage && tiles > 1 && (meta.size_z as usize).is_multiple_of(tiles) {
+            montage_series_count = tiles;
             meta.size_z /= montage_series_count as u32;
-            meta.image_count = meta
-                .size_z
-                .checked_mul(meta.size_c)
-                .and_then(|n| n.checked_mul(meta.size_t))
-                .ok_or_else(|| BioFormatsError::Format("Gatan DM image count overflows".into()))?;
+            meta.image_count = meta.size_z;
         }
 
-        let (psx, psy, psz) = select_physical_sizes(&pixel_sizes, img.height);
-        let _ = units; // units only affect the OME unit, not the reported value
+        let (psx, psy, psz) = match img.axis_sizes {
+            Some([x, y, z]) => (x, y, z),
+            None if dm.image_scales.is_empty() => {
+                // Older files can place the calibration outside ImageData.
+                select_physical_sizes(&pixel_sizes, &units, img.height)
+            }
+            None => dm
+                .image_scales
+                .iter()
+                .find(|(offset, _)| *offset == img.pixel_data_offset)
+                .map(|(_, range)| {
+                    let scales = &pixel_sizes[range.clone()];
+                    let units = &units[range.clone()];
+                    // A complete flat list in the selected image already
+                    // follows dimension order, even when Y and Z coincide.
+                    if scales.len() == img.axis_count {
+                        ordered_physical_sizes(scales, units)
+                    } else {
+                        select_physical_sizes(scales, units, img.height)
+                    }
+                })
+                .unwrap_or_default(),
+        };
 
+        self.file = Some(dm.r.into_inner());
         self.meta = Some(meta);
         self.pixel_data_offset = img.pixel_data_offset;
         self.pixel_data_len = img.pixel_data_len;
@@ -1493,6 +1686,7 @@ impl FormatReader for GatanReader {
 
     fn close(&mut self) -> Result<()> {
         self.path = None;
+        self.file = None;
         self.meta = None;
         self.pixel_data_offset = 0;
         self.pixel_data_len = 0;
@@ -1551,31 +1745,8 @@ impl FormatReader for GatanReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let bps = meta.pixel_type.bytes_per_sample();
-        let plane_bytes = (meta.size_x * meta.size_y) as usize * bps;
-        let absolute_plane = self
-            .current_series
-            .checked_mul(meta.image_count as usize)
-            .and_then(|base| base.checked_add(plane_index as usize))
-            .ok_or_else(|| BioFormatsError::Format("Gatan plane offset overflows".into()))?;
-        let start = absolute_plane * plane_bytes;
-        let end = start + plane_bytes;
-        if end as u64 > self.pixel_data_len {
-            return Err(BioFormatsError::InvalidData(
-                "DM plane out of range in data".into(),
-            ));
-        }
-        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-        read_bytes_at(
-            &mut file,
-            self.pixel_data_offset + start as u64,
-            plane_bytes,
-        )
+        let meta = self.metadata();
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -1590,19 +1761,12 @@ impl FormatReader for GatanReader {
         if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        let x2 = x
-            .checked_add(w)
-            .ok_or_else(|| BioFormatsError::Format("Gatan region width overflows".into()))?;
-        let y2 = y
-            .checked_add(h)
-            .ok_or_else(|| BioFormatsError::Format("Gatan region height overflows".into()))?;
-        if x2 > meta.size_x || y2 > meta.size_y {
-            return Err(BioFormatsError::Format(
-                "Gatan region is outside image bounds".into(),
-            ));
-        }
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let bps = meta.pixel_type.bytes_per_sample();
+        validate_region("Gatan", meta.size_x, meta.size_y, x, y, w, h)?;
+        let bps = if meta.is_rgb {
+            4
+        } else {
+            meta.pixel_type.bytes_per_sample()
+        };
         let src_row_bytes = meta.size_x as usize * bps;
         let dst_row_bytes = w as usize * bps;
         let plane_bytes = src_row_bytes
@@ -1616,36 +1780,29 @@ impl FormatReader for GatanReader {
         let plane_start = absolute_plane
             .checked_mul(plane_bytes)
             .ok_or_else(|| BioFormatsError::Format("Gatan plane offset overflows".into()))?;
-        if plane_start as u64 + plane_bytes as u64 > self.pixel_data_len {
+        if plane_start
+            .checked_add(plane_bytes)
+            .is_none_or(|end| end as u64 > self.pixel_data_len)
+        {
             return Err(BioFormatsError::InvalidData(
                 "DM plane out of range in data".into(),
             ));
         }
-        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-        let mut out = vec![0u8; dst_row_bytes * h as usize];
-        for row in 0..h as usize {
-            let src = plane_start + (y as usize + row) * src_row_bytes + x as usize * bps;
-            let dst = row * dst_row_bytes;
-            if src as u64 + dst_row_bytes as u64 > self.pixel_data_len {
-                return Err(BioFormatsError::InvalidData(
-                    "DM region out of range in data".into(),
-                ));
+        let offset = self.pixel_data_offset + plane_start as u64;
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let mut out = vec![0; dst_row_bytes * h as usize];
+        let start = offset + u64::from(y) * src_row_bytes as u64 + u64::from(x) * bps as u64;
+        read_raw_rows(file, start, src_row_bytes as u64, dst_row_bytes, &mut out)?;
+        if meta.is_rgb {
+            for pixel in out.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
             }
-            let row_data = read_bytes_at(
-                &mut file,
-                self.pixel_data_offset + src as u64,
-                dst_row_bytes,
-            )?;
-            out[dst..dst + dst_row_bytes].copy_from_slice(&row_data);
         }
         Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let (tw, th) = (meta.size_x.min(256), meta.size_y.min(256));
-        let (tx, ty) = ((meta.size_x - tw) / 2, (meta.size_y - th) / 2);
-        self.open_bytes_region(plane_index, tx, ty, tw, th)
+        crate::common::thumbnail::region_thumbnail(self, plane_index)
     }
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
@@ -1656,14 +1813,38 @@ impl FormatReader for GatanReader {
         let meta = self.meta.as_ref()?;
         let mut ome = OmeMetadata::from_image_metadata(meta);
 
+        // A montage is one acquisition. Keep image indices stable when the
+        // caller switches tiles, including in the minimal metadata view.
+        let expand_tiles = |ome: &mut OmeMetadata| {
+            if self.montage_series_count > 1 {
+                let digits = (self.montage_series_count + 1).to_string().len();
+                let template = ome.images[0].clone();
+                ome.images.resize(self.montage_series_count, template);
+                for (i, image) in ome.images.iter_mut().enumerate() {
+                    image.name = Some(format!("Tile #{:0width$}", i + 1, width = digits));
+                }
+            } else if let Some(path) = &self.path {
+                ome.images[0].name = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_string);
+            }
+        };
+        let img = ome.images.get_mut(0)?;
+        if self.level == MetadataLevel::Minimal {
+            expand_tiles(&mut ome);
+            return Some(ome);
+        }
         // Instrument with one objective (nominal magnification = `mag`) and one
         // detector, mirroring GatanReader.initFile (GatanReader.java:332-343).
         let instrument = OmeInstrument {
             id: Some(create_lsid("Instrument", &[0])),
             objectives: vec![OmeObjective {
                 id: Some(create_lsid("Objective", &[0, 0])),
-                correction: Some("Unknown".to_string()),
-                immersion: Some("Unknown".to_string()),
+                // MetadataTools.getCorrection/getImmersion("Unknown") return
+                // OTHER; "Unknown" is not a valid OME enumeration value.
+                correction: Some("Other".to_string()),
+                immersion: Some("Other".to_string()),
                 nominal_magnification: self.mag,
                 ..Default::default()
             }],
@@ -1675,30 +1856,13 @@ impl FormatReader for GatanReader {
         };
         ome.instruments = vec![instrument];
 
-        let img = ome.images.get_mut(0)?;
-
-        // Image name: GatanReader sets "Tile #N" for split montage series.
-        if self.found_montage && self.montage_series_count > 1 {
-            let digits = (self.montage_series_count + 1).to_string().len();
-            img.name = Some(format!(
-                "Tile #{:0width$}",
-                self.current_series + 1,
-                width = digits
-            ));
-        } else if let Some(path) = &self.path {
-            img.name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string);
-        }
-
         img.physical_size_x = self.physical_size_x;
         img.physical_size_y = self.physical_size_y;
         img.physical_size_z = self.physical_size_z;
 
         // Link instrument + objective, and attach detector settings voltage and
         // the derived acquisition mode to the single channel (Java sets these per
-        // series; we have one series, GatanReader.java:369-378).
+        // series, GatanReader.java:369-378).
         img.instrument_ref = Some(0);
         img.objective_ref = Some(0);
         if img.channels.is_empty() {
@@ -1711,44 +1875,50 @@ impl FormatReader for GatanReader {
             ch.detector_ref = Some(create_lsid("Detector", &[0, 0]));
             ch.detector_settings_voltage = self.voltage;
             if let Some(mode) = &self.acquisition_mode {
-                ch.acquisition_mode = Some(mode.clone());
+                ch.acquisition_mode = Some(ome_acquisition_mode(mode).to_owned());
             }
         }
 
         // Plane positions and exposure time. Java sets montage stage positions
         // per series when found (GatanReader.java:380-389).
-        let (px, py, pz) = if self.found_montage && !self.stage_x.is_empty() {
-            (
-                self.stage_x.get(self.current_series).copied(),
-                self.stage_y.get(self.current_series).copied(),
-                self.stage_z.get(self.current_series).copied(),
-            )
-        } else {
-            (self.pos_x, self.pos_y, self.pos_z)
-        };
-        let c_size = meta.size_c.max(1);
-        let z_size = meta.size_z.max(1);
-        img.planes = (0..meta.image_count)
-            .map(|p| OmePlane {
-                the_z: (p / c_size) % z_size,
-                the_c: p % c_size,
-                the_t: p / (c_size * z_size),
-                delta_t: None,
-                exposure_time: self.sample_time,
-                position_x: px,
-                position_y: py,
-                position_z: pz,
-                // GatanReader.java:693-701, 737-745: new Length(.., UNITS.REFERENCEFRAME)
-                position_x_unit: px.map(|_| "reference frame".to_string()),
-                position_y_unit: py.map(|_| "reference frame".to_string()),
-                position_z_unit: pz.map(|_| "reference frame".to_string()),
-            })
-            .collect();
+        expand_tiles(&mut ome);
+        for (index, img) in ome.images.iter_mut().enumerate() {
+            let stage = |values: &[f64]| values.get(index).copied().filter(|v| v.is_finite());
+            let (px, py, pz) = if self.found_montage
+                && !(self.stage_x.is_empty() && self.stage_y.is_empty() && self.stage_z.is_empty())
+            {
+                (
+                    stage(&self.stage_x),
+                    stage(&self.stage_y),
+                    stage(&self.stage_z),
+                )
+            } else {
+                (self.pos_x, self.pos_y, self.pos_z)
+            };
+            let c_size = if meta.is_rgb { 1 } else { meta.size_c.max(1) };
+            let z_size = meta.size_z.max(1);
+            img.planes = (0..meta.image_count)
+                .map(|p| OmePlane {
+                    the_z: (p / c_size) % z_size,
+                    the_c: p % c_size,
+                    the_t: p / (c_size * z_size),
+                    delta_t: None,
+                    exposure_time: self.sample_time,
+                    position_x: px,
+                    position_y: py,
+                    position_z: pz,
+                    // GatanReader.java:693-701, 737-745: new Length(.., UNITS.REFERENCEFRAME)
+                    position_x_unit: px.map(|_| "reference frame".to_string()),
+                    position_y_unit: py.map(|_| "reference frame".to_string()),
+                    position_z_unit: pz.map(|_| "reference frame".to_string()),
+                })
+                .collect();
+        }
 
-        // Emit annotation ROIs (GatanReader.java:397-460). Java guards this on
-        // metadata level != NO_OVERLAYS; we emit them whenever any were parsed.
-        if !self.shapes.is_empty() {
+        // GatanReader.createROI associates document annotations with image 0.
+        if self.level == MetadataLevel::All && !self.shapes.is_empty() {
             ome.rois = roi_shapes_to_ome_rois(&self.shapes);
+            ome.images[0].roi_refs = ome.rois.iter().filter_map(|roi| roi.id.clone()).collect();
         }
 
         Some(ome)
@@ -1773,6 +1943,7 @@ fn dm2_pixel_type_from_bytes(bpp: i32, signed: bool) -> Result<PixelType> {
         (2, true) => Ok(PixelType::Int16),
         // GatanDM2Reader passes fp=true, so 4-byte data is treated as float.
         (4, _) => Ok(PixelType::Float32),
+        (8, _) => Ok(PixelType::Float64),
         other => Err(BioFormatsError::Format(format!(
             "DM2: unsupported bytes-per-pixel/signed combination {other:?}"
         ))),
@@ -1845,24 +2016,56 @@ impl<'a> Be<'a> {
     }
 }
 
+fn read_dm2_metadata(
+    mut input: impl Read,
+    minimal: bool,
+) -> std::io::Result<HashMap<String, MetadataValue>> {
+    let mut meta = HashMap::new();
+    let mut footer = Vec::new();
+    if minimal {
+        // The name and timestamp usually precede the numeric tag list.
+        // Probe one buffer, retrying from the same bytes if a tag spans it.
+        const PREFIX: u64 = 8192;
+        input.by_ref().take(PREFIX).read_to_end(&mut footer)?;
+        if parse_dm2_metadata(&footer, true, &mut meta) || footer.len() < PREFIX as usize {
+            return Ok(meta);
+        }
+        meta.clear();
+    }
+    input.read_to_end(&mut footer)?;
+    parse_dm2_metadata(&footer, minimal, &mut meta);
+    Ok(meta)
+}
+
 /// Port of the GatanDM2Reader.initFile label/value scan plus parseExtraTags.
-/// Collects all label/value pairs into `meta` and returns (name, date, time).
+/// Return true only if the minimal fields are complete independently of EOF.
 fn parse_dm2_metadata(
     bytes: &[u8],
-    start: usize,
+    minimal: bool,
     meta: &mut HashMap<String, MetadataValue>,
-) -> (Option<String>, Option<String>, Option<String>) {
-    let mut s = Be::new(bytes, start);
-    let mut date: Option<String> = None;
-    let mut time: Option<String> = None;
-    let mut name: Option<String> = None;
-
+) -> bool {
+    let mut s = Be::new(bytes, 0);
+    let mut depends_on_eof = false;
     while s.pointer() < s.len() {
+        if minimal
+            && meta.contains_key("Acquisition Date")
+            && meta.contains_key("Acquisition Time")
+            && meta.contains_key("Name")
+        {
+            return !depends_on_eof;
+        }
         let mut strlen = s.read_short();
         if strlen == 0 || strlen > 255 {
+            // The alternate label starts after the gap. A clamped skip
+            // followed by the ten-byte retry can revisit this same tag.
+            if s.len() - s.pointer() < 35 + 2 {
+                break;
+            }
             s.skip(35);
             strlen = s.read_short();
             if strlen < 0 || (strlen as usize) + s.pointer() >= s.len() {
+                // A longer footer could make this first label valid.
+                depends_on_eof |= strlen >= 0;
                 let back = s.pointer().saturating_sub(10);
                 s.seek(back);
                 strlen = s.read_short();
@@ -1898,8 +2101,10 @@ fn parse_dm2_metadata(
             } else if block != 0 {
                 s.skip(15);
             }
+            // The numeric tag list is the final section. Its trailing
+            // padding or incomplete header is never a new text label.
             parse_dm2_extra_tags(&mut s, meta);
-            continue;
+            break;
         } else if block >= 0x0100_0000 {
             s.skip(34);
             strlen = s.read_short();
@@ -1919,8 +2124,13 @@ fn parse_dm2_metadata(
             break;
         }
         let type_str = s.read_string(len as usize);
-        let _extra = s.read_int() - 2;
+        s.skip(4); // unused extra field
         let mut count = s.read_int();
+        // Count is the payload size in bytes for every DM2 value type.
+        // Never synthesize bool/short values from the EOF sentinel.
+        if count < 0 || count as usize > s.len() - s.pointer() {
+            break;
+        }
 
         match type_str.as_str() {
             "TEXT" => {
@@ -2003,43 +2213,33 @@ fn parse_dm2_metadata(
                     }
                 }
             }
-            _ => {
-                if count < 0 || (count as usize) + s.pointer() > s.len() {
-                    break;
-                }
-                s.skip(count as usize);
-            }
+            _ => s.skip(count as usize),
         }
 
         s.skip(16);
-        meta.insert(label.clone(), MetadataValue::String(value.clone()));
-
-        match label.as_str() {
-            "Acquisition Date" => {
-                let mut d = value.clone();
-                if let Some(slash) = d.rfind('/') {
-                    let year = &d[slash + 1..];
-                    if year.len() < 2 {
-                        d = format!("{}0{}", &d[..slash + 1], year);
-                    }
-                }
-                date = Some(d);
-            }
-            "Acquisition Time" => time = Some(value.clone()),
-            "Name" => name = Some(value.clone()),
-            _ => {}
-        }
+        meta.insert(label, MetadataValue::String(value));
     }
-
-    (name, date, time)
+    false
 }
 
 /// Port of GatanDM2Reader.parseExtraTags (reads to EOF).
 fn parse_dm2_extra_tags(s: &mut Be<'_>, meta: &mut HashMap<String, MetadataValue>) {
-    while s.pointer() < s.len() {
+    while s.len() - s.pointer() >= 6 {
         let tag = s.read_short();
         let length = s.read_int();
-        let value = if length == 4 {
+        if length < 0 || length as usize > s.len() - s.pointer() {
+            break;
+        }
+        // Tag 53 is text even when the unit fits in a numeric field (e.g. "nm").
+        let value = if tag == 53 {
+            let start = s.pointer();
+            s.skip(length as usize);
+            let bytes = &s.data[start..s.pointer()];
+            let raw = bytes.split(|&b| b == 0).next().unwrap_or_default();
+            std::str::from_utf8(raw)
+                .map(str::to_owned)
+                .unwrap_or_else(|_| raw.iter().copied().map(char::from).collect())
+        } else if length == 4 {
             let p = s.pointer();
             if p + 4 > s.len() {
                 break;
@@ -2052,9 +2252,6 @@ fn parse_dm2_extra_tags(s: &mut Be<'_>, meta: &mut HashMap<String, MetadataValue
         } else if length == 1 {
             s.read_u8().to_string()
         } else {
-            if length < 0 {
-                break;
-            }
             let raw = s.read_string(length as usize);
             match raw.find('\0') {
                 Some(i) => raw[..i].to_string(),
@@ -2081,7 +2278,74 @@ fn parse_dm2_extra_tags(s: &mut Be<'_>, meta: &mut HashMap<String, MetadataValue
     }
 }
 
+// GatanDM2Reader tries US date order first, then day/month, with either
+// 24-hour time or a separate AM/PM suffix. Retain the local wall clock.
+fn dm2_acquisition_date(date: &str, time: &str) -> Option<String> {
+    let (a, rest) = date.trim().split_once('/')?;
+    let (b, raw_year) = rest.split_once('/')?;
+    let (mut month, mut day) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
+    if month > 12 {
+        std::mem::swap(&mut month, &mut day);
+    }
+    let leap = |y: u32| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    let mut year = raw_year.parse::<u32>().ok()?;
+    match raw_year.len() {
+        1 | 2 => {
+            // SimpleDateFormat's two-digit window begins 80 years ago.
+            let mut days = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_secs()
+                / 86400;
+            let mut now = 1970;
+            while let Some(left) = days.checked_sub(365 + u64::from(leap(now))) {
+                now += 1;
+                days = left;
+            }
+            let first = now - 80;
+            year += first / 100 * 100;
+            if year < first {
+                year += 100;
+            }
+        }
+        4 if year != 0 => {}
+        _ => return None,
+    }
+    let max_day = match month {
+        2 if leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        1..=12 => 31,
+        _ => return None,
+    };
+    let mut parts = time.split_whitespace();
+    let (hour, rest) = parts.next()?.split_once(':')?;
+    let (minute, second) = rest.split_once(':')?;
+    let mut hour = hour.parse::<u32>().ok()?;
+    let minute = minute.parse::<u32>().ok()?;
+    let second = second.parse::<u32>().ok()?;
+    if let Some(period) = parts.next() {
+        if !(1..=12).contains(&hour) || parts.next().is_some() {
+            return None;
+        }
+        hour %= 12;
+        if period.eq_ignore_ascii_case("PM") {
+            hour += 12;
+        } else if !period.eq_ignore_ascii_case("AM") {
+            return None;
+        }
+    }
+    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
+    ))
+}
+
 pub struct GatanDm2Reader {
+    level: MetadataLevel,
+    file: Option<File>,
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     data_offset: u64,
@@ -2090,6 +2354,8 @@ pub struct GatanDm2Reader {
 impl GatanDm2Reader {
     pub fn new() -> Self {
         GatanDm2Reader {
+            level: MetadataLevel::All,
+            file: None,
             path: None,
             meta: None,
             data_offset: DM2_HEADER_SIZE,
@@ -2117,13 +2383,20 @@ impl FormatReader for GatanDm2Reader {
             && i32::from_be_bytes([header[0], header[1], header[2], header[3]]) == DM2_MAGIC_BYTES
     }
 
+    fn set_metadata_options(&mut self, options: MetadataOptions) {
+        self.level = options.level;
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         // Port of GatanDM2Reader.initFile (big-endian, ISO-8859-1 strings).
-        let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if bytes.len() < 24 {
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut bytes = [0u8; DM2_HEADER_SIZE as usize];
+        if file_len < DM2_HEADER_SIZE {
             return Err(BioFormatsError::Format("DM2 file is too short".into()));
         }
+        file.read_exact(&mut bytes)?;
 
         let magic = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
         if magic != DM2_MAGIC_BYTES {
@@ -2147,8 +2420,6 @@ impl FormatReader for GatanDm2Reader {
         let pixel_type = dm2_pixel_type_from_bytes(bpp, signed)?;
         let bps = pixel_type.bytes_per_sample();
 
-        let mut meta_map: HashMap<String, MetadataValue> = HashMap::new();
-
         // Tag/metadata scan, starting after the pixel plane plus the 35-byte gap
         // that GatanDM2Reader skips (skipBytes(planeSize + 35)).
         let plane_size = (width as usize)
@@ -2158,23 +2429,13 @@ impl FormatReader for GatanDm2Reader {
         let required_len = (DM2_HEADER_SIZE as usize)
             .checked_add(plane_size)
             .ok_or_else(|| BioFormatsError::Format("DM2 file size overflows".into()))?;
-        if bytes.len() < required_len {
+        if file_len < required_len as u64 {
             return Err(BioFormatsError::UnsupportedFormat(format!(
-                "DM2 pixel payload is shorter than declared ({} < {required_len})",
-                bytes.len()
+                "DM2 pixel payload is shorter than declared ({file_len} < {required_len})"
             )));
         }
-        let scan_start = DM2_HEADER_SIZE as usize + plane_size + 35;
-        let (name, date, time) = parse_dm2_metadata(&bytes, scan_start, &mut meta_map);
-        if let Some(n) = name {
-            meta_map.insert("Name".into(), MetadataValue::String(n));
-        }
-        if let Some(d) = date {
-            meta_map.insert("Acquisition Date".into(), MetadataValue::String(d));
-        }
-        if let Some(t) = time {
-            meta_map.insert("Acquisition Time".into(), MetadataValue::String(t));
-        }
+        file.seek(SeekFrom::Start(required_len as u64 + 35))?;
+        let meta_map = read_dm2_metadata(&mut file, self.level == MetadataLevel::Minimal)?;
 
         let meta = ImageMetadata {
             size_x: width,
@@ -2200,6 +2461,7 @@ impl FormatReader for GatanDm2Reader {
             modulo_t: None,
         };
 
+        self.file = Some(file);
         self.meta = Some(meta);
         self.data_offset = DM2_HEADER_SIZE;
         self.path = Some(path.to_path_buf());
@@ -2208,6 +2470,7 @@ impl FormatReader for GatanDm2Reader {
 
     fn close(&mut self) -> Result<()> {
         self.path = None;
+        self.file = None;
         self.meta = None;
         self.data_offset = DM2_HEADER_SIZE;
         Ok(())
@@ -2237,21 +2500,8 @@ impl FormatReader for GatanDm2Reader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let bps = meta.pixel_type.bytes_per_sample();
-        let plane_bytes = meta.size_x as usize * meta.size_y as usize * bps;
-        let file_offset = self.data_offset + plane_index as u64 * plane_bytes as u64;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        use std::io::Seek;
-        f.seek(std::io::SeekFrom::Start(file_offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
+        let meta = self.metadata();
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -2262,16 +2512,28 @@ impl FormatReader for GatanDm2Reader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("DM2", &full, meta, 1, x, y, w, h)
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("Gatan", meta.size_x, meta.size_y, x, y, w, h)?;
+        let bps = if meta.is_rgb {
+            4
+        } else {
+            meta.pixel_type.bytes_per_sample()
+        };
+        let src_row_bytes = meta.size_x as usize * bps;
+        let dst_row_bytes = w as usize * bps;
+        let offset = self.data_offset;
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let mut out = vec![0; dst_row_bytes * h as usize];
+        let start = offset + u64::from(y) * src_row_bytes as u64 + u64::from(x) * bps as u64;
+        read_raw_rows(file, start, src_row_bytes as u64, dst_row_bytes, &mut out)?;
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let (tw, th) = (meta.size_x.min(256), meta.size_y.min(256));
-        let (tx, ty) = ((meta.size_x - tw) / 2, (meta.size_y - th) / 2);
-        self.open_bytes_region(plane_index, tx, ty, tw, th)
+        crate::common::thumbnail::region_thumbnail(self, plane_index)
     }
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
@@ -2290,14 +2552,53 @@ impl FormatReader for GatanDm2Reader {
             }
         };
 
-        // GatanDM2Reader.parseExtraTags stores tags 31/32 as pixelSizeX/Y and
-        // writes them to OME in micrometers. It only warns on non-um units, so
-        // preserve the Java value here regardless of the unit tag.
-        image.physical_size_x = get_physical("Physical width");
-        image.physical_size_y = get_physical("Physical height");
-
-        if let Some(MetadataValue::String(name)) = meta.series_metadata.get("Name") {
-            image.name = Some(name.clone());
+        use crate::common::ome_metadata::{
+            create_lsid, OmeDetector, OmeExperimenter, OmeInstrument,
+        };
+        let text = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::String(value)) => Some(value.trim()).filter(|v| !v.is_empty()),
+            _ => None,
+        };
+        // Preserve the original calibration in series metadata. OME uses µm.
+        let unit = text("Physical size units").unwrap_or_default();
+        image.physical_size_x = get_physical("Physical width").and_then(|v| dm_length_um(v, unit));
+        image.physical_size_y = get_physical("Physical height").and_then(|v| dm_length_um(v, unit));
+        image.name = text("Name")
+            .map(str::to_owned)
+            .or_else(|| self.path.as_ref()?.file_name()?.to_str().map(str::to_owned));
+        if let (Some(date), Some(time)) = (text("Acquisition Date"), text("Acquisition Time")) {
+            image.acquisition_date = dm2_acquisition_date(date, time);
+        }
+        let mut instrument = OmeInstrument {
+            id: Some(create_lsid("Instrument", &[0])),
+            ..Default::default()
+        };
+        image.instrument_ref = Some(0);
+        if let Some(bin) = get_physical("Binning").filter(|n| n.is_finite() && *n >= 1.) {
+            let id = create_lsid("Detector", &[0, 0]);
+            instrument.detectors.push(OmeDetector {
+                id: Some(id.clone()),
+                ..Default::default()
+            });
+            if let Some(channel) = image.channels.first_mut() {
+                channel.detector_ref = Some(id);
+                channel.detector_settings_binning = Some(match bin as u32 {
+                    n @ (1 | 2 | 4 | 8) => format!("{n}x{n}"),
+                    _ => "Other".to_owned(),
+                });
+            }
+        }
+        ome.instruments = vec![instrument];
+        if let Some(operator) = text("Operator") {
+            let mut names = operator.split_whitespace();
+            let first_name = names.next().map(str::to_owned);
+            let remaining = names.collect::<Vec<_>>().join(" ");
+            ome.experimenters = vec![OmeExperimenter {
+                id: Some(create_lsid("Experimenter", &[0])),
+                first_name,
+                last_name: (!remaining.is_empty()).then_some(remaining),
+                ..Default::default()
+            }];
         }
 
         Some(ome)
@@ -2315,6 +2616,936 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("testdata")
             .join(rel)
+    }
+
+    fn tag(kind: u8, name: &str, data: Vec<u8>) -> Vec<u8> {
+        let mut out = vec![kind];
+        out.extend((name.len() as u16).to_be_bytes());
+        out.extend(name.as_bytes());
+        out.extend(data);
+        out
+    }
+    fn group(children: Vec<Vec<u8>>) -> Vec<u8> {
+        let mut out = vec![1, 1];
+        out.extend((children.len() as u32).to_be_bytes());
+        out.extend(children.into_iter().flatten());
+        out
+    }
+    fn leaf(name: &str, types: &[u32], data: &[u8]) -> Vec<u8> {
+        let mut out = b"%%%%".to_vec();
+        out.extend((types.len() as u32).to_be_bytes());
+        for n in types {
+            out.extend(n.to_be_bytes());
+        }
+        out.extend(data);
+        tag(21, name, out)
+    }
+
+    #[test]
+    fn dm3_three_image_entries_select_last_like_java() {
+        // Java GatanReader keeps the last Data/Dimensions/DataType tags, so
+        // with a thumbnail and two images it exposes the third entry.
+        let entry = |w: i32, h: i32, dt: i32, elem: u32, count: u32, pixels: &[u8]| {
+            tag(
+                20,
+                "",
+                group(vec![tag(
+                    20,
+                    "ImageData",
+                    group(vec![
+                        leaf("Data", &[DM_TYPE_ARRAY, elem, count], pixels),
+                        leaf("DataType", &[DM_TYPE_INT32], &dt.to_le_bytes()),
+                        tag(
+                            20,
+                            "Dimensions",
+                            group(vec![
+                                leaf("", &[DM_TYPE_INT32], &w.to_le_bytes()),
+                                leaf("", &[DM_TYPE_INT32], &h.to_le_bytes()),
+                            ]),
+                        ),
+                    ]),
+                )]),
+            )
+        };
+        let thumb = entry(2, 2, 6, DM_TYPE_UINT8, 4, &[1, 2, 3, 4]);
+        let a = entry(2, 1, 10, DM_TYPE_UINT16, 2, &[100, 0, 101, 0]);
+        let b = entry(3, 1, 6, DM_TYPE_UINT8, 3, &[7, 8, 9]);
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend([0; 4]);
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(group(vec![tag(20, "ImageList", group(vec![thumb, a, b]))]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut reader = GatanReader::new();
+        reader.set_id(file.path()).unwrap();
+        let meta = reader.metadata();
+        assert_eq!((meta.size_x, meta.size_y), (3, 1));
+        assert_eq!(meta.pixel_type, PixelType::Uint8);
+        assert_eq!(reader.open_bytes(0).unwrap(), [7, 8, 9]);
+    }
+
+    #[test]
+    fn dm3_deep_metadata_before_image_list_keeps_sibling_offsets() {
+        let dims = tag(
+            20,
+            "Dimensions",
+            group(vec![
+                leaf("", &[DM_TYPE_INT32], &2i32.to_le_bytes()),
+                leaf("", &[DM_TYPE_INT32], &1i32.to_le_bytes()),
+            ]),
+        );
+        let data = tag(
+            20,
+            "ImageData",
+            group(vec![
+                dims,
+                leaf("DataType", &[DM_TYPE_INT32], &6i32.to_le_bytes()),
+                leaf("Data", &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 2], &[23, 42]),
+            ]),
+        );
+        let image = tag(20, "ImageList", group(vec![tag(20, "", group(vec![data]))]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut reader = GatanReader::new();
+        for depth in [24, 65] {
+            let mut private = leaf("Setting", &[DM_TYPE_INT32], &7i32.to_le_bytes());
+            for _ in 0..depth {
+                private = tag(20, "Private", group(vec![private]));
+            }
+            let mut bytes = 3u32.to_be_bytes().to_vec();
+            bytes.extend([0; 4]);
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(group(vec![private, image.clone()]));
+            std::fs::write(file.path(), bytes).unwrap();
+            let result = reader.set_id(file.path());
+            if depth == 24 {
+                result.unwrap();
+                assert_eq!(reader.open_bytes(0).unwrap(), [23, 42]);
+                reader.close().unwrap();
+            } else {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("nesting exceeds 64"));
+            }
+        }
+    }
+
+    #[test]
+    fn dm3_every_valued_tag_is_global_metadata() {
+        let dims = tag(
+            20,
+            "Dimensions",
+            group(vec![
+                leaf("", &[DM_TYPE_INT32], &1i32.to_le_bytes()),
+                leaf("", &[DM_TYPE_INT32], &1i32.to_le_bytes()),
+            ]),
+        );
+        let data = tag(
+            20,
+            "ImageData",
+            group(vec![
+                dims,
+                leaf("DataType", &[DM_TYPE_INT32], &6i32.to_le_bytes()),
+                leaf("Data", &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 1], &[9]),
+            ]),
+        );
+        let image = tag(20, "ImageList", group(vec![tag(20, "", group(vec![data]))]));
+        // A Latin-1 label as written by older DigitalMicrograph versions.
+        let mut latin = leaf("Emission Current (xA)", &[DM_TYPE_FLOAT32], &2.5f32.to_le_bytes());
+        latin[3 + 18] = 0xb5;
+        let utf16: Vec<u8> = "Hi".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut text = vec![];
+        text.extend(b"abc\0");
+        let settings = tag(
+            20,
+            "Acquisition",
+            group(vec![
+                leaf("Binning", &[DM_TYPE_INT32], &4i32.to_le_bytes()),
+                leaf("Operator", &[DM_TYPE_STRING, 4], &text),
+                leaf("Comment", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 2], &utf16),
+                leaf(
+                    "Pixel Size (um)",
+                    &[DM_TYPE_STRUCT, 0, 2, 0, DM_TYPE_FLOAT32, 0, DM_TYPE_FLOAT32],
+                    &[1.5f32.to_le_bytes(), 2f32.to_le_bytes()].concat(),
+                ),
+                latin,
+            ]),
+        );
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend([0; 4]);
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(group(vec![settings, image]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut reader = GatanReader::new();
+        reader.set_id(file.path()).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [9]);
+        let m = &reader.metadata().series_metadata;
+        let text = |k: &str| m.get(k).map(|v| v.to_string());
+        assert_eq!(text("Binning").as_deref(), Some("4"));
+        assert_eq!(text("Operator").as_deref(), Some("abc"));
+        assert_eq!(text("Comment").as_deref(), Some("Hi"));
+        assert_eq!(text("Pixel Size (um)").as_deref(), Some("1.5, 2"));
+        assert_eq!(text("Emission Current (\u{b5}A)").as_deref(), Some("2.5"));
+        assert_eq!(text("DataType").as_deref(), Some("6"));
+        reader.set_metadata_options(MetadataOptions {
+            level: MetadataLevel::Minimal,
+            ..Default::default()
+        });
+        reader.set_id(file.path()).unwrap();
+        assert!(reader.metadata().series_metadata.is_empty());
+    }
+
+    #[test]
+    fn dm3_binary_data_type_reads_one_byte_samples() {
+        let dims = tag(
+            20,
+            "Dimensions",
+            group(vec![
+                leaf("", &[DM_TYPE_INT32], &4i32.to_le_bytes()),
+                leaf("", &[DM_TYPE_INT32], &2i32.to_le_bytes()),
+            ]),
+        );
+        let pixels = [0, 1, 1, 0, 1, 0, 0, 1];
+        let data = tag(
+            20,
+            "ImageData",
+            group(vec![
+                dims,
+                leaf("DataType", &[DM_TYPE_INT32], &14i32.to_le_bytes()),
+                leaf("Data", &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 8], &pixels),
+            ]),
+        );
+        let image = tag(20, "ImageList", group(vec![tag(20, "", group(vec![data]))]));
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend([0; 4]);
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(group(vec![image]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut reader = GatanReader::new();
+        reader.set_id(file.path()).unwrap();
+        assert_eq!(reader.metadata().pixel_type, PixelType::Uint8);
+        assert_eq!(reader.open_bytes(0).unwrap(), pixels);
+    }
+
+    #[test]
+    fn dm3_bgra_and_extra_dimensions_keep_pixel_boundaries() {
+        for kind in [8i32, 23] {
+            let dims = tag(
+                20,
+                "Dimensions",
+                group(
+                    [2i32, 1, 1, 2]
+                        .into_iter()
+                        .map(|n| leaf("", &[DM_TYPE_INT32], &n.to_le_bytes()))
+                        .collect(),
+                ),
+            );
+            let data = tag(
+                20,
+                "ImageData",
+                group(vec![
+                    dims,
+                    leaf("DataType", &[DM_TYPE_INT32], &kind.to_le_bytes()),
+                    leaf(
+                        "Data",
+                        &[DM_TYPE_ARRAY, DM_TYPE_UINT32, 4],
+                        &(1u8..=16).collect::<Vec<_>>(),
+                    ),
+                ]),
+            );
+            let mut bytes = 3u32.to_be_bytes().to_vec();
+            bytes.extend([0; 4]);
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(group(vec![tag(
+                20,
+                "ImageList",
+                group(vec![tag(20, "", group(vec![data]))]),
+            )]));
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+            let mut reader = GatanReader::new();
+            for level in [MetadataLevel::Minimal, MetadataLevel::All] {
+                reader.set_metadata_options(MetadataOptions {
+                    level,
+                    ..Default::default()
+                });
+                reader.set_id(file.path()).unwrap();
+                let m = reader.metadata();
+                assert_eq!((m.image_count, m.size_c, m.bits_per_pixel), (2, 4, 8));
+                assert!(m.is_rgb && m.is_interleaved);
+                assert_eq!(
+                    reader.open_bytes_region(1, 1, 0, 1, 1).unwrap(),
+                    [15, 14, 13, 16]
+                );
+                let ome = reader.ome_metadata().unwrap();
+                if level == MetadataLevel::Minimal {
+                    assert_eq!(reader.metadata().series_metadata.capacity(), 0);
+                    assert!(ome.images[0].planes.is_empty());
+                } else {
+                    assert_eq!(ome.images[0].planes[1].the_z, 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dm_calibration_distinguishes_lengths_from_other_axes() {
+        let units = ["mm".into(), "pm".into(), "eV".into()];
+        assert_eq!(
+            select_physical_sizes(&[1., 2., 3.], &units, 2),
+            (Some(1000.), Some(2e-6), None)
+        );
+        let units = ["1/nm".into(), "nm⁻¹".into(), "ms".into()];
+        assert_eq!(
+            select_physical_sizes(&[1., 2., 3.], &units, 2),
+            (None, None, None)
+        );
+        for unit in ["mrad", "Hz", "nm-1", "degrees", "μs"] {
+            assert_eq!(dm_length_um(2., unit), None);
+        }
+        for unit in ["", "um", "μm", "µm"] {
+            assert_eq!(dm_length_um(2., unit), Some(2.));
+        }
+        for unit in ["Å", "Å", "Angstrom"] {
+            assert_eq!(dm_length_um(2., unit), Some(2e-4));
+        }
+    }
+
+    #[test]
+    fn dm3_primary_axis_scales_keep_equal_y_and_z_and_missing_axes() {
+        let axis = |v: f64| {
+            tag(
+                20,
+                "",
+                group(vec![
+                    leaf("Scale", &[DM_TYPE_FLOAT64], &v.to_le_bytes()),
+                    leaf("Units", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 2], b"n\0m\0"),
+                ]),
+            )
+        };
+        let flat = [500f64, 250., 250.]
+            .into_iter()
+            .flat_map(|scale| {
+                [
+                    leaf("Scale", &[DM_TYPE_FLOAT64], &scale.to_le_bytes()),
+                    leaf("Units", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 2], b"n\0m\0"),
+                ]
+            })
+            .collect();
+        for (axes, expected_y) in [
+            (vec![axis(500.), axis(250.), axis(250.)], Some(0.25)),
+            (
+                vec![axis(500.), tag(20, "", group(vec![])), axis(250.)],
+                None,
+            ),
+            (flat, Some(0.25)),
+        ] {
+            let dims = tag(
+                20,
+                "Dimensions",
+                group(
+                    (0..3)
+                        .map(|_| leaf("", &[DM_TYPE_INT32], &2u32.to_le_bytes()))
+                        .collect(),
+                ),
+            );
+            let axes = tag(20, "Dimension", group(axes));
+            let data = tag(
+                20,
+                "ImageData",
+                group(vec![
+                    dims,
+                    tag(20, "Calibrations", group(vec![axes])),
+                    leaf("DataType", &[DM_TYPE_INT32], &6i32.to_le_bytes()),
+                    leaf("Data", &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 8], &[1; 8]),
+                ]),
+            );
+            let mut bytes = 3u32.to_be_bytes().to_vec();
+            bytes.extend([0; 4]);
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(group(vec![tag(
+                20,
+                "ImageList",
+                group(vec![tag(20, "", group(vec![data]))]),
+            )]));
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+            let mut reader = GatanReader::new();
+            reader.set_id(file.path()).unwrap();
+            let ome = reader.ome_metadata().unwrap();
+            let image = &ome.images[0];
+            assert_eq!(image.physical_size_x, Some(0.5));
+            assert_eq!(image.physical_size_y, expected_y);
+            assert_eq!(image.physical_size_z, Some(0.25));
+        }
+    }
+
+    #[test]
+    fn dm3_flat_calibration_never_borrows_thumbnail_scales() {
+        let entry = |pixel: u8, scales: &[f64]| {
+            let dims = tag(
+                20,
+                "Dimensions",
+                group(vec![
+                    leaf("", &[DM_TYPE_INT32], &1u32.to_le_bytes()),
+                    leaf("", &[DM_TYPE_INT32], &1u32.to_le_bytes()),
+                ]),
+            );
+            let mut tags = vec![
+                dims,
+                leaf("DataType", &[DM_TYPE_INT32], &6i32.to_le_bytes()),
+                leaf("Data", &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 1], &[pixel]),
+            ];
+            if !scales.is_empty() {
+                let flat = scales
+                    .iter()
+                    .map(|scale| leaf("Scale", &[DM_TYPE_FLOAT64], &scale.to_le_bytes()))
+                    .collect();
+                tags.push(tag(20, "Dimension", group(flat)));
+            }
+            tag(20, "", group(vec![tag(20, "ImageData", group(tags))]))
+        };
+        for (scales, expected) in [
+            (&[][..], (None, None)),
+            (&[2., 3.][..], (Some(2.), Some(3.))),
+        ] {
+            let mut bytes = 3u32.to_be_bytes().to_vec();
+            bytes.extend([0; 4]);
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend(group(vec![tag(
+                20,
+                "ImageList",
+                group(vec![entry(1, &[10., 20.]), entry(2, scales)]),
+            )]));
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+            let mut reader = GatanReader::new();
+            reader.set_id(file.path()).unwrap();
+            assert_eq!(reader.open_bytes(0).unwrap(), [2]);
+            let ome = reader.ome_metadata().unwrap();
+            let image = &ome.images[0];
+            assert_eq!((image.physical_size_x, image.physical_size_y), expected);
+        }
+    }
+
+    #[test]
+    fn dm3_padded_units_and_skipped_annotation_text_preserve_calibration_and_pixels() {
+        let utf16 = |label: &str, value: &str| {
+            let bytes: Vec<_> = value.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            leaf(
+                label,
+                &[DM_TYPE_ARRAY, DM_TYPE_UINT16, (bytes.len() / 2) as u32],
+                &bytes,
+            )
+        };
+        let image = tag(
+            20,
+            "ImageData",
+            group(vec![
+                tag(
+                    20,
+                    "Dimensions",
+                    group(vec![leaf("", &[DM_TYPE_STRING, 1], b"2"), utf16("", "1")]),
+                ),
+                tag(
+                    20,
+                    "Dimension",
+                    group(vec![
+                        leaf("Scale", &[DM_TYPE_STRING, 5], b" 250\0"),
+                        leaf("Units", &[DM_TYPE_STRING, 4], b"nm\0\0"),
+                        utf16("Scale", "500"),
+                        leaf("Units", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 3], b"n\0\0\0m\0"),
+                    ]),
+                ),
+                leaf("DataType", &[DM_TYPE_STRING, 1], b"6"),
+                leaf("Voltage", &[DM_TYPE_STRING, 6], b"120000"),
+                leaf("Voltage", &[DM_TYPE_ARRAY, DM_TYPE_CHAR, 2], &[0, 0]),
+                utf16("Microscope Info", "Instrument (Mode STEM)"),
+                tag(20, "Microscope Info", group(vec![])),
+                utf16("Sample Time", "0.25"),
+                leaf("xPos", &[DM_TYPE_STRING, 4], b"-1.5"),
+                leaf("Data", &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 2], &[1, 2]),
+            ]),
+        );
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend([0; 4]);
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(group(vec![
+            tag(
+                20,
+                "AnnotationGroupList",
+                group(vec![
+                    leaf("Text", &[DM_TYPE_STRING, 4], b"text"),
+                    leaf("Text", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 5000], &[65; 10000]),
+                ]),
+            ),
+            tag(
+                20,
+                "ImageList",
+                group(vec![tag(20, "", group(vec![image]))]),
+            ),
+        ]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut reader = GatanReader::new();
+        for level in [
+            MetadataLevel::Minimal,
+            MetadataLevel::NoOverlays,
+            MetadataLevel::All,
+        ] {
+            reader.set_metadata_options(MetadataOptions {
+                level,
+                ..Default::default()
+            });
+            reader.set_id(file.path()).unwrap();
+            assert_eq!(reader.open_bytes(0).unwrap(), [1, 2]);
+            assert_eq!(reader.voltage(), Some(120000.0));
+            assert_eq!(reader.acquisition_mode(), Some("STEM"));
+            assert_eq!(reader.sample_time(), Some(0.25));
+            assert_eq!(reader.position().0, Some(-1.5));
+            let ome = reader.ome_metadata().unwrap();
+            let image = &ome.images[0];
+            let sizes = (image.physical_size_x, image.physical_size_y);
+            assert_eq!(
+                sizes,
+                if level == MetadataLevel::Minimal {
+                    (None, None)
+                } else {
+                    (Some(0.25), Some(0.5))
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn dm3_axis_units_before_scale_stay_in_their_own_group() {
+        let dims = tag(
+            20,
+            "Dimensions",
+            group(vec![
+                leaf("", &[DM_TYPE_INT32], &2u32.to_le_bytes()),
+                leaf("", &[DM_TYPE_INT32], &1u32.to_le_bytes()),
+            ]),
+        );
+        let axes = tag(
+            20,
+            "Dimension",
+            group(vec![
+                tag(
+                    20,
+                    "",
+                    group(vec![leaf("Scale", &[DM_TYPE_FLOAT64], &2f64.to_le_bytes())]),
+                ),
+                tag(
+                    20,
+                    "",
+                    group(vec![
+                        leaf("Units", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 2], b"n\0m\0"),
+                        leaf("Scale", &[DM_TYPE_FLOAT64], &250f64.to_le_bytes()),
+                    ]),
+                ),
+            ]),
+        );
+        let image = tag(
+            20,
+            "ImageData",
+            group(vec![
+                dims,
+                axes,
+                leaf("DataType", &[DM_TYPE_INT32], &6i32.to_le_bytes()),
+                leaf("Data", &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 2], &[1, 2]),
+            ]),
+        );
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend([0; 4]);
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(group(vec![tag(
+            20,
+            "ImageList",
+            group(vec![tag(20, "", group(vec![image]))]),
+        )]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut reader = GatanReader::new();
+        reader.set_id(file.path()).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].physical_size_x, Some(2.0));
+        assert_eq!(ome.images[0].physical_size_y, Some(0.25));
+    }
+
+    #[test]
+    fn dm3_payload_byte_orders_utf16_axis_units_and_incomplete_montage() {
+        // Big-endian payload with a 16-bit dimension and 16-bit pixels.
+        let dims = tag(
+            20,
+            "Dimensions",
+            group(vec![
+                leaf("", &[DM_TYPE_UINT16], &2u16.to_be_bytes()),
+                leaf("", &[DM_TYPE_INT32], &1u32.to_be_bytes()),
+            ]),
+        );
+        let data = tag(
+            20,
+            "ImageData",
+            group(vec![
+                dims,
+                leaf("DataType", &[DM_TYPE_INT32], &10i32.to_be_bytes()),
+                leaf(
+                    "Data",
+                    &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 2],
+                    &[0x12, 0x34, 0xab, 0xcd],
+                ),
+            ]),
+        );
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend([0; 8]);
+        bytes.extend(group(vec![tag(
+            20,
+            "ImageList",
+            group(vec![tag(20, "", group(vec![data]))]),
+        )]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut reader = GatanReader::new();
+        reader.set_id(file.path()).unwrap();
+        assert!(!reader.metadata().is_little_endian);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+            [0xab, 0xcd]
+        );
+        let dimensions = tag(
+            20,
+            "Dimensions",
+            group(
+                vec![2i32, 1, 3]
+                    .into_iter()
+                    .map(|n| leaf("", &[DM_TYPE_INT32], &n.to_le_bytes()))
+                    .collect(),
+            ),
+        );
+        let calibration = tag(
+            20,
+            "Dimension",
+            group(vec![
+                leaf("Scale", &[DM_TYPE_FLOAT64], &250f64.to_le_bytes()),
+                leaf("Units", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 2], b"n\0m\0"),
+                leaf("Scale", &[DM_TYPE_FLOAT64], &1.5f64.to_le_bytes()),
+                leaf("Units", &[DM_TYPE_ARRAY, DM_TYPE_UINT16, 2], b"u\0m\0"),
+            ]),
+        );
+        let data = tag(
+            20,
+            "ImageData",
+            group(vec![
+                leaf("Labels", &[DM_TYPE_ARRAY, DM_TYPE_STRING, 3, 2], b"abcxyz"),
+                leaf(
+                    "Matrix",
+                    &[DM_TYPE_ARRAY, DM_TYPE_ARRAY, DM_TYPE_UINT16, 2, 3],
+                    &[0; 12],
+                ),
+                leaf(
+                    "Pairs",
+                    &[
+                        DM_TYPE_ARRAY,
+                        DM_TYPE_STRUCT,
+                        0,
+                        2,
+                        0,
+                        DM_TYPE_UINT16,
+                        0,
+                        DM_TYPE_FLOAT32,
+                        3,
+                    ],
+                    &[0; 18],
+                ),
+                dimensions,
+                calibration,
+                leaf("DataType", &[DM_TYPE_INT32], &6i32.to_le_bytes()),
+                leaf(
+                    "Data",
+                    &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 6],
+                    &[1, 2, 3, 4, 5, 6],
+                ),
+            ]),
+        );
+        let positions = tag(
+            20,
+            "Stage Position",
+            group(vec![
+                leaf("Stage X", &[DM_TYPE_FLOAT64], &1f64.to_le_bytes()),
+                leaf("xPos (global)", &[DM_TYPE_FLOAT64], &4f64.to_le_bytes()),
+                leaf("Sample Time", &[DM_TYPE_STRING, 4], b"0.25"),
+                leaf("Stage X", &[DM_TYPE_FLOAT64], &2f64.to_le_bytes()),
+            ]),
+        );
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend(0u32.to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(group(vec![
+            tag(20, "ImageList", group(vec![tag(20, "", group(vec![data]))])),
+            tag(20, "Montage", group(vec![positions])),
+        ]));
+        let path =
+            std::env::temp_dir().join(format!("gatan_calibration_{}.dm3", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = GatanReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].physical_size_x, Some(0.25));
+        assert_eq!(ome.images[0].physical_size_y, Some(1.5));
+        assert_eq!(reader.stage_positions().0.len(), 2);
+        assert_eq!(reader.position().0, Some(4.));
+        assert_eq!(ome.images[0].planes[0].position_x, Some(1.));
+        assert_eq!(ome.images[0].planes[0].exposure_time, Some(0.25));
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.open_bytes_region(2, 1, 0, 1, 1).unwrap(), [6]);
+        assert!(reader.open_bytes_region(0, 0, 0, 0, 1).is_err());
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn dm3_sparse_stage_coordinates_stay_with_their_montage_tile() {
+        let dims = tag(
+            20,
+            "Dimensions",
+            group(
+                [1i32, 1, 5]
+                    .into_iter()
+                    .map(|n| leaf("", &[DM_TYPE_INT32], &n.to_le_bytes()))
+                    .collect(),
+            ),
+        );
+        let data = tag(
+            20,
+            "ImageData",
+            group(vec![
+                dims,
+                leaf("DataType", &[DM_TYPE_INT32], &6i32.to_le_bytes()),
+                leaf(
+                    "Data",
+                    &[DM_TYPE_ARRAY, DM_TYPE_UINT8, 5],
+                    &[10, 11, 12, 13, 14],
+                ),
+            ]),
+        );
+        let positions = [
+            [Some(1.), None, None],
+            [None, None, None],
+            [None, Some(2.), None],
+            [Some(3.), Some(4.), Some(5.)],
+            [None, None, None],
+        ];
+        let tiles = positions
+            .iter()
+            .map(|coords| {
+                let leaves = ["Stage X", "Stage Y", "Stage Z"]
+                    .into_iter()
+                    .zip(coords)
+                    .filter_map(|(name, value)| {
+                        value.map(|v: f64| leaf(name, &[DM_TYPE_FLOAT64], &v.to_le_bytes()))
+                    })
+                    .collect();
+                tag(20, "", group(leaves))
+            })
+            .collect();
+        let mut bytes = 3u32.to_be_bytes().to_vec();
+        bytes.extend(0u32.to_be_bytes());
+        bytes.extend(1u32.to_be_bytes());
+        bytes.extend(group(vec![
+            tag(20, "ImageList", group(vec![tag(20, "", group(vec![data]))])),
+            tag(
+                20,
+                "Montage",
+                group(vec![tag(20, "Stage Position", group(tiles))]),
+            ),
+            tag(
+                20,
+                "Stage Position",
+                group(vec![leaf(
+                    "Stage X",
+                    &[DM_TYPE_FLOAT64],
+                    &99f64.to_le_bytes(),
+                )]),
+            ),
+        ]));
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        let mut reader = GatanReader::new();
+        reader.set_id(file.path()).unwrap();
+        assert_eq!(reader.series_count(), 5);
+        assert_eq!(reader.stage_positions().0.len(), 4);
+        for (index, expected) in positions.into_iter().enumerate() {
+            reader.set_series(index).unwrap();
+            assert_eq!(reader.open_bytes(0).unwrap(), [10 + index as u8]);
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(ome.images.len(), 5);
+            let plane = &ome.images[index].planes[0];
+            assert_eq!(
+                [plane.position_x, plane.position_y, plane.position_z],
+                expected
+            );
+            assert_eq!(plane.position_z_unit.is_some(), index == 3);
+        }
+    }
+
+    #[test]
+    fn minimal_dm2_skips_trailing_metadata_and_retries_split_records() {
+        for name_len in [8, 8200] {
+            let name = "N".repeat(name_len);
+            let mut bytes = Vec::new();
+            for (key, value) in [
+                ("Acquisition Date", "5/14/7"),
+                ("Acquisition Time", "1:02:03 PM"),
+                ("Name", name.as_str()),
+                ("Operator", "Jane Doe"),
+            ] {
+                bytes.extend((key.len() as i16).to_be_bytes());
+                bytes.extend(key.as_bytes());
+                bytes.extend(1i32.to_be_bytes());
+                bytes.extend(4i32.to_be_bytes());
+                bytes.extend(b"TEXT");
+                bytes.extend(2i32.to_be_bytes());
+                bytes.extend((value.len() as i32).to_be_bytes());
+                bytes.extend(value.as_bytes());
+                bytes.extend([0; 16]);
+            }
+            bytes.resize(32768, 0);
+            let mut input = bytes.as_slice();
+            let meta = read_dm2_metadata(&mut input, true).unwrap();
+            assert!(matches!(meta.get("Name"), Some(MetadataValue::String(s)) if s == &name));
+            assert!(!meta.contains_key("Operator"));
+            if name_len == 8 {
+                assert_eq!(input.len(), bytes.len() - 8192);
+            }
+        }
+    }
+
+    #[test]
+    fn dm2_footer_terminates_on_short_padding_after_extra_tags() {
+        let mut meta = HashMap::new();
+        // A short zero tail formerly rewound to the same offset forever.
+        parse_dm2_metadata(&[0; 10], false, &mut meta);
+        assert!(meta.is_empty());
+
+        let mut bytes = vec![0, 1, b'X', 0, 0, 0, 0];
+        bytes.extend(53i16.to_be_bytes());
+        bytes.extend(2i32.to_be_bytes());
+        bytes.extend(b"nm");
+        bytes.extend([0; 4]);
+        parse_dm2_metadata(&bytes, false, &mut meta);
+        assert_eq!(meta.len(), 1);
+        assert!(
+            matches!(meta.get("Physical size units"), Some(MetadataValue::String(unit)) if unit == "nm")
+        );
+    }
+
+    #[test]
+    fn dm2_truncated_array_does_not_invent_values_at_eof() {
+        for kind in [b"bool", b"shor"] {
+            let mut bytes = vec![0, 1, b'X', 0, 0, 0, 1, 0, 0, 0, 4];
+            bytes.extend_from_slice(kind);
+            bytes.extend(i32::MIN.to_be_bytes()); // unused extra
+            bytes.extend(4i32.to_be_bytes());
+            bytes.extend([0, 1]);
+            let mut meta = HashMap::new();
+            parse_dm2_metadata(&bytes, false, &mut meta);
+            assert!(meta.is_empty());
+            bytes.extend([0, 1]);
+            parse_dm2_metadata(&bytes, false, &mut meta);
+            assert!(meta.contains_key("X"));
+        }
+    }
+
+    #[test]
+    fn dm2_footer_projects_acquisition_operator_and_detector() {
+        let path = std::env::temp_dir().join(format!("gatan_tags_{}.dm2", std::process::id()));
+        let mut bytes = vec![0; 24 + 1 + 35];
+        bytes[..4].copy_from_slice(&DM2_MAGIC_BYTES.to_be_bytes());
+        bytes[16..22].copy_from_slice(&[0, 1, 0, 1, 0, 1]);
+        bytes[24] = 42;
+        for (label, value) in [
+            ("Name", "Test"),
+            ("Acquisition Date", "5/14/7"),
+            ("Acquisition Time", "1:02:03 PM"),
+            ("Operator", "Jane Doe"),
+            ("Binning", "2.0"),
+        ] {
+            bytes.extend((label.len() as i16).to_be_bytes());
+            bytes.extend(label.as_bytes());
+            bytes.extend(1i32.to_be_bytes());
+            bytes.extend(4i32.to_be_bytes());
+            bytes.extend(b"TEXT");
+            bytes.extend(2i32.to_be_bytes());
+            bytes.extend((value.len() as i32).to_be_bytes());
+            bytes.extend(value.as_bytes());
+            bytes.extend([0; 16]);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = GatanDm2Reader::new();
+        reader.set_id(&path).unwrap();
+        assert!(
+            matches!(reader.metadata().series_metadata.get("Acquisition Date"), Some(MetadataValue::String(raw)) if raw == "5/14/7")
+        );
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(
+            ome.images[0].acquisition_date.as_deref(),
+            Some("2007-05-14T13:02:03")
+        );
+        assert_eq!(
+            ome.images[0].channels[0]
+                .detector_settings_binning
+                .as_deref(),
+            Some("2x2")
+        );
+        assert_eq!(
+            ome.images[0].channels[0].detector_ref,
+            ome.instruments[0].detectors[0].id
+        );
+        assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Doe"));
+        reader.set_metadata_options(MetadataOptions {
+            level: MetadataLevel::Minimal,
+            ..Default::default()
+        });
+        reader.set_id(&path).unwrap();
+        let minimal = reader.ome_metadata().unwrap();
+        assert_eq!(
+            minimal.images[0].acquisition_date,
+            ome.images[0].acquisition_date
+        );
+        assert!(minimal.experimenters.is_empty());
+        assert_eq!(reader.open_bytes(0).unwrap(), [42]);
+        reader.close().unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(
+            dm2_acquisition_date("29/2/2000", "12:00:00 AM").as_deref(),
+            Some("2000-02-29T00:00:00")
+        );
+        assert_eq!(dm2_acquisition_date("2/29/2001", "00:00:00"), None);
+    }
+
+    #[test]
+    fn dm2_double_precision_region_keeps_big_endian_samples() {
+        let path = std::env::temp_dir().join(format!("gatan_double_{}.dm2", std::process::id()));
+        let mut bytes = vec![0; 24];
+        bytes[..4].copy_from_slice(&DM2_MAGIC_BYTES.to_be_bytes());
+        bytes[16..22].copy_from_slice(&[0, 3, 0, 2, 0, 8]);
+        for v in 1..=6 {
+            bytes.extend(f64::from(v).to_be_bytes());
+        }
+        std::fs::write(&path, &bytes).unwrap();
+        let mut reader = GatanDm2Reader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().pixel_type, PixelType::Float64);
+        #[cfg(unix)]
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), bytes[24..]);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
+            [2f64.to_be_bytes(), 5f64.to_be_bytes()].concat()
+        );
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -2343,6 +3574,8 @@ mod tests {
         std::fs::write(&path, [1, 2, 3, 4]).unwrap();
 
         let mut reader = GatanReader {
+            file: Some(File::open(&path).unwrap()),
+            level: MetadataLevel::All,
             path: Some(path.clone()),
             meta: Some(ImageMetadata {
                 size_x: 1,
@@ -2398,12 +3631,22 @@ mod tests {
         assert_eq!(reader.open_bytes(0).unwrap(), vec![3]);
 
         let ome = reader.ome_metadata().unwrap();
-        assert_eq!(ome.images[0].name.as_deref(), Some("Tile #2"));
-        let plane = ome.images[0].planes.first().unwrap();
+        assert_eq!(ome.images.len(), 2);
+        assert_eq!(ome.instruments.len(), 1);
+        assert_eq!(ome.images[0].name.as_deref(), Some("Tile #1"));
+        assert_eq!(ome.images[0].planes[1].position_x, Some(10.0));
+        assert_eq!(ome.images[1].name.as_deref(), Some("Tile #2"));
+        assert_eq!(ome.images[1].instrument_ref, Some(0));
+        let plane = ome.images[1].planes.first().unwrap();
         assert_eq!(plane.position_x, Some(20.0));
         assert_eq!(plane.position_y, Some(21.0));
         assert_eq!(plane.position_z, Some(22.0));
         assert_eq!(plane.position_z_unit.as_deref(), Some("reference frame"));
+        reader.level = MetadataLevel::Minimal;
+        let minimal = reader.ome_metadata().unwrap();
+        assert_eq!(minimal.images.len(), 2);
+        assert_eq!(minimal.images[1].name.as_deref(), Some("Tile #2"));
+        assert!(minimal.instruments.is_empty());
 
         let _ = std::fs::remove_file(path);
     }
@@ -2429,53 +3672,70 @@ mod tests {
     }
 
     #[test]
-    fn dm2_ome_metadata_uses_java_physical_size_extra_tags() {
-        let mut series_metadata = HashMap::new();
-        series_metadata.insert(
-            "Physical width".into(),
-            MetadataValue::String("1.25".into()),
-        );
-        series_metadata.insert(
-            "Physical height".into(),
-            MetadataValue::String("2.5".into()),
-        );
-        series_metadata.insert(
-            "Physical size units".into(),
-            MetadataValue::String("nm".into()),
-        );
-        series_metadata.insert("Name".into(), MetadataValue::String("dm2 image".into()));
+    fn vendor_modes_are_preserved_on_reader_and_projected_to_valid_ome_values() {
+        let mut reader = GatanReader::new();
+        reader.meta = Some(ImageMetadata {
+            size_x: 1,
+            size_y: 1,
+            ..Default::default()
+        });
+        for (info, raw, projected) in [
+            ("(Model XYZ) (Mode STEM)", "STEM", "Other"),
+            ("(Mode STEM) (Mode TEM)", "Other", "Other"),
+            ("(Mode Widefield)", "Widefield", "WideField"),
+        ] {
+            reader.acquisition_mode = acquisition_mode_from_info(Some(info));
+            assert_eq!(reader.acquisition_mode(), Some(raw));
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(
+                ome.images[0].channels[0].acquisition_mode.as_deref(),
+                Some(projected)
+            );
+            assert!(ome
+                .to_ome_xml(reader.metadata())
+                .contains(&format!("AcquisitionMode=\"{projected}\"")));
+        }
+        assert_eq!(acquisition_mode_from_info(Some("(Model XYZ)")), None);
+    }
 
-        let reader = GatanDm2Reader {
-            path: None,
-            data_offset: DM2_HEADER_SIZE,
-            meta: Some(ImageMetadata {
-                size_x: 1,
-                size_y: 1,
-                size_z: 1,
-                size_c: 1,
-                size_t: 1,
-                pixel_type: PixelType::Uint8,
-                bits_per_pixel: 8,
-                image_count: 1,
-                dimension_order: DimensionOrder::XYZCT,
-                is_rgb: false,
-                is_interleaved: false,
-                is_indexed: false,
-                is_little_endian: false,
-                resolution_count: 1,
-                thumbnail: false,
-                series_metadata,
-                lookup_table: None,
-                modulo_z: None,
-                modulo_c: None,
-                modulo_t: None,
-            }),
-        };
-
-        let ome = reader.ome_metadata().expect("ome");
-        assert_eq!(ome.images[0].physical_size_x, Some(1.25));
-        assert_eq!(ome.images[0].physical_size_y, Some(2.5));
-        assert_eq!(ome.images[0].name.as_deref(), Some("dm2 image"));
+    #[test]
+    fn dm2_ome_metadata_converts_physical_size_extra_tags() {
+        for (unit, expected) in [
+            (b"nm".as_slice(), Some(0.00125)),
+            (b"\xb5m\0\0".as_slice(), Some(1.25)),
+            ("µm".as_bytes(), Some(1.25)),
+            (b"\xc5".as_slice(), Some(0.000125)),
+            (b"px".as_slice(), None),
+            (b"mrad".as_slice(), None),
+            (b"Hz".as_slice(), None),
+        ] {
+            let mut bytes = vec![0; 24 + 1 + 35];
+            bytes[..4].copy_from_slice(&DM2_MAGIC_BYTES.to_be_bytes());
+            bytes[16..22].copy_from_slice(&[0, 1, 0, 1, 0, 1]);
+            bytes.extend([0, 4]);
+            bytes.extend(b"Test");
+            bytes.extend(0i32.to_be_bytes()); // switch to extra tags
+            for (tag, value) in [(31i16, 1.25f32), (32, 2.5)] {
+                bytes.extend(tag.to_be_bytes());
+                bytes.extend(4i32.to_be_bytes());
+                bytes.extend(value.to_be_bytes());
+            }
+            bytes.extend(53i16.to_be_bytes());
+            bytes.extend((unit.len() as i32).to_be_bytes());
+            bytes.extend(unit);
+            // A partial trailing tag header must not erase the valid width.
+            bytes.extend(31i16.to_be_bytes());
+            let file = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(file.path(), bytes).unwrap();
+            let mut reader = GatanDm2Reader::new();
+            reader.set_id(file.path()).unwrap();
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(ome.images[0].physical_size_x, expected);
+            assert_eq!(ome.images[0].physical_size_y, expected.map(|n| n * 2.0));
+            assert!(
+                matches!(reader.metadata().series_metadata.get("Physical width"), Some(MetadataValue::String(raw)) if raw == "1.25")
+            );
+        }
     }
 
     // Pure-logic port of GatanReader's ROI emission switch
@@ -2517,6 +3777,7 @@ mod tests {
                 x1: 5.0,
                 y1: 6.0,
                 text: Some("hello".into()),
+                font_size: Some(12.0),
                 ..Default::default()
             },
             // Unknown code → skipped, must not advance the ROI index.
@@ -2550,11 +3811,26 @@ mod tests {
                 if x == 4.0 && y == 2.0 && radius_x == 4.0 && radius_y == 2.0
         ));
 
+        let mut reader = GatanReader::new();
+        reader.meta = Some(ImageMetadata::default());
+        reader.shapes = shapes;
+        reader.found_montage = true;
+        reader.montage_series_count = 2;
+        reader.set_series(1).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert!(ome.images[1].roi_refs.is_empty());
+        assert_eq!(ome.images[0].roi_refs, ["ROI:0", "ROI:1", "ROI:2", "ROI:3"]);
+        reader.set_metadata_options(MetadataOptions {
+            level: MetadataLevel::NoOverlays,
+            ..Default::default()
+        });
+        let ome = reader.ome_metadata().unwrap();
+        assert!(ome.rois.is_empty() && ome.images[0].roi_refs.is_empty());
         assert_eq!(rois[3].id.as_deref(), Some("ROI:3"));
         assert_eq!(rois[3].name.as_deref(), Some("hello"));
         assert!(matches!(
             rois[3].shapes[0],
-            OmeShape::Point { x, y, .. } if x == 5.0 && y == 6.0
+            OmeShape::Label { x, y, text:Some(ref text),font_size:Some(12.0), .. } if x == 5.0 && y == 6.0 && text=="hello"
         ));
     }
 
@@ -2595,8 +3871,16 @@ mod tests {
 
         // OME: objective nominal magnification = mag; detector voltage = voltage.
         let ome = r.ome_metadata().expect("ome");
+        assert_eq!((r.metadata().size_x, r.metadata().size_y), (4096, 4096));
+        assert_eq!(ome.images[0].physical_size_x, Some(0.0037852267269045115));
+        assert_eq!(ome.images[0].physical_size_y, Some(0.0037852267269045115));
+        assert_eq!(ome.images[0].physical_size_z, None);
         let obj = &ome.instruments[0].objectives[0];
         assert_eq!(obj.nominal_magnification, Some(3000.0));
+        assert_eq!(obj.correction.as_deref(), Some("Other"));
+        assert_eq!(obj.immersion.as_deref(), Some("Other"));
+        // Java exposes every valued tag as original metadata.
+        assert!(meta.series_metadata.contains_key("Emission Current (\u{b5}A)"));
         let ch = &ome.images[0].channels[0];
         assert_eq!(ch.detector_settings_voltage, Some(100000.0));
     }
@@ -2626,6 +3910,10 @@ mod tests {
 
         // OME: the montage tile's stage position is used as the plane position.
         let ome = r.ome_metadata().expect("ome");
+        assert_eq!((r.metadata().size_x, r.metadata().size_y), (1024, 1024));
+        assert_eq!(ome.images[0].physical_size_x, Some(0.021704670041799545));
+        assert_eq!(ome.images[0].physical_size_y, Some(0.021704670041799545));
+        assert_eq!(ome.images[0].physical_size_z, None);
         let plane = ome.images[0]
             .planes
             .first()

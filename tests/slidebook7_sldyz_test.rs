@@ -170,6 +170,12 @@ fn slidebook7_reads_sldyz_archive_with_supported_native_payloads() {
     assert!(reader.is_this_type_by_name(&path));
     reader.set_id(&path).expect("sldyz archive should open");
 
+    let all = reader.used_files(false).unwrap();
+    let headers = reader.used_files(true).unwrap();
+    assert_eq!(all[0], path);
+    assert_eq!(all.len(), 3);
+    assert_eq!(headers.len(), 2);
+    assert!(headers[1].ends_with("ImageRecord.yaml"));
     let meta = reader.metadata().clone();
     assert_eq!(reader.series_count(), 1);
     assert_eq!(meta.size_x, 2);
@@ -638,4 +644,46 @@ EndClass: 0
 
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn slidebook7_partial_montage_keeps_last_recorded_position() {
+    let path = temp_path("partial.sldy");
+    std::fs::write(&path, b"SlideBook 7 native placeholder").unwrap();
+    let root = path.with_extension("dir");
+    let group = root.join("Capture.imgdir");
+    std::fs::create_dir_all(&group).unwrap();
+    std::fs::write(
+        group.join("ImageRecord.yaml"),
+        "mWidth: 2\nmHeight: 2\nmNumPlanes: 1\nmNumChannels: 1\nmNumTimepoints: 3\n",
+    )
+    .unwrap();
+    std::fs::write(
+        group.join("StagePositionData.yaml"),
+        "StructArraySize: 3\nStructArrayValues: [10, 0, 0, 20, 0, 0, 10, 0, 0]\n",
+    )
+    .unwrap();
+    std::fs::write(
+        group.join("ElapsedTimes.yaml"),
+        "Encoding: base64\ntheElapsedTimes: [AgAAAA, AAAAAA, 6AMAAA]\n",
+    )
+    .unwrap();
+    for index in 0..3 {
+        std::fs::write(
+            group.join(format!("ImageData_Ch0_TP{index:07}.npy")),
+            build_npy("<u2", &[1, 2, 2], &[index; 8]),
+        )
+        .unwrap();
+    }
+    let mut reader = SlideBook7Reader::new();
+    reader.set_id(&path).unwrap();
+    assert_eq!(reader.metadata().size_t, 3);
+    assert_eq!(reader.open_bytes(2).unwrap(), [2; 8]);
+    let ome = reader.ome_metadata().unwrap();
+    let planes = &ome.images[0].planes;
+    assert_eq!(planes[1].position_x, Some(20.0));
+    assert_eq!(planes[2].position_x, Some(10.0));
+    assert_eq!(planes[2].delta_t, Some(1.0));
+    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_file(path).unwrap();
 }

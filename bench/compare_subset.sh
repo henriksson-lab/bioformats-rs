@@ -94,7 +94,7 @@ if [[ "$FIND_TESTDATA" -eq 1 ]]; then
     INPUTS+=("$path")
   done < <(
     find test testdata \
-      -type d -name '*.zarr' -print -prune \
+      -type d -name '*.zarr' -prune \
       -o -type f \
         ! -path '*/.git/*' \
         ! -name '*.xlsx' \
@@ -111,7 +111,6 @@ if [[ "$FIND_TESTDATA" -eq 1 ]]; then
             sub(/^.*\//, "", name)
             lower=tolower(name)
             if (lower ~ /\.ome\.tiff?$/) ext="ome-tiff"
-            else if (lower ~ /\.ome\.zarr$/) ext="ome-zarr"
             else {
               ext=name
               sub(/^.*\./, "", ext)
@@ -174,8 +173,6 @@ format_label() {
   base="$(basename "$path")"
   if [[ "${base,,}" == *.ome.tif || "${base,,}" == *.ome.tiff ]]; then
     printf 'ome-tiff'
-  elif [[ "${base,,}" == *.ome.zarr ]]; then
-    printf 'ome-zarr'
   elif [[ "$base" == *.* ]]; then
     ext="${base##*.}"
     printf '%s' "${ext,,}"

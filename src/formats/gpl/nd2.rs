@@ -2593,8 +2593,11 @@ fn decompress_nd2_zlib(data: &[u8], expected: usize) -> Result<Vec<u8>> {
     use std::io::Read as _;
 
     let mut dec = ZlibDecoder::new(data);
-    let mut out = Vec::with_capacity(expected);
-    dec.read_to_end(&mut out).map_err(BioFormatsError::Io)?;
+    let mut out = Vec::with_capacity(expected.min(1024 * 1024));
+    dec.by_ref()
+        .take(expected.saturating_add(1) as u64)
+        .read_to_end(&mut out)
+        .map_err(BioFormatsError::Io)?;
     require_exact_frame(out, expected, "zlib")
 }
 
@@ -2603,7 +2606,7 @@ fn decompress_nd2_zlib_chunk(data: &[u8], remaining: usize) -> Result<Vec<u8>> {
     use std::io::Read as _;
 
     let mut dec = ZlibDecoder::new(data);
-    let mut out = Vec::with_capacity(remaining);
+    let mut out = Vec::with_capacity(remaining.min(1024 * 1024));
     dec.by_ref()
         .take(remaining.saturating_add(1) as u64)
         .read_to_end(&mut out)
@@ -2976,10 +2979,6 @@ fn nd2_frame_payload_layout(
         }
     }
 
-    if let Some((encoding, _)) = nd2_chunk_table_payload_encoding(prefix, total_len, expected) {
-        return (encoding, 0);
-    }
-
     if total_len > expected
         && expected >= 1024
         && total_len - expected <= MAX_RAW_TRAILER_LEN
@@ -3008,56 +3007,21 @@ fn nd2_prefix_timestamp_seconds(prefix: &[u8], payload_prefix_len: usize) -> Opt
     (value.is_finite() && (1.0e-9..1.0e12).contains(&value)).then_some(value)
 }
 
-fn nd2_split_interleaved_channel(
-    pixels: &[u8],
-    size_x: usize,
-    size_y: usize,
-    size_c: usize,
-    bps: usize,
-    channel: usize,
-) -> Result<Vec<u8>> {
-    if size_c == 0 || channel >= size_c {
-        return Err(BioFormatsError::PlaneOutOfRange(channel as u32));
-    }
-    let row_pixels = size_x
-        .checked_mul(size_c)
-        .and_then(|samples| samples.checked_mul(bps))
-        .ok_or_else(|| BioFormatsError::InvalidData("ND2 row byte size overflow".into()))?;
-    let expected = row_pixels
-        .checked_mul(size_y)
-        .ok_or_else(|| BioFormatsError::InvalidData("ND2 frame byte size overflow".into()))?;
-    if pixels.len() < expected {
-        return Err(BioFormatsError::InvalidData(format!(
-            "ND2 split frame is too short: need {expected} bytes, found {}",
-            pixels.len()
-        )));
-    }
-    let mut out = vec![0u8; size_x * size_y * bps];
-    let src_step = size_c * bps;
-    let channel_offset = channel * bps;
-    let mut dst = 0usize;
-    for y in 0..size_y {
-        let mut src = y * row_pixels + channel_offset;
-        for _ in 0..size_x {
-            match bps {
-                1 => out[dst] = pixels[src],
-                2 => {
-                    out[dst] = pixels[src];
-                    out[dst + 1] = pixels[src + 1];
-                }
-                4 => {
-                    out[dst] = pixels[src];
-                    out[dst + 1] = pixels[src + 1];
-                    out[dst + 2] = pixels[src + 2];
-                    out[dst + 3] = pixels[src + 3];
-                }
-                _ => out[dst..dst + bps].copy_from_slice(&pixels[src..src + bps]),
-            }
-            dst += bps;
-            src += src_step;
+struct Nd2DecodedFrame {
+    series: usize,
+    chunk: usize,
+    stride: usize,
+    data: Vec<u8>,
+}
+
+fn copy_nd2_channel(row: &[u8], dst: &mut [u8], channel: usize, bps: usize, pixel: usize) {
+    if pixel == bps {
+        dst.copy_from_slice(row);
+    } else {
+        for (src, sample) in row.chunks_exact(pixel).zip(dst.chunks_exact_mut(bps)) {
+            sample.copy_from_slice(&src[channel * bps..(channel + 1) * bps]);
         }
     }
-    Ok(out)
 }
 
 fn decode_nd2_frame_payload(data: &[u8], expected: usize) -> Result<Vec<u8>> {
@@ -3354,6 +3318,7 @@ fn nd2_is_indexed_from_channel_colors(channel_colors: &HashMap<String, i32>) -> 
 // ---- reader -----------------------------------------------------------------
 
 pub struct Nd2Reader {
+    decoded_frame: Option<Nd2DecodedFrame>,
     file: Option<BufReader<File>>,
     path: Option<PathBuf>,
     chunks: Vec<Nd2Chunk>,
@@ -3422,6 +3387,7 @@ pub struct Nd2Reader {
 impl Nd2Reader {
     pub fn new() -> Self {
         Nd2Reader {
+            decoded_frame: None,
             file: None,
             path: None,
             chunks: Vec::new(),
@@ -3783,6 +3749,185 @@ impl Nd2Reader {
         Ok(())
     }
 
+    fn read_normal_region(
+        &mut self,
+        plane: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>> {
+        let meta = self
+            .meta
+            .get(self.current_series)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let channels = if self.split_channels {
+            meta.size_c.max(1) as usize
+        } else {
+            1
+        };
+        let channel = plane as usize % channels;
+        let bps = meta.pixel_type.bytes_per_sample();
+        let width = meta.size_x as usize;
+        let height = meta.size_y as usize;
+        let chunk_index = *self
+            .series_image_chunks
+            .get(self.current_series)
+            .unwrap_or(&self.image_chunks)
+            .get(plane as usize / channels)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane))?;
+        let chunk = self
+            .chunks
+            .get(chunk_index)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane))?;
+        let invalid = || BioFormatsError::InvalidData("ND2 frame dimensions overflow".into());
+        let pixel = channels.checked_mul(bps).ok_or_else(invalid)?;
+        let packed = width.checked_mul(pixel).ok_or_else(invalid)?;
+        let align = packed.checked_add(3).ok_or_else(invalid)? & !3;
+        let pad = width % 2 * (channels % 2);
+        // Nikon files can pad an odd split scanline by a complete pixel or
+        // just one sample. The decoded byte count distinguishes these cases.
+        let padded = packed.checked_add(pad * pixel).ok_or_else(invalid)?;
+        let preferred = if channels > 1 && (channels <= 4 || pad == 0) && self.n_x_fields == 1 {
+            padded
+        } else {
+            align
+        };
+        let strides = [preferred, packed, align, padded, packed + pad * bps];
+        let largest = padded
+            .max(align)
+            .checked_mul(height)
+            .filter(|n| *n < isize::MAX as usize - 8192)
+            .ok_or_else(invalid)?;
+        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+        let extract = |src: &[u8], stride: usize| {
+            let mut out = vec![0; w * h * bps];
+            for (i, dst) in out.chunks_exact_mut(w * bps).enumerate() {
+                let start = (y + i) * stride + x * pixel;
+                copy_nd2_channel(&src[start..start + w * pixel], dst, channel, bps, pixel);
+            }
+            out
+        };
+        if let Some(frame) = &self.decoded_frame {
+            if frame.series == self.current_series && frame.chunk == chunk_index {
+                return Ok(extract(&frame.data, frame.stride));
+            }
+        }
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let total = usize::try_from(chunk.data_length).map_err(|_| invalid())?;
+        // Probe the same 8192-byte prefix set_id classifies with, so a chunk
+        // table that follows the 4096-byte Nikon prefix is visible here too.
+        let probe = read_chunk_prefix(file, chunk, 8192)?;
+        let expected = preferred * height;
+        let (encoding, offset) = nd2_frame_payload_layout(&probe, total, expected);
+        let direct_compression = [0, 7, 8, 4096].into_iter().find(|&at| {
+            probe
+                .get(at..)
+                .is_some_and(|p| looks_like_zlib(p) || looks_like_jpeg2000(p))
+        });
+        let compressed =
+            if self.is_lossless || encoding.starts_with("zlib") || encoding.starts_with("jpeg2000")
+            {
+                direct_compression
+            } else {
+                None
+            };
+        let timestamped = (nd2_prefix_timestamp_seconds(&probe, 8).is_some()
+            || probe.starts_with(&[0; 8]))
+        .then(|| {
+            strides
+                .iter()
+                .find(|&&stride| total == 8 + stride * height)
+                .map(|&stride| (8, stride))
+        })
+        .flatten();
+        let exact = timestamped.or_else(|| {
+            strides.iter().find_map(|&stride| {
+                let prefix = total.checked_sub(stride * height)?;
+                matches!(prefix, 0 | 7 | 8 | 4096).then_some((prefix, stride))
+            })
+        });
+        let layout = exact.or_else(|| encoding.starts_with("raw").then_some((offset, preferred)));
+        // A small region must respect exactly the same payload boundaries as a
+        // full plane. In particular a short chunk must never borrow bytes from
+        // the next ImageDataSeq block.
+        if let Some((prefix, stride)) =
+            layout.filter(|_| compressed.is_none() && !encoding.contains("chunk_table"))
+        {
+            let first = chunk
+                .data_offset
+                .checked_add((prefix + y * stride + x * pixel) as u64)
+                .ok_or_else(invalid)?;
+            let mut out = vec![0; w * h * bps];
+            if channels == 1 {
+                crate::common::io::read_raw_rows(file, first, stride as u64, w * bps, &mut out)?;
+            } else {
+                let mut row = vec![0; w * pixel];
+                for (i, dst) in out.chunks_exact_mut(w * bps).enumerate() {
+                    if i == 0 || row.len() != stride {
+                        file.seek(SeekFrom::Start(first + (i * stride) as u64))?;
+                    }
+                    file.read_exact(&mut row)?;
+                    copy_nd2_channel(&row, dst, channel, bps, pixel);
+                }
+            }
+            return Ok(out);
+        }
+        let data = if probe.len() == total {
+            probe
+        } else {
+            read_chunk_data(file, chunk)?
+        };
+        let decoded = if let Some(at) = compressed {
+            let payload = &data[at..];
+            if looks_like_zlib(payload) {
+                decompress_nd2_zlib_chunk(payload, largest)
+            } else {
+                crate::common::codec::decompress_jpeg2000(payload)
+            }
+        } else {
+            decode_nd2_frame_payload(&data, expected)
+        }
+        .map_err(|e| {
+            let context = format!(
+                "ND2: plane {plane}: {} at offset {} length {}",
+                chunk.name, chunk.data_offset, total
+            );
+            match e {
+                BioFormatsError::Format(msg) => {
+                    BioFormatsError::Format(format!("{context}: {msg}"))
+                }
+                BioFormatsError::UnsupportedFormat(msg) => {
+                    BioFormatsError::UnsupportedFormat(format!("{context}: {msg}"))
+                }
+                BioFormatsError::Codec(msg) => BioFormatsError::Codec(format!("{context}: {msg}")),
+                other => other,
+            }
+        })?;
+        let stride = strides
+            .into_iter()
+            .find(|stride| stride * height == decoded.len())
+            .ok_or_else(|| {
+                BioFormatsError::InvalidData(format!(
+                    "ND2: plane {plane} has {} decoded bytes for {width}x{height} pixels",
+                    decoded.len()
+                ))
+            })?;
+        if channels == 1 && stride == packed && w == width && h == height {
+            return Ok(decoded);
+        }
+        let out = extract(&decoded, stride);
+        if decoded.len() <= 16 * 1024 * 1024 {
+            self.decoded_frame = Some(Nd2DecodedFrame {
+                series: self.current_series,
+                chunk: chunk_index,
+                stride,
+                data: decoded,
+            });
+        }
+        Ok(out)
+    }
+
     fn current_meta_checked(&self, plane_index: u32) -> Result<&ImageMetadata> {
         let meta = self
             .meta
@@ -3862,6 +4007,7 @@ impl FormatReader for Nd2Reader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        self.close()?;
         let f = File::open(path).map_err(BioFormatsError::Io)?;
         let mut reader = BufReader::new(f);
 
@@ -4649,7 +4795,7 @@ impl FormatReader for Nd2Reader {
                             .saturating_mul(size_c as usize)
                             .saturating_mul(bps)
                     } else {
-                        let scanline_pad = ((bps * size_x as usize) % 4) / bps;
+                        let scanline_pad = (4 - (bps * size_x as usize) % 4) % 4 / bps;
                         (size_x as usize + scanline_pad)
                             .saturating_mul(size_y as usize)
                             .saturating_mul(bps)
@@ -4741,7 +4887,7 @@ impl FormatReader for Nd2Reader {
                     .saturating_mul(size_c as usize)
                     .saturating_mul(bps)
             } else {
-                let scanline_pad = ((bps * size_x as usize) % 4) / bps;
+                let scanline_pad = (4 - (bps * size_x as usize) % 4) % 4 / bps;
                 (size_x as usize + scanline_pad)
                     .saturating_mul(size_y as usize)
                     .saturating_mul(bps)
@@ -5768,6 +5914,7 @@ impl FormatReader for Nd2Reader {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.decoded_frame = None;
         self.file = None;
         self.path = None;
         self.meta.clear();
@@ -5817,6 +5964,9 @@ impl FormatReader for Nd2Reader {
         if s >= self.series_count() {
             Err(BioFormatsError::SeriesOutOfRange(s))
         } else {
+            if self.current_series != s {
+                self.decoded_frame = None;
+            }
             self.current_series = s;
             Ok(())
         }
@@ -5889,178 +6039,7 @@ impl FormatReader for Nd2Reader {
             );
         }
 
-        let series_chunks = self
-            .series_image_chunks
-            .get(self.current_series)
-            .unwrap_or(&self.image_chunks);
-        let stored_plane_index = if self.split_channels && meta.size_c > 1 {
-            plane_index / meta.size_c
-        } else {
-            plane_index
-        };
-        let split_channel = (self.split_channels && meta.size_c > 1)
-            .then_some((plane_index % meta.size_c) as usize);
-        let chunk_idx = series_chunks
-            .get(stored_plane_index as usize)
-            .copied()
-            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-        let chunk = &self.chunks[chunk_idx];
-
-        let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
-        let data = read_chunk_data(f, chunk).map_err(BioFormatsError::Io)?;
-
-        let bps = meta.pixel_type.bytes_per_sample();
-        let size_x = meta.size_x as usize;
-        let size_y = meta.size_y as usize;
-        let size_c = meta.size_c as usize;
-
-        let split = self.split_channels && meta.size_c > 1;
-        let scanline_pad = if meta.size_x % 2 != 0 && meta.size_c % 2 != 0 {
-            1usize
-        } else {
-            0usize
-        };
-        let split_java_buffer_branch =
-            split && (meta.size_c <= 4 || scanline_pad == 0) && self.n_x_fields == 1;
-        let stored_row = if split {
-            if split_java_buffer_branch {
-                (size_x + scanline_pad) * size_c * bps
-            } else {
-                let row_length = size_x * size_c * bps;
-                let row_mod = row_length % 4;
-                row_length + if row_mod == 0 { 0 } else { 4 - row_mod }
-            }
-        } else {
-            // Java ND2Reader.openBytes resets scanlinePad for uncompressed
-            // non-split planes to 4-byte boundaries before calling readPlane.
-            let raw_scanline_pad = ((bps * size_x) % 4) / bps;
-            (size_x + raw_scanline_pad) * bps
-        };
-        let stored_expected = stored_row * size_y;
-
-        let chunk_context = format!(
-            "plane {plane_index}: {} at offset {} length {}",
-            chunk.name, chunk.data_offset, chunk.data_length
-        );
-        let decoded = match decode_nd2_frame_payload(&data, stored_expected) {
-            Ok(decoded) => decoded,
-            Err(BioFormatsError::Format(msg))
-                if msg.starts_with("frame data too small")
-                    && !looks_like_zlib(&data)
-                    && !looks_like_jpeg2000(&data)
-                    && data.get(7..).is_none_or(|payload| {
-                        !looks_like_zlib(payload) && !looks_like_jpeg2000(payload)
-                    })
-                    && data.get(8..).is_none_or(|payload| {
-                        !looks_like_zlib(payload) && !looks_like_jpeg2000(payload)
-                    }) =>
-            {
-                let payload_offset = if nd2_prefix_timestamp_seconds(&data, 8).is_some() {
-                    8
-                } else {
-                    0
-                };
-                f.seek(SeekFrom::Start(chunk.data_offset + payload_offset))
-                    .map_err(BioFormatsError::Io)?;
-                let mut decoded = vec![0u8; stored_expected];
-                let mut filled = 0usize;
-                while filled < decoded.len() {
-                    let n = f
-                        .read(&mut decoded[filled..])
-                        .map_err(BioFormatsError::Io)?;
-                    if n == 0 {
-                        break;
-                    }
-                    filled += n;
-                }
-                decoded
-            }
-            Err(e) => {
-                return Err(match e {
-                    BioFormatsError::Format(msg) => {
-                        BioFormatsError::Format(format!("ND2: {chunk_context}: {msg}"))
-                    }
-                    BioFormatsError::UnsupportedFormat(msg) => {
-                        BioFormatsError::UnsupportedFormat(format!("ND2: {chunk_context}: {msg}"))
-                    }
-                    BioFormatsError::Codec(msg) => {
-                        BioFormatsError::Codec(format!("ND2: {chunk_context}: {msg}"))
-                    }
-                    other => other,
-                });
-            }
-        };
-
-        if let Some(channel) = split_channel {
-            if split_java_buffer_branch {
-                let split_width = size_x + scanline_pad;
-                let split = nd2_split_interleaved_channel(
-                    &decoded,
-                    split_width,
-                    size_y,
-                    size_c,
-                    bps,
-                    channel,
-                )?;
-                if scanline_pad == 0 {
-                    return Ok(split);
-                }
-                let in_row = split_width * bps;
-                let out_row = size_x * bps;
-                let mut out = vec![0u8; out_row * size_y];
-                for row in 0..size_y {
-                    let src = row * in_row;
-                    let dst = row * out_row;
-                    if src >= split.len() {
-                        break;
-                    }
-                    let available = (split.len() - src).min(out_row);
-                    out[dst..dst + available].copy_from_slice(&split[src..src + available]);
-                }
-                return Ok(out);
-            }
-
-            let row_bytes = size_x * size_c * bps;
-            let out_row = size_x * bps;
-            let mut out = vec![0u8; out_row * size_y];
-            for row in 0..size_y {
-                let src = row * stored_row;
-                if src >= decoded.len() {
-                    break;
-                }
-                let available = (decoded.len() - src).min(row_bytes);
-                let split_row = nd2_split_interleaved_channel(
-                    &decoded[src..src + available],
-                    available / (size_c * bps),
-                    1,
-                    size_c,
-                    bps,
-                    channel,
-                )?;
-                let dst = row * out_row;
-                let copy_len = split_row.len().min(out_row);
-                out[dst..dst + copy_len].copy_from_slice(&split_row[..copy_len]);
-            }
-            return Ok(out);
-        }
-
-        let raw_scanline_pad = ((bps * size_x) % 4) / bps;
-        if raw_scanline_pad == 0 {
-            return Ok(decoded);
-        }
-        let in_row = (size_x + raw_scanline_pad) * bps;
-        let out_row = size_x * bps;
-        let mut out = vec![0u8; out_row * size_y];
-        for row in 0..size_y {
-            let src = row * in_row;
-            let dst = row * out_row;
-            if src >= decoded.len() {
-                break;
-            }
-            let available = (decoded.len() - src).min(out_row);
-            out[dst..dst + available].copy_from_slice(&decoded[src..src + available]);
-        }
-        Ok(out)
+        self.read_normal_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -6081,136 +6060,10 @@ impl FormatReader for Nd2Reader {
             }
             validate_region("ND2", meta.size_x, meta.size_y, x, y, w, h)?;
 
-            let split = self.split_channels && meta.size_c > 1;
-            let supports_raw_window = (!self.split_channels && meta.size_c == 1) || split;
-            if self.old_jp2_planes.is_empty() && !self.is_lossless && supports_raw_window {
-                let series_chunks = self
-                    .series_image_chunks
-                    .get(self.current_series)
-                    .unwrap_or(&self.image_chunks);
-                let stored_plane_index = if split {
-                    plane_index / meta.size_c
-                } else {
-                    plane_index
-                };
-                let chunk_idx = series_chunks
-                    .get(stored_plane_index as usize)
-                    .copied()
-                    .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-                let chunk = &self.chunks[chunk_idx];
-                let chunk_data_offset = chunk.data_offset;
-                let chunk_data_length = chunk.data_length;
-
-                let bps = meta.pixel_type.bytes_per_sample();
-                let size_x = meta.size_x as usize;
-                let size_c = meta.size_c.max(1) as usize;
-                let scanline_pad = if meta.size_x % 2 != 0 && meta.size_c % 2 != 0 {
-                    1usize
-                } else {
-                    0usize
-                };
-                let split_java_buffer_branch =
-                    split && (meta.size_c <= 4 || scanline_pad == 0) && self.n_x_fields == 1;
-                let stored_row = if split {
-                    if split_java_buffer_branch {
-                        (size_x + scanline_pad) * size_c * bps
-                    } else {
-                        let row_length = size_x * size_c * bps;
-                        let row_mod = row_length % 4;
-                        row_length + if row_mod == 0 { 0 } else { 4 - row_mod }
-                    }
-                } else {
-                    let raw_scanline_pad = ((bps * size_x) % 4) / bps;
-                    (size_x + raw_scanline_pad) * bps
-                };
-                let stored_expected = stored_row * meta.size_y as usize;
-                let expected = stored_expected as u64;
-
-                let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
-                let probe_len = chunk_data_length.min(4096 + 16) as usize;
-                f.seek(SeekFrom::Start(chunk_data_offset))
-                    .map_err(BioFormatsError::Io)?;
-                let mut probe = vec![0u8; probe_len];
-                f.read_exact(&mut probe).map_err(BioFormatsError::Io)?;
-
-                let raw_payload_offset = if chunk_data_length == expected {
-                    (!looks_like_zlib(&probe) && !looks_like_jpeg2000(&probe)).then_some(0usize)
-                } else if chunk_data_length == expected + 8 {
-                    probe.get(8..).and_then(|payload| {
-                        (!looks_like_zlib(payload) && !looks_like_jpeg2000(payload))
-                            .then_some(8usize)
-                    })
-                } else if chunk_data_length > expected + 8
-                    && chunk_data_length - expected - 8 <= 4096
-                    && nd2_prefix_timestamp_seconds(&probe, 8).is_some()
-                {
-                    probe.get(8..).and_then(|payload| {
-                        (!looks_like_zlib(payload) && !looks_like_jpeg2000(payload))
-                            .then_some(8usize)
-                    })
-                } else if chunk_data_length > expected + 4096
-                    && chunk_data_length - expected - 4096 <= 4096
-                {
-                    probe.get(4096..).and_then(|payload| {
-                        (!looks_like_zlib(payload) && !looks_like_jpeg2000(payload))
-                            .then_some(4096usize)
-                    })
-                } else if chunk_data_length > expected && chunk_data_length - expected <= 4096 {
-                    (!looks_like_zlib(&probe) && !looks_like_jpeg2000(&probe)).then_some(0usize)
-                } else {
-                    None
-                };
-
-                if let Some(payload_offset) = raw_payload_offset {
-                    let out_row = w as usize * bps;
-                    let mut out = vec![0u8; out_row * h as usize];
-                    let base = chunk_data_offset + payload_offset as u64;
-                    let channel = if split {
-                        (plane_index % meta.size_c) as usize
-                    } else {
-                        0
-                    };
-                    let row_span = if split {
-                        w as usize * size_c * bps
-                    } else {
-                        out_row
-                    };
-                    let start_x_bytes = if split {
-                        x as usize * size_c * bps
-                    } else {
-                        x as usize * bps
-                    };
-                    let mut row_buf = vec![0u8; row_span];
-                    for row in 0..h as usize {
-                        let src = base + ((y as usize + row) * stored_row + start_x_bytes) as u64;
-                        let dst = row * out_row;
-                        f.seek(SeekFrom::Start(src)).map_err(BioFormatsError::Io)?;
-                        row_buf.fill(0);
-                        let mut filled = 0usize;
-                        while filled < row_span {
-                            let n = f
-                                .read(&mut row_buf[filled..row_span])
-                                .map_err(BioFormatsError::Io)?;
-                            if n == 0 {
-                                break;
-                            }
-                            filled += n;
-                        }
-                        if split {
-                            for px in 0..w as usize {
-                                let src = px * size_c * bps + channel * bps;
-                                let target = dst + px * bps;
-                                out[target..target + bps].copy_from_slice(&row_buf[src..src + bps]);
-                            }
-                        } else {
-                            out[dst..dst + out_row].copy_from_slice(&row_buf[..out_row]);
-                        }
-                    }
-                    return Ok(out);
-                }
+            if self.old_jp2_planes.is_empty() {
+                return self.read_normal_region(plane_index, x, y, w, h);
             }
         }
-
         let full = self.open_bytes(plane_index)?;
         let meta = self.metadata();
         if !self.old_jp2_planes.is_empty() && meta.is_rgb && !meta.is_interleaved {
@@ -7138,6 +6991,85 @@ mod tests {
         assert_eq!(lv.order, "TZ");
         assert_eq!(lv.z_count, 3);
         assert_eq!(lv.time_count, 2);
+    }
+
+    fn frame_reader(path: &Path, data: &[u8], width: u32, height: u32, channels: u32) -> Nd2Reader {
+        std::fs::write(path, data).unwrap();
+        let mut reader = Nd2Reader::new();
+        reader.file = Some(BufReader::new(File::open(path).unwrap()));
+        reader.meta.push(ImageMetadata {
+            size_x: width,
+            size_y: height,
+            size_c: channels,
+            image_count: channels,
+            ..Default::default()
+        });
+        reader.n_x_fields = 1;
+        reader.split_channels = channels > 1;
+        reader.image_chunks.push(0);
+        reader.chunks.push(Nd2Chunk {
+            name: "ImageDataSeq|0!".into(),
+            block_offset: 0,
+            data_offset: 0,
+            data_length: data.len() as u64,
+        });
+        reader
+    }
+
+    #[test]
+    fn nd2_odd_raw_scanlines_and_prefixes_match_regions() {
+        let path = temp_nd2_path("padded.nd2");
+        for prefix in [0, 7, 8, 4096] {
+            let mut frame = vec![0; prefix];
+            frame.extend([1, 2, 3, 99, 4, 5, 6, 98]);
+            let mut reader = frame_reader(&path, &frame, 3, 2, 1);
+            assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
+            assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), [5, 6]);
+        }
+        let mut reader = frame_reader(&path, &[1, 2, 3, 4, 5, 6], 3, 2, 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
+        reader.close().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn nd2_short_raw_frame_never_reads_neighboring_chunk() {
+        let path = temp_nd2_path("short.nd2");
+        let mut reader = frame_reader(&path, b"ABCnext chunk", 4, 1, 1);
+        reader.chunks[0].data_length = 3;
+        assert!(reader.open_bytes(0).is_err());
+        assert!(reader.open_bytes_region(0, 3, 0, 1, 1).is_err());
+        assert!(reader.set_id(&path.with_extension("missing")).is_err());
+        assert!(reader.open_bytes(0).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn nd2_compressed_split_odd_width_single_padding_sample_and_reuse() {
+        use std::io::Write;
+        let path = temp_nd2_path("compressed.nd2");
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(&[
+                1, 11, 21, 2, 12, 22, 3, 13, 23, 99, 4, 14, 24, 5, 15, 25, 6, 16, 26, 98,
+            ])
+            .unwrap();
+        let mut frame = vec![0; 8];
+        frame.extend(encoder.finish().unwrap());
+        let mut reader = frame_reader(&path, &frame, 3, 2, 3);
+        reader.is_lossless = true;
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
+            [2, 3, 5, 6]
+        );
+        // No descriptor is needed for additional channels in this frame.
+        reader.file = None;
+        assert_eq!(reader.open_bytes(1).unwrap(), [11, 12, 13, 14, 15, 16]);
+        assert_eq!(reader.open_bytes_region(2, 0, 1, 2, 1).unwrap(), [24, 25]);
+        reader.close().unwrap();
+        assert!(reader.decoded_frame.is_none());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -159,3 +159,70 @@ pub(crate) fn mode_allowed(
 ) -> bool {
     preferred_modes.is_empty() || preferred_modes.contains(&mode)
 }
+
+/// Java ICompressedTileReader geometry for the selected resolution. Tile
+/// origins can be negative. Stored tiles can extend past the image edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileBounds {
+    pub x: i64,
+    pub y: i64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TileCodec {
+    Png,
+    Bmp,
+    Passthrough,
+    Jpeg,
+    LosslessJpeg,
+    Jpeg2000,
+    DicomRle,
+    Tiff(crate::tiff::ifd::Compression),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TileGrid {
+    pub columns: u32,
+    pub rows: u32,
+    pub first: TileBounds,
+    /// Optional width of the final column and height of the final row.
+    /// Synthetic grids can include remainder pixels in these tiles.
+    pub last_size: Option<(u32, u32)>,
+    pub codec: TileCodec,
+}
+
+impl TileGrid {
+    pub fn bounding_box(&self, col: u32, row: u32) -> crate::Result<TileBounds> {
+        use crate::error::BioFormatsError;
+        if col >= self.columns || row >= self.rows {
+            return Err(BioFormatsError::Format(format!(
+                "Tile ({col},{row}) outside {}x{} grid",
+                self.columns, self.rows
+            )));
+        }
+        let coordinate = |origin: i64, index: u32, size: u32| {
+            origin
+                .checked_add_unsigned(u64::from(index) * u64::from(size))
+                .ok_or_else(|| BioFormatsError::Format("Tile coordinate overflow".into()))
+        };
+        let (last_width, last_height) = self
+            .last_size
+            .unwrap_or((self.first.width, self.first.height));
+        Ok(TileBounds {
+            x: coordinate(self.first.x, col, self.first.width)?,
+            y: coordinate(self.first.y, row, self.first.height)?,
+            width: if col + 1 == self.columns {
+                last_width
+            } else {
+                self.first.width
+            },
+            height: if row + 1 == self.rows {
+                last_height
+            } else {
+                self.first.height
+            },
+        })
+    }
+}

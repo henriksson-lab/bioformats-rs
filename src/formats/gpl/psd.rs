@@ -3,13 +3,14 @@
 //! Supports PSD (version 1) and PSB Large Document (version 2) files.
 //! Returns the merged composite image data.
 
+use byteorder::{BigEndian, ReadBytesExt};
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{BioFormatsError, Result};
-use crate::common::metadata::{DimensionOrder, ImageMetadata};
+use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataLevel, MetadataOptions};
 use crate::common::ome_metadata::OmeMetadata;
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
@@ -17,6 +18,9 @@ use crate::common::region::validate_region;
 
 const PSD_RESOURCE_TEXT_MAX: usize = 4096;
 const PSD_ALPHA_CHANNEL_NAMES_MAX: usize = 256;
+// Pascal names use one length byte and at most 255 text bytes. One more
+// byte is enough to detect a first name beyond the record limit.
+const PSD_ALPHA_CHANNEL_BYTES_MAX: usize = PSD_ALPHA_CHANNEL_NAMES_MAX * 256 + 1;
 const PSD_DISPLAY_INFO_RECORD_BYTES: usize = 14;
 const PSD_DISPLAY_INFO_MAX_RECORDS: usize = 64;
 const PSD_XMP_MAX_BYTES: usize = 65_536;
@@ -27,10 +31,24 @@ const PSD_XMP_MAX_VALUE_CHARS: usize = 1024;
 pub struct PsdReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
-    /// Decoded composite pixel data, stored **planar** (channel-separated):
-    /// all of channel 0's rows, then channel 1's, etc. — matching the on-disk
-    /// PSD layout and Java Bio-Formats' channel-separated `openBytes` output.
-    pixels: Option<Vec<u8>>,
+    pixels: Option<Composite>,
+    cmyk: bool,
+    level: MetadataLevel,
+}
+
+// Raw and PackBits composites support random access by channel and row.
+// ZIP is a single zlib stream shared by every channel.
+enum Composite {
+    Raw {
+        // Absolute seeks between cropped rows would discard buffered read-ahead.
+        file: File,
+        start: u64,
+    },
+    PackBits {
+        file: BufReader<File>,
+        offsets: Vec<u64>,
+    },
+    Zip(Vec<u8>),
 }
 
 impl PsdReader {
@@ -39,6 +57,8 @@ impl PsdReader {
             path: None,
             meta: None,
             pixels: None,
+            cmyk: false,
+            level: MetadataLevel::All,
         }
     }
 }
@@ -49,129 +69,86 @@ impl Default for PsdReader {
     }
 }
 
-/// Decode PackBits RLE-encoded data.
-fn decode_packbits(src: &[u8], expected_bytes: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(expected_bytes);
-    let mut i = 0;
-    while i < src.len() && out.len() < expected_bytes {
-        let n = src[i] as i8;
-        i += 1;
-        if n >= 0 {
-            // Copy next n+1 bytes literally
-            let count = (n as usize) + 1;
-            let end = i.checked_add(count).ok_or_else(|| {
-                BioFormatsError::InvalidData("PSD PackBits row count overflow".into())
-            })?;
-            if end > src.len() {
-                return Err(BioFormatsError::InvalidData(
-                    "PSD PackBits row is truncated".into(),
-                ));
-            }
-            out.extend_from_slice(&src[i..end]);
-            i += count;
-        } else if n != -128 {
-            // Repeat next byte (-n+1) times
-            let count = ((-n) as usize) + 1;
-            if i >= src.len() {
-                return Err(BioFormatsError::InvalidData(
-                    "PSD PackBits row is truncated".into(),
-                ));
-            }
-            let val = src[i];
-            i += 1;
-            for _ in 0..count {
-                out.push(val);
-            }
+/// Validate the entire PackBits row, appending only the requested byte range.
+/// A crop may start or end in the middle of either kind of run.
+fn decode_packbits(
+    src: &[u8],
+    expected_bytes: usize,
+    range: std::ops::Range<usize>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    decode_packbits_ranges(src, expected_bytes, std::iter::once(range), out)
+}
+
+/// Append sorted, nonoverlapping byte windows in a single pass. Keep the
+/// active window across runs, including runs splitting a multibyte sample.
+fn decode_packbits_ranges(
+    src: &[u8],
+    expected_bytes: usize,
+    mut ranges: impl Iterator<Item = std::ops::Range<usize>>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let mut active = ranges.next();
+    let mut src = src;
+    let mut pos = 0usize;
+    while let Some((&control, tail)) = src.split_first() {
+        src = tail;
+        if control == 128 {
+            continue;
         }
-        // n == -128: no-op
+        let literal = control < 128;
+        let count = if literal {
+            1 + control as usize
+        } else {
+            257 - control as usize
+        };
+        let encoded = if literal { count } else { 1 };
+        if encoded > src.len() {
+            return Err(BioFormatsError::InvalidData(
+                "PSD PackBits row is truncated".into(),
+            ));
+        }
+        if count > expected_bytes - pos {
+            return Err(BioFormatsError::InvalidData(
+                "PSD PackBits run exceeds row".into(),
+            ));
+        }
+        while let Some(range) = &active {
+            if range.start >= pos + count {
+                break;
+            }
+            let start = range.start.max(pos);
+            let end = range.end.min(pos + count);
+            if literal {
+                out.extend_from_slice(&src[start - pos..end - pos]);
+            } else {
+                out.resize(out.len() + (end - start), src[0]);
+            }
+            if range.end > pos + count {
+                break;
+            }
+            active = ranges.next();
+        }
+        pos += count;
+        src = &src[encoded..];
     }
-    if out.len() < expected_bytes {
+    if pos < expected_bytes {
         return Err(BioFormatsError::InvalidData(
             "PSD PackBits row is shorter than expected".into(),
         ));
     }
-    out.truncate(expected_bytes);
-    Ok(out)
+    Ok(())
 }
 
 fn pixel_type_from_depth(depth: u16) -> Result<PixelType> {
     match depth {
         8 => Ok(PixelType::Uint8),
         16 => Ok(PixelType::Uint16),
-        32 => Ok(PixelType::Uint32),
+        32 => Ok(PixelType::Float32),
         64 => Ok(PixelType::Float64),
         _ => Err(BioFormatsError::UnsupportedFormat(format!(
             "PSD unsupported bit depth {depth}"
         ))),
-    }
-}
-
-/// A minimal big-endian cursor over an in-memory buffer that mirrors the
-/// `RandomAccessInputStream` operations used by the Java `PSDReader`. Reads
-/// past end-of-buffer clamp the pointer rather than erroring, matching how the
-/// Java offset-finding heuristic tolerates short reads.
-struct Cur<'a> {
-    d: &'a [u8],
-    p: usize,
-}
-
-impl<'a> Cur<'a> {
-    fn new(d: &'a [u8]) -> Self {
-        Cur { d, p: 0 }
-    }
-    fn fp(&self) -> usize {
-        self.p
-    }
-    fn len(&self) -> usize {
-        self.d.len()
-    }
-    fn seek(&mut self, p: usize) {
-        self.p = p.min(self.d.len());
-    }
-    fn skip(&mut self, n: usize) {
-        self.p = self.p.saturating_add(n).min(self.d.len());
-    }
-    fn read_u8(&mut self) -> u8 {
-        let v = self.d.get(self.p).copied().unwrap_or(0);
-        if self.p < self.d.len() {
-            self.p += 1;
-        }
-        v
-    }
-    fn read_u16(&mut self) -> u16 {
-        let v = if self.p + 2 <= self.d.len() {
-            u16::from_be_bytes([self.d[self.p], self.d[self.p + 1]])
-        } else {
-            0
-        };
-        self.skip(2);
-        v
-    }
-    fn read_i16(&mut self) -> i16 {
-        self.read_u16() as i16
-    }
-    fn read_u32(&mut self) -> u32 {
-        let v = if self.p + 4 <= self.d.len() {
-            u32::from_be_bytes([
-                self.d[self.p],
-                self.d[self.p + 1],
-                self.d[self.p + 2],
-                self.d[self.p + 3],
-            ])
-        } else {
-            0
-        };
-        self.skip(4);
-        v
-    }
-    fn read_i32(&mut self) -> i32 {
-        self.read_u32() as i32
-    }
-    fn read_bytes(&mut self, n: usize) -> &'a [u8] {
-        let end = (self.p + n).min(self.d.len());
-        let s = &self.d[self.p..end];
-        self.p = end;
-        s
     }
 }
 
@@ -187,12 +164,6 @@ fn psd_color_mode_name(mode: u16) -> &'static str {
         9 => "Lab",
         _ => "Unknown",
     }
-}
-
-fn psd_layer_mask_section_len(r: &mut Cur<'_>, _psb: bool) -> usize {
-    // Java PSDReader reads the layer/mask section length as a 32-bit value even
-    // for PSB. Preserve that observed offset behavior for pixel parity.
-    r.read_u32() as usize
 }
 
 fn psd_resource_name(id: u16) -> &'static str {
@@ -272,9 +243,10 @@ fn psd_read_unicode_string(payload: &[u8], offset: &mut usize) -> Option<String>
 
 fn decode_psd_display_info(
     payload: &[u8],
+    declared_size: usize,
     metadata: &mut HashMap<String, crate::common::metadata::MetadataValue>,
 ) {
-    let available_records = payload.len() / PSD_DISPLAY_INFO_RECORD_BYTES;
+    let available_records = declared_size / PSD_DISPLAY_INFO_RECORD_BYTES;
     let record_count = available_records.min(PSD_DISPLAY_INFO_MAX_RECORDS);
     metadata.insert(
         "psd.image_resource.1007.display_info_count".into(),
@@ -327,7 +299,7 @@ fn decode_psd_display_info(
         );
     }
 
-    let trailing = payload.len() % PSD_DISPLAY_INFO_RECORD_BYTES;
+    let trailing = declared_size % PSD_DISPLAY_INFO_RECORD_BYTES;
     if trailing != 0 {
         metadata.insert(
             "psd.image_resource.1007.parse_status".into(),
@@ -343,6 +315,7 @@ fn decode_psd_display_info(
 
 fn decode_psd_print_flags(
     payload: &[u8],
+    declared_size: usize,
     metadata: &mut HashMap<String, crate::common::metadata::MetadataValue>,
 ) {
     const FLAG_NAMES: [&str; 9] = [
@@ -371,12 +344,12 @@ fn decode_psd_print_flags(
         );
     }
 
-    if payload.len() > FLAG_NAMES.len() {
+    if declared_size > FLAG_NAMES.len() {
         metadata.insert(
             "psd.image_resource.1011.parse_status".into(),
             crate::common::metadata::MetadataValue::String(format!(
                 "trailing_{}_bytes",
-                payload.len() - FLAG_NAMES.len()
+                declared_size - FLAG_NAMES.len()
             )),
         );
     }
@@ -384,6 +357,7 @@ fn decode_psd_print_flags(
 
 fn decode_psd_print_flags_information(
     payload: &[u8],
+    declared_size: usize,
     metadata: &mut HashMap<String, crate::common::metadata::MetadataValue>,
 ) {
     if payload.len() < 10 {
@@ -421,12 +395,12 @@ fn decode_psd_print_flags_information(
         crate::common::metadata::MetadataValue::Int(bleed_width_scale as i64),
     );
 
-    if payload.len() > 10 {
+    if declared_size > 10 {
         metadata.insert(
             "psd.image_resource.10000.parse_status".into(),
             crate::common::metadata::MetadataValue::String(format!(
                 "trailing_{}_bytes",
-                payload.len() - 10
+                declared_size - 10
             )),
         );
     }
@@ -573,12 +547,15 @@ fn decode_psd_alpha_channel_names(
     let mut offset = 0usize;
     let mut names = Vec::new();
     let mut status = "ok";
+    let mut records = 0;
 
     while offset < payload.len() {
-        if names.len() >= PSD_ALPHA_CHANNEL_NAMES_MAX {
+        // Empty and non-text names still consume a channel slot.
+        if records >= PSD_ALPHA_CHANNEL_NAMES_MAX {
             status = "too_many_names";
             break;
         }
+        records += 1;
 
         let name_len = payload[offset] as usize;
         offset += 1;
@@ -646,11 +623,12 @@ fn decode_psd_global_angle(
 
 fn decode_psd_icc_profile(
     payload: &[u8],
+    size: usize,
     metadata: &mut HashMap<String, crate::common::metadata::MetadataValue>,
 ) {
     metadata.insert(
         "psd.image_resource.1039.profile_bytes".into(),
-        crate::common::metadata::MetadataValue::Int(payload.len() as i64),
+        crate::common::metadata::MetadataValue::Int(size as i64),
     );
     metadata.insert(
         "psd.image_resource.1039.profile_applied".into(),
@@ -698,7 +676,7 @@ fn decode_psd_icc_profile(
         crate::common::metadata::MetadataValue::String(signature),
     );
 
-    if declared_size as usize != payload.len() {
+    if declared_size as usize != size {
         metadata.insert(
             "psd.image_resource.1039.parse_status".into(),
             crate::common::metadata::MetadataValue::String("declared_size_mismatch".into()),
@@ -911,18 +889,49 @@ fn decode_psd_xmp_metadata(
     }
 }
 
-fn load_psd(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
-    let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-    let mut data = Vec::new();
-    f.read_to_end(&mut data).map_err(BioFormatsError::Io)?;
-    let mut r = Cur::new(&data);
+// A merged ZIP stream has no per-row offsets. Decode a large composite
+// once into a temporary seekable file so subsequent crops use the raw
+// reader without retaining every channel in RAM.
+const PSD_ZIP_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 
-    // Check magic
-    if r.read_bytes(4) != b"8BPS" {
+fn spool_zip(
+    mut decoder: impl Read,
+    total_bytes: usize,
+    row_bytes: usize,
+    bps: usize,
+    predict: bool,
+) -> Result<Composite> {
+    use std::io::Write;
+    let mut file = tempfile::tempfile()?;
+    let rows = (1024 * 1024 / row_bytes).max(1);
+    let mut chunk = vec![0; total_bytes.min(rows * row_bytes)];
+    let mut remaining = total_bytes;
+    while remaining > 0 {
+        let n = remaining.min(chunk.len());
+        decoder.read_exact(&mut chunk[..n])?;
+        if predict {
+            undo_prediction(&mut chunk[..n], row_bytes, bps)?;
+        }
+        file.write_all(&chunk[..n])?;
+        remaining -= n;
+    }
+    if decoder.read(&mut [0])? != 0 {
+        return Err(BioFormatsError::InvalidData(
+            "PSD incorrect ZIP composite length".into(),
+        ));
+    }
+    Ok(Composite::Raw { file, start: 0 })
+}
+
+fn load_psd(path: &Path, level: MetadataLevel) -> Result<(ImageMetadata, Composite, bool)> {
+    let mut r = BufReader::new(File::open(path)?);
+    let file_len = r.get_ref().metadata()?.len();
+    let mut magic = [0; 4];
+    r.read_exact(&mut magic)?;
+    if &magic != b"8BPS" {
         return Err(BioFormatsError::Format("Not a PSD file".into()));
     }
-
-    let version = r.read_u16();
+    let version = r.read_u16::<BigEndian>()?;
     if !matches!(version, 1 | 2) {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "PSD unsupported version {version}"
@@ -930,20 +939,18 @@ fn load_psd(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
     }
     let psb = version == 2;
 
-    // Skip reserved 6 bytes
-    r.skip(6);
-
-    let channels = r.read_u16() as u32;
-    let height = r.read_u32();
-    let width = r.read_u32();
-    let depth = r.read_u16();
-    let color_mode = r.read_u16();
+    r.seek(SeekFrom::Current(6))?;
+    let channels = r.read_u16::<BigEndian>()? as u32;
+    let height = r.read_u32::<BigEndian>()?;
+    let width = r.read_u32::<BigEndian>()?;
+    let depth = r.read_u16::<BigEndian>()?;
+    let color_mode = r.read_u16::<BigEndian>()?;
     if channels == 0 {
         return Err(BioFormatsError::UnsupportedFormat(
             "PSD channel count is non-positive".into(),
         ));
     }
-    if matches!(color_mode, 3 | 4) && channels < 3 {
+    if (color_mode == 3 && channels < 3) || (color_mode == 4 && channels < 4) {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "PSD RGB/CMYK channel count is too small ({channels})"
         )));
@@ -953,50 +960,60 @@ fn load_psd(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             "PSD dimensions are non-positive ({width}x{height})"
         )));
     }
+    let max_dimension = if psb { 300_000 } else { 30_000 };
+    if channels > 56 || width > max_dimension || height > max_dimension {
+        return Err(BioFormatsError::UnsupportedFormat(
+            "PSD channel count or dimensions exceed document limits".into(),
+        ));
+    }
     let pixel_type = pixel_type_from_depth(depth)?;
 
     // Color Mode Data section. For palette images (mode 2) this holds a
     // 768-byte (3 x 256) RGB lookup table, stored plane-by-plane.
-    let mode_data_len = r.read_i32() as i64;
-    let fp = r.fp();
+    let mode_data_len = r.read_u32::<BigEndian>()?;
     let mut lookup_table = None;
-    if mode_data_len != 0 {
-        if color_mode == 2 {
-            let lut = r.read_bytes(768);
-            if lut.len() == 768 {
-                let mut red = vec![0u16; 256];
-                let mut green = vec![0u16; 256];
-                let mut blue = vec![0u16; 256];
-                for i in 0..256 {
-                    red[i] = lut[i] as u16;
-                    green[i] = lut[256 + i] as u16;
-                    blue[i] = lut[512 + i] as u16;
-                }
-                lookup_table = Some(crate::common::metadata::LookupTable { red, green, blue });
-            }
-        }
-        r.seek((fp as i64 + mode_data_len).max(0) as usize);
+    if color_mode == 2 && mode_data_len >= 768 {
+        let mut lut = [0; 768];
+        r.read_exact(&mut lut)?;
+        let channel = |i: usize| lut[i..i + 256].iter().map(|&v| v as u16).collect();
+        lookup_table = Some(crate::common::metadata::LookupTable {
+            red: channel(0),
+            green: channel(256),
+            blue: channel(512),
+        });
+        r.seek(SeekFrom::Current(i64::from(mode_data_len) - 768))?;
+    } else {
+        r.seek(SeekFrom::Current(i64::from(mode_data_len)))?;
     }
 
-    // Image Resources section: capture a bounded directory of resource IDs and
-    // short textual payloads while keeping Java's final offset semantics.
-    let image_resources_len = r.read_u32() as usize;
-    let image_resources_start = r.fp();
-    let image_resources_end = image_resources_start.saturating_add(image_resources_len);
+    let image_resources_len = r.read_u32::<BigEndian>()?;
+    let image_resources_end = r.stream_position()? + u64::from(image_resources_len);
+    if image_resources_end > file_len {
+        return Err(BioFormatsError::InvalidData(
+            "PSD truncated image resources".into(),
+        ));
+    }
     let mut image_resource_count = 0usize;
     let mut image_resource_ids = Vec::new();
     let mut image_resource_metadata = HashMap::new();
-    while r.fp().saturating_add(12) <= image_resources_end && r.read_bytes(4) == b"8BIM" {
-        let tag = r.read_u16();
+    let mut payload = Vec::new();
+    while level != MetadataLevel::Minimal && r.stream_position()? + 12 <= image_resources_end {
+        r.read_exact(&mut magic)?;
+        if &magic != b"8BIM" {
+            break;
+        }
+        let tag = r.read_u16::<BigEndian>()?;
         image_resource_count += 1;
         image_resource_ids.push(tag.to_string());
-
-        let name_len = r.read_u8() as usize;
-        let name = r.read_bytes(name_len);
-        if (1 + name_len) % 2 == 1 {
-            r.skip(1);
+        let name_len = r.read_u8()? as usize;
+        let mut name = [0; 255];
+        r.read_exact(&mut name[..name_len])?;
+        if name_len % 2 == 0 {
+            r.read_u8()?;
         }
-        let resource_name = String::from_utf8_lossy(name).trim().to_string();
+        let resource_name = String::from_utf8_lossy(&name[..name_len])
+            .trim()
+            .to_string();
         if !resource_name.is_empty() {
             image_resource_metadata.insert(
                 format!("psd.image_resource.{tag}.name"),
@@ -1004,11 +1021,37 @@ fn load_psd(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             );
         }
 
-        let size = r.read_i32().max(0) as usize;
-        let payload = r.read_bytes(size).to_vec();
-        if size % 2 == 1 {
-            r.skip(1);
+        let size = r.read_u32::<BigEndian>()? as usize;
+        let end = r.stream_position()? + size as u64 + (size % 2) as u64;
+        if end > image_resources_end {
+            return Err(BioFormatsError::InvalidData(
+                "PSD image resource exceeds section".into(),
+            ));
         }
+        // A profile may be many megabytes. Only its header is inspected.
+        // Oversized text and XMP resources are ignored by the bounded decoders.
+        let read_len = match tag {
+            1039 => size.min(128),
+            1060 if size <= PSD_XMP_MAX_BYTES => size,
+            1035 | 7000 | 7001 if size <= PSD_RESOURCE_TEXT_MAX => size,
+            1005 => size.min(16),
+            1006 => size.min(PSD_ALPHA_CHANNEL_BYTES_MAX),
+            1007 => size.min(PSD_DISPLAY_INFO_RECORD_BYTES * PSD_DISPLAY_INFO_MAX_RECORDS),
+            1011 => size.min(9),
+            1034 => size.min(1),
+            1037 => size.min(4),
+            // Two bounded UTF-16 strings, lengths, versions and one flag.
+            1057 => size.min(2 * 1024 * 2 + 17),
+            1064 => size.min(12),
+            10000 => size.min(10),
+            _ => 0,
+        };
+        payload.clear();
+        if read_len > 0 {
+            r.by_ref().take(read_len as u64).read_to_end(&mut payload)?;
+        }
+        // Keep read-ahead for adjacent resources, including odd-byte padding.
+        r.seek_relative((size - read_len) as i64 + (size % 2) as i64)?;
         image_resource_metadata.insert(
             format!("psd.image_resource.{tag}.type"),
             crate::common::metadata::MetadataValue::String(psd_resource_name(tag).into()),
@@ -1032,16 +1075,16 @@ fn load_psd(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             decode_psd_global_angle(&payload, &mut image_resource_metadata);
         }
         if tag == 1039 {
-            decode_psd_icc_profile(&payload, &mut image_resource_metadata);
+            decode_psd_icc_profile(&payload, size, &mut image_resource_metadata);
         }
         if tag == 1007 {
-            decode_psd_display_info(&payload, &mut image_resource_metadata);
+            decode_psd_display_info(&payload, size, &mut image_resource_metadata);
         }
         if tag == 1011 {
-            decode_psd_print_flags(&payload, &mut image_resource_metadata);
+            decode_psd_print_flags(&payload, size, &mut image_resource_metadata);
         }
         if tag == 10000 {
-            decode_psd_print_flags_information(&payload, &mut image_resource_metadata);
+            decode_psd_print_flags_information(&payload, size, &mut image_resource_metadata);
         }
         if tag == 1064 {
             decode_psd_pixel_aspect_ratio(&payload, &mut image_resource_metadata);
@@ -1059,165 +1102,21 @@ fn load_psd(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             decode_psd_xmp_metadata(&payload, &mut image_resource_metadata);
         }
     }
-    r.seek(image_resources_end);
-
-    // Layer and Mask Info section. Java derives the image-data offset through a
-    // sequence of heuristics; we mirror them byte-for-byte so the resulting
-    // (sometimes slightly misaligned) offset matches the Java reference output.
-    let block_len = psd_layer_mask_section_len(&mut r, psb);
-    // Start of the layer+mask block (just past the 4-byte length). The simple
-    // fallback offset for the image-data section is `block_start + block_len`.
-    let block_start = r.fp();
-    let offset;
-    if block_len == 0 {
-        offset = r.fp();
-    } else if psb {
-        r.seek(block_start.saturating_add(block_len));
-        offset = r.fp();
+    r.seek(SeekFrom::Start(image_resources_end))?;
+    // The entire layer/mask block has a declared size. Its internal layer
+    // records (including negative layer counts) do not affect the composite.
+    let layer_len = if psb {
+        r.read_u64::<BigEndian>()?
     } else {
-        let layer_len = r.read_i32();
-        let layer_count = r.read_i16();
-        if layer_count < 0 {
-            // Vector/large-document layer data: Java rejects this, but we still
-            // expose the flattened composite image. Skip the whole layer+mask
-            // block and read the image-data section that follows it.
-            r.seek(block_start.saturating_add(block_len.max(0)));
-            offset = r.fp();
-            return finish_psd(
-                &data,
-                &mut r,
-                offset,
-                version,
-                channels,
-                height,
-                width,
-                depth,
-                color_mode,
-                pixel_type,
-                lookup_table,
-                image_resources_len,
-                image_resource_count,
-                image_resource_ids,
-                image_resource_metadata,
-            );
-        }
-        if layer_len == 0 && layer_count == 0 {
-            r.skip(2);
-            let check = r.read_i16();
-            r.seek(r.fp().saturating_sub(if check == 0 { 4 } else { 2 }));
-        }
-
-        let lc = layer_count as usize;
-        let mut lw = vec![0i32; lc];
-        let mut lh = vec![0i32; lc];
-        let mut lcc = vec![0i32; lc];
-        for i in 0..lc {
-            let top = r.read_i32();
-            let left = r.read_i32();
-            let bottom = r.read_i32();
-            let right = r.read_i32();
-            lw[i] = right - left;
-            lh[i] = bottom - top;
-            lcc[i] = r.read_i16() as i32;
-            r.skip((lcc[i] * 6 + 12).max(0) as usize);
-            let mut len = r.read_i32();
-            if len % 2 == 1 {
-                len += 1;
-            }
-            r.skip(len.max(0) as usize);
-        }
-        // Skip over each layer's per-channel pixel data.
-        for i in 0..lc {
-            if lh[i] < 0 {
-                continue;
-            }
-            for _cc in 0..lcc[i] {
-                let compressed = r.read_i16() == 1;
-                if !compressed {
-                    r.skip((lw[i] as i64 * lh[i] as i64).max(0) as usize);
-                } else {
-                    let mut lens = vec![0usize; lh[i] as usize];
-                    for y in 0..lh[i] as usize {
-                        lens[y] = r.read_u16() as usize;
-                    }
-                    for y in 0..lh[i] as usize {
-                        r.skip(lens[y]);
-                    }
-                }
-            }
-        }
-        let start = r.fp();
-        while r.read_u8() != b'8' && r.fp() < r.len() {}
-        r.skip(7);
-        if r.fp() - start > 1024 {
-            r.seek(start);
-        }
-        let mut len = r.read_i32();
-        if len % 4 != 0 {
-            len += 4 - (len % 4);
-        }
-        if (len as i64) > (r.len() as i64 - r.fp() as i64) || (len & 0xff_0000) >> 16 == 1 {
-            r.seek(start);
-            len = 0;
-        }
-        r.skip(len.max(0) as usize);
-
-        let mut s = r.read_bytes(4).to_vec();
-        while s == b"8BIM" {
-            r.skip(4);
-            let mut len = r.read_i32();
-            if len % 4 != 0 {
-                len += 4 - (len % 4);
-            }
-            r.skip(len.max(0) as usize);
-            s = r.read_bytes(4).to_vec();
-        }
-        offset = r.fp().saturating_sub(4);
-    }
-
-    finish_psd(
-        &data,
-        &mut r,
-        offset,
-        version,
-        channels,
-        height,
-        width,
-        depth,
-        color_mode,
-        pixel_type,
-        lookup_table,
-        image_resources_len,
-        image_resource_count,
-        image_resource_ids,
-        image_resource_metadata,
-    )
-}
-
-/// Decode the PSD image-data section starting at `offset` and assemble metadata.
-/// `offset` points at the compression word (Java's pre-read position).
-#[allow(clippy::too_many_arguments)]
-fn finish_psd(
-    data: &[u8],
-    r: &mut Cur,
-    mut offset: usize,
-    version: u16,
-    channels: u32,
-    height: u32,
-    width: u32,
-    depth: u16,
-    color_mode: u16,
-    pixel_type: PixelType,
-    lookup_table: Option<crate::common::metadata::LookupTable>,
-    image_resources_len: usize,
-    image_resource_count: usize,
-    image_resource_ids: Vec<String>,
-    image_resource_metadata: HashMap<String, crate::common::metadata::MetadataValue>,
-) -> Result<(ImageMetadata, Vec<u8>)> {
-    // Image Data section. Java reads the compression word at `offset`, then sets
-    // `offset = filePointer` (just past the word).
-    r.seek(offset);
-    let compression = r.read_u16();
+        u64::from(r.read_u32::<BigEndian>()?)
+    };
+    let composite = r
+        .stream_position()?
+        .checked_add(layer_len)
+        .filter(|v| *v <= file_len)
+        .ok_or_else(|| BioFormatsError::InvalidData("PSD truncated layer/mask section".into()))?;
+    r.seek(SeekFrom::Start(composite))?;
+    let compression = r.read_u16::<BigEndian>()?;
     let bytes_per_sample = pixel_type.bytes_per_sample();
     let row_bytes = (width as usize)
         .checked_mul(bytes_per_sample)
@@ -1229,58 +1128,74 @@ fn finish_psd(
         .checked_mul(channels as usize)
         .ok_or_else(|| BioFormatsError::Format("PSD pixel byte count overflows".into()))?;
 
-    let compressed = compression == 1;
-    // Java stores per-(channel,row) RLE byte counts read immediately after the
-    // compression word; `offset` then points at the first compressed byte.
-    let mut row_counts: Vec<usize> = Vec::new();
-    if compressed {
-        for _ in 0..(channels as usize * height as usize) {
-            row_counts.push(r.read_u16() as usize);
+    let start = r.stream_position()?;
+    let pixels = match compression {
+        0 => {
+            if file_len - start < total_bytes as u64 {
+                return Err(BioFormatsError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "failed to fill whole buffer",
+                )));
+            }
+            Composite::Raw {
+                file: r.into_inner(),
+                start,
+            }
         }
-    }
-    offset = r.fp();
-
-    let pixel_data: Vec<u8> = if compressed {
-        // RLE: decode each row from `offset` using its byte count. Java decodes
-        // exactly `lens[c][row]` bytes per row into a `sizeX*bpp` output row.
-        let mut out = Vec::with_capacity(total_bytes);
-        let mut pos = offset;
-        for &rc in &row_counts {
-            let end = (pos + rc).min(data.len());
-            let src = &data[pos.min(data.len())..end];
-            let decoded = decode_packbits(src, row_bytes).unwrap_or_else(|_| {
-                let mut v = src.to_vec();
-                v.resize(row_bytes, 0);
-                v
-            });
-            out.extend_from_slice(&decoded);
-            pos += rc;
+        1 => {
+            let rows = channels as usize * height as usize;
+            let table_bytes = rows as u64 * if psb { 4 } else { 2 };
+            if table_bytes > file_len - start {
+                return Err(BioFormatsError::InvalidData(
+                    "PSD truncated PackBits table".into(),
+                ));
+            }
+            let mut offsets = Vec::with_capacity(rows + 1);
+            let mut pos = start + table_bytes;
+            offsets.push(pos);
+            for _ in 0..rows {
+                let count = if psb {
+                    r.read_u32::<BigEndian>()? as u64
+                } else {
+                    r.read_u16::<BigEndian>()? as u64
+                };
+                if count == 0 || count > file_len - pos {
+                    return Err(BioFormatsError::InvalidData(
+                        "PSD invalid PackBits row length".into(),
+                    ));
+                }
+                pos += count;
+                offsets.push(pos);
+            }
+            Composite::PackBits { file: r, offsets }
         }
-        out
-    } else if compression == 0 {
-        // Raw planar data starting at `offset`. Like Java's readPlane, require
-        // the full plane to be present rather than zero-padding a truncated one.
-        let end = offset.checked_add(total_bytes).unwrap_or(usize::MAX);
-        if end > data.len() {
-            return Err(BioFormatsError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            )));
+        2 | 3 if total_bytes > PSD_ZIP_MEMORY_LIMIT => spool_zip(
+            flate2::read::ZlibDecoder::new(r),
+            total_bytes,
+            row_bytes,
+            bytes_per_sample,
+            compression == 3,
+        )?,
+        2 | 3 => {
+            let mut data = Vec::new();
+            flate2::read::ZlibDecoder::new(r)
+                .take((total_bytes as u64).saturating_add(1))
+                .read_to_end(&mut data)?;
+            if data.len() != total_bytes {
+                return Err(BioFormatsError::InvalidData(
+                    "PSD incorrect ZIP composite length".into(),
+                ));
+            }
+            if compression == 3 {
+                undo_prediction(&mut data, row_bytes, bytes_per_sample)?;
+            }
+            Composite::Zip(data)
         }
-        data[offset..end].to_vec()
-    } else {
-        // Java's PSDReader does not reject the observed PSB layer/mask offset
-        // case: after reading an unknown compression word it continues to expose
-        // the following bytes as the composite plane. Keep that pixel behavior
-        // rather than failing the reader.
-        let end = offset.checked_add(total_bytes).unwrap_or(usize::MAX);
-        if end > data.len() {
-            return Err(BioFormatsError::Io(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            )));
+        _ => {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "PSD unsupported compression {compression}"
+            )))
         }
-        data[offset..end].to_vec()
     };
 
     // Color-mode semantics per the Java PSDReader:
@@ -1291,59 +1206,88 @@ fn finish_psd(
     let is_indexed = color_mode == 2;
     let output_channels = channels as usize;
 
-    // Keep the composite data **planar** (channel-separated): channel 0's plane,
-    // then channel 1's, etc. Java's PSDReader is interleaved=false and emits
-    // channels separately, so storing planar lets the region crop mirror Java's
-    // byte layout exactly. Normalize to the full expected size (pad/truncate).
-    let mut pixels = pixel_data;
-    pixels.resize(total_bytes, 0u8);
-
-    // Java: imageCount = sizeC / (isRGB ? 3 : 1).
-    let image_count = (output_channels as u32 / if is_rgb { 3 } else { 1 }).max(1);
+    // Keep extra alpha/spot channels accessible even if they do not
+    // form equally sized groups of three.
+    let image_count = if !is_rgb {
+        channels
+    } else if color_mode == 3 && channels % 3 == 0 {
+        channels / 3
+    } else {
+        1
+    };
 
     let mut series_metadata = image_resource_metadata;
-    series_metadata.insert(
-        "psd.version".into(),
-        crate::common::metadata::MetadataValue::Int(version as i64),
-    );
-    series_metadata.insert(
-        "psd.channels".into(),
-        crate::common::metadata::MetadataValue::Int(channels as i64),
-    );
-    series_metadata.insert(
-        "psd.depth".into(),
-        crate::common::metadata::MetadataValue::Int(depth as i64),
-    );
-    series_metadata.insert(
-        "psd.color_mode".into(),
-        crate::common::metadata::MetadataValue::String(psd_color_mode_name(color_mode).into()),
-    );
-    series_metadata.insert(
-        "psd.compression".into(),
-        crate::common::metadata::MetadataValue::String(
-            match compression {
-                0 => "Raw",
-                1 => "PackBits",
-                _ => "Unsupported",
-            }
-            .into(),
-        ),
-    );
-    series_metadata.insert(
-        "psd.image_resources.bytes".into(),
-        crate::common::metadata::MetadataValue::Int(image_resources_len as i64),
-    );
-    series_metadata.insert(
-        "psd.image_resources.count".into(),
-        crate::common::metadata::MetadataValue::Int(image_resource_count as i64),
-    );
-    if !image_resource_ids.is_empty() {
+    if level != MetadataLevel::Minimal {
+        // PSDReader.initFile global metadata keys and values.
         series_metadata.insert(
-            "psd.image_resources.ids".into(),
-            crate::common::metadata::MetadataValue::String(image_resource_ids.join(",")),
+            "Version".into(),
+            crate::common::metadata::MetadataValue::Int(version as i64),
         );
+        series_metadata.insert(
+            "Bits per pixel".into(),
+            crate::common::metadata::MetadataValue::Int(depth as i64),
+        );
+        let mode_string = match color_mode {
+            0 => Some("monochrome"),
+            1 => Some("gray-scale"),
+            2 => Some("palette color"),
+            3 => Some("RGB"),
+            4 => Some("CMYK"),
+            6 | 8 => Some("Duotone"),
+            7 => Some("Multichannel color"),
+            9 => Some("LAB color"),
+            _ => None,
+        };
+        if let Some(mode_string) = mode_string {
+            series_metadata.insert(
+                "Color mode".into(),
+                crate::common::metadata::MetadataValue::String(mode_string.into()),
+            );
+        }
+        series_metadata.insert(
+            "psd.version".into(),
+            crate::common::metadata::MetadataValue::Int(version as i64),
+        );
+        series_metadata.insert(
+            "psd.channels".into(),
+            crate::common::metadata::MetadataValue::Int(channels as i64),
+        );
+        series_metadata.insert(
+            "psd.depth".into(),
+            crate::common::metadata::MetadataValue::Int(depth as i64),
+        );
+        series_metadata.insert(
+            "psd.color_mode".into(),
+            crate::common::metadata::MetadataValue::String(psd_color_mode_name(color_mode).into()),
+        );
+        series_metadata.insert(
+            "psd.compression".into(),
+            crate::common::metadata::MetadataValue::String(
+                match compression {
+                    0 => "Raw",
+                    1 => "PackBits",
+                    2 => "ZIP",
+                    3 => "ZIP with prediction",
+                    _ => unreachable!(),
+                }
+                .into(),
+            ),
+        );
+        series_metadata.insert(
+            "psd.image_resources.bytes".into(),
+            crate::common::metadata::MetadataValue::Int(image_resources_len as i64),
+        );
+        series_metadata.insert(
+            "psd.image_resources.count".into(),
+            crate::common::metadata::MetadataValue::Int(image_resource_count as i64),
+        );
+        if !image_resource_ids.is_empty() {
+            series_metadata.insert(
+                "psd.image_resources.ids".into(),
+                crate::common::metadata::MetadataValue::String(image_resource_ids.join(",")),
+            );
+        }
     }
-
     let meta = ImageMetadata {
         size_x: width,
         size_y: height,
@@ -1367,7 +1311,7 @@ fn finish_psd(
         modulo_t: None,
     };
 
-    Ok((meta, pixels))
+    Ok((meta, pixels, color_mode == 4))
 }
 
 fn psd_samples_per_plane(meta: &ImageMetadata) -> usize {
@@ -1379,12 +1323,42 @@ fn psd_samples_per_plane(meta: &ImageMetadata) -> usize {
     }
 }
 
-fn psd_plane_bytes(meta: &ImageMetadata) -> Result<usize> {
-    (meta.size_x as usize)
-        .checked_mul(meta.size_y as usize)
-        .and_then(|v| v.checked_mul(meta.pixel_type.bytes_per_sample()))
-        .and_then(|v| v.checked_mul(psd_samples_per_plane(meta)))
-        .ok_or_else(|| BioFormatsError::Format("PSD plane size overflows".into()))
+fn undo_prediction(data: &mut [u8], row_bytes: usize, bps: usize) -> Result<()> {
+    let mut scratch = Vec::new();
+    for row in data.chunks_exact_mut(row_bytes) {
+        match bps {
+            1 | 4 => {
+                for i in 1..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - 1]);
+                }
+                if bps == 4 {
+                    // The four byte positions are delta-coded as a single
+                    // sequence, most significant bytes of all samples first.
+                    scratch.clear();
+                    scratch.extend_from_slice(row);
+                    let width = row.len() / 4;
+                    for (i, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                        for j in 0..4 {
+                            pixel[j] = scratch[j * width + i];
+                        }
+                    }
+                }
+            }
+            2 => {
+                let mut value = 0u16;
+                for sample in row.as_chunks_mut::<2>().0 {
+                    value = value.wrapping_add(u16::from_be_bytes([sample[0], sample[1]]));
+                    sample.copy_from_slice(&value.to_be_bytes());
+                }
+            }
+            _ => {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "PSD unsupported predictor depth".into(),
+                ))
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1394,19 +1368,86 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn psd_name_detection_matches_java_suffix_registration() {
+    fn thumbnail_scales_both_edges_of_each_plane() {
+        let mut bytes = composite(1, 0, &[]);
+        bytes[18..22].copy_from_slice(&512u32.to_be_bytes());
+        bytes.extend([0; 1024]);
+        for _ in 0..2 {
+            bytes.extend([255; 4]);
+            bytes.extend([0; 504]);
+            bytes.extend([255; 4]);
+        }
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), bytes).unwrap();
+        let mut reader = PsdReader::new();
+        reader.set_id(file.path()).unwrap();
+        assert_eq!(reader.open_thumb_bytes(0).unwrap(), [0; 128]);
+        let thumb = reader.open_thumb_bytes(1).unwrap();
+        assert_eq!(
+            (thumb.len(), thumb[0], thumb[64], thumb[127]),
+            (128, 255, 0, 255)
+        );
+    }
+
+    #[test]
+    fn java_global_metadata_keys() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(file.path(), composite(1, 0, &[5; 12])).unwrap();
+        let mut reader = PsdReader::new();
+        reader.set_id(file.path()).unwrap();
+        let m = &reader.metadata().series_metadata;
+        assert_eq!(m["Version"].to_string(), "1");
+        assert_eq!(m["Bits per pixel"].to_string(), "8");
+        assert_eq!(m["Color mode"].to_string(), "gray-scale");
+    }
+
+    #[test]
+    fn psd_and_psb_name_detection() {
         let reader = PsdReader::new();
         assert!(reader.is_this_type_by_name(Path::new("image.psd")));
         assert!(reader.is_this_type_by_name(Path::new("image.PSD")));
-        // Java PSDReader registers only "psd"; PSB-like files can still be
-        // claimed by byte magic because suffixNecessary is false.
-        assert!(!reader.is_this_type_by_name(Path::new("image.psb")));
+        assert!(reader.is_this_type_by_name(Path::new("image.psb")));
         assert!(reader.is_this_type_by_bytes(b"8BPS\x00\x02"));
     }
 
     #[test]
+    fn icc_header_uses_complete_resource_size() {
+        let mut header = [0u8; 128];
+        header[..4].copy_from_slice(&4096u32.to_be_bytes());
+        let mut metadata = HashMap::new();
+        decode_psd_icc_profile(&header, 4096, &mut metadata);
+        assert!(matches!(
+            metadata.get("psd.image_resource.1039.profile_bytes"),
+            Some(MetadataValue::Int(4096))
+        ));
+        assert!(!metadata.contains_key("psd.image_resource.1039.parse_status"));
+    }
+
+    #[test]
+    fn packbits_sample_windows_cross_runs_and_validate_the_unsampled_tail() {
+        let mut row = vec![2, 1, 2, 3, 244, 4, 128, 7, 5, 6, 7, 8, 9, 10, 11, 12];
+        let windows = [0..4, 8..12, 12..16, 20..24];
+        let mut out = Vec::new();
+        decode_packbits_ranges(&row, 24, windows.into_iter(), &mut out).unwrap();
+        assert_eq!(out, [1, 2, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 9, 10, 11, 12]);
+        row.pop();
+        assert!(decode_packbits_ranges(&row, 24, [0..4, 8..12].into_iter(), &mut out).is_err());
+    }
+
+    #[test]
+    fn packbits_crop_clips_runs_and_checks_the_tail() {
+        let mut out = vec![42];
+        let row = [2, 10, 11, 12, 253, 13, 2, 14, 15, 16, 128];
+        decode_packbits(&row, 10, 2..9, &mut out).unwrap();
+        assert_eq!(out, [42, 12, 13, 13, 13, 13, 14, 15]);
+        decode_packbits(&row, 10, 4..6, &mut out).unwrap();
+        assert_eq!(&out[8..], &[13, 13]);
+        assert!(decode_packbits(&[0, 5, 0, 6], 1, 0..1, &mut out).is_err());
+    }
+
+    #[test]
     fn packbits_rejects_truncated_literal_payload() {
-        let err = decode_packbits(&[2, 10, 11], 3)
+        let err = decode_packbits(&[2, 10, 11], 3, 0..3, &mut Vec::new())
             .expect_err("short PackBits literal should be rejected");
         assert!(
             matches!(err, BioFormatsError::InvalidData(message) if message.contains("truncated"))
@@ -1415,7 +1456,8 @@ mod tests {
 
     #[test]
     fn packbits_rejects_short_decoded_row() {
-        let err = decode_packbits(&[0, 10], 2).expect_err("short PackBits row should be rejected");
+        let err = decode_packbits(&[0, 10], 2, 0..2, &mut Vec::new())
+            .expect_err("short PackBits row should be rejected");
         assert!(
             matches!(err, BioFormatsError::InvalidData(message) if message.contains("shorter"))
         );
@@ -1471,7 +1513,7 @@ mod tests {
         payload.push(0);
         payload.push(99);
 
-        decode_psd_display_info(&payload, &mut metadata);
+        decode_psd_display_info(&payload, payload.len(), &mut metadata);
 
         assert!(matches!(
             metadata.get("psd.image_resource.1007.display_info_count"),
@@ -1500,9 +1542,21 @@ mod tests {
     }
 
     #[test]
+    fn bounded_resource_reads_keep_declared_trailing_counts() {
+        let mut metadata = HashMap::new();
+        decode_psd_print_flags(&[1; 9], 45, &mut metadata);
+        decode_psd_print_flags_information(&[0; 10], 20, &mut metadata);
+        for (tag, extra) in [(1011, 36), (10000, 10)] {
+            assert!(
+                matches!(metadata.get(&format!("psd.image_resource.{tag}.parse_status")),Some(MetadataValue::String(s)) if s==&format!("trailing_{extra}_bytes"))
+            );
+        }
+    }
+
+    #[test]
     fn print_flags_resource_records_truncated_payload() {
         let mut metadata = HashMap::new();
-        decode_psd_print_flags(&[1, 0, 1], &mut metadata);
+        decode_psd_print_flags(&[1, 0, 1], 3, &mut metadata);
 
         assert!(matches!(
             metadata.get("psd.image_resource.1011.labels"),
@@ -1574,8 +1628,255 @@ mod tests {
             .any(|key| key.starts_with("psd.image_resource.1060.xmp.")));
     }
 
+    fn composite(version: u16, compression: u16, payload: &[u8]) -> Vec<u8> {
+        let mut bytes = b"8BPS".to_vec();
+        bytes.extend(version.to_be_bytes());
+        bytes.extend([0; 6]);
+        bytes.extend(2u16.to_be_bytes()); // two independent grayscale channels
+        bytes.extend(2u32.to_be_bytes());
+        bytes.extend(3u32.to_be_bytes());
+        bytes.extend(8u16.to_be_bytes());
+        bytes.extend(1u16.to_be_bytes());
+        bytes.extend([0; 8]);
+        if version == 2 {
+            bytes.extend(12u64.to_be_bytes());
+        } else {
+            bytes.extend(8u32.to_be_bytes());
+        }
+        bytes.extend(vec![0; if version == 2 { 12 } else { 8 }]);
+        bytes.extend(compression.to_be_bytes());
+        bytes.extend(payload);
+        bytes
+    }
+
     #[test]
-    fn multi_rgb_group_planes_match_java_first_group_read() {
+    fn oversized_alpha_names_skip_excess_empty_records_and_retain_pixels() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = composite(1, 0, &[5; 12]);
+        let length = PSD_ALPHA_CHANNEL_BYTES_MAX + 2;
+        let mut resource = b"8BIM\x03\xee\0\0".to_vec();
+        resource.extend((length as u32).to_be_bytes());
+        resource.extend([1, b'X']);
+        resource.resize(12 + length + 1, 0); // odd payload plus padding
+        bytes[30..34].copy_from_slice(&(resource.len() as u32).to_be_bytes());
+        bytes.splice(34..34, resource);
+        fs::write(file.path(), bytes).unwrap();
+        let mut reader = PsdReader::new();
+        reader.set_id(file.path()).unwrap();
+        let meta = &reader.metadata().series_metadata;
+        assert!(matches!(meta.get("psd.image_resource.1006.parse_status"),
+            Some(MetadataValue::String(value)) if value == "too_many_names"));
+        assert!(
+            matches!(meta.get("psd.image_resource.1006.alpha_channel_names"),
+            Some(MetadataValue::String(value)) if value == "X")
+        );
+        assert_eq!(reader.open_bytes(1).unwrap(), [5; 6]);
+    }
+
+    #[test]
+    fn cmyk_thumbnail_keeps_black_ink_independent_of_color() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut reader = PsdReader::new();
+        for level in [MetadataLevel::Minimal, MetadataLevel::All] {
+            reader.set_metadata_options(MetadataOptions {
+                level,
+                ..Default::default()
+            });
+            for mode in [4u16, 3] {
+                let mut bytes = composite(1, 0, &[]);
+                bytes[12..14].copy_from_slice(&4u16.to_be_bytes());
+                bytes[18..22].copy_from_slice(&256u32.to_be_bytes());
+                bytes[24..26].copy_from_slice(&mode.to_be_bytes());
+                for sample in [31u8, 77, 122, 0] {
+                    bytes.extend([sample; 512]);
+                }
+                fs::write(file.path(), bytes).unwrap();
+                reader.set_id(file.path()).unwrap();
+                let thumb = reader.open_thumb_bytes(0).unwrap();
+                let expected = if mode == 4 {
+                    [31u8, 77, 122, 0]
+                } else {
+                    [0; 4]
+                };
+                assert_eq!(thumb.len(), 4 * 128);
+                for (band, value) in thumb.as_chunks::<128>().0.iter().zip(expected) {
+                    assert_eq!(band, &[value; 128]);
+                }
+                reader.close().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn minimal_skips_resources_without_changing_composite_offset() {
+        let path = std::env::temp_dir().join(format!("psd_minimal_{}.psd", std::process::id()));
+        let mut bytes = composite(1, 0, &[5; 12]);
+        bytes[30..34].copy_from_slice(&12u32.to_be_bytes());
+        bytes.splice(34..34, *b"8BIM\x04\x0a\0\0\0\0\0\0");
+        fs::write(&path, bytes).unwrap();
+        let mut reader = PsdReader::new();
+        reader.set_metadata_options(MetadataOptions {
+            level: MetadataLevel::Minimal,
+            ..Default::default()
+        });
+        reader.set_id(&path).unwrap();
+        assert!(reader.metadata().series_metadata.is_empty());
+        assert_eq!(reader.metadata().series_metadata.capacity(), 0);
+        assert_eq!(reader.open_bytes(1).unwrap(), [5; 6]);
+        reader.close().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wide_psb_packbits_thumbnail_preserves_all_sampled_channels() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut bytes = composite(2, 1, &[]);
+        let width = 270_336u32;
+        bytes[12..14].copy_from_slice(&8u16.to_be_bytes());
+        bytes[18..22].copy_from_slice(&width.to_be_bytes());
+        bytes[22..24].copy_from_slice(&32u16.to_be_bytes());
+        bytes[24..26].copy_from_slice(&3u16.to_be_bytes());
+        let runs = width * 4 / 128;
+        for _ in 0..8 {
+            bytes.extend(1u32.to_be_bytes());
+            bytes.extend((runs * 2).to_be_bytes());
+        }
+        let mut expected = Vec::new();
+        for c in 0..8u32 {
+            bytes.push(128); // unselected first row is deliberately incomplete
+            for run in 0..runs {
+                bytes.extend([129, (run + c) as u8]);
+            }
+            for dx in 0..128 {
+                let run = ((2 * dx + 1) * width / 256) / 32;
+                expected.extend([(run + c) as u8; 4]);
+            }
+        }
+        fs::write(file.path(), bytes).unwrap();
+        let mut reader = PsdReader::new();
+        reader.set_id(file.path()).unwrap();
+        assert_eq!(reader.open_thumb_bytes(0).unwrap(), expected);
+        assert!(reader.open_thumb_bytes(1).is_err());
+    }
+
+    #[test]
+    fn psb_packbits_offsets_skip_unrequested_corrupt_row() {
+        let path = std::env::temp_dir().join(format!("psb_rows_{}.psb", std::process::id()));
+        let mut payload = Vec::new();
+        for n in [2u32, 2, 2, 4] {
+            payload.extend(n.to_be_bytes());
+        }
+        payload.extend([2, 10, 254, 5, 254, 7, 2, 8, 9, 10]);
+        fs::write(&path, composite(2, 1, &payload)).unwrap();
+        let mut reader = PsdReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 0, 2, 2).unwrap(),
+            [7, 7, 9, 10]
+        );
+        assert_eq!(reader.open_bytes_region(0, 0, 1, 3, 1).unwrap(), [5, 5, 5]);
+        assert!(reader.open_bytes(0).is_err());
+        reader.close().unwrap();
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn psd_composite_offsets_raw_zip_and_prediction() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!("psd_layers_{}.psd", std::process::id()));
+        let values: Vec<u8> = (1..=12).collect();
+        for compression in [0, 2, 3] {
+            let payload = if compression == 0 {
+                values.clone()
+            } else {
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                if compression == 3 {
+                    encoder
+                        .write_all(&[1, 1, 1, 4, 1, 1, 7, 1, 1, 10, 1, 1])
+                        .unwrap();
+                } else {
+                    encoder.write_all(&values).unwrap();
+                }
+                encoder.finish().unwrap()
+            };
+            fs::write(&path, composite(1, compression, &payload)).unwrap();
+            let mut reader = PsdReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.open_bytes(1).unwrap(), values[6..]);
+            assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), [5, 6]);
+            assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), [8, 11]);
+        }
+        fs::write(&path, composite(1, 99, &values)).unwrap();
+        assert!(PsdReader::new().set_id(&path).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn zip_backing_file_preserves_predictor_rows_and_random_access() {
+        let width = 300_000usize;
+        let mut encoded = vec![1u8; width * 4];
+        for i in 0..4 {
+            encoded[i * width] = 10 * i as u8;
+        }
+        let pixels = spool_zip(encoded.as_slice(), encoded.len(), width, 1, true).unwrap();
+        let mut reader = PsdReader::new();
+        reader.pixels = Some(pixels);
+        reader.meta = Some(ImageMetadata {
+            size_x: width as u32,
+            size_y: 2,
+            size_c: 2,
+            image_count: 2,
+            pixel_type: PixelType::Uint8,
+            ..Default::default()
+        });
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 1, 3, 1).unwrap(),
+            [31, 32, 33]
+        );
+        assert_eq!(
+            reader.open_bytes_region(0, 0, 0, 2, 2).unwrap(),
+            [0, 1, 10, 11]
+        );
+        assert!(spool_zip(&[1, 2, 3][..], 2, 2, 1, false).is_err());
+    }
+
+    #[test]
+    fn hdr_samples_preserve_big_endian_floats() {
+        let path = std::env::temp_dir().join(format!("psd_float_{}.psd", std::process::id()));
+        let mut bytes = composite(1, 0, &[]);
+        bytes[22..24].copy_from_slice(&32u16.to_be_bytes());
+        for v in -6..6 {
+            bytes.extend((v as f32 * 0.5).to_be_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+        let mut reader = PsdReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().pixel_type, PixelType::Float32);
+        assert!(!reader.metadata().is_little_endian);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+            (-2.5f32).to_be_bytes()
+        );
+        assert_eq!(
+            reader.open_bytes_region(1, 2, 1, 1, 1).unwrap(),
+            2.5f32.to_be_bytes()
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn psd_multibyte_prediction_wraps_and_unshuffles() {
+        let mut words = [0xff, 0xff, 0, 2, 0, 3, 0, 2];
+        undo_prediction(&mut words, 4, 2).unwrap();
+        assert_eq!(words, [0xff, 0xff, 0, 1, 0, 3, 0, 5]);
+        let mut bytes = [1, 1, 1, 1, 1, 1, 1, 1];
+        undo_prediction(&mut bytes, 8, 4).unwrap();
+        assert_eq!(bytes, [1, 3, 5, 7, 2, 4, 6, 8]);
+    }
+
+    #[test]
+    fn multi_rgb_group_planes_use_distinct_channels() {
         let path = std::env::temp_dir().join(format!(
             "bioformats_rs_psd_multi_rgb_{}.psd",
             std::process::id()
@@ -1601,7 +1902,8 @@ mod tests {
         let meta = reader.metadata();
         assert_eq!((meta.size_c, meta.image_count), (6, 2));
         assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![1, 2, 3]);
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![4, 5, 6]);
+        assert_eq!(reader.open_bytes_region(1, 0, 0, 1, 1).unwrap(), [4, 5, 6]);
 
         let _ = fs::remove_file(path);
     }
@@ -1613,19 +1915,24 @@ impl FormatReader for PsdReader {
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
-        matches!(ext.as_deref(), Some("psd"))
+        matches!(ext.as_deref(), Some("psd" | "psb"))
     }
 
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
         header.starts_with(b"8BPS")
     }
 
+    fn set_metadata_options(&mut self, options: MetadataOptions) {
+        self.level = options.level;
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let (meta, pixels) = load_psd(path)?;
+        let (meta, pixels, cmyk) = load_psd(path, self.level)?;
         self.path = Some(path.to_path_buf());
         self.meta = Some(meta);
         self.pixels = Some(pixels);
+        self.cmyk = cmyk;
         Ok(())
     }
 
@@ -1633,6 +1940,7 @@ impl FormatReader for PsdReader {
         self.path = None;
         self.meta = None;
         self.pixels = None;
+        self.cmyk = false;
         Ok(())
     }
 
@@ -1664,12 +1972,7 @@ impl FormatReader for PsdReader {
         if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        let plane_bytes = psd_plane_bytes(meta)?;
-        let full = self
-            .pixels
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        Ok(full[..plane_bytes.min(full.len())].to_vec())
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -1684,11 +1987,10 @@ impl FormatReader for PsdReader {
         if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        let full = self
+        let pixels = self
             .pixels
-            .as_ref()
+            .as_mut()
             .ok_or(BioFormatsError::NotInitialized)?;
-
         validate_region("PSD", meta.size_x, meta.size_y, x, y, w, h)?;
 
         let bps = meta.pixel_type.bytes_per_sample();
@@ -1696,34 +1998,113 @@ impl FormatReader for PsdReader {
         let row_bytes = (meta.size_x as usize)
             .checked_mul(bps)
             .ok_or_else(|| BioFormatsError::Format("PSD row size overflows".into()))?;
-        let plane_bytes = row_bytes
-            .checked_mul(meta.size_y as usize)
-            .ok_or_else(|| BioFormatsError::Format("PSD plane size overflows".into()))?;
         let out_row = (w as usize)
             .checked_mul(bps)
             .ok_or_else(|| BioFormatsError::Format("PSD output row size overflows".into()))?;
 
-        // Channel-separated (planar) output, matching Java's openBytes layout:
-        // for each channel, copy its cropped region rows, then the next channel.
-        let mut out = Vec::with_capacity(channels * (h as usize) * out_row);
-        let start_x = (x as usize) * bps;
+        let out_len = channels * h as usize * out_row;
+        let mut out = Vec::new();
+        out.try_reserve_exact(out_len)
+            .map_err(|_| BioFormatsError::InvalidData("PSD region too large".into()))?;
+        let start_x = x as usize * bps;
+        let mut compressed = Vec::new();
         for c in 0..channels {
-            let chan_base = c * plane_bytes;
-            for row in 0..h as usize {
-                let src = chan_base + (y as usize + row) * row_bytes + start_x;
-                out.extend_from_slice(&full[src..src + out_row]);
+            let channel = plane_index as usize * channels + c;
+            let first = channel * meta.size_y as usize + y as usize;
+            let src = first * row_bytes + start_x;
+            match pixels {
+                Composite::Raw { file, start } => {
+                    let pos = out.len();
+                    out.resize(pos + h as usize * out_row, 0);
+                    crate::common::io::read_raw_rows(
+                        file,
+                        *start + src as u64,
+                        row_bytes as u64,
+                        out_row,
+                        &mut out[pos..],
+                    )?;
+                }
+                Composite::PackBits { file, offsets } => {
+                    file.seek(SeekFrom::Start(offsets[first]))?;
+                    for row in first..first + h as usize {
+                        compressed.resize((offsets[row + 1] - offsets[row]) as usize, 0);
+                        file.read_exact(&mut compressed)?;
+                        decode_packbits(
+                            &compressed,
+                            row_bytes,
+                            start_x..start_x + out_row,
+                            &mut out,
+                        )?;
+                    }
+                }
+                Composite::Zip(data) if out_row == row_bytes => {
+                    out.extend_from_slice(&data[src..src + h as usize * row_bytes]);
+                }
+                Composite::Zip(data) => {
+                    for row in 0..h as usize {
+                        let pos = src + row * row_bytes;
+                        out.extend_from_slice(&data[pos..pos + out_row]);
+                    }
+                }
             }
         }
         Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let tw = meta.size_x.min(256);
-        let th = meta.size_y.min(256);
-        let tx = (meta.size_x - tw) / 2;
-        let ty = (meta.size_y - th) / 2;
-        self.open_bytes_region(plane_index, tx, ty, tw, th)
+        use crate::common::thumbnail::{
+            source_center, thumbnail_dimensions, SPARSE_PREVIEW_ROW_BYTES,
+        };
+        if let (Some(meta), Some(Composite::PackBits { file, offsets })) =
+            (&self.meta, &mut self.pixels)
+        {
+            if plane_index >= meta.image_count {
+                return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+            }
+            let channels = psd_samples_per_plane(meta);
+            let bps = meta.pixel_type.bytes_per_sample();
+            let (w, h) = (meta.size_x as usize, meta.size_y as usize);
+            let row_bytes = w * bps;
+            // Sparse crops would repeatedly scan every PackBits run for each
+            // output pixel. Visit each selected channel row once and copy
+            // sampled bytes directly, without expanding intervening runs.
+            if channels * row_bytes > SPARSE_PREVIEW_ROW_BYTES
+                && (self.cmyk || channels > 4 || (channels > 1 && bps >= 4))
+            {
+                let (tw, th) = thumbnail_dimensions(meta);
+                let (tw, th) = (tw as usize, th as usize);
+                let mut out = Vec::with_capacity(tw * th * channels * bps);
+                let mut encoded = Vec::new();
+                let windows: Vec<_> = (0..tw)
+                    .map(|dx| {
+                        let start = source_center(dx, w, tw) * bps;
+                        start..start + bps
+                    })
+                    .collect();
+                for c in 0..channels {
+                    let first = (plane_index as usize * channels + c) * h;
+                    for dy in 0..th {
+                        let i = first + source_center(dy, h, th);
+                        file.seek(SeekFrom::Start(offsets[i]))?;
+                        encoded.resize((offsets[i + 1] - offsets[i]) as usize, 0);
+                        file.read_exact(&mut encoded)?;
+                        decode_packbits_ranges(
+                            &encoded,
+                            row_bytes,
+                            windows.iter().cloned(),
+                            &mut out,
+                        )?;
+                    }
+                }
+                return Ok(out);
+            }
+        }
+        if self.cmyk {
+            // CMYK shares RGBA's four-sample shape, but K is a fourth
+            // independent ink channel. Premultiplication would erase CMY.
+            return crate::common::thumbnail::native_region_thumbnail(self, plane_index);
+        }
+        crate::common::thumbnail::region_thumbnail(self, plane_index)
     }
 
     fn ome_metadata(&self) -> Option<OmeMetadata> {

@@ -12,7 +12,7 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::validate_region;
 
 const HEADER_SIZE: u64 = 76;
 const FILE_ID: i16 = 12345;
@@ -624,6 +624,14 @@ fn parse_notes(notes: &[Note], image_count: u32, size_x: u32, size_y: u32) -> Pa
     result
 }
 
+// FormatTools.getPhysicalSizeX/Y/Z ignores invalid calibration values.
+// A later empty or invalid note must leave a valid calibration intact.
+fn set_physical_size(target: &mut Option<f64>, value: f64) {
+    if value.is_finite() && value > 0.0 {
+        *target = Some(value);
+    }
+}
+
 /// Java `parseNotes` case `NOTE_TYPE_VARIABLE`: key=value instrument metadata.
 fn parse_variable_note(
     result: &mut ParseNotesResult,
@@ -663,31 +671,26 @@ fn parse_variable_note(
                 }
             }
         } else {
-            // Possible "<type> ... <pixelSize>" axis-size record.
-            let values: Vec<&str> = value.split(' ').collect();
-            if values.len() > 1 {
-                if let Ok(t) = values[0].parse::<i32>() {
-                    if t == 257 && values.len() >= 3 {
-                        if let Ok(pixel_size) = values[2].parse::<f64>() {
-                            if key == "AXIS_2" {
-                                result.physical_size_x = Some(pixel_size);
-                            } else if key == "AXIS_3" {
-                                result.physical_size_y = Some(pixel_size);
-                            }
-                        }
+            let mut fields = value.split_whitespace();
+            if fields.next().and_then(|v| v.parse::<i32>().ok()) == Some(257) {
+                if let Some(size) = fields.nth(1).and_then(|v| v.parse().ok()) {
+                    match key.as_str() {
+                        "AXIS_2" => set_physical_size(&mut result.physical_size_x, size),
+                        "AXIS_3" => set_physical_size(&mut result.physical_size_y, size),
+                        _ => {}
                     }
                 }
             }
         }
-    } else if n.p.starts_with("AXIS_2") {
-        let values: Vec<&str> = n.p.split(' ').collect();
-        if let Some(ps) = values.get(3).and_then(|v| v.parse::<f64>().ok()) {
-            result.physical_size_x = Some(ps);
-        }
-    } else if n.p.starts_with("AXIS_3") {
-        let values: Vec<&str> = n.p.split(' ').collect();
-        if let Some(ps) = values.get(3).and_then(|v| v.parse::<f64>().ok()) {
-            result.physical_size_y = Some(ps);
+    } else if n.p.starts_with("AXIS_2") || n.p.starts_with("AXIS_3") {
+        let mut fields = n.p.split_whitespace();
+        let key = fields.next();
+        if let Some(size) = fields.nth(2).and_then(|v| v.parse().ok()) {
+            match key {
+                Some("AXIS_2") => set_physical_size(&mut result.physical_size_x, size),
+                Some("AXIS_3") => set_physical_size(&mut result.physical_size_y, size),
+                _ => {}
+            }
         }
     } else {
         result.add_global_list("Note", n.to_display());
@@ -724,7 +727,7 @@ fn parse_structure_note(
                 result.objective_magnification = Some(mag);
             }
             if let Some(sz) = parse(14) {
-                result.physical_size_z = Some(sz);
+                set_physical_size(&mut result.physical_size_z, sz);
             }
         }
         2 => {
@@ -737,10 +740,10 @@ fn parse_structure_note(
                 (parse(2), parse(4), parse(3), parse(5))
             {
                 if size_x > 0 {
-                    result.physical_size_x = Some((x2 - x1) / size_x as f64);
+                    set_physical_size(&mut result.physical_size_x, (x2 - x1) / size_x as f64);
                 }
                 if size_y > 0 {
-                    result.physical_size_y = Some((y2 - y1) / size_y as f64);
+                    set_physical_size(&mut result.physical_size_y, (y2 - y1) / size_y as f64);
                 }
             }
         }
@@ -1233,17 +1236,26 @@ impl FormatReader for BioRadReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let (image_count, plane_bytes, size_c) = {
-            let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-            (
-                meta.image_count,
-                (meta.size_x * meta.size_y) as usize * self.bytes_per_pixel,
-                meta.size_c.max(1),
-            )
-        };
-        if plane_index >= image_count {
+        let (w, h) = (self.metadata().size_x, self.metadata().size_y);
+        self.open_bytes_region(plane_index, 0, 0, w, h)
+    }
+
+    fn open_bytes_region(
+        &mut self,
+        plane_index: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
+        validate_region("Bio-Rad PIC", meta.size_x, meta.size_y, x, y, w, h)?;
+        let stride = meta.size_x as u64 * self.bytes_per_pixel as u64;
+        let plane_bytes = stride * u64::from(meta.size_y);
+        let size_c = meta.size_c.max(1);
         // Java openBytes: lastChannel = getZCTCoords(no)[1]. Dimension order is
         // XYCTZ, so C is the fastest-varying coordinate after XY.
         self.last_channel = (plane_index % size_c) as usize;
@@ -1259,26 +1271,16 @@ impl FormatReader for BioRadReader {
             .get(file_idx)
             .or(self.path.as_ref())
             .ok_or(BioFormatsError::NotInitialized)?;
-        let offset = HEADER_SIZE + local_plane * plane_bytes as u64;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
-    }
 
-    fn open_bytes_region(
-        &mut self,
-        plane_index: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("Bio-Rad PIC", &full, meta, 1, x, y, w, h)
+        let start = HEADER_SIZE
+            + local_plane * plane_bytes
+            + u64::from(y) * stride
+            + u64::from(x) * self.bytes_per_pixel as u64;
+        let mut f = File::open(path)?;
+        let row_bytes = w as usize * self.bytes_per_pixel;
+        let mut buf = vec![0; row_bytes * h as usize];
+        crate::common::io::read_raw_rows(&mut f, start, stride, row_bytes, &mut buf)?;
+        Ok(buf)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1533,6 +1535,44 @@ mod tests {
         let p = std::env::temp_dir().join(format!("bioformats_biorad_{name}_{nanos}"));
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn invalid_axis_notes_preserve_calibrated_spacing() {
+        let notes = [
+            note_typed(NOTE_TYPE_VARIABLE, "AXIS_2 = 257   0  0.25"),
+            note_typed(NOTE_TYPE_VARIABLE, "AXIS_2 257 0 0"),
+            note_typed(NOTE_TYPE_VARIABLE, "AXIS_3 257  0   0.5"),
+            note_typed(NOTE_TYPE_VARIABLE, "AXIS_3 = 257 0 NaN"),
+        ];
+        let result = parse_notes(&notes, 1, 3, 2);
+        assert_eq!(result.physical_size_x, Some(0.25));
+        assert_eq!(result.physical_size_y, Some(0.5));
+    }
+
+    #[test]
+    fn uint16_crop_skips_unrequested_rows_and_previous_planes() {
+        let dir = tmp_dir("uint16_crop");
+        let path = dir.join("crop.pic");
+        let mut bytes = pic_1x1_npic(&[], &[]);
+        bytes[0..2].copy_from_slice(&3i16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&3i16.to_le_bytes());
+        bytes[4..6].copy_from_slice(&2i16.to_le_bytes());
+        bytes[14..16].copy_from_slice(&0i16.to_le_bytes());
+        bytes.extend(0u8..36);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = BioRadReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 1, 2, 2).unwrap(),
+            [26, 27, 28, 29, 32, 33, 34, 35]
+        );
+        assert_eq!(
+            reader.open_bytes(1).unwrap(),
+            (18u8..36).collect::<Vec<_>>()
+        );
+        assert!(reader.open_bytes_region(0, u32::MAX, 0, 1, 1).is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

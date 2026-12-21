@@ -5,39 +5,68 @@ use crate::common::error::{BioFormatsError, Result};
 
 /// How a JPEG-compressed TIFF strip/tile's stored components map to output bytes.
 ///
-/// Mirrors Java's `codecOptions.ycbcr` / `ImageIO` behaviour: an Aperio (and
-/// some Leica/Hamamatsu) TIFF that declares `PhotometricInterpretation == RGB`
-/// (2) but stores a baseline JPEG with component IDs 1/2/3 must NOT have the
-/// YCbCr→RGB transform applied — the stored components already ARE the channel
-/// values the file intends. libjpeg / `jpeg_decoder`'s default assumes YCbCr and
-/// converts, which corrupts the pixels relative to Java. `Rgb` forces the
-/// "components are RGB, emit as-is" path (`ColorTransform::RGB`).
+/// Java TiffParser.getTile sets `codecOptions.ycbcr` only for
+/// `PhotometricInterpretation == YCbCr`; every other photometric value leaves
+/// the colour space to ImageIO's JPEG marker rules (JFIF, Adobe transform,
+/// component ids, sampling factors), which `decompress_jpeg` follows. Aperio
+/// `Photometric == RGB` tiles (ids 0/1/2, equal sampling, no JFIF) therefore
+/// stay raw, while a `Photometric == RGB` TIFF whose tiles are JFIF or carry
+/// ids 1/2/3 is converted from YCbCr as in Java and tifffile (libtiff and
+/// OpenSlide emit the raw YCbCr components there).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum JpegColor {
-    /// Let the JPEG markers / default heuristics decide (YCbCr→RGB for typical
-    /// 3-component baseline JPEGs). Used for `PhotometricInterpretation == YCbCr`.
+    /// Follow the JPEG markers as ImageIO does (`decompress_jpeg`). Used for
+    /// every `PhotometricInterpretation` except YCbCr, and for non-TIFF callers.
     Default,
-    /// Treat the stored components as RGB and emit them without conversion. Used
-    /// for `PhotometricInterpretation == RGB` JPEG strips/tiles.
-    Rgb,
+    /// Convert 3-component frames from YCbCr to RGB whatever the JPEG markers
+    /// say; other component counts follow `decompress_jpeg`. Used for
+    /// `PhotometricInterpretation == YCbCr`.
+    YCbCr,
 }
 
 /// Decode a JPEG payload, honouring `color` for the YCbCr↔RGB transform.
 pub(crate) fn decompress_jpeg_color(data: &[u8], color: JpegColor) -> Result<Vec<u8>> {
     match color {
         JpegColor::Default => decompress_jpeg(data),
-        JpegColor::Rgb => {
-            let mut decoder = jpeg_decoder::Decoder::new(crate::common::codec::jpeg_payload(data));
-            decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
-            decoder
-                .decode()
-                .map_err(|e| BioFormatsError::Codec(e.to_string()))
+        JpegColor::YCbCr => {
+            // PhotometricInterpretation YCbCr fixes the colour space whatever
+            // the JPEG markers say: libtiff (JPEGCOLORMODE_RGB) converts, and
+            // Java TiffParser's codecOptions.ycbcr converts the components
+            // that ImageIO's marker rules leave untouched.
+            let payload = crate::common::codec::jpeg_payload(data);
+            let mut decoder = jpeg_decoder::Decoder::new(payload);
+            if decoder.read_info().is_ok()
+                && decoder
+                    .info()
+                    .is_some_and(|info| {
+                        info.pixel_format == jpeg_decoder::PixelFormat::RGB24
+                            && info.coding_process != jpeg_decoder::CodingProcess::Lossless
+                    })
+            {
+                if let Some(out) = try_decompress_jpeg_zune(payload) {
+                    return Ok(out);
+                }
+                decoder.set_color_transform(jpeg_decoder::ColorTransform::YCbCr);
+                return decoder
+                    .decode()
+                    .map_err(|e| BioFormatsError::Codec(e.to_string()));
+            }
+            // Lossless (SOF3) tiles go through decompress_jpeg, which routes
+            // them to the standard-conformant lossless decoder.
+            decompress_jpeg(data)
         }
     }
 }
 
 /// Decompress one strip or tile, optionally selecting a reduced JPEG-2000
 /// codestream resolution for synthetic TIFF sub-resolutions.
+///
+/// `window`, if given, is a `(x, y, w, h)` rectangle in block-local pixels
+/// of the decoded block (`row_width` x `block_height`, byte-aligned
+/// samples); only that rectangle of the `expected_len` block is returned,
+/// row-major. A JPEG-2000 block whose codestream has the block's geometry
+/// decodes just that region (at `jpeg2000_reduce`); anything else decodes
+/// the block and crops it, so the result is the same either way.
 pub fn decompress_with_jpeg2000_reduce(
     data: &[u8],
     compression: Compression,
@@ -52,8 +81,11 @@ pub fn decompress_with_jpeg2000_reduce(
     nikon_options: Option<&NikonCompressionOptions>,
     jpeg_color: JpegColor,
     jpeg2000_reduce: u32,
+    t4_options: u32,
+    window: Option<(u32, u32, u32, u32)>,
 ) -> Result<Vec<u8>> {
     let bits_per_pixel = samples_per_pixel as u32 * bits_per_sample as u32;
+    let window = window.filter(|&w| w != (0, 0, row_width, block_height));
     let mut out = match compression {
         Compression::None => data.to_vec(),
         Compression::Lzw => decompress_lzw(data)?,
@@ -76,7 +108,53 @@ pub fn decompress_with_jpeg2000_reduce(
         }
         Compression::Zstd => decompress_zstd(data)?,
         Compression::Jpeg2000 => {
-            decompress_jpeg2000_with_endianness_and_reduce(data, little_endian, jpeg2000_reduce)?
+            // A horizontal predictor needs whole rows, and a codestream whose
+            // geometry is not the block's is normalized as raw bytes below.
+            if let Some((x, y, w, h)) = window.filter(|_| predictor == 1 && jpeg2000_reduce < 32)
+            {
+                let format = openjp2::Format::detect(data).unwrap_or(openjp2::Format::J2k);
+                if let Ok(info) = openjp2::Decoder::new().format(format).inspect(data) {
+                    let scale = 1u64 << jpeg2000_reduce;
+                    let origin_x = u64::from(info.x0).div_ceil(scale);
+                    let origin_y = u64::from(info.y0).div_ceil(scale);
+                    let end_x = u64::from(info.x0) + u64::from(info.width);
+                    let end_y = u64::from(info.y0) + u64::from(info.height);
+                    let width = end_x.div_ceil(scale) - origin_x;
+                    let height = end_y.div_ceil(scale) - origin_y;
+                    let window_len = (w as usize)
+                        .checked_mul(h as usize)
+                        .and_then(|v| v.checked_mul(bits_per_pixel as usize / 8));
+                    if (width, height) == (u64::from(row_width), u64::from(block_height)) {
+                        let region = decompress_jpeg2000_region_with_endianness(
+                            data,
+                            little_endian,
+                            (origin_x + u64::from(x)) as u32,
+                            (origin_y + u64::from(y)) as u32,
+                            w,
+                            h,
+                            jpeg2000_reduce,
+                        );
+                        if let Some(out) = region.ok().filter(|out| Some(out.len()) == window_len) {
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
+            // The reader skips its single-strip 1 GiB valve for windowed
+            // JPEG 2000 reads. A window that could not take the region path
+            // (9/7 wavelet, other geometry, region error) would decode the
+            // whole block here, so apply the valve to the block instead.
+            if window.is_some() && expected_len as u64 > 1 << 30 {
+                return Err(BioFormatsError::UnsupportedFormat(format!(
+                    "JPEG 2000 block is ~{} MiB and could not be windowed; refusing full-block decode to avoid exhausting memory",
+                    expected_len >> 20
+                )));
+            }
+            crate::common::codec::decompress_jpeg2000_with_endianness_and_reduce(
+                data,
+                little_endian,
+                jpeg2000_reduce,
+            )?
         }
         Compression::JpegXR => decompress_jpegxr(data)?,
         Compression::Ccitt => {
@@ -85,10 +163,12 @@ pub fn decompress_with_jpeg2000_reduce(
                     "CCITT 1D compression requires 1 bpp, got {bits_per_pixel} bpp"
                 )));
             }
-            return decompress_ccitt_group3(data, row_width, block_height);
+            // Compression 2 rows start on byte boundaries (libtiff
+            // FAXMODE_BYTEALIGN for COMPRESSION_CCITTRLE).
+            return decompress_ccitt_rle(data, row_width, block_height);
         }
         Compression::Group3Fax => {
-            return decompress_ccitt_group3(data, row_width, block_height);
+            return decompress_ccitt_group3(data, row_width, block_height, t4_options);
         }
         Compression::Group4Fax => {
             return decompress_ccitt_group4(data, row_width, block_height);
@@ -128,6 +208,36 @@ pub fn decompress_with_jpeg2000_reduce(
             bits_per_sample,
             little_endian,
         )?,
+        // Floating-point predictor (Adobe Photoshop TIFF Technical Note 3).
+        // Java TiffCompression.undifference rejects it; GDAL and tifffile
+        // write it for float data. Each row stores byte-wise horizontal
+        // differences of its samples split into byte planes, most
+        // significant first. Rebuild samples in the IFD's byte order.
+        3 if bits_per_sample % 8 == 0 && bits_per_sample > 0 => {
+            let bytes_per_sample = bits_per_sample as usize / 8;
+            let samples = row_width as usize * samples_per_pixel as usize;
+            let row_bytes = samples * bytes_per_sample;
+            if row_bytes > 0 {
+                let mut plain = vec![0u8; row_bytes];
+                for row in out.chunks_exact_mut(row_bytes) {
+                    for i in samples_per_pixel as usize..row_bytes {
+                        row[i] = row[i].wrapping_add(row[i - samples_per_pixel as usize]);
+                    }
+                    for sample in 0..samples {
+                        for byte in 0..bytes_per_sample {
+                            let target = if little_endian {
+                                bytes_per_sample - 1 - byte
+                            } else {
+                                byte
+                            };
+                            plain[sample * bytes_per_sample + target] =
+                                row[byte * samples + sample];
+                        }
+                    }
+                    row.copy_from_slice(&plain);
+                }
+            }
+        }
         other => {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "TIFF predictor {} not supported",
@@ -139,6 +249,22 @@ pub fn decompress_with_jpeg2000_reduce(
     // Clamp to expected output length (strips may be padded)
     if out.len() > expected_len {
         out.truncate(expected_len);
+    }
+
+    if let Some((x, y, w, h)) = window {
+        // Pad like the callers' block normalization, then keep the window.
+        out.resize(expected_len, 0);
+        let pixel = bits_per_pixel as usize / 8;
+        let row = row_width as usize * pixel;
+        let len = w as usize * pixel;
+        let mut cropped = Vec::with_capacity(len * h as usize);
+        for r in y as usize..(y + h) as usize {
+            let start = r * row + x as usize * pixel;
+            cropped.extend_from_slice(out.get(start..start + len).ok_or_else(|| {
+                BioFormatsError::Format("TIFF block window is outside the decoded block".into())
+            })?);
+        }
+        return Ok(cropped);
     }
 
     Ok(out)
@@ -449,6 +575,8 @@ mod tests {
             nikon_options,
             jpeg_color,
             0,
+            0,
+            None,
         )
     }
 
@@ -708,6 +836,60 @@ mod tests {
     }
 
     #[test]
+    fn ycbcr_photometric_jpeg_converts_whatever_the_component_ids() {
+        use image::{codecs::jpeg::JpegEncoder, ColorType};
+
+        // 4:4:4 stream without JFIF and with component ids 0/1/2: ImageIO
+        // alone would emit the raw components, but the TIFF says YCbCr.
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, 100)
+            .encode(&[200, 50, 100].repeat(64), 8, 8, ColorType::Rgb8.into())
+            .unwrap();
+        let mut stream = vec![0xff, 0xd8];
+        let mut pos = 2;
+        loop {
+            let marker = jpeg[pos + 1];
+            let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+            let mut segment = jpeg[pos..pos + 2 + len].to_vec();
+            if marker == 0xc0 {
+                for c in 0..3 {
+                    segment[10 + 3 * c] = c as u8;
+                }
+            }
+            if marker == 0xda {
+                for c in 0..3 {
+                    segment[5 + 2 * c] = c as u8;
+                }
+                stream.extend_from_slice(&segment);
+                stream.extend_from_slice(&jpeg[pos + 2 + len..]);
+                break;
+            }
+            if marker != 0xe0 {
+                stream.extend_from_slice(&segment);
+            }
+            pos += 2 + len;
+        }
+        let out = decompress(
+            &stream,
+            Compression::JpegNew,
+            192,
+            1,
+            3,
+            8,
+            8,
+            8,
+            true,
+            None,
+            None,
+            JpegColor::YCbCr,
+        )
+        .unwrap();
+        for (got, want) in out[..3].iter().zip([200i32, 50, 100]) {
+            assert!((*got as i32 - want).abs() <= 2, "{:?}", &out[..3]);
+        }
+    }
+
+    #[test]
     fn jpeg_tables_without_soi_are_still_spliced_java_style() {
         let tables = [0xff, 0xdb, 0x00, 0x04, 0x11, 0x22, 0xff, 0xd9];
         let scan = [0xff, 0xd8, 0xff, 0xda, 0x00, 0x02, 0x33, 0xff, 0xd9];
@@ -860,24 +1042,33 @@ mod tests {
     }
 
     #[test]
-    fn floating_point_predictor_3_is_reported_as_unsupported() {
-        assert_unsupported(
-            decompress(
-                &[0, 0, 0, 0],
+    fn floating_point_predictor_3_rebuilds_samples_in_file_byte_order() {
+        // Samples 1.0 and 2.0: byte planes 3f 40 | 80 00 | 00 00 | 00 00,
+        // then byte-wise horizontal differences.
+        let encoded = [0x3f, 0x01, 0x40, 0x80, 0, 0, 0, 0];
+        for little_endian in [true, false] {
+            let out = decompress(
+                &encoded,
                 Compression::None,
-                4,
+                8,
                 3,
                 1,
                 32,
+                2,
                 1,
-                1,
-                true,
+                little_endian,
                 None,
                 None,
                 JpegColor::Default,
-            ),
-            "TIFF predictor 3 not supported",
-        );
+            )
+            .unwrap();
+            let expected: Vec<u8> = if little_endian {
+                [1.0f32.to_le_bytes(), 2.0f32.to_le_bytes()].concat()
+            } else {
+                [1.0f32.to_be_bytes(), 2.0f32.to_be_bytes()].concat()
+            };
+            assert_eq!(out, expected);
+        }
     }
 
     #[test]

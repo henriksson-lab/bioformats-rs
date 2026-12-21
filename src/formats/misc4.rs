@@ -2115,11 +2115,10 @@ impl JpxReader {
     }
 
     fn decode_plane_from_slice(slice: &[u8]) -> Result<(Vec<u8>, ImageMetadata)> {
-        let image =
-            openjp2::Decoder::new(openjp2::Format::detect(slice).unwrap_or(openjp2::Format::J2k))
-                .map_err(|e| BioFormatsError::Codec(format!("JPX JPEG 2000: {e:?}")))?
-                .decode(slice.to_vec())
-                .map_err(|e| BioFormatsError::Codec(format!("JPX JPEG 2000: {e:?}")))?;
+        let image = openjp2::Decoder::new()
+            .format(openjp2::Format::detect(slice).unwrap_or(openjp2::Format::J2k))
+            .decode(slice)
+            .map_err(|e| BioFormatsError::Codec(format!("JPX JPEG 2000: {e:?}")))?;
         let components = &image.components;
         if components.is_empty() {
             return Err(BioFormatsError::Codec(
@@ -6010,6 +6009,7 @@ const OBF_MAX_DIMS: usize = 15;
 struct ObfStack {
     /// File offset where this stack's pixel data begins.
     position: u64,
+    data_length: u64,
     compression: bool,
     samples_written: i64,
     bytes_per_sample: usize,
@@ -6229,7 +6229,7 @@ impl ObfIn {
     }
 }
 
-/// Decode state for one frame read, mirroring OBFReader.State.
+/// Decode state for the active series, mirroring OBFReader.State.
 struct ObfReadState {
     file: std::fs::File,
     pos: u64,
@@ -6242,6 +6242,7 @@ struct ObfReadState {
     inflate_input: Vec<u8>,
     inflate_in_cursor: usize,
     inflate_in_len: usize,
+    flim_block: Option<(usize, Vec<u8>)>,
 }
 
 impl ObfReadState {
@@ -6258,6 +6259,7 @@ impl ObfReadState {
             inflate_input: Vec::new(),
             inflate_in_cursor: 0,
             inflate_in_len: 0,
+            flim_block: None,
         }
     }
 
@@ -6288,18 +6290,17 @@ impl ObfReadState {
         self.current_chunk = chunk_index;
         self.chunk_logical_start = logical[ci];
         self.chunk_file_start = filepos[ci] + stack.position;
-        let stack_byte_count = stack.samples_written as u64 * stack.bytes_per_sample as u64;
-        if ci + 1 == logical.len() {
-            self.chunk_size = stack_byte_count.saturating_sub(self.chunk_logical_start);
+        self.chunk_size = if ci + 1 == logical.len() {
+            stack.data_length.checked_sub(filepos[ci])
         } else {
-            self.chunk_size = logical[ci + 1] - self.chunk_logical_start;
+            logical[ci + 1].checked_sub(self.chunk_logical_start)
         }
+        .ok_or_else(|| BioFormatsError::Format("OBF: inconsistent chunk offsets".into()))?;
         Ok(())
     }
 
-    /// Read `bytes` raw bytes from the stack, walking chunk boundaries. When
-    /// `out` is `Some`, fills it; otherwise skips. Short reads past EOF are
-    /// zero-filled (matching Java's lenient read past a truncated stream).
+    /// The caller limits requests to samples_written. Any short physical
+    /// read inside that range is truncation, even for partially written stacks.
     fn read_from_stack_raw(
         &mut self,
         stack: &ObfStack,
@@ -6320,25 +6321,10 @@ impl ObfReadState {
                 ));
             }
             let to_read = std::cmp::min(bytes as i64, remaining) as usize;
-            self.file
-                .seek(SeekFrom::Start(self.pos))
-                .map_err(BioFormatsError::Io)?;
             if let Some(o) = out.as_deref_mut() {
-                let region = &mut o[done..done + to_read];
-                let mut filled = 0;
-                while filled < to_read {
-                    let n = self
-                        .file
-                        .read(&mut region[filled..])
-                        .map_err(BioFormatsError::Io)?;
-                    if n == 0 {
-                        for b in &mut region[filled..] {
-                            *b = 0;
-                        }
-                        break;
-                    }
-                    filled += n;
-                }
+                self.file.read_exact(&mut o[done..done + to_read])?;
+            } else {
+                self.file.seek(SeekFrom::Start(self.pos + to_read as u64))?;
             }
             self.pos += to_read as u64;
             done += to_read;
@@ -6351,7 +6337,16 @@ impl ObfReadState {
     /// Read `region.len()` decompressed bytes into `region`.
     fn read_from_stack(&mut self, stack: &ObfStack, region: &mut [u8]) -> Result<()> {
         let bytes = region.len();
-        let stack_byte_count = stack.samples_written as u64 * stack.bytes_per_sample as u64;
+        // The zlib stream may be longer than its decoded samples, especially
+        // for small stacks. Its physical length also bounds reads before the footer.
+        let stack_byte_count = match (&stack.chunk_logical_positions, &stack.chunk_file_positions) {
+            (Some(logical), Some(physical)) => stack
+                .data_length
+                .checked_sub(*physical.last().unwrap())
+                .and_then(|tail| tail.checked_add(*logical.last().unwrap()))
+                .ok_or_else(|| BioFormatsError::Format("OBF: invalid chunk length".into()))?,
+            _ => stack.data_length,
+        };
 
         if !stack.compression {
             self.read_from_stack_raw(stack, Some(region), bytes)?;
@@ -6394,15 +6389,12 @@ impl ObfReadState {
                 let produced = (dec.total_out() - before_out) as usize;
                 self.inflate_in_cursor += consumed;
                 produced_total += produced;
-                if status == flate2::Status::StreamEnd {
-                    // Remaining output (if any) stays zero, matching the Java
-                    // tolerance for a zlib error past the end of the stream.
-                    break;
-                }
-                if consumed == 0 && produced == 0 && self.inflate_in_cursor < self.inflate_in_len {
-                    // No forward progress with input still available: bail out
-                    // to avoid an infinite loop on malformed data.
-                    break;
+                if produced_total < bytes
+                    && (status == flate2::Status::StreamEnd || consumed == 0 && produced == 0)
+                {
+                    return Err(BioFormatsError::InvalidData(
+                        "OBF compressed data ended before the declared written samples".into(),
+                    ));
                 }
             }
         }
@@ -6417,7 +6409,7 @@ impl ObfReadState {
             self.next_read_position += byte_count as i64;
         } else if stack.compression {
             let mut remaining = byte_count;
-            let mut skip_buf = vec![0u8; 8192];
+            let mut skip_buf = [0u8; 8192];
             while remaining > 0 {
                 let read_size = std::cmp::min(8192u64, remaining) as usize;
                 self.read_from_stack(stack, &mut skip_buf[0..read_size])?;
@@ -6428,6 +6420,7 @@ impl ObfReadState {
             while remaining > 0 {
                 let skip_size = std::cmp::min(remaining, i32::MAX as u64) as usize;
                 self.read_from_stack_raw(stack, None, skip_size)?;
+                self.next_read_position += skip_size as i64;
                 remaining -= skip_size as u64;
             }
         }
@@ -6441,31 +6434,37 @@ impl ObfReadState {
         if self.next_read_position == stack_byte_offset as i64 {
             return Ok(());
         }
-        self.next_read_position = stack_byte_offset as i64;
-
         if !has_chunks {
             self.chunk_logical_start = 0;
             self.chunk_file_start = stack.position;
-            self.chunk_size = stack.samples_written as u64 * stack.bytes_per_sample as u64;
+            self.chunk_size = stack.data_length;
             if !stack.compression {
+                self.next_read_position = stack_byte_offset as i64;
                 self.seek(stack.position + stack_byte_offset)?;
                 return Ok(());
             }
         }
 
-        let mut seek_destination: u64 = 0;
-        let mut extra_skip_bytes: u64 = stack_byte_offset;
+        let mut seek_destination = if stack.compression {
+            0
+        } else {
+            stack_byte_offset
+        };
+        let mut extra_skip_bytes = stack_byte_offset - seek_destination;
 
         if let Some(fp) = stack.flush_points.as_ref() {
-            if stack.flush_block_size != 0 {
+            if stack.compression && stack.flush_block_size != 0 {
                 let flush_block_index = (stack_byte_offset / stack.flush_block_size) as usize;
                 if flush_block_index > 0 {
-                    seek_destination = fp[flush_block_index - 1];
+                    seek_destination = *fp.get(flush_block_index - 1).ok_or_else(|| {
+                        BioFormatsError::Format("OBF: missing flush point".into())
+                    })?;
                     extra_skip_bytes -= flush_block_index as u64 * stack.flush_block_size;
                 }
             }
         }
 
+        self.next_read_position = (stack_byte_offset - extra_skip_bytes) as i64;
         if stack.compression {
             // new Inflater(nowrap = seekDestination != 0); flate2's zlib_header
             // flag is the inverse of nowrap.
@@ -6486,7 +6485,7 @@ impl ObfReadState {
         let logical = stack.chunk_logical_positions.as_ref().unwrap();
         let idx = match logical.binary_search(&seek_destination) {
             Ok(i) => i as i64,
-            Err(i) => i as i64,
+            Err(i) => i as i64 - 1,
         };
         self.switch_chunk(stack, idx)?;
         self.seek(self.chunk_file_start + seek_destination - self.chunk_logical_start)?;
@@ -6515,6 +6514,13 @@ impl ObfReadState {
         );
         if frame_bytes_written > 0 {
             self.seek_to_frame_start(stack, sample_offset)?;
+        }
+        if w == size_x {
+            let written = region.len().min(frame_bytes_written as usize);
+            if written != 0 {
+                self.read_from_stack(stack, &mut region[..written])?;
+            }
+            return Ok(());
         }
         let row_skip_bytes = (columns - w as i64) * bps;
         let mut cur = 0usize;
@@ -6558,15 +6564,37 @@ impl ObfReadState {
         let width = size_x as usize;
         let lifetime_count = size_z as usize;
 
-        // Decode the whole stack once (mirrors state.wholeStackBuffer).
-        let whole_stack_size = (size_x as usize) * (size_y as usize) * lifetime_count * bps;
-        let mut whole = vec![0u8; whole_stack_size];
-        self.seek_to_frame_start(stack, 0)?;
-        let to_read = (stack.samples_written as usize) * bps;
-        let to_read = to_read.min(whole.len());
-        self.read_from_stack(stack, &mut whole[0..to_read])?;
-
-        let no = no as usize;
+        // A lifetime stack occupies one contiguous block per channel/timepoint.
+        // Reuse it across slices, and never read beyond a partially written stack.
+        let block = no as usize / lifetime_count;
+        let no = no as usize % lifetime_count;
+        if self.flim_block.as_ref().map(|(index, _)| *index) != Some(block) {
+            let samples = width
+                .checked_mul(size_y as usize)
+                .and_then(|n| n.checked_mul(lifetime_count))
+                .ok_or_else(|| BioFormatsError::Format("OBF lifetime stack too large".into()))?;
+            let start = samples
+                .checked_mul(block)
+                .ok_or_else(|| BioFormatsError::Format("OBF lifetime offset overflow".into()))?;
+            let written = (stack.samples_written as usize)
+                .saturating_sub(start)
+                .min(samples);
+            self.flim_block = None;
+            let mut whole = vec![
+                0;
+                written
+                    .checked_mul(bps)
+                    .ok_or_else(|| BioFormatsError::Format(
+                        "OBF lifetime data too large".into()
+                    ))?
+            ];
+            if written != 0 {
+                self.seek_to_frame_start(stack, start as i64)?;
+                self.read_from_stack(stack, &mut whole)?;
+            }
+            self.flim_block = Some((block, whole));
+        }
+        let whole = &self.flim_block.as_ref().unwrap().1;
         for yy in y..y + h {
             for xx in x..x + w {
                 let source =
@@ -6597,6 +6625,7 @@ pub struct ObfReader {
     stacks: Vec<ObfStack>,
     ome_pixels: Vec<ObfOmePixels>,
     embedded_ome: Option<OmeMetadata>,
+    state: Option<ObfReadState>,
     series: usize,
 }
 
@@ -6608,12 +6637,13 @@ impl ObfReader {
             stacks: Vec::new(),
             ome_pixels: Vec::new(),
             embedded_ome: None,
+            state: None,
             series: 0,
         }
     }
 
     fn pixel_type(type_code: i32) -> Result<(PixelType, u8)> {
-        Ok(match type_code {
+        Ok(match type_code & 0x0fff_ffff {
             0x01 => (PixelType::Uint8, 8),
             0x02 => (PixelType::Int8, 8),
             0x04 => (PixelType::Uint16, 16),
@@ -6726,7 +6756,8 @@ impl ObfReader {
         let size_t = ome_pixels
             .map(|p| p.size_t)
             .unwrap_or_else(|| sizes[4].max(0) as u32);
-        let mut image_count = size_z * size_c * size_t;
+        let logical_channels = size_c;
+        let mut image_count = size_z * logical_channels * size_t;
         // FLIM moduloZ, populated below when an SPCM label is encountered.
         let mut modulo_z: Option<ModuloAnnotation> = None;
         let mut is_flim = false;
@@ -6763,7 +6794,15 @@ impl ObfReader {
 
         let type_code = input.i32()?;
         let (pixel_type, bits_per_pixel) = Self::pixel_type(type_code)?;
-        let bytes_per_sample = (bits_per_pixel / 8) as usize;
+        let complex = type_code & 0x4000_0000 != 0;
+        let mut bytes_per_sample = (bits_per_pixel / 8) as usize;
+        let mut size_c = size_c;
+        if complex {
+            size_c = size_c
+                .checked_mul(2)
+                .ok_or_else(|| BioFormatsError::Format("OBF channel count overflow".into()))?;
+            bytes_per_sample *= 2;
+        }
 
         let compression = match input.i32()? {
             0 => false,
@@ -6805,6 +6844,7 @@ impl ObfReader {
 
         let mut stack = ObfStack {
             position,
+            data_length: length_of_data as u64,
             compression,
             samples_written,
             bytes_per_sample,
@@ -6895,7 +6935,7 @@ impl ObfReader {
                         unit: String::new(),
                         labels: vec![label.clone()],
                     });
-                    image_count = size_z * size_c * size_t;
+                    image_count = size_z * logical_channels * size_t;
                 }
             }
             series_metadata.insert(
@@ -6981,8 +7021,8 @@ impl ObfReader {
             dimension_order: ome_pixels
                 .map(|p| p.dimension_order)
                 .unwrap_or(DimensionOrder::XYZCT),
-            is_rgb: false,
-            is_interleaved: false,
+            is_rgb: complex,
+            is_interleaved: complex,
             is_indexed: false,
             is_little_endian: true,
             resolution_count: 1,
@@ -6997,7 +7037,7 @@ impl ObfReader {
         Ok(next.max(0) as u64)
     }
 
-    fn read_region(&self, plane_index: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
+    fn read_region(&mut self, plane_index: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
         let meta = self
             .metas
             .get(self.series)
@@ -7014,8 +7054,6 @@ impl ObfReader {
             ));
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-
         let bps = stack.bytes_per_sample;
         let region_bytes = (w as usize)
             .checked_mul(h as usize)
@@ -7023,7 +7061,12 @@ impl ObfReader {
             .ok_or_else(|| BioFormatsError::Format("OBF region too large".to_string()))?;
         let mut region = vec![0u8; region_bytes];
 
-        let mut state = ObfReadState::new(file);
+        // Preserve the inflater for sequential reads. Drop it on errors so a
+        // retry cannot accidentally consume stale bytes.
+        let mut state = match self.state.take() {
+            Some(state) => state,
+            None => ObfReadState::new(std::fs::File::open(path)?),
+        };
         if stack.is_flim {
             state.read_flim_frame(
                 stack,
@@ -7052,6 +7095,7 @@ impl ObfReader {
                 h,
             )?;
         }
+        self.state = Some(state);
         Ok(region)
     }
 }
@@ -7093,6 +7137,7 @@ impl FormatReader for ObfReader {
         self.stacks.clear();
         self.ome_pixels.clear();
         self.embedded_ome = None;
+        self.state = None;
         self.series = 0;
 
         let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
@@ -7147,6 +7192,7 @@ impl FormatReader for ObfReader {
         self.stacks.clear();
         self.ome_pixels.clear();
         self.embedded_ome = None;
+        self.state = None;
         self.series = 0;
         Ok(())
     }
@@ -7159,6 +7205,9 @@ impl FormatReader for ObfReader {
         if s >= self.stacks.len() {
             Err(BioFormatsError::SeriesOutOfRange(s))
         } else {
+            if self.series != s {
+                self.state = None;
+            }
             self.series = s;
             Ok(())
         }
@@ -7208,7 +7257,16 @@ impl FormatReader for ObfReader {
 
     fn ome_metadata(&self) -> Option<OmeMetadata> {
         if let Some(ome) = &self.embedded_ome {
-            return Some(ome.clone());
+            let mut ome = ome.clone();
+            for (i, meta) in self.metas.iter().enumerate() {
+                ome.populate_pixels(meta, i).ok()?;
+                if meta.is_interleaved {
+                    for channel in &mut ome.images[i].channels {
+                        channel.samples_per_pixel = 2;
+                    }
+                }
+            }
+            return Some(ome);
         }
         if self.metas.is_empty() {
             return None;
@@ -7275,6 +7333,164 @@ mod pds_tests {
     fn push_obf_string(v: &mut Vec<u8>, s: &str) {
         push_i32(v, s.len() as i32);
         v.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn obf_reads_across_discontiguous_chunks() {
+        let path = unique_base("chunked").with_extension("obf");
+        std::fs::write(&path, [0, 1, 2, 3, 99, 99, 4, 5, 6, 7]).unwrap();
+        let mut state = ObfReadState::new(std::fs::File::open(&path).unwrap());
+        let stack = ObfStack {
+            position: 0,
+            data_length: 10,
+            compression: false,
+            samples_written: 8,
+            bytes_per_sample: 1,
+            flush_points: None,
+            flush_block_size: 0,
+            chunk_logical_positions: Some(vec![0, 4]),
+            chunk_file_positions: Some(vec![0, 6]),
+            is_flim: false,
+        };
+        let mut buf = [0; 3];
+        for offset in [2, 5, 1] {
+            state.seek_to_frame_start(&stack, offset).unwrap();
+            state.read_from_stack(&stack, &mut buf).unwrap();
+            let start = offset as u8;
+            assert_eq!(buf, [start, start + 1, start + 2]);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn obf_truncation_is_distinct_from_declared_partial_stacks() {
+        use std::io::Write;
+        let path = unique_base("partial_limit").with_extension("obf");
+        for compression in [false, true] {
+            let data = if compression {
+                let mut z =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                z.write_all(&[1, 2, 3]).unwrap();
+                z.finish().unwrap()
+            } else {
+                vec![1, 2, 3]
+            };
+            std::fs::write(&path, &data).unwrap();
+            let mut stack = ObfStack {
+                position: 0,
+                data_length: data.len().max(4) as u64,
+                compression,
+                samples_written: 3,
+                bytes_per_sample: 1,
+                flush_points: None,
+                flush_block_size: 0,
+                chunk_logical_positions: None,
+                chunk_file_positions: None,
+                is_flim: false,
+            };
+            let state = || ObfReadState::new(std::fs::File::open(&path).unwrap());
+            let mut buf = [0; 4];
+            state()
+                .read_stack_frame(&stack, 2, 2, 0, &mut buf, 2, 2)
+                .unwrap();
+            assert_eq!(buf, [1, 2, 3, 0]);
+            stack.samples_written = 4;
+            assert!(state()
+                .read_stack_frame(&stack, 2, 2, 0, &mut buf, 2, 2)
+                .is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn obf_complex_planes_use_two_components_per_sample() {
+        for (code, bits, compressed, flim) in [
+            (0x4000_0040, 32, false, false),
+            (0x4000_0080, 64, false, false),
+            (0x4000_0040, 32, true, false),
+            (0x4000_0080, 64, true, true),
+        ] {
+            let path = unique_base("complex").with_extension("obf");
+            let mut v = OBF_FILE_MAGIC.to_vec();
+            v.extend(OBF_MAGIC_NUMBER.to_le_bytes());
+            push_i32(&mut v, 1);
+            let start = v.len() + 12;
+            push_i64(&mut v, start as i64);
+            push_i32(&mut v, 0);
+            v.extend(OBF_STACK_MAGIC);
+            v.extend(OBF_MAGIC_NUMBER.to_le_bytes());
+            push_i32(&mut v, 1);
+            push_i32(&mut v, 3);
+            for i in 0..OBF_MAX_DIMS {
+                push_i32(&mut v, if i < 3 { 2 } else { 1 });
+            }
+            for _ in 0..2 * OBF_MAX_DIMS {
+                push_f64(&mut v, 1.);
+            }
+            for n in [code, i32::from(compressed), 0, 0, 0] {
+                push_i32(&mut v, n);
+            }
+            let stride = bits as usize / 4;
+            let bytes = (0..8 * stride).map(|i| i as u8).collect::<Vec<_>>();
+            push_i64(&mut v, 0);
+            let payload = if compressed {
+                use std::io::Write;
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                encoder.write_all(&bytes).unwrap();
+                encoder.finish().unwrap()
+            } else {
+                bytes.clone()
+            };
+            push_i64(&mut v, payload.len() as i64);
+            push_i64(&mut v, 0);
+            v.extend_from_slice(&payload);
+            push_i32(&mut v, (4 + 8 * OBF_MAX_DIMS) as i32);
+            for _ in 0..2 * OBF_MAX_DIMS {
+                push_i32(&mut v, 0);
+            }
+            for label in if flim {
+                ["SPCM", "X", "Y"]
+            } else {
+                ["X", "Y", "Z"]
+            } {
+                push_obf_string(&mut v, label);
+            }
+            std::fs::write(&path, v).unwrap();
+            let mut reader = ObfReader::new();
+            reader.set_id(&path).unwrap();
+            let meta = reader.metadata();
+            assert!(meta.is_rgb && meta.is_interleaved);
+            assert_eq!(
+                (meta.size_c, meta.image_count, meta.bits_per_pixel),
+                (2, 2, bits)
+            );
+            assert_eq!(
+                reader.ome_metadata().unwrap().images[0].channels[0].samples_per_pixel,
+                2
+            );
+            if flim {
+                for plane in [0, 1, 0] {
+                    let expected: Vec<_> = bytes
+                        .chunks_exact(stride)
+                        .skip(plane)
+                        .step_by(2)
+                        .flatten()
+                        .copied()
+                        .collect();
+                    assert_eq!(reader.open_bytes(plane as u32).unwrap(), expected);
+                }
+                std::fs::remove_file(path).unwrap();
+                continue;
+            }
+            assert_eq!(reader.open_bytes(0).unwrap(), bytes[..4 * stride]);
+            assert_eq!(reader.open_bytes(1).unwrap(), bytes[4 * stride..]);
+            assert_eq!(
+                reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+                bytes[stride..2 * stride]
+            );
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     fn minimal_obf_v2_with_ome_pixels() -> PathBuf {

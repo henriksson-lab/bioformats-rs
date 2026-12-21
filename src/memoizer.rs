@@ -10,6 +10,7 @@
 //! resolution changes are requested.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 use serde::{Deserialize, Serialize};
@@ -19,9 +20,19 @@ use crate::common::metadata::{ImageMetadata, MetadataOptions};
 use crate::common::ome_metadata::OmeMetadata;
 use crate::common::reader::FormatReader;
 
+// Bump the final byte when the cache schema or reader interpretation
+// changes. An unversioned memo may contain dimensions from older readers.
+const MEMO_HEADER: &[u8; 8] = b"BFMEMO\0\x03";
+
+fn encode_memo(cache: &impl Serialize) -> bincode::Result<Vec<u8>> {
+    let mut bytes = MEMO_HEADER.to_vec();
+    bincode::serialize_into(&mut bytes, cache)?;
+    Ok(bytes)
+}
+
 /// Cached state that can be serialized/deserialized.
 #[derive(Serialize, Deserialize)]
-struct MemoCache {
+struct MemoCache<S = Vec<ImageMetadata>, O = Option<OmeMetadata>> {
     /// File size at time of caching.
     file_size: u64,
     /// File modification time (seconds since epoch).
@@ -32,19 +43,18 @@ struct MemoCache {
     /// Number of series.
     series_count: usize,
     /// Metadata per series.
-    series_metadata: Vec<ImageMetadata>,
+    series_metadata: S,
+    orientations: Vec<[Option<crate::Orientation>; 5]>,
     /// Rich OME metadata captured from the initialized reader, if available.
     #[serde(default)]
-    ome_metadata: Option<OmeMetadata>,
+    ome_metadata: O,
 }
 
 /// Reader wrapper that caches core series metadata to disk.
 ///
-/// Memoizer does not replace the underlying format reader: `set_id` still
-/// initializes the wrapped reader so pixel reads, thumbnails, resolutions, and
-/// format-specific metadata remain backed by the parsed source file. The cache
-/// currently covers only the per-series [`ImageMetadata`] returned by
-/// [`FormatReader::metadata`].
+/// Shared disk memos describe autodetected files with the default metadata
+/// options and flattened resolutions. Explicit readers and custom settings
+/// retain in-memory metadata across file closes and bypass the shared memo.
 ///
 /// # Usage
 /// ```no_run
@@ -60,12 +70,18 @@ pub struct Memoizer {
     inner: Box<dyn FormatReader>,
     file_path: Option<PathBuf>,
     inner_opened: bool,
+    auto_detect: bool,
+    // Grid queries take &self and may precede the first pixel read on a memo
+    // hit. Hand this initialized reader to the next mutable operation.
+    lazy_tiles: Option<OnceLock<Box<dyn FormatReader>>>,
     /// Cached metadata for all series (loaded from cache or from inner reader).
     cached_meta: Vec<ImageMetadata>,
+    orientations: Vec<[Option<crate::Orientation>; 5]>,
     cached_ome_metadata: Option<OmeMetadata>,
     empty_meta: ImageMetadata,
     metadata_options: MetadataOptions,
     current_series: usize,
+    saved_level: Option<(usize, Box<ImageMetadata>)>,
 }
 
 impl Memoizer {
@@ -75,11 +91,15 @@ impl Memoizer {
             inner,
             file_path: None,
             inner_opened: false,
+            auto_detect: false,
+            lazy_tiles: None,
             cached_meta: Vec::new(),
+            orientations: Vec::new(),
             cached_ome_metadata: None,
             empty_meta: ImageMetadata::default(),
             metadata_options: MetadataOptions::default(),
             current_series: 0,
+            saved_level: None,
         }
     }
 
@@ -92,9 +112,12 @@ impl Memoizer {
             crate::registry::open_reader(path)?
         };
         let mut memo = Memoizer::new(r);
+        memo.auto_detect = true;
         memo.file_path = Some(path.to_path_buf());
         if let Some(cache) = cache {
+            memo.lazy_tiles = Some(OnceLock::new());
             memo.cached_meta = cache.series_metadata;
+            memo.orientations = cache.orientations;
             memo.cached_ome_metadata = cache.ome_metadata;
             memo.current_series = 0;
         } else {
@@ -127,7 +150,9 @@ impl Memoizer {
     }
 
     fn cache_shape_is_valid(cache: &MemoCache) -> bool {
-        cache.series_count == cache.series_metadata.len() && !cache.series_metadata.is_empty()
+        cache.series_count == cache.orientations.len()
+            && cache.series_count == cache.series_metadata.len()
+            && !cache.series_metadata.is_empty()
     }
 
     fn cache_matches_stamp(cache: &MemoCache, stamp: (u64, u64, u32)) -> bool {
@@ -140,18 +165,48 @@ impl Memoizer {
     fn cache_from_reader(&mut self) -> Result<()> {
         let sc = self.inner.series_count();
         let mut series_metadata = Vec::with_capacity(sc);
+        let mut orientations = Vec::with_capacity(sc);
         for s in 0..sc {
             self.inner.set_series(s)?;
             series_metadata.push(self.inner.metadata().clone());
+            orientations.push(self.inner.axis_orientations());
         }
-        let ome_metadata = self.inner.ome_metadata();
         if sc > 0 {
             self.inner.set_series(0)?;
         }
         self.cached_meta = series_metadata;
-        self.cached_ome_metadata = ome_metadata;
+        self.orientations = orientations;
+        self.cached_ome_metadata = self.inner.ome_metadata();
         self.current_series = 0;
         Ok(())
+    }
+
+    /// Release pixel streams without invalidating the cached metadata.
+    pub fn close_file(&mut self) -> Result<()> {
+        self.lazy_tiles = None;
+        if self.inner_opened {
+            let level = self.inner.resolution();
+            let saved = (level != 0).then(|| (level, Box::new(self.inner.metadata().clone())));
+            self.inner.close()?;
+            self.saved_level = saved;
+            self.inner_opened = false;
+        }
+        Ok(())
+    }
+
+    pub fn reopen_file(&mut self) -> Result<()> {
+        self.close_file()?;
+        self.ensure_inner_opened()
+    }
+
+    fn open_detected(&self, path: &Path) -> Result<Box<dyn FormatReader>> {
+        let options = crate::registry::ImageReaderOptions::new()
+            .flattened_resolutions(self.has_flattened_resolutions());
+        crate::registry::open_reader_with_options_and_metadata(
+            path,
+            options,
+            Some(&self.metadata_options),
+        )
     }
 
     fn ensure_inner_opened(&mut self) -> Result<()> {
@@ -162,39 +217,35 @@ impl Memoizer {
             .file_path
             .clone()
             .ok_or(BioFormatsError::NotInitialized)?;
-        match self.inner.set_id(&path) {
-            Ok(()) => {
-                self.inner_opened = true;
+        if let Some(reader) = self.lazy_tiles.take().and_then(OnceLock::into_inner) {
+            self.inner = reader;
+        } else if let Err(first_err) = self.inner.set_id(&path) {
+            if !self.auto_detect {
+                return Err(first_err);
             }
-            Err(first_err) => {
-                let mut reopened = match crate::registry::open_reader(&path) {
-                    Ok(reader) => reader,
-                    Err(_) => return Err(first_err),
-                };
-                reopened.set_metadata_options(self.metadata_options.clone());
-                self.inner = reopened;
-                self.inner_opened = true;
-            }
+            self.inner = self.open_detected(&path).map_err(|_| first_err)?;
         }
         if self.inner.series_count() != self.cached_meta.len() {
             self.cache_from_reader()?;
             self.save_cache();
         } else if self.current_series < self.cached_meta.len() {
             self.inner.set_series(self.current_series)?;
+            let level = self.resolution();
+            if level != self.inner.resolution() {
+                self.inner.set_resolution(level)?;
+            }
         }
+        self.saved_level = None;
+        self.inner_opened = true;
         Ok(())
     }
 
     fn try_load_cache(file_path: &Path) -> Option<MemoCache> {
         let cache_path = Self::cache_path(file_path);
         let data = std::fs::read(&cache_path).ok()?;
-        let cache: MemoCache = match bincode::deserialize(&data) {
-            Ok(cache) => cache,
-            Err(_) => {
-                let _ = std::fs::remove_file(&cache_path);
-                return None;
-            }
-        };
+        // Old and damaged files are replaced only after a successful parse.
+        let payload = data.strip_prefix(MEMO_HEADER)?;
+        let cache: MemoCache = bincode::deserialize(payload).ok()?;
         if !Self::cache_shape_is_valid(&cache) {
             return None;
         }
@@ -206,7 +257,21 @@ impl Memoizer {
         }
     }
 
+    // A caller-supplied reader may remap planes, channels or metadata in ways
+    // the shared, autodetected memo cannot represent.
+    fn uses_shared_cache(&self) -> bool {
+        let defaults = MetadataOptions::default();
+        self.auto_detect
+            && self.inner.has_flattened_resolutions()
+            && self.metadata_options.level == defaults.level
+            && self.metadata_options.original_metadata == defaults.original_metadata
+    }
+
     fn save_cache(&self) {
+        // The shared memo file describes the default, flattened series layout.
+        if !self.uses_shared_cache() {
+            return;
+        }
         let Some(file_path) = &self.file_path else {
             return;
         };
@@ -218,24 +283,99 @@ impl Memoizer {
             mtime_secs,
             mtime_nanos,
             series_count: self.cached_meta.len(),
-            series_metadata: self.cached_meta.clone(),
-            ome_metadata: self.cached_ome_metadata.clone(),
+            series_metadata: &self.cached_meta,
+            orientations: self.orientations.clone(),
+            ome_metadata: &self.cached_ome_metadata,
         };
-        if let Ok(data) = bincode::serialize(&cache) {
+        if let Ok(data) = encode_memo(&cache) {
             let _ = std::fs::write(Self::cache_path(file_path), data);
         }
     }
 
     fn initialize_opened_reader(&mut self, path: &Path) -> Result<()> {
+        self.saved_level = None;
         self.file_path = Some(path.to_path_buf());
 
         self.cache_from_reader()?;
         self.save_cache();
         Ok(())
     }
+
+    fn tile_reader(&self) -> Result<&dyn FormatReader> {
+        if self.inner_opened {
+            return Ok(self.inner.as_ref());
+        }
+        let lazy = self
+            .lazy_tiles
+            .as_ref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        if let Some(reader) = lazy.get() {
+            return Ok(reader.as_ref());
+        }
+        let path = self
+            .file_path
+            .as_deref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let mut reader = self.open_detected(path)?;
+        reader.set_series(self.current_series)?;
+        Ok(lazy.get_or_init(|| reader).as_ref())
+    }
 }
 
 impl FormatReader for Memoizer {
+    fn axis_orientations(&self) -> [Option<crate::Orientation>; 5] {
+        if self.inner_opened {
+            return self.inner.axis_orientations();
+        }
+        self.orientations
+            .get(self.current_series)
+            .copied()
+            .unwrap_or([None; 5])
+    }
+    fn suffix_necessary(&self) -> bool {
+        self.inner.suffix_necessary()
+    }
+    fn lookup_table(&mut self, plane: u32) -> Result<Option<crate::LookupTable>> {
+        self.ensure_inner_opened()?;
+        self.inner.lookup_table(plane)
+    }
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.tile_reader()?.tile_grid(plane)
+    }
+    fn compressed_level_info(
+        &self,
+        plane: u32,
+        level: u32,
+    ) -> Result<crate::CompressedExtractionSupport> {
+        self.tile_reader()?.compressed_level_info(plane, level)
+    }
+    fn read_compressed_tile(
+        &mut self,
+        plane: u32,
+        level: u32,
+        col: u64,
+        row: u64,
+        modes: &[crate::CompressedTileMode],
+    ) -> Result<crate::CompressedTile> {
+        self.ensure_inner_opened()?;
+        self.inner
+            .read_compressed_tile(plane, level, col, row, modes)
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        self.ensure_inner_opened()?;
+        self.inner.open_compressed_bytes(plane, col, row)
+    }
+    fn open_compressed_bytes_into(
+        &mut self,
+        plane: u32,
+        col: u32,
+        row: u32,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        self.ensure_inner_opened()?;
+        self.inner.open_compressed_bytes_into(plane, col, row, buf)
+    }
+
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         self.inner.is_this_type_by_name(path)
     }
@@ -244,32 +384,46 @@ impl FormatReader for Memoizer {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.file_path = Some(path.to_path_buf());
+        if self.file_path.is_some() {
+            self.close()?;
+        }
 
         // Try loading from cache
-        if let Some(cache) = Self::try_load_cache(path) {
+        if let Some(cache) = self
+            .uses_shared_cache()
+            .then(|| Self::try_load_cache(path))
+            .flatten()
+        {
             self.inner = crate::registry::detect_reader_without_set_id(path)?;
             self.inner
                 .set_metadata_options(self.metadata_options.clone());
+            self.file_path = Some(path.to_path_buf());
+            self.lazy_tiles = Some(OnceLock::new());
             self.inner_opened = false;
             self.cached_meta = cache.series_metadata;
+            self.orientations = cache.orientations;
             self.cached_ome_metadata = cache.ome_metadata;
             self.current_series = 0;
             return Ok(());
         }
 
         // No valid cache — parse normally
-        self.inner.set_id(path)?;
+        if self.auto_detect {
+            self.inner = self.open_detected(path)?;
+        } else {
+            self.inner.set_id(path)?;
+        }
         self.inner_opened = true;
-        self.cache_from_reader()?;
-        // Save cache for next time
-        self.save_cache();
-        Ok(())
+        self.initialize_opened_reader(path)
     }
 
     fn close(&mut self) -> Result<()> {
+        self.lazy_tiles = None;
         self.cached_meta.clear();
+        self.orientations.clear();
         self.cached_ome_metadata = None;
+        self.saved_level = None;
+        self.current_series = 0;
         self.file_path = None;
         self.inner_opened = false;
         self.inner.close()
@@ -283,10 +437,13 @@ impl FormatReader for Memoizer {
         if series >= self.cached_meta.len() {
             return Err(BioFormatsError::SeriesOutOfRange(series));
         }
-        self.current_series = series;
-        if self.inner_opened {
+        if let Some(reader) = self.lazy_tiles.as_mut().and_then(OnceLock::get_mut) {
+            reader.set_series(series)?;
+        } else if self.inner_opened {
             self.inner.set_series(series)?;
         }
+        self.saved_level = None;
+        self.current_series = series;
         Ok(())
     }
 
@@ -295,6 +452,12 @@ impl FormatReader for Memoizer {
     }
 
     fn metadata(&self) -> &ImageMetadata {
+        if self.inner_opened {
+            return self.inner.metadata();
+        }
+        if let Some((_, meta)) = &self.saved_level {
+            return meta;
+        }
         self.cached_meta
             .get(self.current_series)
             .unwrap_or(&self.empty_meta)
@@ -322,6 +485,19 @@ impl FormatReader for Memoizer {
         self.inner.open_thumb_bytes(plane_index)
     }
 
+    fn has_flattened_resolutions(&self) -> bool {
+        self.inner.has_flattened_resolutions()
+    }
+
+    fn set_flattened_resolutions(&mut self, flattened: bool) -> Result<()> {
+        if self.file_path.is_some() {
+            return Err(BioFormatsError::Format(
+                "Set the resolution layout before set_id".into(),
+            ));
+        }
+        self.inner.set_flattened_resolutions(flattened)
+    }
+
     fn resolution_count(&self) -> usize {
         if !self.inner_opened {
             return self.metadata().resolution_count.max(1) as usize;
@@ -334,11 +510,14 @@ impl FormatReader for Memoizer {
     }
     fn resolution(&self) -> usize {
         if !self.inner_opened {
-            return 0;
+            return self.saved_level.as_ref().map_or(0, |(level, _)| *level);
         }
         self.inner.resolution()
     }
     fn set_metadata_options(&mut self, options: MetadataOptions) {
+        if let Some(reader) = self.lazy_tiles.as_mut().and_then(OnceLock::get_mut) {
+            reader.set_metadata_options(options.clone());
+        }
         self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
@@ -357,7 +536,7 @@ impl FormatReader for Memoizer {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoCache, Memoizer};
+    use super::{encode_memo, MemoCache, Memoizer, MEMO_HEADER};
     use crate::common::error::{BioFormatsError, Result};
     use crate::common::metadata::{DimensionOrder, ImageMetadata};
     use crate::common::pixel_type::PixelType;
@@ -472,6 +651,151 @@ mod tests {
     }
 
     #[test]
+    fn shared_memo_preserves_explicit_channel_separator_and_nondefault_options() {
+        let path = temp_path("wrapped&sizeC=3&rgb=3.fake");
+        std::fs::write(&path, b"fake").unwrap();
+        let mut plain = Memoizer::open(&path).unwrap();
+        assert!(plain.metadata().is_rgb);
+        let separator = crate::wrappers::ChannelSeparator::new(Box::new(
+            crate::formats::bsd::fake::FakeReader::new(),
+        ));
+        let mut wrapped = Memoizer::new(Box::new(separator));
+        wrapped.set_id(&path).unwrap();
+        assert!(!wrapped.metadata().is_rgb);
+        assert_eq!(wrapped.metadata().image_count, 3);
+        assert!(wrapped.tile_grid(0).is_err());
+        wrapped.close_file().unwrap();
+        assert_eq!(wrapped.open_bytes(2).unwrap().len(), 512 * 512);
+        plain.close().unwrap();
+        plain.set_metadata_options(crate::MetadataOptions {
+            level: crate::MetadataLevel::Minimal,
+            ..Default::default()
+        });
+        plain.set_id(&path).unwrap();
+        assert!(plain.inner_opened);
+        assert!(Memoizer::open(&path).unwrap().metadata().is_rgb);
+        std::fs::remove_file(Memoizer::cache_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn memo_hit_delegates_per_channel_palettes() {
+        let path = temp_path("indexed&sizeC=2&indexed=true&lutLength=2.fake");
+        std::fs::write(&path, b"fake").unwrap();
+        let _ = Memoizer::open(&path).unwrap();
+        let mut reader = Memoizer::open(&path).unwrap();
+        assert!(!reader.inner_opened);
+        assert_ne!(
+            reader.lookup_table(0).unwrap().unwrap().red,
+            reader.lookup_table(1).unwrap().unwrap().red
+        );
+        std::fs::remove_file(Memoizer::cache_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn memo_hit_can_query_tiles_before_reading_pixels() {
+        let path = temp_path("grid&tileRows=4&series=2.fake");
+        std::fs::write(&path, b"fake").unwrap();
+        let first = Memoizer::open(&path).unwrap();
+        let mut hit = Memoizer::open(&path).unwrap();
+        assert_eq!(hit.tile_grid(0).unwrap(), first.tile_grid(0).unwrap());
+        hit.set_series(1).unwrap();
+        let tile = hit.open_compressed_bytes(0, 0, 0).unwrap().unwrap();
+        assert_eq!(tile, hit.open_bytes_region(0, 0, 0, 512, 128).unwrap());
+        hit.close_file().unwrap();
+        assert!(hit.tile_grid(0).is_err());
+        hit.reopen_file().unwrap();
+        assert_eq!(hit.tile_grid(0).unwrap().rows, 4);
+        std::fs::remove_file(Memoizer::cache_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn memoized_pyramid_preserves_level_geometry_and_isolates_layouts() {
+        let path = temp_path("pyramid&sizeX=64&sizeY=32&resolutions=3.fake");
+        std::fs::write(&path, b"fake").unwrap();
+        let flat = Memoizer::open(&path).unwrap();
+        assert_eq!(flat.series_count(), 3);
+        let mut reader = Memoizer::new(Box::new(crate::formats::bsd::fake::FakeReader::new()));
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.resolution_count(), 3);
+        reader.set_resolution(2).unwrap();
+        let pixels = reader.open_bytes(0).unwrap();
+        assert_eq!(pixels.len(), 16 * 8);
+        for closed in [false, true, false] {
+            if closed {
+                reader.close_file().unwrap();
+            } else if !reader.inner_opened {
+                reader.reopen_file().unwrap();
+            }
+            assert_eq!(reader.resolution(), 2);
+            assert_eq!(
+                (reader.metadata().size_x, reader.metadata().size_y),
+                (16, 8)
+            );
+        }
+        assert_eq!(reader.open_bytes(0).unwrap(), pixels);
+        reader.set_resolution(0).unwrap();
+        assert_eq!(reader.metadata().size_x, 64);
+        assert_eq!(Memoizer::open(&path).unwrap().series_count(), 3);
+        std::fs::remove_file(Memoizer::cache_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn file_only_close_reopens_with_metadata_and_selection() {
+        let path = temp_path("reopen&series=2.fake");
+        std::fs::write(&path, b"fake").unwrap();
+        let mut reader = crate::ImageReader::open(&path).unwrap();
+        reader.set_series(1).unwrap();
+        let pixels = reader.open_bytes(0).unwrap();
+        reader.close_file().unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.series(), 1);
+        assert_eq!(reader.metadata().size_x, 512);
+        assert!(reader.open_bytes(0).is_err());
+        reader.reopen_file().unwrap();
+        assert_eq!(reader.series(), 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), pixels);
+        reader.close().unwrap();
+        assert!(reader.reopen_file().is_err());
+
+        for _ in 0..2 {
+            let mut memo = Memoizer::open(&path).unwrap();
+            memo.set_series(1).unwrap();
+            assert_eq!(memo.open_bytes(0).unwrap(), pixels);
+            memo.close_file().unwrap();
+            assert_eq!(memo.series(), 1);
+            assert_eq!(memo.metadata().size_x, 512);
+            memo.reopen_file().unwrap();
+            assert_eq!(memo.open_bytes(0).unwrap(), pixels);
+            memo.close().unwrap();
+            assert!(memo.reopen_file().is_err());
+        }
+        let _ = std::fs::remove_file(Memoizer::cache_path(&path));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn memo_preserves_orientations_without_opening_pixels() {
+        let path = temp_path("axis.fake.ini");
+        std::fs::write(&path,"sizeX=2\nsizeY=2\n[series_0]\nAxisOrientationType_0=anatomical\nAxisOrientationTerm_0=left-to-right\n").unwrap();
+        let mut reader = Memoizer::open(&path).unwrap();
+        let axes = reader.axis_orientations();
+        assert!(axes[0].is_some());
+        reader.close_file().unwrap();
+        assert_eq!(reader.axis_orientations(), axes);
+        let cached = Memoizer::open(&path).unwrap();
+        assert_eq!(cached.axis_orientations(), axes);
+        assert!(!cached.inner_opened);
+        std::fs::remove_file(Memoizer::cache_path(&path)).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn open_uses_valid_cache_metadata() {
         let path = temp_path("cached.fake");
         std::fs::write(&path, b"fake").unwrap();
@@ -482,7 +806,8 @@ mod tests {
         let (file_size, mtime_secs, mtime_nanos) = Memoizer::file_stamp(&path).unwrap();
         let mut cached_meta = first.metadata().clone();
         cached_meta.size_x = 123;
-        let cache = MemoCache {
+        let cache: MemoCache = MemoCache {
+            orientations: vec![[None; 5]],
             file_size,
             mtime_secs,
             mtime_nanos,
@@ -490,11 +815,7 @@ mod tests {
             series_metadata: vec![cached_meta],
             ome_metadata: None,
         };
-        std::fs::write(
-            Memoizer::cache_path(&path),
-            bincode::serialize(&cache).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(Memoizer::cache_path(&path), encode_memo(&cache).unwrap()).unwrap();
 
         let second = Memoizer::open(&path).expect("cached fake open failed");
         assert_eq!(second.metadata().size_x, 123);
@@ -512,7 +833,8 @@ mod tests {
         let (file_size, mtime_secs, mtime_nanos) = Memoizer::file_stamp(&path).unwrap();
         let mut cached_meta = first.metadata().clone();
         cached_meta.size_x = 321;
-        let cache = MemoCache {
+        let cache: MemoCache = MemoCache {
+            orientations: vec![[None; 5]],
             file_size,
             mtime_secs,
             mtime_nanos,
@@ -520,11 +842,7 @@ mod tests {
             series_metadata: vec![cached_meta],
             ome_metadata: None,
         };
-        std::fs::write(
-            Memoizer::cache_path(&path),
-            bincode::serialize(&cache).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(Memoizer::cache_path(&path), encode_memo(&cache).unwrap()).unwrap();
 
         let mut second = Memoizer::open(&path).expect("cached extension fallback failed");
         assert_eq!(second.metadata().size_x, 321);
@@ -622,7 +940,8 @@ mod tests {
         let (file_size, mtime_secs, mtime_nanos) = Memoizer::file_stamp(&path).unwrap();
         let mut cached_meta = first.metadata().clone();
         cached_meta.size_x = 999;
-        let cache = MemoCache {
+        let cache: MemoCache = MemoCache {
+            orientations: vec![[None; 5]],
             file_size,
             mtime_secs,
             mtime_nanos,
@@ -630,11 +949,7 @@ mod tests {
             series_metadata: vec![cached_meta],
             ome_metadata: None,
         };
-        std::fs::write(
-            Memoizer::cache_path(&path),
-            bincode::serialize(&cache).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(Memoizer::cache_path(&path), encode_memo(&cache).unwrap()).unwrap();
 
         let second = Memoizer::open(&path).expect("bad-shape cache should be ignored");
         assert_eq!(second.metadata().size_x, 512);
@@ -644,7 +959,36 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_cache_is_deleted_and_regenerated() {
+    fn obsolete_memos_are_reparsed_even_when_the_file_stamp_matches() {
+        let path = temp_path("old_memo.fake");
+        std::fs::write(&path, b"fake").unwrap();
+        let cache_path = Memoizer::cache_path(&path);
+        let (file_size, mtime_secs, mtime_nanos) = Memoizer::file_stamp(&path).unwrap();
+        let old: MemoCache = MemoCache {
+            orientations: vec![[None; 5]],
+            file_size,
+            mtime_secs,
+            mtime_nanos,
+            series_count: 1,
+            series_metadata: vec![ImageMetadata {
+                size_x: 123,
+                ..Default::default()
+            }],
+            ome_metadata: None,
+        };
+        let mut future = encode_memo(&old).unwrap();
+        future[MEMO_HEADER.len() - 1] += 1;
+        for data in [bincode::serialize(&old).unwrap(), future] {
+            std::fs::write(&cache_path, data).unwrap();
+            assert_eq!(Memoizer::open(&path).unwrap().metadata().size_x, 512);
+            assert!(std::fs::read(&cache_path).unwrap().starts_with(MEMO_HEADER));
+        }
+        std::fs::remove_file(cache_path).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn corrupt_cache_is_regenerated() {
         let path = temp_path("corrupt_cache.fake");
         std::fs::write(&path, b"fake").unwrap();
         let cache_path = Memoizer::cache_path(&path);

@@ -3290,8 +3290,14 @@ mod tissuefaxs_impl {
                         if resolution > 0 {
                             image.name = image.name.map(|v| format!("{v} resolution {resolution}"));
                             let scale = (region.scale_factor as f64).powi(resolution as i32);
-                            image.physical_size_x = image.physical_size_x.map(|v| v * scale);
-                            image.physical_size_y = image.physical_size_y.map(|v| v * scale);
+                            image.physical_size_x = crate::common::metadata::scaled_physical_size(
+                                image.physical_size_x,
+                                scale,
+                            );
+                            image.physical_size_y = crate::common::metadata::scaled_physical_size(
+                                image.physical_size_y,
+                                scale,
+                            );
                         }
                         // Baseline channel structure is tied to this resolution's core.
                         let mut baseline = OmeMetadata::default();
@@ -3912,6 +3918,7 @@ impl FormatReader for MikroscanTiffReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
+        self.inner.set_no_subresolutions(true);
         self.inner.set_id(path)?;
         // SVSReader stores its pyramid as the main IFD chain; regroup into a
         // single multi-resolution series (+ label/macro), mirroring SVSReader.
@@ -4594,45 +4601,24 @@ impl HcsAssembly {
                     planes.len()
                 )));
             }
+            // Only the explicit source window is checked here. Opening every
+            // tile's TIFF to resolve implicit extents re-parsed each file once
+            // per plane (idr0056: about 37,000 opens of multi-IFD .flex files)
+            // and could not change the result; reads resolve them later.
             for plane in planes.iter().take(expected as usize) {
                 for tile in &plane.tiles {
-                    let mut tr = crate::tiff::TiffReader::new();
-                    if tr.set_id(&tile.filename).is_err() {
-                        continue;
-                    }
-                    let tm = tr.metadata();
-                    if tm.size_x == 0 || tm.size_y == 0 || tm.image_count == 0 {
-                        continue;
-                    }
-                    if tile.file_index >= tm.image_count {
-                        continue;
-                    }
-                    let src_w = if tile.src_w == 0 {
-                        tm.size_x
-                    } else {
-                        tile.src_w
-                    };
-                    let src_h = if tile.src_h == 0 {
-                        tm.size_y
-                    } else {
-                        tile.src_h
-                    };
-                    let src_end_x = tile.src_x.checked_add(src_w).ok_or_else(|| {
+                    tile.src_x.checked_add(tile.src_w).ok_or_else(|| {
                         BioFormatsError::Format(format!(
                             "{format_name}: source tile X range overflows for {}",
                             tile.filename.display()
                         ))
                     })?;
-                    let src_end_y = tile.src_y.checked_add(src_h).ok_or_else(|| {
+                    tile.src_y.checked_add(tile.src_h).ok_or_else(|| {
                         BioFormatsError::Format(format!(
                             "{format_name}: source tile Y range overflows for {}",
                             tile.filename.display()
                         ))
                     })?;
-                    if src_end_x > tm.size_x || src_end_y > tm.size_y {
-                        continue;
-                    }
-                    let _ = tr.close();
                 }
             }
         }
@@ -6771,24 +6757,17 @@ mod columbus {
         let order = DimensionOrder::XYCTZ;
         let n_planes = (size_z * size_c * size_t) as usize;
 
-        // Probe the first plane's TIFF for pixel parameters.
-        let mut size_x = 1u32;
-        let mut size_y = 1u32;
-        let mut pixel_type = PixelType::Uint16;
-        let mut bits = 16u16;
-        let mut little_endian = true;
-        for p in &planes {
-            if let Some(f) = &p.file {
-                if let Some((sx, sy, pt, b, le)) = super::probe_tiff(f) {
-                    size_x = sx;
-                    size_y = sy;
-                    pixel_type = pt;
-                    bits = b;
-                    little_endian = le;
-                    break;
-                }
-            }
-        }
+        // Java: reader = new MinimalTiffReader(); reader.setId(tmpPlanes[0].file);
+        // core = reader.getCoreMetadataList() -- a missing/unreadable first
+        // plane file aborts initFile.
+        let first_file = planes[0].file.clone().unwrap_or_default();
+        let (size_x, size_y, pixel_type, bits, little_endian) = super::probe_tiff(&first_file)
+            .ok_or_else(|| {
+                BioFormatsError::Format(format!(
+                    "PerkinElmer Columbus: companion TIFF {} could not be opened",
+                    first_file.display()
+                ))
+            })?;
 
         // Build wellSample index order: for each unique row, col (if sample present),
         // then field.

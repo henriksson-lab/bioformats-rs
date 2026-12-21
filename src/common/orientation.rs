@@ -1,6 +1,6 @@
 //! Axis orientation vocabulary translated from Bio-Formats' orientation API.
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OrientationType {
     Anatomical,
 }
@@ -19,7 +19,7 @@ pub trait OrientationTerm: Copy {
     fn flip(self) -> Self;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum AnatomicalOrientation {
     LeftToRight,
     RightToLeft,
@@ -138,7 +138,7 @@ impl OrientationTerm for AnatomicalOrientation {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Orientation {
     pub orientation_type: OrientationType,
     pub term: AnatomicalOrientation,
@@ -157,6 +157,35 @@ impl Orientation {
             ..self
         }
     }
+}
+
+/// Orientations are positional, so a change of dimension order must move
+/// each entry with its axis, even when the pixel layout is unchanged.
+pub(crate) fn reorder_axes(
+    axes: [Option<Orientation>; 5],
+    source: crate::DimensionOrder,
+    target: crate::DimensionOrder,
+) -> [Option<Orientation>; 5] {
+    fn labels(order: crate::DimensionOrder) -> &'static [u8; 5] {
+        use crate::DimensionOrder::*;
+        match order {
+            XYCTZ => b"XYCTZ",
+            XYCZT => b"XYCZT",
+            XYTCZ => b"XYTCZ",
+            XYTZC => b"XYTZC",
+            XYZCT => b"XYZCT",
+            XYZTC => b"XYZTC",
+        }
+    }
+    if source == target {
+        return axes;
+    }
+    labels(target).map(|label| {
+        labels(source)
+            .iter()
+            .position(|&x| x == label)
+            .and_then(|i| axes[i])
+    })
 }
 
 #[cfg(test)]

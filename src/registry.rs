@@ -11,9 +11,21 @@ use crate::common::reader::{uninitialized_metadata, FormatReader};
 
 const DETECTION_HEADER_BYTES: usize = 2048;
 
+struct ClosedFile {
+    metadata: ImageMetadata,
+    ome: Option<OmeMetadata>,
+    series: usize,
+    series_count: usize,
+    resolution: usize,
+    resolution_count: usize,
+    axes: [Option<crate::common::orientation::Orientation>; 5],
+}
+
 /// The top-level reader that auto-detects the file format and delegates to the
 /// appropriate format-specific reader.
 pub struct ImageReader {
+    path: Option<std::path::PathBuf>,
+    closed: Option<ClosedFile>,
     inner: Option<Box<dyn FormatReader>>,
     options: ImageReaderOptions,
     metadata_options: Option<MetadataOptions>,
@@ -60,6 +72,27 @@ pub fn open_reader_boxed_with_options(
     open_reader_with_options(path, options)
 }
 
+// These formats share either their extension or their container magic
+// with other readers. Apply the same disambiguation on memoized opens.
+#[cfg(feature = "gpl")]
+fn camera_or_xrm_reader(path: &Path, header: &[u8]) -> Option<Box<dyn FormatReader>> {
+    use crate::formats::gpl::{
+        camera2::PcoB16Reader, norpix::NorpixReader, zeiss_xrm::ZeissXrmReader,
+    };
+    let ext = path.extension()?.to_str()?;
+    if ext.eq_ignore_ascii_case("seq") && NorpixReader::new().is_this_type_by_bytes(header) {
+        return Some(boxed_reader(NorpixReader::new()));
+    }
+    if ext.eq_ignore_ascii_case("b16") && PcoB16Reader::new().is_this_type_by_bytes(header) {
+        return Some(boxed_reader(PcoB16Reader::new()));
+    }
+    let xrm = ZeissXrmReader::new();
+    if xrm.is_this_type_by_name(path) && xrm.is_this_type_by_bytes(header) {
+        return Some(boxed_reader(xrm));
+    }
+    None
+}
+
 fn all_readers() -> Vec<Box<dyn FormatReader>> {
     crate::reader_order::all_readers()
 }
@@ -71,6 +104,8 @@ impl ImageReader {
     /// to detect the file format and parse metadata.
     pub fn new() -> Self {
         Self {
+            path: None,
+            closed: None,
             inner: None,
             options: ImageReaderOptions::default(),
             metadata_options: None,
@@ -80,6 +115,8 @@ impl ImageReader {
     /// Open the file at `path`, detect its format, parse metadata.
     pub fn open(path: &Path) -> Result<Self> {
         Ok(ImageReader {
+            path: Some(path.to_owned()),
+            closed: None,
             inner: Some(open_reader(path)?),
             options: ImageReaderOptions::default(),
             metadata_options: None,
@@ -90,6 +127,8 @@ impl ImageReader {
     pub fn open_with_options(path: &Path, options: ImageReaderOptions) -> Result<Self> {
         let inner = open_reader_with_options(path, options)?;
         Ok(ImageReader {
+            path: Some(path.to_owned()),
+            closed: None,
             inner: Some(inner),
             options,
             metadata_options: None,
@@ -109,7 +148,7 @@ impl ImageReader {
     ///
     /// This must be called before [`ImageReader::set_id`].
     pub fn set_flattened_resolutions(&mut self, flattened: bool) -> Result<()> {
-        if self.inner.is_some() {
+        if self.path.is_some() {
             return Err(BioFormatsError::Format(
                 "set_flattened_resolutions must be called before set_id".into(),
             ));
@@ -125,6 +164,58 @@ impl ImageReader {
             self.options,
             self.metadata_options.as_ref(),
         )?);
+        self.path = Some(path.to_owned());
+        self.closed = None;
+        Ok(())
+    }
+
+    /// Release all source handles, including delegated readers, while keeping
+    /// the selected series and metadata available (Java close(true)).
+    pub fn close_file(&mut self) -> Result<()> {
+        if self.inner.is_some() {
+            let state = ClosedFile {
+                metadata: self.metadata().clone(),
+                ome: self.ome_metadata(),
+                series: self.series(),
+                series_count: self.series_count(),
+                resolution: self.resolution(),
+                resolution_count: self.resolution_count(),
+                axes: self.axis_orientations(),
+            };
+            self.inner_mut()?.close()?;
+            self.inner = None;
+            self.closed = Some(state);
+        }
+        Ok(())
+    }
+
+    /// Recreate the reader and all helper streams. Keep the saved selection
+    /// until initialization succeeds so that a failed reopen can be retried.
+    pub fn reopen_file(&mut self) -> Result<()> {
+        if self.inner.is_some() {
+            self.close_file()?;
+        }
+        let path = self
+            .path
+            .as_deref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let state = self
+            .closed
+            .as_ref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let mut reader = open_reader_with_options_and_metadata(
+            path,
+            self.options,
+            self.metadata_options.as_ref(),
+        )?;
+        if state.series != reader.series() {
+            reader.set_series(state.series)?;
+        }
+        if state.resolution != reader.resolution() {
+            reader.set_resolution(state.resolution)?;
+        }
+        self.inner = Some(reader);
+        self.closed = None;
         Ok(())
     }
 
@@ -150,9 +241,15 @@ impl ImageReader {
     /// Returns baseline OME metadata for all readers and enriched metadata for
     /// formats that parse additional OME-compatible fields.
     pub fn ome_metadata(&self) -> Option<OmeMetadata> {
+        if let Some(state) = &self.closed {
+            return state.ome.clone();
+        }
         self.inner.as_deref().and_then(FormatReader::ome_metadata)
     }
     pub fn series_count(&self) -> usize {
+        if let Some(state) = &self.closed {
+            return state.series_count;
+        }
         self.inner
             .as_deref()
             .map(FormatReader::series_count)
@@ -162,15 +259,24 @@ impl ImageReader {
         self.inner_mut()?.set_series(series)
     }
     pub fn series(&self) -> usize {
+        if let Some(state) = &self.closed {
+            return state.series;
+        }
         self.inner.as_deref().map(FormatReader::series).unwrap_or(0)
     }
     pub fn axis_orientations(&self) -> [Option<crate::common::orientation::Orientation>; 5] {
+        if let Some(state) = &self.closed {
+            return state.axes;
+        }
         self.inner
             .as_deref()
             .map(FormatReader::axis_orientations)
             .unwrap_or([None; 5])
     }
     pub fn metadata(&self) -> &ImageMetadata {
+        if let Some(state) = &self.closed {
+            return &state.metadata;
+        }
         match self.inner.as_deref() {
             Some(inner) => inner.metadata(),
             None => uninitialized_metadata(),
@@ -201,6 +307,30 @@ impl ImageReader {
         }
         self.metadata_options = Some(options);
     }
+    pub fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.inner()?.tile_grid(plane)
+    }
+    pub fn open_compressed_bytes(
+        &mut self,
+        plane: u32,
+        col: u32,
+        row: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        self.inner_mut()?.open_compressed_bytes(plane, col, row)
+    }
+    pub fn tile_bounding_box(&self, plane: u32, col: u32, row: u32) -> Result<crate::TileBounds> {
+        self.inner()?.tile_bounding_box(plane, col, row)
+    }
+    pub fn open_compressed_bytes_into(
+        &mut self,
+        plane: u32,
+        col: u32,
+        row: u32,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        self.inner_mut()?
+            .open_compressed_bytes_into(plane, col, row, buf)
+    }
     pub fn compressed_level_info(
         &self,
         plane_index: u32,
@@ -220,6 +350,9 @@ impl ImageReader {
             .read_compressed_tile(plane_index, level, col, row, preferred_modes)
     }
     pub fn resolution_count(&self) -> usize {
+        if let Some(state) = &self.closed {
+            return state.resolution_count;
+        }
         self.inner
             .as_deref()
             .map(FormatReader::resolution_count)
@@ -229,6 +362,9 @@ impl ImageReader {
         self.inner_mut()?.set_resolution(level)
     }
     pub fn resolution(&self) -> usize {
+        if let Some(state) = &self.closed {
+            return state.resolution;
+        }
         self.inner
             .as_deref()
             .map(FormatReader::resolution)
@@ -245,6 +381,8 @@ impl ImageReader {
             inner.close()?;
         }
         self.inner = None;
+        self.path = None;
+        self.closed = None;
         Ok(())
     }
 }
@@ -266,7 +404,7 @@ pub(crate) fn open_reader_with_options(
     open_reader_with_options_and_metadata(path, options, None)
 }
 
-fn open_reader_with_options_and_metadata(
+pub(crate) fn open_reader_with_options_and_metadata(
     path: &Path,
     options: ImageReaderOptions,
     metadata_options: Option<&MetadataOptions>,
@@ -281,20 +419,6 @@ fn open_reader_with_options_and_metadata(
         set_reader_id(&mut reader, path, &options, metadata_options)?;
         return Ok(reader);
     }
-    // OME-Zarr is a directory-based format. `peek_header` cannot read a
-    // directory, so detect and dispatch it before any byte sniffing. Mirrors
-    // Java `ZarrReader.isThisType`, which matches on the `.zarr` path.
-    #[cfg(feature = "zarr")]
-    if crate::formats::zarr::is_zarr_path(path) {
-        let mut r = boxed_reader(crate::formats::zarr::OmeZarrReader::new());
-        match set_reader_id(&mut r, path, &options, metadata_options) {
-            Ok(()) => return Ok(r),
-            // A directory cannot fall through to `peek_header`; surface the error.
-            Err(err) if path.is_dir() => return Err(err),
-            Err(_) => {}
-        }
-    }
-
     // Java readers.txt lists FilePatternReader first and its suffix is
     // sufficient, so a `.pattern` path is terminally a pattern file even if the
     // text happens to begin with image/container magic bytes.
@@ -359,6 +483,11 @@ fn open_reader_with_options_and_metadata(
     }
 
     let header = peek_header(path, DETECTION_HEADER_BYTES)?;
+    #[cfg(feature = "gpl")]
+    if let Some(mut reader) = camera_or_xrm_reader(path, &header) {
+        set_reader_id(&mut reader, path, &options, metadata_options)?;
+        return Ok(reader);
+    }
     let mut best_error = None;
 
     if let Some(err) = terminal_text_companion_error(path, &header) {
@@ -474,13 +603,20 @@ fn open_reader_with_options_and_metadata(
     if is_tiff_header(&header) {
         // Rust-native vendor reader: private XML, not the generic 72-DPI TIFF
         // calibration. A recognized malformed archive must surface its error.
-        if crate::formats::bsd::incucyte::is_incucyte_tiff(path) {
+        // NDPI files over 4 GiB store a truncated 32-bit first-IFD offset, so
+        // a 32-bit probe would parse garbage until the IFD value budget runs out.
+        let ndpi = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ndpi"));
+        if !ndpi && crate::formats::bsd::incucyte::is_incucyte_tiff(path) {
             let mut reader = boxed_reader(crate::formats::bsd::incucyte::IncucyteReader::new());
             set_reader_id(&mut reader, path, &options, metadata_options)?;
             return Ok(reader);
         }
-        let had_tiff_wrappers = !tiff_wrapper_readers_for_extension(path, &header).is_empty();
-        for mut r in tiff_wrapper_readers_for_extension(path, &header) {
+        let wrappers = tiff_wrapper_readers_for_extension(path, &header);
+        let had_tiff_wrappers = !wrappers.is_empty();
+        for mut r in wrappers {
             match set_reader_id(&mut r, path, &options, metadata_options) {
                 Ok(()) => return Ok(r),
                 Err(err) => remember_set_id_error(&mut best_error, err),
@@ -499,7 +635,9 @@ fn open_reader_with_options_and_metadata(
             };
         }
         if has_tiff_extension(path) {
-            let mut r = boxed_reader(crate::tiff::TiffReader::new());
+            let mut tiff = crate::tiff::TiffReader::new();
+            tiff.set_thumbnail_ifds_hidden(true);
+            let mut r = boxed_reader(tiff);
             match set_reader_id(&mut r, path, &options, metadata_options) {
                 Ok(()) => return Ok(r),
                 Err(err) => remember_set_id_error(&mut best_error, err),
@@ -706,11 +844,6 @@ fn terminal_text_companion_error(path: &Path, header: &[u8]) -> Option<BioFormat
 /// then extension fallbacks. If a magic-byte candidate later fails during lazy
 /// pixel access, `Memoizer` falls back to the full `open_reader` path.
 pub(crate) fn detect_reader_without_set_id(path: &Path) -> Result<Box<dyn FormatReader>> {
-    #[cfg(feature = "zarr")]
-    if crate::formats::zarr::is_zarr_path(path) {
-        return Ok(boxed_reader(crate::formats::zarr::OmeZarrReader::new()));
-    }
-
     if has_pattern_extension(path) {
         return Ok(boxed_reader(crate::formats::misc4::FilePatternReader::new()));
     }
@@ -720,6 +853,10 @@ pub(crate) fn detect_reader_without_set_id(path: &Path) -> Result<Box<dyn Format
     }
 
     let header = peek_header(path, DETECTION_HEADER_BYTES)?;
+    #[cfg(feature = "gpl")]
+    if let Some(reader) = camera_or_xrm_reader(path, &header) {
+        return Ok(reader);
+    }
 
     #[cfg(feature = "gpl")]
     if has_ims_extension(path) && is_hdf5_header(&header) {
@@ -965,8 +1102,6 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
         Some("ims") => vec![boxed_reader(crate::formats::flim2::ImarisTiffReader::new())],
         #[cfg(feature = "gpl")]
         Some("xlef") => vec![boxed_reader(crate::formats::flim2::XlefReader::new())],
-        #[cfg(feature = "gpl")]
-        Some("ctf") => vec![boxed_reader(crate::formats::flim2::MicroCtReader::new())],
         #[cfg(feature = "gpl")]
         Some("ndpis") => vec![boxed_reader(crate::formats::flim2::NdpisReader::new())],
         // Generic .tif/.tiff TIFF wrappers only run early when they can be
@@ -1686,6 +1821,18 @@ mod tests {
     #[cfg(feature = "gpl")]
     fn push_i32(buf: &mut Vec<u8>, value: i32) {
         buf.extend_from_slice(&value.to_le_bytes());
+    }
+
+    #[test]
+    #[cfg(feature = "gpl")]
+    fn jpeg_magic_takes_priority_over_b16_suffix() {
+        let path = temp_path("photo.b16");
+        write_jpeg(&path, 4, 3, &[127; 36]);
+        let mut reader = ImageReader::open(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap().len(), 36);
+        let detected = super::detect_reader_without_set_id(&path).unwrap();
+        assert!(detected.is_this_type_by_bytes(&std::fs::read(&path).unwrap()));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -3027,8 +3174,8 @@ mod tests {
             ),
             // NOTE: Bruker OPUS (.abs/.0) and ISS Vista FLIM (.iss) were removed
             // entirely — they were fabricated readers for formats Bio-Formats has
-            // no reader for. (Bruker MRI/ParaVision is now a real reader; SkyScan
-            // microCT remains MicroCtReader.)
+            // no reader for. (Bruker MRI/ParaVision is now a real reader; GE
+            // microCT uses MicroCtVffReader.)
             // NOTE: sample.gel was removed here: GEL is no longer a stub.
             // extended::GelReader is a real Molecular Dynamics GEL reader (TIFF-based),
             // so on fake data it rejects via the underlying TIFF parser

@@ -20,7 +20,7 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue, ModuloAnnotation};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::validate_region;
 
 // ---- pixel types (from DirectoryEntry) -------------------------------------
 
@@ -134,6 +134,7 @@ struct DirEntry {
     attachment_index: Option<usize>,
     data_offset: Option<u64>,
     data_size: u64,
+    compressed_signature: std::sync::OnceLock<bool>,
     // Dimensions from DimensionEntry array
     dims: HashMap<String, (i32, i32)>, // dim_name -> (start, size)
     // storedSize per dimension (physical/decoded extent of the tile, which may
@@ -182,6 +183,7 @@ impl DirEntry {
 
 #[derive(Debug, Clone)]
 struct CziResolution {
+    origin: (i32, i32),
     r: i32,
     scale_x: i32,
     scale_y: i32,
@@ -275,6 +277,7 @@ fn parse_dir_entry(data: &[u8]) -> DirEntry {
         attachment_index: None,
         data_offset: None,
         data_size: 0,
+        compressed_signature: std::sync::OnceLock::new(),
         stage_x: None,
         stage_y: None,
         stage_z: None,
@@ -371,8 +374,6 @@ struct CziParsed {
     /// Distinct CZI pixel-type codes seen across subblocks, in first-seen order.
     /// `len() > 1` triggers the per-pixel-type core split.
     pixel_types: Vec<i32>,
-    /// True when mosaic ("M") tiles are stitched into a single image per series.
-    prestitched: bool,
     /// Modulo annotations (rotations->Z, illuminations->C, phases->T).
     modulo_z: Option<ModuloAnnotation>,
     modulo_c: Option<ModuloAnnotation>,
@@ -1133,9 +1134,8 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
                             acquisition,
                             angle,
                             mosaic,
-                            prestitched,
                             c.rotation_axis,
-                        );
+                        )?;
                         series.push(CziSeries {
                             scene,
                             acquisition,
@@ -1161,6 +1161,7 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
             palm_size: None,
             attachment: None,
             resolutions: vec![CziResolution {
+                origin: (0, 0),
                 r: 0,
                 scale_x: 1,
                 scale_y: 1,
@@ -1203,6 +1204,7 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
                     palm_size: Some((sx, sy)),
                     attachment: None,
                     resolutions: vec![CziResolution {
+                        origin: (0, 0),
                         r: 0,
                         scale_x: 1,
                         scale_y: 1,
@@ -1229,7 +1231,6 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
         } else {
             pixel_types
         },
-        prestitched,
         modulo_z,
         modulo_c,
         modulo_t,
@@ -1704,7 +1705,7 @@ impl DimCounts {
 /// subblocks matching the selection at that level (mosaic prestitching).
 fn resolution_scale(logical: i32, stored: i32) -> i32 {
     if logical > 0 && stored > 0 && logical > stored {
-        (logical + stored - 1) / stored
+        1 + (logical - 1) / stored
     } else {
         1
     }
@@ -1731,9 +1732,8 @@ fn compute_resolutions(
     acquisition: Option<i32>,
     angle: Option<i32>,
     mosaic: Option<i32>,
-    _prestitched: bool,
     rotation_axis: bool,
-) -> Vec<CziResolution> {
+) -> std::io::Result<Vec<CziResolution>> {
     // Resolution key -> (min_col, min_row, max_x_end, max_y_end)
     //
     // The stitched extent is the bounding box of all subblocks in the selection;
@@ -1746,29 +1746,32 @@ fn compute_resolutions(
             continue;
         }
         let key = resolution_key(e, rotation_axis);
-        let col = (e.dim_start("X").max(0) / key.scale_x.max(1)) as i64;
-        let row = (e.dim_start("Y").max(0) / key.scale_y.max(1)) as i64;
-        let x_size = e.dim_stored_size("X").max(0) as i64;
-        let y_size = e.dim_stored_size("Y").max(0) as i64;
-        let entry = buckets
-            .entry(key)
-            .or_insert((i64::MAX, i64::MAX, i64::MIN, i64::MIN));
+        // Logical positions are signed and need not be multiples of the
+        // downsampling factor. Subtract the origin before scaling.
+        let col = i64::from(e.dim_start("X"));
+        let row = i64::from(e.dim_start("Y"));
+        let dx = i64::from(e.dim_stored_size("X").max(0)) * i64::from(key.scale_x);
+        let dy = i64::from(e.dim_stored_size("Y").max(0)) * i64::from(key.scale_y);
+        let entry = buckets.entry(key).or_insert((col, row, col + dx, row + dy));
         entry.0 = entry.0.min(col);
         entry.1 = entry.1.min(row);
-        entry.2 = entry.2.max(col + x_size);
-        entry.3 = entry.3.max(row + y_size);
+        entry.2 = entry.2.max(col + dx);
+        entry.3 = entry.3.max(row + dy);
     }
 
-    let mut resolutions: Vec<CziResolution> = buckets
-        .into_iter()
-        .map(|(key, (min_c, min_r, max_x, max_y))| CziResolution {
+    let mut resolutions = Vec::with_capacity(buckets.len());
+    for (key, (left, top, right, bottom)) in buckets {
+        resolutions.push(CziResolution {
+            origin: (left as i32, top as i32),
             r: key.r,
-            scale_x: key.scale_x.max(1),
-            scale_y: key.scale_y.max(1),
-            width: (max_x - min_c).max(0) as u32,
-            height: (max_y - min_r).max(0) as u32,
-        })
-        .collect();
+            scale_x: key.scale_x,
+            scale_y: key.scale_y,
+            width: u32::try_from((right - left) / i64::from(key.scale_x))
+                .map_err(|_| czi_invalid_data("CZI mosaic width overflows"))?,
+            height: u32::try_from((bottom - top) / i64::from(key.scale_y))
+                .map_err(|_| czi_invalid_data("CZI mosaic height overflows"))?,
+        });
+    }
     resolutions.sort_by_key(|res| {
         CziResolutionKey {
             r: res.r,
@@ -1779,6 +1782,7 @@ fn compute_resolutions(
     });
     if resolutions.is_empty() {
         resolutions.push(CziResolution {
+            origin: (0, 0),
             r: 0,
             scale_x: 1,
             scale_y: 1,
@@ -1786,7 +1790,23 @@ fn compute_resolutions(
             height: 0,
         });
     }
-    resolutions
+    Ok(resolutions)
+}
+
+impl CziResolution {
+    fn tile_origin(&self, entry: &DirEntry) -> (u32, u32) {
+        if entry.dim_stored_size("X") as u32 == self.width
+            && entry.dim_stored_size("Y") as u32 == self.height
+        {
+            return (0, 0);
+        }
+        let x = i64::from(entry.dim_start("X")) - i64::from(self.origin.0);
+        let y = i64::from(entry.dim_start("Y")) - i64::from(self.origin.1);
+        (
+            (x / i64::from(self.scale_x)) as u32,
+            (y / i64::from(self.scale_y)) as u32,
+        )
+    }
 }
 
 /// Whether a directory entry belongs to the given series selection.
@@ -2030,6 +2050,7 @@ fn decompress_zstd_1(data: &[u8]) -> Result<Vec<u8>> {
 // ---- reader ----------------------------------------------------------------
 
 pub struct ZeissCziReader {
+    channel_colors: Vec<Option<i32>>,
     base_metadata: Option<ImageMetadata>,
     timestamps: Vec<f64>,
     flattened_resolutions: bool,
@@ -2044,8 +2065,6 @@ pub struct ZeissCziReader {
     series: Vec<CziSeries>,
     /// Distinct CZI pixel-type codes (per-pixel-type core split).
     pixel_types: Vec<i32>,
-    /// Mosaic ("M") tiles are stitched into a single image per series.
-    prestitched: bool,
     /// Sub-dimension fold factors (rotations->Z, illuminations->C, phases->T).
     rotations: u32,
     illuminations: u32,
@@ -2061,6 +2080,7 @@ pub struct ZeissCziReader {
 impl ZeissCziReader {
     pub fn new() -> Self {
         ZeissCziReader {
+            channel_colors: Vec::new(),
             base_metadata: None,
             timestamps: Vec::new(),
             flattened_resolutions: true,
@@ -2072,7 +2092,6 @@ impl ZeissCziReader {
             packed_spp: 1,
             series: Vec::new(),
             pixel_types: Vec::new(),
-            prestitched: false,
             rotations: 1,
             illuminations: 1,
             phases: 1,
@@ -2096,7 +2115,7 @@ impl ZeissCziReader {
         plane_index: u32,
         resolution_index: usize,
         logical_series: usize,
-    ) -> Option<Vec<DirEntry>> {
+    ) -> Option<Vec<&DirEntry>> {
         let series = self.series.get(logical_series)?;
         // Java caches thumbReader.openBytes(0) when loading an attachment and
         // returns that same plane for every valid attachment plane index.
@@ -2127,7 +2146,6 @@ impl ZeissCziReader {
             let entries: Vec<_> = entries
                 .into_iter()
                 .filter(|entry| entry.matches_plane(0, first_channel as u32, 0))
-                .cloned()
                 .collect();
             return (!entries.is_empty()).then_some(entries);
         }
@@ -2208,7 +2226,7 @@ impl ZeissCziReader {
             }
         };
 
-        let entries: Vec<DirEntry> = self
+        let entries: Vec<_> = self
             .entries
             .iter()
             .filter(|e| {
@@ -2227,12 +2245,11 @@ impl ZeissCziReader {
                             && e.dim_stored_size("Y").max(0) as u32 == sy
                     })
             })
-            .cloned()
             .collect();
         (!entries.is_empty()).then_some(entries)
     }
 
-    fn matching_entries(&self, plane_index: u32) -> Option<Vec<DirEntry>> {
+    fn matching_entries(&self, plane_index: u32) -> Option<Vec<&DirEntry>> {
         self.matching_entries_at_resolution(
             plane_index,
             self.current_resolution,
@@ -2321,7 +2338,13 @@ impl ZeissCziReader {
         // sizes to size the decoded buffer.
         let tile_w = entry.dim_stored_size("X").max(0) as usize;
         let tile_h = entry.dim_stored_size("Y").max(0) as usize;
-        let max_bytes = tile_w * tile_h * pixel_bytes;
+        let max_bytes = tile_w
+            .checked_mul(tile_h)
+            .and_then(|n| n.checked_mul(pixel_bytes))
+            .ok_or_else(|| BioFormatsError::Format("CZI tile byte count overflows".into()))?;
+        if entry.compression == 0 {
+            return Ok(compressed);
+        }
         match decompress_subblock(&compressed, entry.compression, tile_w, tile_h, max_bytes) {
             Ok(decoded) => Ok(decoded),
             Err(_err) if entry.compression == 4 && compressed.len() == max_bytes => Ok(compressed),
@@ -2392,6 +2415,25 @@ impl ZeissCziReader {
         Ok((data_offset, data_size))
     }
 
+    // CZI compression code 4 may contain raw pixels or an empty replacement
+    // block. Check the stored container before exposing an original file range.
+    fn has_compressed_signature(path: &Path, entry: &DirEntry) -> Result<bool> {
+        if let Some(valid) = entry.compressed_signature.get() {
+            return Ok(*valid);
+        }
+        let (offset, len) = Self::subblock_data_range(path, entry)?;
+        let valid = if let Some(bytes) = &entry.source_bytes {
+            let mut reader = std::io::Cursor::new(bytes.as_slice());
+            czi_compressed_signature(&mut reader, offset, len, entry.compression)?
+        } else {
+            let mut reader =
+                BufReader::new(File::open(entry.source_path.as_deref().unwrap_or(path))?);
+            czi_compressed_signature(&mut reader, offset, len, entry.compression)?
+        };
+        let _ = entry.compressed_signature.set(valid);
+        Ok(valid)
+    }
+
     fn compressed_codec_for_entry(entry: &DirEntry) -> Option<LossyCodec> {
         match entry.compression {
             1 => Some(LossyCodec::Jpeg {
@@ -2407,7 +2449,7 @@ impl ZeissCziReader {
         }
     }
 
-    fn czi_unsupported_compression_reason(entries: &[DirEntry]) -> String {
+    fn czi_unsupported_compression_reason(entries: &[&DirEntry]) -> String {
         let mut codes: Vec<i32> = entries.iter().map(|e| e.compression).collect();
         codes.sort_unstable();
         codes.dedup();
@@ -2416,70 +2458,76 @@ impl ZeissCziReader {
             codes
         )
     }
+}
 
-    #[allow(clippy::too_many_arguments)]
-    fn assemble_entry(
-        out: &mut [u8],
-        out_width: u32,
-        out_height: u32,
-        tile: &[u8],
-        entry: &DirEntry,
-        pixel_bytes: usize,
-        scale_x: i32,
-        scale_y: i32,
-        off_x: i32,
-        off_y: i32,
-    ) -> Result<()> {
-        let tile_x = ((entry.dim_start("X").max(0) / scale_x.max(1)) - off_x).max(0) as u32;
-        let tile_y = ((entry.dim_start("Y").max(0) / scale_y.max(1)) - off_y).max(0) as u32;
-        let tile_w = entry.dim_stored_size("X").max(0) as u32;
-        let tile_h = entry.dim_stored_size("Y").max(0) as u32;
-        if tile_w > 0 && tile_x >= out_width {
-            return Err(BioFormatsError::Format(format!(
-                "CZI tile X bounds exceed output plane: x={tile_x}, width={tile_w}, output width={out_width}"
-            )));
+fn czi_compressed_signature<R: Read + Seek>(
+    source: &mut R,
+    start: u64,
+    len: u64,
+    compression: i32,
+) -> Result<bool> {
+    source.seek(SeekFrom::Start(start))?;
+    if compression == 1 {
+        if len < 4 {
+            return Ok(false);
         }
-        if tile_h > 0 && tile_y >= out_height {
-            return Err(BioFormatsError::Format(format!(
-                "CZI tile Y bounds exceed output plane: y={tile_y}, height={tile_h}, output height={out_height}"
-            )));
-        }
-        let copy_w = tile_w.min(out_width.saturating_sub(tile_x));
-        let copy_h = tile_h.min(out_height.saturating_sub(tile_y));
-        let src_row_bytes = (tile_w as usize).checked_mul(pixel_bytes).ok_or_else(|| {
-            BioFormatsError::Format("CZI tile source row byte count overflows".into())
-        })?;
-        let dst_row_bytes = (out_width as usize)
-            .checked_mul(pixel_bytes)
-            .ok_or_else(|| {
-                BioFormatsError::Format("CZI tile destination row byte count overflows".into())
-            })?;
-        let copy_bytes = (copy_w as usize)
-            .checked_mul(pixel_bytes)
-            .ok_or_else(|| BioFormatsError::Format("CZI tile copy byte count overflows".into()))?;
-
-        for row in 0..copy_h as usize {
-            let src_off = row * src_row_bytes;
-            let dst_off = ((tile_y as usize + row) * dst_row_bytes) + tile_x as usize * pixel_bytes;
-            if src_off + copy_bytes > tile.len() {
-                return Err(BioFormatsError::Format(format!(
-                    "CZI tile row {row} exceeds decoded tile buffer: need {} bytes, have {}",
-                    src_off + copy_bytes,
-                    tile.len()
-                )));
-            }
-            if dst_off + copy_bytes > out.len() {
-                return Err(BioFormatsError::Format(format!(
-                    "CZI tile row {row} exceeds output plane buffer: need {} bytes, have {}",
-                    dst_off + copy_bytes,
-                    out.len()
-                )));
-            }
-            out[dst_off..dst_off + copy_bytes]
-                .copy_from_slice(&tile[src_off..src_off + copy_bytes]);
-        }
-        Ok(())
+        let mut soi = [0; 3];
+        source.read_exact(&mut soi)?;
+        return Ok(soi == [0xff, 0xd8, 0xff]);
     }
+    if compression != 4 || len < 10 {
+        return Ok(false);
+    }
+    // JPEG XR stores the WMPHOTO stream in a TIFF-like little-endian
+    // container. Validate its directory and range without decoding pixels.
+    let mut header = [0; 8];
+    source.read_exact(&mut header)?;
+    if &header[..4] != b"II\xbc\x01" {
+        return Ok(false);
+    }
+    let directory = u64::from(u32::from_le_bytes(header[4..].try_into().unwrap()));
+    if directory < 8 || directory + 2 > len {
+        return Ok(false);
+    }
+    source.seek(SeekFrom::Start(start + directory))?;
+    let mut count = [0; 2];
+    source.read_exact(&mut count)?;
+    let count = u16::from_le_bytes(count);
+    if directory + 2 + u64::from(count) * 12 > len {
+        return Ok(false);
+    }
+    let (mut offset, mut size) = (0, 0);
+    for _ in 0..count {
+        let mut field = [0; 12];
+        source.read_exact(&mut field)?;
+        let value = u64::from(u32::from_le_bytes(field[8..].try_into().unwrap()));
+        match u16::from_le_bytes([field[0], field[1]]) {
+            0xbcc0 => offset = value,
+            0xbcc1 => size = value,
+            _ => {}
+        }
+    }
+    if size < 8 || offset + size > len {
+        return Ok(false);
+    }
+    source.seek(SeekFrom::Start(start + offset))?;
+    source.read_exact(&mut header)?;
+    Ok(&header[..7] == b"WMPHOTO")
+}
+
+// Zeiss sometimes stores one extra column and one extra row. A linear
+// truncation shifts each successive row left by one pixel.
+fn czi_row_stride(width: u32, height: u32, pixel_bytes: usize, len: usize) -> Result<usize> {
+    let (width, height) = (width as usize, height as usize);
+    let padded = (width + 1)
+        .checked_mul(height + 1)
+        .and_then(|n| n.checked_mul(pixel_bytes))
+        == Some(len);
+    let stride = (width + usize::from(padded))
+        .checked_mul(pixel_bytes)
+        .filter(|pitch| pitch.checked_mul(height).is_some())
+        .ok_or_else(|| BioFormatsError::Format("CZI tile byte count overflows".into()))?;
+    Ok(stride)
 }
 
 impl Default for ZeissCziReader {
@@ -2691,11 +2739,11 @@ impl FormatReader for ZeissCziReader {
             modulo_c: parsed.modulo_c,
             modulo_t: parsed.modulo_t,
         });
+        self.channel_colors = czi_channels.iter().map(|ch| ch.color).collect();
         self.packed_spp = parsed.spp.max(1);
         self.entries = parsed.entries;
         self.series = parsed.series;
         self.pixel_types = parsed.pixel_types;
-        self.prestitched = parsed.prestitched;
         self.rotations = parsed.rotations.max(1) as u32;
         self.illuminations = parsed.illuminations.max(1) as u32;
         self.phases = parsed.phases.max(1) as u32;
@@ -2713,6 +2761,7 @@ impl FormatReader for ZeissCziReader {
         self.path = None;
         self.base_metadata = None;
         self.timestamps.clear();
+        self.channel_colors.clear();
         self.current_public_series = 0;
         self.meta = None;
         self.entries.clear();
@@ -2720,7 +2769,6 @@ impl FormatReader for ZeissCziReader {
         self.packed_spp = 1;
         self.series.clear();
         self.pixel_types.clear();
-        self.prestitched = false;
         self.rotations = 1;
         self.illuminations = 1;
         self.phases = 1;
@@ -2788,84 +2836,41 @@ impl FormatReader for ZeissCziReader {
             .unwrap_or(crate::common::reader::uninitialized_metadata())
     }
 
+    fn lookup_table(&mut self, plane: u32) -> Result<Option<crate::LookupTable>> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane));
+        }
+        if !meta.is_indexed {
+            return Ok(None);
+        }
+        let max = match meta.pixel_type {
+            PixelType::Uint8 | PixelType::Int8 => 255u32,
+            PixelType::Uint16 | PixelType::Int16 => 65535,
+            _ => return Ok(None),
+        };
+        // Plane order is XYCZT. Illumination repeats the original C axis.
+        let count = (meta.size_c / self.illuminations.max(1)).max(1);
+        let channel = (plane % count) as usize + self.series[self.current_series].pixel_type_index;
+        let Some(Some(color)) = self.channel_colors.get(channel) else {
+            return Ok(None);
+        };
+        let [red, green, blue, _] = color.to_be_bytes();
+        let ramp = |value: u8| {
+            (0..=max)
+                .map(|i| (i * u32::from(value) / 255) as u16)
+                .collect()
+        };
+        Ok(Some(crate::LookupTable {
+            red: ramp(red),
+            green: ramp(green),
+            blue: ramp(blue),
+        }))
+    }
+
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-
-        let entries = self.matching_entries(plane_index).unwrap_or_default();
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-
-        let bps = meta.pixel_type.bytes_per_sample();
-        let expected = meta.size_x as usize * meta.size_y as usize * self.packed_spp as usize * bps;
-        let pixel_bytes = self.packed_spp as usize * bps;
-        let mut out = vec![czi_initial_plane_fill(meta, self.max_resolution); expected];
-        if entries.is_empty() {
-            return Ok(out);
-        }
-        let res = self
-            .current_resolutions()
-            .get(self.current_resolution)
-            .cloned();
-        let (scale_x, scale_y) = res
-            .map(|r| (r.scale_x.max(1), r.scale_y.max(1)))
-            .unwrap_or((1, 1));
-
-        // Prestitching: normalize tile placement so the minimum tile col/row maps
-        // to the stitched-image origin (ZeissCZIReader.openBytes:435-439). A tile
-        // whose stored size already equals the full image is placed at (0,0).
-        let (min_col, min_row) = if self.prestitched {
-            entries.iter().fold((i32::MAX, i32::MAX), |(mc, mr), e| {
-                (
-                    mc.min(e.dim_start("X") / scale_x),
-                    mr.min(e.dim_start("Y") / scale_y),
-                )
-            })
-        } else {
-            (0, 0)
-        };
-        let (min_col, min_row) = (min_col.max(0), min_row.max(0));
-
-        for entry in entries {
-            let tile_w = entry.dim_stored_size("X").max(0) as usize;
-            let tile_h = entry.dim_stored_size("Y").max(0) as usize;
-            let tile_expected = tile_w
-                .checked_mul(tile_h)
-                .and_then(|n| n.checked_mul(pixel_bytes))
-                .ok_or_else(|| BioFormatsError::Format("CZI tile byte count overflows".into()))?;
-            let mut tile = Self::read_subblock(path, &entry, pixel_bytes)?;
-            if tile.len() < tile_expected {
-                tile.resize(tile_expected, 0);
-            } else if tile.len() > tile_expected {
-                tile.truncate(tile_expected);
-            }
-            if czi_should_swap_bgr_to_rgb(meta, self.packed_spp as usize, entry.compression) {
-                swap_bgr_to_rgb(&mut tile, bps, self.packed_spp as usize);
-            }
-            // Place the tile at its normalized position. When a tile's stored size
-            // already spans the whole stitched image, it sits at the origin.
-            let full_tile =
-                self.prestitched && tile_w as u32 == meta.size_x && tile_h as u32 == meta.size_y;
-            let (off_x, off_y) = if full_tile {
-                (0, 0)
-            } else {
-                (min_col, min_row)
-            };
-            Self::assemble_entry(
-                &mut out,
-                meta.size_x,
-                meta.size_y,
-                &tile,
-                &entry,
-                pixel_bytes,
-                scale_x,
-                scale_y,
-                off_x,
-                off_y,
-            )?;
-        }
-        Ok(out)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -2876,9 +2881,61 @@ impl FormatReader for ZeissCziReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.meta.as_ref().unwrap();
-        crop_full_plane("CZI", &full, meta, self.packed_spp as usize, x, y, w, h)
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("CZI", meta.size_x, meta.size_y, x, y, w, h)?;
+        let path = self
+            .path
+            .as_deref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let bps = meta.pixel_type.bytes_per_sample();
+        let pixel_bytes = self.packed_spp as usize * bps;
+        let len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(pixel_bytes))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| BioFormatsError::Format("CZI region byte count overflows".into()))?;
+        let mut out = vec![czi_initial_plane_fill(meta, self.max_resolution); len];
+        let res = &self.current_resolutions()[self.current_resolution];
+        for entry in self.matching_entries(plane_index).unwrap_or_default() {
+            let (tile_x, tile_y) = res.tile_origin(entry);
+            let tile_w = entry.dim_stored_size("X").max(0) as u32;
+            let tile_h = entry.dim_stored_size("Y").max(0) as u32;
+            if tile_x >= meta.size_x || tile_y >= meta.size_y {
+                return Err(BioFormatsError::Format(
+                    "CZI tile bounds exceed output plane".into(),
+                ));
+            }
+            let left = x.max(tile_x);
+            let top = y.max(tile_y);
+            let right = (x + w).min(tile_x.saturating_add(tile_w));
+            let bottom = (y + h).min(tile_y.saturating_add(tile_h));
+            if left >= right || top >= bottom {
+                continue;
+            }
+            let tile = Self::read_subblock(path, entry, pixel_bytes)?;
+            let tile_stride = czi_row_stride(tile_w, tile_h, pixel_bytes, tile.len())?;
+            let copy_bytes = (right - left) as usize * pixel_bytes;
+            let swap =
+                czi_should_swap_bgr_to_rgb(meta, self.packed_spp as usize, entry.compression);
+            for row in top..bottom {
+                let src =
+                    (row - tile_y) as usize * tile_stride + (left - tile_x) as usize * pixel_bytes;
+                let dst = ((row - y) as usize * w as usize + (left - x) as usize) * pixel_bytes;
+                let output = &mut out[dst..dst + copy_bytes];
+                let available = tile.len().saturating_sub(src).min(copy_bytes);
+                if available > 0 {
+                    output[..available].copy_from_slice(&tile[src..src + available]);
+                }
+                output[available..].fill(0);
+                if swap {
+                    swap_bgr_to_rgb(output, bps, self.packed_spp as usize);
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -2915,7 +2972,7 @@ impl FormatReader for ZeissCziReader {
                 reason: "CZI plane has no source subblocks at requested resolution".into(),
             });
         };
-        let Some(codec) = Self::compressed_codec_for_entry(&entries[0]) else {
+        let Some(codec) = Self::compressed_codec_for_entry(entries[0]) else {
             return Ok(CompressedExtractionSupport::NotSupported {
                 reason: Self::czi_unsupported_compression_reason(&entries),
             });
@@ -2947,6 +3004,37 @@ impl FormatReader for ZeissCziReader {
 
         let tiles_across = u64::from(res.width).div_ceil(u64::from(tile_width));
         let tiles_down = u64::from(res.height).div_ceil(u64::from(tile_height));
+        let mut occupied = std::collections::HashSet::with_capacity(entries.len());
+        for entry in &entries {
+            let (x, y) = res.tile_origin(entry);
+            if x % tile_width != 0
+                || y % tile_height != 0
+                || x >= res.width
+                || y >= res.height
+                || !occupied.insert((x, y))
+            {
+                return Ok(CompressedExtractionSupport::NotSupported {
+                    reason: "CZI compressed subblocks overlap or do not align to a regular grid"
+                        .into(),
+                });
+            }
+        }
+        if occupied.len() as u64 != tiles_across * tiles_down {
+            return Ok(CompressedExtractionSupport::NotSupported {
+                reason: "CZI compressed subblock grid is incomplete".into(),
+            });
+        }
+        let path = self
+            .path
+            .as_deref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        for entry in entries {
+            if !Self::has_compressed_signature(path, entry)? {
+                return Ok(CompressedExtractionSupport::NotSupported {
+                    reason: "CZI subblock does not contain the declared compressed payload".into(),
+                });
+            }
+        }
         let mut constraints = Vec::new();
         if res.width % tile_width != 0 || res.height % tile_height != 0 {
             constraints.push(CompressedExtractionConstraint::EdgeTilesMayBePartial);
@@ -3008,24 +3096,9 @@ impl FormatReader for ZeissCziReader {
             .current_resolutions()
             .get(resolution_index)
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-        let scale_x = res.scale_x.max(1);
-        let scale_y = res.scale_y.max(1);
-        let min_col = entries
-            .iter()
-            .map(|entry| entry.dim_start("X") / scale_x)
-            .min()
-            .unwrap_or(0)
-            .max(0);
-        let min_row = entries
-            .iter()
-            .map(|entry| entry.dim_start("Y") / scale_y)
-            .min()
-            .unwrap_or(0)
-            .max(0);
-
         for entry in entries {
-            let origin_x = ((entry.dim_start("X") / scale_x) - min_col).max(0) as u64;
-            let origin_y = ((entry.dim_start("Y") / scale_y) - min_row).max(0) as u64;
+            let (x, y) = res.tile_origin(entry);
+            let (origin_x, origin_y) = (u64::from(x), u64::from(y));
             if origin_x / u64::from(info.tile_width) != col
                 || origin_y / u64::from(info.tile_height) != row
             {
@@ -3038,7 +3111,7 @@ impl FormatReader for ZeissCziReader {
                     "CZI compressed subblocks do not align to a regular tile grid".into(),
                 ));
             }
-            let (offset, length) = Self::subblock_data_range(path, &entry)?;
+            let (offset, length) = Self::subblock_data_range(path, entry)?;
             let width = info
                 .tile_width
                 .min((info.width - origin_x).try_into().unwrap_or(u32::MAX));
@@ -4809,6 +4882,107 @@ mod tests {
     }
 
     #[test]
+    fn czi_signed_origin_and_padded_rows_match_crops_without_reading_other_tiles() {
+        let entries = vec![
+            (
+                directory_entry_extra(0, -2, -1, 2, 2, "M", 0),
+                vec![1, 2, 99, 3, 4, 99, 99, 99, 99],
+            ),
+            (
+                directory_entry_extra(0, 0, -1, 2, 2, "M", 1),
+                vec![5, 6, 7, 8],
+            ),
+        ];
+        let path = write_synthetic_czi_entries("signed_padded", entries);
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (4, 2));
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 5, 6, 3, 4, 7, 8]);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
+            [2, 5, 4, 7]
+        );
+        // A bad offset in an unrelated tile must not affect a crop.
+        reader.entries[1].data_offset = Some(u64::MAX);
+        assert_eq!(reader.open_bytes_region(0, 0, 1, 2, 1).unwrap(), [3, 4]);
+        assert!(reader.open_bytes_region(0, 2, 1, 2, 1).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn czi_rejects_misaligned_duplicate_and_missing_compressed_tiles() {
+        for x in [0, 1, 4] {
+            let entries = [0, x]
+                .into_iter()
+                .map(|pos| {
+                    (
+                        with_compression(directory_entry_dims(0, 0, 0, pos, 0, 2, 1, 0), 1),
+                        vec![0xff, 0xd8, 0xff, 0xd9],
+                    )
+                })
+                .collect();
+            let path = write_synthetic_czi_entries("ambiguous_grid", entries);
+            let mut reader = ZeissCziReader::new();
+            reader.set_id(&path).unwrap();
+            assert!(matches!(
+                reader.compressed_level_info(0, 0).unwrap(),
+                CompressedExtractionSupport::NotSupported { .. }
+            ));
+            assert!(reader.read_compressed_tile(0, 0, 0, 0, &[]).is_err());
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn czi_signed_compressed_grid_maps_to_exact_payloads() {
+        let entries = [-2, 0]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pos)| {
+                (
+                    with_compression(directory_entry_dims(0, 0, 0, pos, 0, 2, 1, 0), 1),
+                    vec![0xff, 0xd8, 0xff, 0xd9, i as u8],
+                )
+            })
+            .collect();
+        let path = write_synthetic_czi_entries("signed_grid", entries);
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(&path).unwrap();
+        let tile = reader.read_compressed_tile(0, 0, 1, 0, &[]).unwrap();
+        assert_eq!(tile.origin_x, 2);
+        let CompressedBytes::FileRange { offset, length, .. } = tile.bytes else {
+            panic!("expected file range")
+        };
+        assert_eq!(fs::read(&path).unwrap()[(offset + length - 1) as usize], 1);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn czi_palette_ramps_follow_the_selected_channel() {
+        let entries = vec![
+            (directory_entry(0, 0, 0, 2, 1), vec![1, 2]),
+            (directory_entry(0, 0, 1, 2, 1), vec![3, 4]),
+        ];
+        let xml = r#"<Metadata><Information><Image><Dimensions><Channels>
+            <Channel><Color>#ff0000</Color></Channel>
+            <Channel><Color>#00ff00</Color></Channel>
+            </Channels></Dimensions></Image></Information></Metadata>"#;
+        let path = write_synthetic_czi_with_xml("channel_luts", entries, xml);
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(&path).unwrap();
+        let red = reader.lookup_table(0).unwrap().unwrap();
+        let green = reader.lookup_table(1).unwrap().unwrap();
+        assert_eq!(red.red.len(), 256);
+        assert_eq!((red.red[123], red.green[123], red.blue[123]), (123, 0, 0));
+        assert_eq!(
+            (green.red[255], green.green[255], green.blue[255]),
+            (0, 255, 0)
+        );
+        assert!(reader.lookup_table(2).is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn czi_assembles_mosaic_tiles_into_single_plane() {
         let entries = vec![
             (directory_entry_dims(0, 0, 0, 0, 0, 2, 1, 0), vec![1, 2]),
@@ -4857,17 +5031,17 @@ mod tests {
 
     #[test]
     fn czi_rejects_tile_outside_output_instead_of_skipping_copy() {
-        let entry = parse_dir_entry(&directory_entry_dims(0, 0, 0, 1, 0, 1, 1, 0));
-        let mut out = vec![0u8; 1];
-
-        let err = ZeissCziReader::assemble_entry(&mut out, 1, 1, &[7], &entry, 1, 1, 1, 0, 0)
-            .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("tile X bounds exceed output plane"),
-            "unexpected error: {err}"
-        );
-        assert_eq!(out, vec![0]);
+        let entry = directory_entry_dims(0, 0, 0, 0, 0, 1, 1, 0);
+        let path = write_synthetic_czi_entries("bad_bounds", vec![(entry, vec![7])]);
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(&path).unwrap();
+        reader.entries[0].dims.insert("X".into(), (1, 2));
+        assert!(reader
+            .open_bytes(0)
+            .unwrap_err()
+            .to_string()
+            .contains("bounds exceed output plane"));
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -5025,6 +5199,11 @@ mod tests {
         let mut reader = ZeissCziReader::new();
         reader.set_id(&path).unwrap();
 
+        assert!(matches!(
+            reader.compressed_level_info(0, 0).unwrap(),
+            CompressedExtractionSupport::NotSupported { .. }
+        ));
+        assert!(reader.read_compressed_tile(0, 0, 0, 0, &[]).is_err());
         assert_eq!(reader.open_bytes(0).unwrap(), vec![5, 6]);
 
         fs::remove_file(path).unwrap();
@@ -5037,6 +5216,11 @@ mod tests {
         let mut reader = ZeissCziReader::new();
         reader.set_id(&path).unwrap();
 
+        assert!(matches!(
+            reader.compressed_level_info(0, 0).unwrap(),
+            CompressedExtractionSupport::NotSupported { .. }
+        ));
+        assert!(reader.read_compressed_tile(0, 0, 0, 0, &[]).is_err());
         assert_eq!(reader.open_bytes(0).unwrap(), vec![0, 0]);
 
         fs::remove_file(path).unwrap();

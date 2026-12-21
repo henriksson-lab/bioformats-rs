@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use crate::common::compressed::{
     mode_allowed, CompressedBytes, CompressedExtractionConstraint, CompressedExtractionSupport,
@@ -20,10 +21,28 @@ use super::jpeg_restart;
 use super::nikon::NikonCompressionOptions;
 use super::parser::TiffParser;
 
-// Re-export LookupTable from bioformats facade via bioformats_common — but here we define a
-// local one and later translate it.
-//
-// Actually the bioformats crate owns ImageMetadata. We build it from our data.
+// A ColorMap is needed only for series metadata and explicit LUT requests.
+// Decoding a crop or checking an IFD layout must not copy all 65,536 entries.
+fn ifd_palette(ifd: &Ifd) -> Option<crate::LookupTable> {
+    if ifd.photometric() != Photometric::Palette {
+        return None;
+    }
+    let converted;
+    let values: &[u16] = match ifd.get(tag::COLOR_MAP)? {
+        IfdValue::Short(v) => v,
+        IfdValue::SharedShort(v) => v,
+        other => {
+            converted = other.as_vec_u16();
+            &converted
+        }
+    };
+    let n = values.len() / 3;
+    Some(crate::LookupTable {
+        red: values[..n].to_vec(),
+        green: values[n..2 * n].to_vec(),
+        blue: values[2 * n..].to_vec(),
+    })
+}
 
 /// Internal per-IFD derived image info.
 #[derive(Debug, Clone)]
@@ -32,12 +51,14 @@ struct IfdInfo {
     height: u32,
     samples_per_pixel: u16,
     bits_per_sample: u16,
+    sample_format: u16,
     pixel_type: crate::common::pixel_type::PixelType,
     compression: super::ifd::Compression,
     photometric: Photometric,
     planar_config: u16,
     predictor: u16,
     fill_order: u16,
+    t4_options: u32,
     is_tiled: bool,
     tile_width: u32,
     tile_height: u32,
@@ -49,11 +70,10 @@ struct IfdInfo {
     rows_per_strip_present: bool,
     strip_offsets: Vec<u64>,
     strip_byte_counts: Vec<u64>,
+    contiguous_strip_end: Option<u64>,
     tile_offsets: Vec<u64>,
     tile_byte_counts: Vec<u64>,
-    color_map: Option<(Vec<u16>, Vec<u16>, Vec<u16>)>,
     jpeg_tables: Option<Vec<u8>>,
-    image_description: Option<String>,
     ycbcr_subsampling: (u16, u16),
     ycbcr_coefficients: (f32, f32, f32),
     ycbcr_reference_black_white: Option<[f32; 6]>,
@@ -68,8 +88,21 @@ struct IfdInfo {
     ndpi_restart_markers: Option<Vec<u64>>,
 }
 
+impl IfdInfo {
+    // The JPEG 2000 codec returns native 8, 16 or 32-bit integer samples,
+    // already sign-extended. Other codecs preserve TIFF's packed row layout.
+    fn decoded_bits(&self) -> u16 {
+        if self.compression == Compression::Jpeg2000 && self.sample_format != 3 {
+            (self.pixel_type.bytes_per_sample() * 8) as u16
+        } else {
+            self.bits_per_sample
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct OmeTiffImage {
+    xml_index: usize,
     size_x: u32,
     size_y: u32,
     size_z: u32,
@@ -108,17 +141,74 @@ struct ExternalPlane {
     path: PathBuf,
     /// IFD index within that companion TIFF.
     ifd: usize,
+    sub_offset: Option<u64>,
 }
 
 /// Open TIFF file handle.
 struct TiffFile {
     parser: TiffParser<BufReader<File>>,
     ifds: Vec<Ifd>,
+    sub_indices: HashMap<u64, usize>,
+}
+
+impl TiffFile {
+    // Open only the physical chain. Following the companion's embedded OME
+    // references here could lead back to the original file.
+    fn open_physical(path: &Path) -> Result<Self> {
+        let mut parser = TiffParser::new(BufReader::new(File::open(path)?))?;
+        let ifds = parser.read_ifds()?;
+        Ok(Self {
+            parser,
+            ifds,
+            sub_indices: HashMap::new(),
+        })
+    }
+
+    fn physical_index(&mut self, plane: &ExternalPlane) -> Result<usize> {
+        let Some(offset) = plane.sub_offset else {
+            // Cached SubIFDs are appended after the physical chain. They
+            // cannot satisfy a TiffData reference to a missing main IFD.
+            if plane.ifd >= self.ifds.len().saturating_sub(self.sub_indices.len()) {
+                return Err(BioFormatsError::PlaneOutOfRange(plane.ifd as u32));
+            }
+            return Ok(plane.ifd);
+        };
+        if let Some(&idx) = self.sub_indices.get(&offset) {
+            return Ok(idx);
+        }
+        let idx = self.ifds.len();
+        self.ifds.push(self.parser.read_sub_ifd(offset)?.0);
+        self.sub_indices.insert(offset, idx);
+        Ok(idx)
+    }
+}
+
+// Opening a companion walks its entire physical IFD chain. Keep a pair
+// during metadata discovery for alternating channel files, without holding
+// a file descriptor for every field in a large plate.
+#[derive(Default)]
+struct CompanionFiles(Vec<(PathBuf, TiffFile)>);
+
+impl CompanionFiles {
+    fn get(&mut self, path: &Path) -> Result<&mut TiffFile> {
+        if let Some(i) = self.0.iter().position(|(name, _)| name == path) {
+            self.0.swap(i, 0);
+        } else {
+            if self.0.len() == 2 {
+                self.0.pop();
+            }
+            self.0
+                .insert(0, (path.to_owned(), TiffFile::open_physical(path)?));
+        }
+        Ok(&mut self.0[0].1)
+    }
 }
 
 /// A TIFF series groups IFDs that belong together (e.g., Z-stack stored as multiple IFDs).
 #[derive(Debug, Clone)]
 pub struct TiffSeries {
+    /// Index in the acquisition XML, retained when levels become series.
+    ome_image_index: Option<usize>,
     /// IFD indices belonging to this series (into `TiffFile::ifds`).
     pub ifd_indices: Vec<usize>,
     /// Optional logical plane to IFD mapping for OME-TIFF TiffData.
@@ -134,9 +224,52 @@ pub struct TiffSeries {
     external_planes: Vec<Option<ExternalPlane>>,
 }
 
+// Keep only the active strip. NDPI restart indexes can span millions of
+// offsets and must not be reconstructed on every tile request.
+struct CachedNdpiStrip {
+    key: (usize, usize, u32),
+    file: File,
+    tiles: jpeg_restart::NdpiTiles,
+}
+
+// Keep a small working set across decoded, palette, and compressed reads.
+// Large plates can contain thousands of files. Keeping every reader alive
+// would retain all their physical IFD chains and open file descriptors.
+const MAX_COMPANION_READERS: usize = 8;
+
+#[derive(Default)]
+struct CompanionReaders(std::collections::VecDeque<TiffReader>);
+
+impl CompanionReaders {
+    fn get(&mut self, path: &Path) -> Result<&mut TiffReader> {
+        if let Some(i) = self.0.iter().position(|r| r.path.as_deref() == Some(path)) {
+            if i != 0 {
+                let reader = self.0.remove(i).unwrap();
+                self.0.push_front(reader);
+            }
+        } else {
+            if self.0.len() == MAX_COMPANION_READERS {
+                self.0.pop_back();
+            }
+            let mut reader = TiffReader::new();
+            reader.path = Some(path.to_owned());
+            reader.file = Some(TiffFile::open_physical(path)?);
+            self.0.push_front(reader);
+        }
+        Ok(&mut self.0[0])
+    }
+}
+
 pub struct TiffReader {
+    // Share one physical layout across repeated crops and compressed tile
+    // queries without retaining a second offset table for every plane.
+    active_layout: Mutex<Option<(usize, Arc<IfdInfo>)>>,
+    ndpi_strip: std::sync::Mutex<Option<CachedNdpiStrip>>,
     file: Option<TiffFile>,
     series: Vec<TiffSeries>,
+    // OME-XML describes the whole file. Only vendor wrappers requesting
+    // the complete slice need a separately owned String in every series.
+    described_series: Option<std::sync::OnceLock<Vec<TiffSeries>>>,
     current_series: usize,
     current_resolution: usize,
     current_public_series: usize,
@@ -147,15 +280,25 @@ pub struct TiffReader {
     /// Path of the file passed to `set_id`, used to resolve OME-TIFF companion
     /// files referenced via `<UUID FileName="...">` relative to its directory.
     path: Option<PathBuf>,
-    /// Cache of opened companion TIFF readers, keyed by absolute path, so that
-    /// reading many external planes from the same companion reuses one reader.
-    companion_readers: HashMap<PathBuf, TiffReader>,
+    companion_readers: std::sync::Mutex<CompanionReaders>,
+    // The local copy supplies level geometry. Its offsets belong to the companion.
+    external_sub_ifds: HashMap<usize, ExternalPlane>,
     /// When set, parse the IFD chain using the Hamamatsu NDPI 64-bit ("fake
     /// BigTIFF") layout instead of standard 32-bit pointers. Enabled by
     /// `NdpiReader` for files >4 GB before `set_id`.
     ndpi_64bit: bool,
     /// Synthetic JPEG-2000 sub-resolution IFD -> OpenJPEG reduce factor.
     synthetic_jpeg2000_ifds: HashMap<usize, u32>,
+    /// Java `MinimalTiffReader.noSubresolutions`: PyramidTiff, SVS (and
+    /// Mikroscan), Ventana and LeicaSCN build pyramids from physical
+    /// directories. Suppresses JPEG 2000 level synthesis.
+    no_subresolutions: bool,
+    /// Java `MinimalTiffReader.initFile` moves NewSubfileType == 1 main IFDs
+    /// into `thumbnailIFDs`, so Java's generic `TiffReader` does not expose
+    /// them as series. Vendor subclasses that need them re-read
+    /// `tiffParser.getMainIFDs()`; Rust wrappers derive those from this
+    /// reader's series, so only the generic TIFF entry points enable this.
+    thumbnail_ifds_hidden: bool,
 }
 
 impl Default for TiffReader {
@@ -167,8 +310,11 @@ impl Default for TiffReader {
 impl TiffReader {
     pub fn new() -> Self {
         TiffReader {
+            active_layout: Mutex::new(None),
+            ndpi_strip: std::sync::Mutex::new(None),
             file: None,
             series: Vec::new(),
+            described_series: None,
             current_series: 0,
             current_resolution: 0,
             current_public_series: 0,
@@ -176,10 +322,36 @@ impl TiffReader {
             current_resolution_metadata: None,
             ome_xml: None,
             path: None,
-            companion_readers: HashMap::new(),
+            companion_readers: Default::default(),
+            external_sub_ifds: HashMap::new(),
             ndpi_64bit: false,
             synthetic_jpeg2000_ifds: HashMap::new(),
+            no_subresolutions: false,
+            thumbnail_ifds_hidden: false,
         }
+    }
+
+    /// Embedded previews expose only the first physical directory. Skip
+    /// subsequent pages, OME plane reordering and external companion files.
+    pub(crate) fn from_first_ifd(file: File, path: &Path) -> Result<Self> {
+        let mut parser = TiffParser::new(BufReader::new(file))?;
+        if parser.first_ifd_offset == 0 {
+            return Err(BioFormatsError::Format("TIFF preview has no IFD".into()));
+        }
+        let (ifd, _) = parser.read_ifd(parser.first_ifd_offset)?;
+        let mut reader = Self::new();
+        reader.series =
+            Self::build_series(std::slice::from_ref(&ifd), parser.little_endian, false);
+        if reader.series.is_empty() {
+            return Err(BioFormatsError::Format("Invalid TIFF preview IFD".into()));
+        }
+        reader.path = Some(path.to_owned());
+        reader.file = Some(TiffFile {
+            parser,
+            ifds: vec![ifd],
+            sub_indices: HashMap::new(),
+        });
+        Ok(reader)
     }
 
     /// Enable Hamamatsu NDPI 64-bit ("fake BigTIFF") IFD parsing. Must be called
@@ -188,13 +360,80 @@ impl TiffReader {
         self.ndpi_64bit = on;
     }
 
+    /// Mirror of subclasses assigning Java `noSubresolutions = true` before
+    /// `initFile`. Must be called before `set_id`.
+    pub fn set_no_subresolutions(&mut self, on: bool) {
+        self.no_subresolutions = on;
+    }
+
+    /// Behave as Java's generic `TiffReader`: keep NewSubfileType == 1 IFDs
+    /// out of the series list (Java `thumbnailIFDs`). Must be called before
+    /// `set_id`.
+    pub fn set_thumbnail_ifds_hidden(&mut self, on: bool) {
+        self.thumbnail_ifds_hidden = on;
+    }
+
     /// Access the series list for vendor-specific wrappers.
     pub fn series_list(&self) -> &[TiffSeries] {
+        if self.series.len() <= 1 {
+            return &self.series;
+        }
+        if let Some(cache) = &self.described_series {
+            return cache.get_or_init(|| {
+                let mut all = self.series.clone();
+                Self::describe_all(&mut all, self.ome_xml.as_deref());
+                all
+            });
+        }
         &self.series
+    }
+
+    fn describe_all(series: &mut [TiffSeries], xml: Option<&str>) {
+        if let Some(xml) = xml {
+            for s in series.iter_mut().filter(|s| s.ome_image_index.is_some()) {
+                s.metadata
+                    .series_metadata
+                    .entry("ImageDescription".into())
+                    .or_insert_with(|| {
+                        crate::common::metadata::MetadataValue::String(xml.to_owned())
+                    });
+            }
+        }
+    }
+
+    // Move the existing String between active series instead of copying
+    // the entire acquisition every time the application selects a field.
+    fn select_description(&mut self, next: usize) {
+        if self.described_series.is_none() || self.current_series == next {
+            return;
+        }
+        let description = self
+            .series
+            .get_mut(self.current_series)
+            .filter(|s| s.ome_image_index.is_some())
+            .and_then(|s| s.metadata.series_metadata.remove_entry("ImageDescription"));
+        if let Some(s) = self
+            .series
+            .get_mut(next)
+            .filter(|s| s.ome_image_index.is_some())
+        {
+            if let Some((key, value)) = description {
+                s.metadata.series_metadata.insert(key, value);
+            } else {
+                Self::describe_all(std::slice::from_mut(s), self.ome_xml.as_deref());
+            }
+        }
     }
 
     /// Access the series list mutably (for enriching metadata in wrappers).
     pub fn series_list_mut(&mut self) -> &mut [TiffSeries] {
+        if let Some(cache) = self.described_series.take() {
+            if let Some(series) = cache.into_inner() {
+                self.series = series;
+            } else {
+                Self::describe_all(&mut self.series, self.ome_xml.as_deref());
+            }
+        }
         &mut self.series
     }
 
@@ -231,16 +470,22 @@ impl TiffReader {
         None
     }
 
-    fn core_to_public_series(&self, core_series: usize, resolution: usize) -> usize {
-        if !self.flattened_resolutions {
-            return core_series;
+    // In the flattened view the selected public series already identifies
+    // a specific sublevel. Its only logical level (0) refers to that IFD.
+    fn core_resolution(&self, level: usize) -> Result<usize> {
+        let max = self.resolution_count();
+        if level >= max {
+            return Err(BioFormatsError::Format(format!(
+                "resolution level {} out of range (max {})",
+                level,
+                max - 1
+            )));
         }
-        self.series
-            .iter()
-            .take(core_series)
-            .map(|s| 1 + s.sub_resolutions.len())
-            .sum::<usize>()
-            + resolution
+        Ok(if self.flattened_resolutions {
+            self.current_resolution
+        } else {
+            level
+        })
     }
 
     /// Return metadata for a logical `(series, resolution)` pair without
@@ -252,8 +497,20 @@ impl TiffReader {
             .series
             .get(series)
             .ok_or(BioFormatsError::SeriesOutOfRange(series))?;
+        let mut meta = s.metadata.clone();
+        if self.described_series.is_some()
+            && s.ome_image_index.is_some()
+            && series != self.current_series
+        {
+            if let Some(xml) = self.ome_xml.as_ref() {
+                meta.series_metadata.insert(
+                    "ImageDescription".into(),
+                    crate::common::metadata::MetadataValue::String(xml.clone()),
+                );
+            }
+        }
         if resolution == 0 {
-            return Ok(s.metadata.clone());
+            return Ok(meta);
         }
 
         let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
@@ -267,17 +524,179 @@ impl TiffReader {
                 BioFormatsError::Format(format!("resolution level {resolution} has no planes"))
             })?;
 
-        let mut meta = s.metadata.clone();
-        meta.size_x = first_ifd.image_width().unwrap_or(meta.size_x);
-        meta.size_y = first_ifd.image_length().unwrap_or(meta.size_y);
+        Self::apply_level_metadata(&mut meta, first_ifd);
         meta.image_count = sub_ifds.len() as u32;
         Ok(meta)
+    }
+
+    fn apply_level_metadata(meta: &mut ImageMetadata, first_ifd: &Ifd) {
+        use crate::common::metadata::{scaled_physical_size_by_pixel_count, MetadataValue};
+        // A reduced level may have a different palette, or none at all.
+        meta.lookup_table = ifd_palette(first_ifd);
+        meta.is_indexed = meta.lookup_table.is_some();
+        let (full_x, full_y) = (meta.size_x, meta.size_y);
+        meta.size_x = first_ifd.image_width().unwrap_or(meta.size_x);
+        meta.size_y = first_ifd.image_length().unwrap_or(meta.size_y);
+        // A pyramid level spans the same field of view. The two axes
+        // can round differently. Synthetic JPEG 2000 levels also inherit
+        // the original IFD's tags, so use the actual pixel counts.
+        for (key, full, reduced) in [
+            ("PhysicalSizeX", full_x, meta.size_x),
+            ("PhysicalSizeY", full_y, meta.size_y),
+        ] {
+            if let Some(MetadataValue::Float(size)) = meta.series_metadata.get_mut(key) {
+                if let Some(scaled) =
+                    scaled_physical_size_by_pixel_count(Some(*size), full, reduced)
+                        .filter(|v| v.is_finite() && *v > 0.)
+                {
+                    *size = scaled;
+                }
+            }
+        }
+    }
+
+    // OMETiffReader.addSubResolutions repopulates Pixels for every
+    // flattened series. Keep the acquisition XML untouched and project
+    // the public view only when the structured metadata is requested.
+    fn project_ome_levels(&self, ome: &mut crate::common::ome_metadata::OmeMetadata) {
+        use crate::common::metadata::scaled_physical_size_by_pixel_count;
+        use crate::common::ome_metadata::{OmeAnnotation, OmePixels};
+
+        let expanded = (self.flattened_resolutions
+            && self.series.iter().any(|s| !s.sub_resolutions.is_empty()))
+            || self.series.windows(2).any(|s| {
+                s[0].ome_image_index.is_some() && s[0].ome_image_index == s[1].ome_image_index
+            });
+        if self.flattened_resolutions || expanded {
+            // OMETiffReader clears the resolution values even if no
+            // SubIFDs were resolved. Keep the annotation IDs intact.
+            for annotation in &mut ome.annotations {
+                if let OmeAnnotation::MapAnnotation {
+                    namespace: Some(ns),
+                    values,
+                    ..
+                } = annotation
+                {
+                    if ns == "openmicroscopy.org/PyramidResolution" {
+                        values.clear();
+                    }
+                }
+            }
+        }
+        if self
+            .series
+            .iter()
+            .any(|s| s.ome_image_index.is_none_or(|i| i >= ome.images.len()))
+        {
+            for (image, series) in ome.images.iter_mut().zip(&self.series) {
+                if let Some(pixels) = &mut image.pixels {
+                    pixels.is_little_endian = series.metadata.is_little_endian;
+                }
+            }
+            return;
+        }
+
+        // A TIFF directory can correct the XML's storage type, sample
+        // count or singleton axes, even when there are no reduced levels.
+        let mut previous = None;
+        for series in &self.series {
+            if previous == series.ome_image_index {
+                continue;
+            }
+            previous = series.ome_image_index;
+            let image = &mut ome.images[series.ome_image_index.unwrap()];
+            let meta = &series.metadata;
+            if let Some(old) = &image.pixels {
+                let samples = crate::common::ome_metadata::rgb_channel_count(meta);
+                let channels = (meta.size_c / samples).max(1);
+                if old.size_c != meta.size_c {
+                    image.channels.truncate(channels as usize);
+                    image.light_paths.truncate(channels as usize);
+                    for channel in &mut image.channels {
+                        channel.samples_per_pixel = samples;
+                    }
+                }
+                if (old.size_z, old.size_c, old.size_t) != (meta.size_z, meta.size_c, meta.size_t) {
+                    image.planes.retain(|p| {
+                        p.the_z < meta.size_z && p.the_c < channels && p.the_t < meta.size_t
+                    });
+                }
+            }
+            image.pixels = Some(OmePixels::from(meta));
+        }
+        // Zero-plane images are omitted by the reader. Remap their
+        // successors even when the remaining series have no pyramid.
+        if !expanded && self.series.len() == ome.images.len() {
+            return;
+        }
+
+        let mut original = std::mem::take(&mut ome.images);
+        let mut base_indices = vec![None; original.len()];
+        ome.images.reserve(self.public_series_count());
+        for series in &self.series {
+            let index = series.ome_image_index.unwrap();
+            let base_index = *base_indices[index].get_or_insert(ome.images.len());
+            let levels = if self.flattened_resolutions {
+                series.sub_resolutions.len()
+            } else {
+                0
+            };
+            for level in 0..=levels {
+                // Use just the geometry. Constructing metadata_at here would
+                // copy XML and the full palette for every reduced level.
+                let mut pixels = OmePixels::from(&series.metadata);
+                if level > 0 {
+                    if let Some(ifd) = series.sub_resolutions[level - 1]
+                        .first()
+                        .and_then(|&i| self.ifd(i))
+                    {
+                        pixels.size_x = ifd.image_width().unwrap_or(pixels.size_x);
+                        pixels.size_y = ifd.image_length().unwrap_or(pixels.size_y);
+                    }
+                }
+                // Move the acquisition once and clone only actual previews.
+                let mut image = if ome.images.len() == base_index {
+                    std::mem::take(&mut original[index])
+                } else {
+                    let source = &ome.images[base_index];
+                    let mut image = source.clone();
+                    if let Some(base) = &source.pixels {
+                        image.physical_size_x = scaled_physical_size_by_pixel_count(
+                            source.physical_size_x,
+                            base.size_x,
+                            pixels.size_x,
+                        );
+                        image.physical_size_y = scaled_physical_size_by_pixel_count(
+                            source.physical_size_y,
+                            base.size_y,
+                            pixels.size_y,
+                        );
+                    }
+                    // ROI coordinates are expressed in full-resolution pixels.
+                    image.roi_refs.clear();
+                    image
+                };
+                image.pixels = Some(pixels);
+                ome.images.push(image);
+            }
+        }
+        // Plate wells reference the acquisition images, never their previews.
+        for plate in &mut ome.plates {
+            for well in &mut plate.wells {
+                for sample in &mut well.well_samples {
+                    sample.image_ref = sample
+                        .image_ref
+                        .and_then(|i| base_indices.get(i).copied().flatten());
+                }
+            }
+        }
     }
 
     /// Replace the entire series list (used by vendor wrappers such as SVS that
     /// need to regroup the IFD chain into resolution levels of a single series).
     /// Resets the current series/resolution to 0.
     pub fn replace_series(&mut self, series: Vec<TiffSeries>) {
+        self.described_series = None;
         self.series = series;
         self.current_series = 0;
         self.current_resolution = 0;
@@ -293,45 +712,58 @@ impl TiffReader {
     /// SCN, NDPI) call this so their flattened series count and per-series
     /// dimensions match Java's reference output.
     pub fn flatten_resolutions_into_series(&mut self) -> Result<()> {
-        let little_endian = self.is_little_endian();
+        self.select_description(0);
+        if let Some(cache) = &mut self.described_series {
+            cache.take();
+        }
         let old = std::mem::take(&mut self.series);
         let mut flat: Vec<TiffSeries> = Vec::with_capacity(old.len());
-        for s in old {
-            // Level 0 (main resolution): keep ifd_indices / plane map / externals.
-            let mut base = TiffSeries {
-                ifd_indices: s.ifd_indices.clone(),
-                plane_ifd_indices: s.plane_ifd_indices.clone(),
-                metadata: s.metadata.clone(),
-                sub_resolutions: Vec::new(),
-                external_planes: s.external_planes.clone(),
-            };
+        for mut base in old {
+            let levels = std::mem::take(&mut base.sub_resolutions);
             base.metadata.resolution_count = 1;
+            // Each level reads its own ColorMap. Avoid copying the main
+            // palette and plane map just to discard them for every level.
+            let palette = base.metadata.lookup_table.take();
+            let description = self.described_series.as_ref().and_then(|_| {
+                base.metadata
+                    .series_metadata
+                    .remove_entry("ImageDescription")
+            });
+            let base_idx = flat.len();
             flat.push(base);
-
-            // Each sub-resolution level becomes its own series.
-            for level in &s.sub_resolutions {
-                let mut meta = s.metadata.clone();
-                meta.resolution_count = 1;
-                if let Some(&first_idx) = level.first() {
-                    if let Some(file) = self.file.as_ref() {
-                        if let Some(ifd) = file.ifds.get(first_idx) {
-                            if let Ok(info) = Self::ifd_info(ifd, little_endian) {
-                                meta.size_x = info.width;
-                                meta.size_y = info.height;
-                            }
-                        }
-                    }
+            for level in levels {
+                let mut meta = flat[base_idx].metadata.clone();
+                if let Some(ifd) = level.first().and_then(|&idx| self.ifd(idx)) {
+                    Self::apply_level_metadata(&mut meta, ifd);
                 }
-                // One plane per Z (sub-resolutions carry no separate C/T split).
+                // Complete levels preserve Z/C/T, including generic TIFF
+                // stacks whose pages are time points. SVS can have fewer Zs.
+                if level.len() != meta.image_count as usize {
+                    meta.size_z = level.len() as u32;
+                }
                 meta.image_count = level.len() as u32;
-                meta.size_z = level.len() as u32;
+                // Local levels need only their IFD indices. Avoid a second,
+                // much larger per-plane array when flattening a local pyramid.
+                let external_planes = if self.external_sub_ifds.is_empty() {
+                    Vec::new()
+                } else {
+                    level
+                        .iter()
+                        .map(|idx| self.external_sub_ifds.get(idx).cloned())
+                        .collect()
+                };
                 flat.push(TiffSeries {
-                    ifd_indices: level.clone(),
+                    ome_image_index: flat[base_idx].ome_image_index,
+                    ifd_indices: level,
                     plane_ifd_indices: Vec::new(),
                     metadata: meta,
                     sub_resolutions: Vec::new(),
-                    external_planes: Vec::new(),
+                    external_planes,
                 });
+            }
+            flat[base_idx].metadata.lookup_table = palette;
+            if let Some((key, value)) = description {
+                flat[base_idx].metadata.series_metadata.insert(key, value);
             }
         }
         self.series = flat;
@@ -352,21 +784,17 @@ impl TiffReader {
             return Err(BioFormatsError::NotInitialized);
         };
         let little_endian = self.is_little_endian();
-        let mut series = Vec::with_capacity(file.ifds.len());
-        for (ifd_index, ifd) in file.ifds.iter().enumerate() {
+        // Java PyramidTiffReader sets noSubresolutions: each physical main
+        // IFD is one core, and no JPEG 2000 levels are synthesized.
+        let physical = file.ifds.len() - self.synthetic_jpeg2000_ifds.len();
+        let mut series = Vec::with_capacity(physical);
+        for (ifd_index, ifd) in file.ifds[..physical].iter().enumerate() {
             let info = Self::ifd_info(ifd, little_endian)?;
             let is_cfa = ifd.get_u16(tag::PHOTOMETRIC_INTERPRETATION) == Some(32803);
             let samples = if is_cfa { 3 } else { info.samples_per_pixel };
             let is_rgb = samples > 1 || info.photometric == Photometric::Rgb || is_cfa;
-            let is_indexed = info.photometric == Photometric::Palette && info.color_map.is_some();
-            let lookup_table =
-                info.color_map
-                    .as_ref()
-                    .map(|(r, g, b)| crate::common::metadata::LookupTable {
-                        red: r.clone(),
-                        green: g.clone(),
-                        blue: b.clone(),
-                    });
+            let lookup_table = ifd_palette(ifd);
+            let is_indexed = lookup_table.is_some();
             let mut metadata = ImageMetadata {
                 size_x: info.width,
                 size_y: info.height,
@@ -389,10 +817,10 @@ impl TiffReader {
                 modulo_c: None,
                 modulo_t: None,
             };
-            if let Some(desc) = info.image_description {
+            if let Some(desc) = ifd.get_str(tag::IMAGE_DESCRIPTION) {
                 metadata.series_metadata.insert(
                     "ImageDescription".into(),
-                    crate::common::metadata::MetadataValue::String(desc),
+                    crate::common::metadata::MetadataValue::String(desc.to_owned()),
                 );
             }
             series.push(TiffSeries {
@@ -401,15 +829,21 @@ impl TiffReader {
                 metadata,
                 sub_resolutions: Vec::new(),
                 external_planes: Vec::new(),
+                ome_image_index: None,
             });
         }
         self.replace_series(series);
         Ok(())
     }
 
-    /// Number of parsed IFDs in the open file.
+    /// Number of parsed IFDs in the open file. Synthetic JPEG 2000 levels
+    /// are appended last and, like Java's `subResolutionIFDs`, are not part
+    /// of the IFD list that vendor wrappers enumerate.
     pub fn ifd_count(&self) -> usize {
-        self.file.as_ref().map(|f| f.ifds.len()).unwrap_or(0)
+        self.file
+            .as_ref()
+            .map(|f| f.ifds.len() - self.synthetic_jpeg2000_ifds.len())
+            .unwrap_or(0)
     }
 
     /// Whether the file was parsed as little-endian.
@@ -429,6 +863,8 @@ impl TiffReader {
     /// must rewrite strip/tile offset arrays after parsing — for instance to
     /// apply NDPI's >4 GB high-word offset corrections before pixel reads.
     pub fn ifd_mut(&mut self, index: usize) -> Option<&mut Ifd> {
+        self.active_layout = Mutex::new(None);
+        self.ndpi_strip = Mutex::new(None);
         self.file.as_mut().and_then(|f| f.ifds.get_mut(index))
     }
 
@@ -489,6 +925,29 @@ impl TiffReader {
         Some(DEFAULT_WB)
     }
 
+    fn physical_layout(&self, index: usize) -> Result<Arc<IfdInfo>> {
+        let mut cache = self.active_layout.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, info)) = cache.as_ref().filter(|(i, _)| *i == index) {
+            return Ok(Arc::clone(info));
+        }
+        let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let ifd = file
+            .ifds
+            .get(index)
+            .ok_or(BioFormatsError::PlaneOutOfRange(index as u32))?;
+        let mut info = Self::ifd_info(ifd, file.parser.little_endian)?;
+        if let Some(&reduce) = self.synthetic_jpeg2000_ifds.get(&index) {
+            info.jpeg2000_reduce = reduce;
+        }
+        let info = Arc::new(info);
+        // Nikon decoding also needs maker notes extracted from the parser.
+        // Leave this layout uniquely owned so it can be populated in place.
+        if info.compression != Compression::Nikon {
+            *cache = Some((index, Arc::clone(&info)));
+        }
+        Ok(info)
+    }
+
     /// Extract `IfdInfo` from a raw `Ifd`.
     fn ifd_info(ifd: &Ifd, _little_endian: bool) -> Result<IfdInfo> {
         let width = ifd
@@ -503,6 +962,14 @@ impl TiffReader {
         let bits_per_sample = bps_vec.first().copied().unwrap_or(8);
 
         let sample_format = ifd.get_u16(tag::SAMPLE_FORMAT).unwrap_or(1);
+        if bits_per_sample == 0
+            || (bits_per_sample > 32 && !(bits_per_sample == 64 && sample_format == 3))
+            || (sample_format == 3 && !matches!(bits_per_sample, 16 | 24 | 32 | 64))
+        {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "TIFF SampleFormat {sample_format} with {bits_per_sample} bits per sample"
+            )));
+        }
         let pixel_type = pixel_type_from_bps_format(bits_per_sample, sample_format);
 
         let photometric = ifd.photometric();
@@ -512,6 +979,8 @@ impl TiffReader {
         // FillOrder (tag 266); default 1 (MSB-to-LSB). 2 means bits within each
         // byte are stored LSB-to-MSB and must be reversed before decompression.
         let fill_order = ifd.get_u16(tag::FILL_ORDER).unwrap_or(1);
+        // T4Options (tag 292) for Group 3 fax; default 0 = 1D coding.
+        let t4_options = ifd.get_u32(tag::T4_OPTIONS).unwrap_or(0);
 
         let is_tiled = ifd.is_tiled();
 
@@ -582,29 +1051,11 @@ impl TiffReader {
             &tile_byte_counts,
         )?;
 
-        let color_map = if photometric == Photometric::Palette {
-            if let Some(v) = ifd.get(tag::COLOR_MAP) {
-                let data = v.as_vec_u16();
-                let n = data.len() / 3;
-                Some((
-                    data[..n].to_vec(),
-                    data[n..2 * n].to_vec(),
-                    data[2 * n..].to_vec(),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
         // JPEG tables (tag 347)
         let jpeg_tables = ifd.get(tag::JPEG_TABLES).and_then(|v| match v {
             super::ifd::IfdValue::Undefined(b) => Some(b.clone()),
             _ => None,
         });
-
-        let image_description = ifd.get_str(tag::IMAGE_DESCRIPTION).map(str::to_owned);
 
         // Hamamatsu NDPI restart-marker offsets (tag 65426 low, 65432 high). Used
         // to window a giant single-strip JPEG level without reading the whole
@@ -612,25 +1063,22 @@ impl TiffReader {
         const NDPI_MARKER_TAG: u16 = 65426;
         const NDPI_MARKER_HIGH_BYTES: u16 = 65432;
         let ndpi_restart_markers = ifd.get(NDPI_MARKER_TAG).map(|v| {
-            let low = v.as_vec_u64();
-            match ifd.get(NDPI_MARKER_HIGH_BYTES).map(|h| h.as_vec_u64()) {
-                Some(high) => low
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &lo)| (lo & 0xffff_ffff) + (high.get(i).copied().unwrap_or(0) << 32))
-                    .collect::<Vec<u64>>(),
-                None => {
-                    // High words absent (can happen in sub-resolution IFDs): add
-                    // 4 GB whenever the offset sequence decreases (overflow).
-                    let mut out = low.clone();
-                    for i in 1..out.len() {
-                        if out[i] < out[i - 1] {
-                            out[i] += 1u64 << 32;
-                        }
+            let mut offsets = v.as_vec_u64();
+            let high = ifd.get_vec_u64(NDPI_MARKER_HIGH_BYTES);
+            let mut previous = 0u64;
+            for (i, offset) in offsets.iter_mut().enumerate() {
+                if let Some(word) = high.get(i) {
+                    *offset = (*offset & 0xffff_ffff) | (word << 32);
+                } else if *offset <= u32::MAX as u64 {
+                    // Without high words, carry across every 4 GiB wrap.
+                    *offset |= previous & !0xffff_ffff;
+                    if *offset < previous {
+                        *offset = offset.saturating_add(1u64 << 32);
                     }
-                    out
                 }
+                previous = *offset;
             }
+            offsets
         });
 
         let subsampling = ifd.get_vec_u16(tag::YCBCR_SUBSAMPLING);
@@ -658,7 +1106,34 @@ impl TiffReader {
                 ]
             });
 
+        let contiguous_strip_end = if !is_tiled
+            && planar_config == 1
+            && compression == Compression::None
+            && bits_per_sample.is_multiple_of(8)
+        {
+            // Adjacent offsets alone are insufficient. Padded or short
+            // interior strips must retain their individual row boundaries.
+            let expected = u64::from(width)
+                .checked_mul(u64::from(samples_per_pixel))
+                .and_then(|n| n.checked_mul(u64::from(bits_per_sample / 8)))
+                .and_then(|n| n.checked_mul(u64::from(rows_per_strip)));
+            strip_offsets
+                .iter()
+                .zip(&strip_byte_counts)
+                .enumerate()
+                .try_fold(strip_offsets[0], |end, (i, (&offset, &count))| {
+                    if offset == end && (i + 1 == strip_offsets.len() || Some(count) == expected) {
+                        end.checked_add(count)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+
         Ok(IfdInfo {
+            sample_format,
             width,
             height,
             samples_per_pixel,
@@ -669,6 +1144,7 @@ impl TiffReader {
             planar_config,
             predictor,
             fill_order,
+            t4_options,
             is_tiled,
             tile_width,
             tile_height,
@@ -676,11 +1152,10 @@ impl TiffReader {
             rows_per_strip_present,
             strip_offsets,
             strip_byte_counts,
+            contiguous_strip_end,
             tile_offsets,
             tile_byte_counts,
-            color_map,
             jpeg_tables,
-            image_description,
             ycbcr_subsampling,
             ycbcr_coefficients: coefficients,
             ycbcr_reference_black_white,
@@ -692,13 +1167,29 @@ impl TiffReader {
 
     /// Build `TiffSeries` list from parsed IFDs.
     /// Heuristic: IFDs with the same (width, height, spp, bps) form one series.
-    fn build_series(ifds: &[Ifd], little_endian: bool) -> Vec<TiffSeries> {
+    fn build_series(
+        ifds: &[Ifd],
+        little_endian: bool,
+        thumbnail_ifds_hidden: bool,
+    ) -> Vec<TiffSeries> {
         use crate::common::metadata::ImageMetadata;
 
-        // Parse infos for all IFDs (skip ones that fail)
+        // Parse infos for all IFDs (skip ones that fail). MinimalTiffReader:
+        // `if (subfileType != 1 || allIFDs.size() <= 1) ifds.add(ifd); else
+        // thumbnailIFDs.add(ifd);` Java then fails with an empty IFD list
+        // when every directory is a thumbnail; those stay visible here.
+        let thumbnail_ifds_hidden = thumbnail_ifds_hidden
+            && ifds
+                .iter()
+                .any(|ifd| ifd.get_u32(tag::NEW_SUBFILE_TYPE) != Some(1));
         let infos: Vec<(usize, IfdInfo)> = ifds
             .iter()
             .enumerate()
+            .filter(|(_, ifd)| {
+                !thumbnail_ifds_hidden
+                    || ifds.len() <= 1
+                    || ifd.get_u32(tag::NEW_SUBFILE_TYPE) != Some(1)
+            })
             .filter_map(|(i, ifd)| {
                 Self::ifd_info(ifd, little_endian)
                     .ok()
@@ -736,6 +1227,9 @@ impl TiffReader {
                     && prev.height == info.height
                     && prev.samples_per_pixel == info.samples_per_pixel
                     && prev.bits_per_sample == info.bits_per_sample
+                    && prev.sample_format == info.sample_format
+                    && prev.photometric == info.photometric
+                    && prev.planar_config == info.planar_config
                 {
                     last.push((*idx, info));
                     continue;
@@ -755,22 +1249,13 @@ impl TiffReader {
                     .is_some_and(|v| v & 1 != 0);
 
                 let is_rgb = info.samples_per_pixel > 1 || info.photometric == Photometric::Rgb;
-                let is_indexed =
-                    info.photometric == Photometric::Palette && info.color_map.is_some();
+                let lookup_table = ifd_palette(&ifds[ifd_indices[0]]);
+                let is_indexed = lookup_table.is_some();
                 let size_c = if is_rgb {
                     info.samples_per_pixel as u32
                 } else {
                     1
                 };
-
-                let lookup_table =
-                    info.color_map
-                        .as_ref()
-                        .map(|(r, g, b)| crate::common::metadata::LookupTable {
-                            red: r.clone(),
-                            green: g.clone(),
-                            blue: b.clone(),
-                        });
 
                 let image_count = ifd_indices.len() as u32;
                 let mut meta = ImageMetadata {
@@ -824,11 +1309,13 @@ impl TiffReader {
                     }
                 }
 
-                // Store image description in metadata
-                if let Some(desc) = &info.image_description {
+                // Pixel layout and metadata have separate lifetimes.
+                // Keep large OME descriptions out of the active layout.
+                let description = ifds[ifd_indices[0]].get_str(tag::IMAGE_DESCRIPTION);
+                if let Some(desc) = description {
                     meta.series_metadata.insert(
                         "ImageDescription".into(),
-                        crate::common::metadata::MetadataValue::String(desc.clone()),
+                        crate::common::metadata::MetadataValue::String(desc.to_owned()),
                     );
                 }
 
@@ -836,16 +1323,12 @@ impl TiffReader {
                 // + populateMetadataStoreImageJ). Java checks both the first and last
                 // IFD's comment; mirror that here, including Java's Z/C/T reshape
                 // when the ImageJ axes match the number of IFDs.
-                let comment = info
-                    .image_description
-                    .as_deref()
-                    .filter(|c| check_comment_imagej(c))
-                    .or_else(|| {
-                        group
-                            .last()
-                            .and_then(|(_, last)| last.image_description.as_deref())
-                            .filter(|c| check_comment_imagej(c))
-                    });
+                let comment = description.filter(|c| check_comment_imagej(c)).or_else(|| {
+                    group
+                        .last()
+                        .and_then(|(i, _)| ifds[*i].get_str(tag::IMAGE_DESCRIPTION))
+                        .filter(|c| check_comment_imagej(c))
+                });
                 if let Some(comment) = comment {
                     parse_comment_imagej(comment, &mut meta.series_metadata);
                     apply_imagej_dimensions(comment, &mut meta);
@@ -857,6 +1340,7 @@ impl TiffReader {
                     metadata: meta,
                     sub_resolutions: Vec::new(),
                     external_planes: Vec::new(),
+                    ome_image_index: None,
                 }
             })
             .collect()
@@ -874,17 +1358,22 @@ impl TiffReader {
             return Ok(None);
         }
 
-        // Parse the structured OME metadata once so we can attach per-image
-        // Modulo annotations. NOTE: the Modulo parser lives in
-        // `common/ome_metadata.rs` (currently reads ModuloAlong{Z,C,T}; another
-        // agent is extending it to also read StructuredAnnotations). We rely only
-        // on its stable public surface: `OmeMetadata::from_ome_xml(xml)` and the
-        // per-image `modulo_z/c/t` fields. If those move, update this call site.
-        let ome_meta = crate::common::ome_metadata::OmeMetadata::from_ome_xml(xml);
+        // Core metadata needs only Modulo annotations. Defer allocation
+        // of channels, planes, ROIs and instruments until ome_metadata().
+        let modulo_images = xml.contains("ModuloAlong").then(|| {
+            (
+                start_tag_positions(xml, "Image"),
+                crate::common::ome_metadata::ModuloIndex::new(xml),
+            )
+        });
         let current_uuid = ome_root_uuid(xml);
+        let files = CompanionPaths::new(&images, base_dir, current_path, current_uuid.as_deref())?;
+        // OMETiffReader checks the entire dataset. Even a local-only image
+        // can share its file with unrelated images in a multi-file acquisition.
+        let local_only = files.by_name.values().all(Option::is_none);
 
-        let mut series = Vec::new();
-        for (image_idx, image) in images.into_iter().enumerate() {
+        let mut layouts = Vec::new();
+        for image in &images {
             if image.tiff_data.iter().any(|td| td.plane_count == Some(0)) {
                 continue;
             }
@@ -896,18 +1385,29 @@ impl TiffReader {
                 continue;
             }
 
-            let companions = resolve_tiff_data_companions(
-                &image,
-                base_dir,
-                current_path,
-                current_uuid.as_deref(),
-            )?;
-            let (mut plane_map, mut external_planes) =
-                build_ome_plane_maps(&image, ifds.len(), &companions);
+            let companions: Vec<_> = image
+                .tiff_data
+                .iter()
+                .map(|td| files.for_plane(td))
+                .collect();
+            // If all the referenced ranges together cannot cover the
+            // declaration, take the single-file fallback below before
+            // allocating by SizeZ*C*T. Count repeated references separately.
+            let insufficient_ranges = local_only
+                && !ifds.is_empty()
+                && image_count as usize > ifds.len()
+                && image.tiff_data.iter().fold(0usize, |total, td| {
+                    let available = ifds.len().saturating_sub(td.ifd);
+                    total.saturating_add(available.min(td.plane_count.unwrap_or(available)))
+                }) < image_count as usize;
+            let (mut plane_map, mut external_planes) = if insufficient_ranges {
+                (Vec::new(), Vec::new())
+            } else {
+                build_ome_plane_maps(image, ifds.len(), &companions)?
+            };
             // Fall back to sequential mapping only when neither a local IFD nor a
             // companion was resolved for any plane.
-            if plane_map.iter().all(Option::is_none) && external_planes.iter().all(Option::is_none)
-            {
+            if local_only && plane_map.iter().all(Option::is_none) {
                 for (i, slot) in plane_map.iter_mut().enumerate() {
                     if i < ifds.len() {
                         *slot = Some(i);
@@ -916,38 +1416,71 @@ impl TiffReader {
             }
             let valid_planes = plane_map.iter().filter(|p| p.is_some()).count()
                 + external_planes.iter().filter(|p| p.is_some()).count();
-            if valid_planes < image_count as usize
-                && companions.iter().all(Option::is_none)
-                && !ifds.is_empty()
-            {
+            if valid_planes < image_count as usize && local_only && !ifds.is_empty() {
                 // Java OMETiffReader.initFile falls back to TiffReader to
                 // determine plane count when a single-file OME-TIFF has missing
                 // TiffData mappings. That makes malformed "declared many,
                 // stored one" files readable as their physical TIFF planes.
                 plane_map = (0..ifds.len()).map(Some).collect();
-                external_planes = vec![None; ifds.len()];
+                external_planes.clear();
                 image_count = ifds.len() as u32;
             }
 
+            // The first logical plane supplies the layout and palette, even
+            // when a later plane happens to live in the current TIFF.
+            let first_external = external_planes
+                .iter()
+                .zip(&plane_map)
+                .take_while(|(_, local)| local.is_none())
+                .find_map(|(external, _)| external.clone());
+            // Only keep the external-plane vector if it actually references a
+            // companion file; otherwise leave it empty (pure single-file case).
+            let external_planes = if external_planes.iter().any(Option::is_some) {
+                external_planes
+            } else {
+                Vec::new()
+            };
+
+            layouts.push((
+                first_external,
+                image,
+                image_count,
+                plane_map,
+                external_planes,
+            ));
+        }
+
+        // Alternating three or more files would evict each companion before
+        // its next use and reparse its full IFD chain for every image.
+        layouts.sort_by(|a, b| {
+            a.0.as_ref()
+                .map(|p| &p.path)
+                .cmp(&b.0.as_ref().map(|p| &p.path))
+        });
+        let mut layout_files = CompanionFiles::default();
+        let mut series = Vec::with_capacity(layouts.len());
+        for (first_external, image, image_count, plane_map, external_planes) in layouts {
+            let image_idx = image.xml_index;
             let ifd_indices: Vec<usize> = plane_map.iter().filter_map(|&idx| idx).collect();
-            // Prefer a local IFD for sample-layout hints; if every plane lives in
-            // a companion file (multi-file / binary-only OME-TIFF) read the first
-            // companion's first IFD instead. Both may be absent for a degenerate
-            // file, in which case we fall back to OME-XML attributes only.
-            let first_info = ifd_indices
-                .first()
-                .and_then(|&idx| ifds.get(idx))
-                .and_then(|ifd| Self::ifd_info(ifd, little_endian).ok())
-                .or_else(|| {
-                    ifds.first()
-                        .and_then(|ifd| Self::ifd_info(ifd, little_endian).ok())
-                })
-                .or_else(|| {
-                    external_planes
-                        .iter()
-                        .find_map(|p| p.as_ref())
-                        .and_then(external_plane_ifd_info)
-                });
+            let mut series_le = little_endian;
+            let mut lookup_table = None;
+            let first_info = if let Some(plane) = first_external {
+                let tf = layout_files.get(&plane.path)?;
+                // Mixed stacks normalize external planes to local byte order.
+                if ifd_indices.is_empty() {
+                    series_le = tf.parser.little_endian;
+                }
+                let first = tf.ifds.get(plane.ifd);
+                lookup_table = first.and_then(ifd_palette);
+                first
+                    .map(|ifd| Self::ifd_info(ifd, tf.parser.little_endian))
+                    .transpose()?
+            } else if let Some(ifd) = ifd_indices.first().and_then(|&idx| ifds.get(idx)) {
+                lookup_table = ifd_palette(ifd);
+                Some(Self::ifd_info(ifd, little_endian)?)
+            } else {
+                None
+            };
 
             // Layout hints: from a resolved IFD if available, else inferred from
             // the OME-XML pixel type / channel layout.
@@ -992,14 +1525,8 @@ impl TiffReader {
                     } else {
                         is_interleaved_rgb(info)
                     },
-                    info.photometric == Photometric::Palette && info.color_map.is_some(),
-                    info.color_map
-                        .as_ref()
-                        .map(|(r, g, b)| crate::common::metadata::LookupTable {
-                            red: r.clone(),
-                            green: g.clone(),
-                            blue: b.clone(),
-                        }),
+                    lookup_table.is_some(),
+                    lookup_table,
                 ),
                 None => (
                     samples_per_pixel > 1 || image.effective_c < reconciled_size_c,
@@ -1022,7 +1549,7 @@ impl TiffReader {
                 is_rgb,
                 is_interleaved,
                 is_indexed,
-                is_little_endian: little_endian,
+                is_little_endian: series_le,
                 resolution_count: 1,
                 thumbnail: false,
                 series_metadata: HashMap::new(),
@@ -1033,10 +1560,12 @@ impl TiffReader {
             };
             // Propagate Modulo annotations parsed from the OME-XML (Java
             // OMETiffReader.initFile sets m.moduloZ/C/T per image).
-            if let Some(ome_img) = ome_meta.images.get(image_idx) {
-                meta.modulo_z = ome_img.modulo_z.clone();
-                meta.modulo_c = ome_img.modulo_c.clone();
-                meta.modulo_t = ome_img.modulo_t.clone();
+            if let Some((start, modulo)) = modulo_images.as_ref().and_then(|(positions, modulo)| {
+                positions.get(image_idx).map(|&start| (start, modulo))
+            }) {
+                let end = matching_end_tag_start(xml, start, "Image").unwrap_or(xml.len());
+                let scope = &xml[start..end];
+                [meta.modulo_z, meta.modulo_c, meta.modulo_t] = modulo.for_image(scope);
             }
             if meta
                 .size_z
@@ -1066,20 +1595,8 @@ impl TiffReader {
                 }
                 meta.size_t = 1;
             }
-            meta.series_metadata.insert(
-                "ImageDescription".into(),
-                crate::common::metadata::MetadataValue::String(xml.to_string()),
-            );
-
-            // Only keep the external-plane vector if it actually references a
-            // companion file; otherwise leave it empty (pure single-file case).
-            let external_planes = if external_planes.iter().any(Option::is_some) {
-                external_planes
-            } else {
-                Vec::new()
-            };
-
             series.push(TiffSeries {
+                ome_image_index: Some(image_idx),
                 ifd_indices,
                 plane_ifd_indices: plane_map,
                 metadata: meta,
@@ -1088,6 +1605,10 @@ impl TiffReader {
             });
         }
 
+        series.sort_unstable_by_key(|s| s.ome_image_index);
+        if let Some(first) = series.first_mut() {
+            Self::describe_all(std::slice::from_mut(first), Some(xml));
+        }
         Ok(Some(series))
     }
 
@@ -1095,45 +1616,129 @@ impl TiffReader {
     /// For each series, collect each main plane's SUB_IFD tag (330) and
     /// transpose those per-plane offsets into per-resolution plane lists.
     fn parse_sub_ifds(&mut self) -> Result<()> {
+        if self
+            .series
+            .first()
+            .is_some_and(|s| s.ome_image_index.is_some())
+        {
+            self.described_series = Some(Default::default());
+        }
         let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
 
-        for series in &mut self.series {
-            if series.ifd_indices.is_empty() {
-                continue;
-            }
-
-            let main_planes: Vec<Option<usize>> = if !series.plane_ifd_indices.is_empty() {
-                series.plane_ifd_indices.clone()
-            } else {
-                series.ifd_indices.iter().copied().map(Some).collect()
-            };
-            let plane_count = main_planes.len();
-            let mut sub_res_slots: Vec<Vec<Option<usize>>> = Vec::new();
-
-            for (plane_idx, main_ifd_idx) in main_planes.into_iter().enumerate() {
-                let Some(main_ifd_idx) = main_ifd_idx else {
-                    continue;
-                };
-                let sub_ifd_offsets = file.ifds[main_ifd_idx].get_vec_u64(tag::SUB_IFD);
-                for (level_idx, offset) in sub_ifd_offsets.into_iter().enumerate() {
-                    let (sub_ifd, _next) = file.parser.read_ifd(offset)?;
-                    // Verify the sub-IFD is a valid image (has width/height).
-                    if sub_ifd.image_width().is_none() {
-                        continue;
-                    }
-                    let sub_idx = file.ifds.len();
-                    file.ifds.push(sub_ifd);
-
-                    while sub_res_slots.len() <= level_idx {
-                        sub_res_slots.push(vec![None; plane_count]);
-                    }
-                    sub_res_slots[level_idx][plane_idx] = Some(sub_idx);
+        // A logical stack can interleave many files across channels and
+        // series. Visit each companion once, retaining the logical indices
+        // for transposing levels. Local-only stacks need no per-plane plan.
+        let mut external = Vec::new();
+        let mut slots = vec![Vec::<Vec<Option<usize>>>::new(); self.series.len()];
+        for (si, series) in self.series.iter().enumerate() {
+            for (pi, plane) in series.external_planes.iter().enumerate() {
+                if let Some(plane) = plane {
+                    external.push((&plane.path, si, pi));
                 }
             }
+        }
+        external.sort_unstable();
+        let count = |series: &TiffSeries| {
+            if series.plane_ifd_indices.is_empty() {
+                series.ifd_indices.len()
+            } else {
+                series.plane_ifd_indices.len()
+            }
+        };
+        let local = self.series.iter().enumerate().flat_map(|(si, series)| {
+            (0..count(series))
+                .filter(move |&i| series.external_planes.get(i).is_none_or(Option::is_none))
+                .map(move |i| (si, i))
+        });
+        let mut companions = CompanionFiles::default();
+        // A shared physical plane may appear in several logical images.
+        // Reuse its SubIFDs within this file, never across companion paths.
+        let mut active_path = None;
+        let mut sub_indices = HashMap::new();
+        for (si, plane_idx) in local.chain(external.into_iter().map(|(_, si, pi)| (si, pi))) {
+            let series = &self.series[si];
+            let sub_res_slots = &mut slots[si];
+            let plane_count = count(series);
+            let ext = series
+                .external_planes
+                .get(plane_idx)
+                .and_then(Option::as_ref);
+            let mut companion = None;
+            let parent = if let Some(plane) = ext {
+                if active_path != Some(&plane.path) {
+                    active_path = Some(&plane.path);
+                    sub_indices.clear();
+                }
+                companion
+                    .insert(companions.get(&plane.path)?)
+                    .ifds
+                    .get(plane.ifd)
+            } else if series.plane_ifd_indices.is_empty() {
+                file.ifds.get(series.ifd_indices[plane_idx])
+            } else {
+                series.plane_ifd_indices[plane_idx].and_then(|idx| file.ifds.get(idx))
+            };
+            let Some(parent) = parent else {
+                continue;
+            };
+            let offsets = parent.get_vec_u64(tag::SUB_IFD);
+            for (level_idx, offset) in offsets.into_iter().enumerate() {
+                // A null SubIFD pointer is an absent level, not a directory
+                // starting in the TIFF header.
+                if offset == 0 {
+                    continue;
+                }
+                while sub_res_slots.len() <= level_idx {
+                    sub_res_slots.push(vec![None; plane_count]);
+                }
+                if let Some(&idx) = sub_indices.get(&offset) {
+                    sub_res_slots[level_idx][plane_idx] = Some(idx);
+                    continue;
+                }
+                let parser = if let Some(tf) = &mut companion {
+                    &mut tf.parser
+                } else {
+                    &mut file.parser
+                };
+                let (sub_ifd, _next) = parser.read_sub_ifd(offset)?;
+                // Verify the sub-IFD is a valid image (has width/height).
+                if sub_ifd.image_width().unwrap_or(0) == 0
+                    || sub_ifd.image_length().unwrap_or(0) == 0
+                {
+                    continue;
+                }
+                let sub_idx = file.ifds.len();
+                if let Some(plane) = ext {
+                    self.external_sub_ifds.insert(
+                        sub_idx,
+                        ExternalPlane {
+                            sub_offset: Some(offset),
+                            ..plane.clone()
+                        },
+                    );
+                }
+                file.ifds.push(sub_ifd);
+                sub_indices.insert(offset, sub_idx);
+                sub_res_slots[level_idx][plane_idx] = Some(sub_idx);
+            }
+        }
 
+        for (series, sub_res_slots) in self.series.iter_mut().zip(slots) {
             let sub_res_levels: Vec<Vec<usize>> = sub_res_slots
                 .into_iter()
                 .filter_map(|level| level.into_iter().collect::<Option<Vec<_>>>())
+                // Level metadata and region validation use one grid for
+                // the entire logical stack, even across companion files.
+                .filter(|level| {
+                    let dimensions = |&idx: &usize| {
+                        let ifd = &file.ifds[idx];
+                        (ifd.image_width(), ifd.image_length())
+                    };
+                    let mut grids = level.iter().map(dimensions);
+                    grids
+                        .next()
+                        .is_some_and(|first| grids.all(|grid| grid == first))
+                })
                 .collect();
 
             if !sub_res_levels.is_empty() {
@@ -1145,73 +1750,96 @@ impl TiffReader {
     }
 
     fn synthesize_jpeg2000_sub_ifds(&mut self) -> Result<()> {
+        if self.no_subresolutions {
+            return Ok(());
+        }
         let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let mut layout_by_ifd = HashMap::new();
+        // Different OME images can reference the same physical page.
+        // Share each accepted level, including its potentially large XML.
+        let mut published = HashMap::new();
         for series_index in 0..self.series.len() {
-            if !self.series[series_index].sub_resolutions.is_empty() {
+            if !self.series[series_index].sub_resolutions.is_empty()
+                || !self.series[series_index].external_planes.is_empty()
+            {
                 continue;
             }
-            let main_planes: Vec<usize> = if !self.series[series_index].plane_ifd_indices.is_empty()
-            {
-                self.series[series_index]
-                    .plane_ifd_indices
-                    .iter()
-                    .filter_map(|&idx| idx)
-                    .collect()
+            let plane_map = &self.series[series_index].plane_ifd_indices;
+            let main_planes: Vec<usize> = if !plane_map.is_empty() {
+                // As with physical SubIFDs, a level must preserve every
+                // logical plane. Dropping holes shifts subsequent channels.
+                let Some(planes) = plane_map.iter().copied().collect::<Option<Vec<_>>>() else {
+                    continue;
+                };
+                planes
             } else {
                 self.series[series_index].ifd_indices.clone()
             };
-            let Some(&first_ifd_index) = main_planes.first() else {
-                continue;
-            };
-            let Some(first_ifd) = file.ifds.get(first_ifd_index) else {
-                continue;
-            };
-            if first_ifd.compression() != Compression::Jpeg2000 {
-                continue;
-            }
-            let Some(levels) =
-                jpeg2000_resolution_levels_from_tiff_ifd(&mut file.parser.reader, first_ifd)?
-            else {
-                continue;
-            };
-            if levels == 0 {
-                continue;
-            }
-
-            let mut previous_dims: Vec<(u32, u32, u32, u32)> = main_planes
-                .iter()
-                .filter_map(|&idx| {
-                    file.ifds.get(idx).map(|ifd| {
-                        (
-                            ifd.image_width().unwrap_or(1),
-                            ifd.image_length().unwrap_or(1),
-                            ifd.tile_width().or_else(|| ifd.image_width()).unwrap_or(1),
-                            ifd.tile_length()
-                                .or_else(|| ifd.image_length())
-                                .unwrap_or(1),
-                        )
-                    })
+            // Same-size pages can use different compression or decomposition
+            // depths. A synthetic level must be readable on every plane.
+            if main_planes.is_empty()
+                || main_planes.iter().any(|&i| {
+                    file.ifds
+                        .get(i)
+                        .is_none_or(|ifd| ifd.compression() != Compression::Jpeg2000)
                 })
-                .collect();
-            if previous_dims.len() != main_planes.len() {
+            {
+                continue;
+            }
+            let mut levels = u8::MAX;
+            for &idx in &main_planes {
+                let layout = match layout_by_ifd.entry(idx) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => *e.insert(
+                        jpeg2000_layout_from_tiff_ifd(&mut file.parser.reader, &file.ifds[idx])?
+                            .unwrap_or_default(),
+                    ),
+                };
+                levels = levels.min(layout.levels);
+                if levels == 0 {
+                    break;
+                }
+            }
+            if levels == 0 {
                 continue;
             }
 
             let mut sub_levels = Vec::new();
             for reduce in 1..=levels {
-                let mut this_level = Vec::new();
-                for (plane, &source_ifd) in main_planes.iter().enumerate() {
-                    let Some(source) = file.ifds.get(source_ifd).cloned() else {
+                let mut this_level = Vec::with_capacity(main_planes.len());
+                let mut dimensions = None;
+                let mut by_source = HashMap::new();
+                let mut pending = Vec::new();
+                for &source_ifd in &main_planes {
+                    // OME can alias the same physical page many times.
+                    if let Some(&idx) = by_source.get(&source_ifd) {
+                        this_level.push(idx);
                         continue;
+                    }
+                    let source = &file.ifds[source_ifd];
+                    let layout = layout_by_ifd[&source_ifd];
+                    let w = source.image_width().unwrap_or(1);
+                    let h = source.image_length().unwrap_or(1);
+                    let tw = source.tile_width().unwrap_or(w);
+                    let th = if source.is_tiled() {
+                        source.tile_length().unwrap_or(h)
+                    } else {
+                        source.get_u32(tag::ROWS_PER_STRIP).unwrap_or(h).min(h)
                     };
-                    let (prev_w, prev_h, prev_tw, prev_th) = previous_dims[plane];
-                    let width = (prev_w / 2).max(1);
-                    let height = (prev_h / 2).max(1);
-                    let tile_width = (prev_tw / 2).max(1);
-                    let tile_height = (prev_th / 2).max(1);
-                    previous_dims[plane] = (width, height, tile_width, tile_height);
+                    let (width, tile_width) = reduced_grid(w, tw, layout.x0, reduce);
+                    let (height, tile_height) = reduced_grid(h, th, layout.y0, reduce);
 
-                    let mut synthetic = source;
+                    // Independent odd-sized strips can yield different reduced
+                    // heights even if all full-resolution planes have equal size.
+                    // Publish only levels with a common grid for every plane.
+                    if *dimensions.get_or_insert((width, height)) != (width, height) {
+                        break;
+                    }
+                    if let Some(&idx) = published.get(&(source_ifd, reduce)) {
+                        this_level.push(idx);
+                        continue;
+                    }
+                    let mut synthetic = source.clone();
                     synthetic
                         .entries
                         .insert(tag::IMAGE_WIDTH, IfdValue::Long(vec![width]));
@@ -1228,15 +1856,23 @@ impl TiffReader {
                     } else {
                         synthetic
                             .entries
-                            .insert(tag::ROWS_PER_STRIP, IfdValue::Long(vec![height]));
+                            .insert(tag::ROWS_PER_STRIP, IfdValue::Long(vec![tile_height]));
                     }
-                    let synthetic_idx = file.ifds.len();
-                    file.ifds.push(synthetic);
-                    self.synthetic_jpeg2000_ifds
-                        .insert(synthetic_idx, reduce as u32);
+                    let synthetic_idx = file.ifds.len() + pending.len();
+                    pending.push(synthetic);
+                    by_source.insert(source_ifd, synthetic_idx);
                     this_level.push(synthetic_idx);
                 }
                 if this_level.len() == main_planes.len() {
+                    if series_index + 1 < self.series.len() {
+                        published
+                            .extend(by_source.into_iter().map(|(src, idx)| ((src, reduce), idx)));
+                    }
+                    for synthetic in pending {
+                        self.synthetic_jpeg2000_ifds
+                            .insert(file.ifds.len(), reduce as u32);
+                        file.ifds.push(synthetic);
+                    }
                     sub_levels.push(this_level);
                 }
             }
@@ -1252,25 +1888,42 @@ impl TiffReader {
     fn add_nikon_raw_sub_ifd_series(&mut self) -> Result<()> {
         let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let little_endian = file.parser.little_endian;
-        let mut assigned_ifds: Vec<usize> = Vec::new();
+        // Most files have no Nikon compression. Only build a membership
+        // index if needed, and avoid a linear search per IFD on deep stacks.
+        let mut nikon = file
+            .ifds
+            .iter()
+            .enumerate()
+            .filter(|(_, ifd)| ifd.compression() == Compression::Nikon)
+            .peekable();
+        if nikon.peek().is_none() {
+            return Ok(());
+        }
+        let mut assigned_ifds = vec![false; file.ifds.len()];
         for series in &self.series {
-            assigned_ifds.extend(series.ifd_indices.iter().copied());
-            assigned_ifds.extend(series.plane_ifd_indices.iter().filter_map(|&idx| idx));
+            for &idx in series
+                .ifd_indices
+                .iter()
+                .chain(series.plane_ifd_indices.iter().flatten())
+            {
+                if let Some(slot) = assigned_ifds.get_mut(idx) {
+                    *slot = true;
+                }
+            }
         }
 
         let mut raw_series = Vec::new();
-        for (ifd_index, ifd) in file.ifds.iter().enumerate() {
-            if assigned_ifds.contains(&ifd_index) || ifd.compression() != Compression::Nikon {
+        for (ifd_index, ifd) in nikon {
+            if assigned_ifds[ifd_index] {
                 continue;
             }
             let info = Self::ifd_info(ifd, little_endian)?;
-            let mut series = Self::single_ifd_series(ifd_index, &info, little_endian);
+            let mut series = Self::single_ifd_series(ifd_index, ifd, &info, little_endian);
             series.metadata.series_metadata.insert(
                 "NikonRawSubIFD".into(),
                 crate::common::metadata::MetadataValue::Bool(true),
             );
             raw_series.push(series);
-            assigned_ifds.push(ifd_index);
         }
 
         self.series.extend(raw_series);
@@ -1392,6 +2045,12 @@ impl TiffReader {
         if levels.is_empty() {
             return Ok(());
         }
+        // SVSReader `core.reorder()` (CoreMetadataList comparator): stable
+        // sort by sizeZ, sizeY, sizeX descending. Aperio stores the strip
+        // thumbnail as IFD 1, between the full and reduced resolutions.
+        levels.sort_by(|a, b| {
+            (b.5.len(), b.1, b.0).cmp(&(a.5.len(), a.1, a.0))
+        });
 
         // Drop a "thumbnail" smallest resolution: SVSReader.removeThumbnail()
         // (SVSReader.java:612-630) removes the last pyramid level when it is
@@ -1412,7 +2071,13 @@ impl TiffReader {
         // Build the single pyramid series: level 0 is the main resolution,
         // remaining levels are sub-resolutions.
         let base_ifds = levels[0].5.clone();
-        let mut pyramid = Self::single_ifd_series(base_ifds[0], &full_info, little_endian);
+        let base_info = Self::ifd_info(&file.ifds[base_ifds[0]], little_endian)?;
+        let mut pyramid = Self::single_ifd_series(
+            base_ifds[0],
+            &file.ifds[base_ifds[0]],
+            &base_info,
+            little_endian,
+        );
         pyramid.ifd_indices = base_ifds;
         pyramid.metadata.size_z = pyramid.ifd_indices.len() as u32;
         pyramid.metadata.size_t = 1;
@@ -1434,7 +2099,7 @@ impl TiffReader {
         for &pos in &extra {
             let ifd_idx = main_ifds[pos];
             let info = Self::ifd_info(&file.ifds[ifd_idx], little_endian)?;
-            let mut s = Self::single_ifd_series(ifd_idx, &info, little_endian);
+            let mut s = Self::single_ifd_series(ifd_idx, &file.ifds[ifd_idx], &info, little_endian);
             let name = if Some(pos) == label_index {
                 "label"
             } else {
@@ -1458,7 +2123,12 @@ impl TiffReader {
         Ok(())
     }
 
-    fn single_ifd_series(ifd_index: usize, info: &IfdInfo, little_endian: bool) -> TiffSeries {
+    fn single_ifd_series(
+        ifd_index: usize,
+        ifd: &Ifd,
+        info: &IfdInfo,
+        little_endian: bool,
+    ) -> TiffSeries {
         let is_rgb = matches!(info.photometric, Photometric::Rgb | Photometric::YCbCr)
             && info.samples_per_pixel >= 3;
         let is_indexed = info.photometric == Photometric::Palette;
@@ -1467,14 +2137,7 @@ impl TiffReader {
         } else {
             1
         };
-        let lookup_table =
-            info.color_map
-                .as_ref()
-                .map(|(r, g, b)| crate::common::metadata::LookupTable {
-                    red: r.clone(),
-                    green: g.clone(),
-                    blue: b.clone(),
-                });
+        let lookup_table = ifd_palette(ifd);
 
         let metadata = crate::common::metadata::ImageMetadata {
             size_x: info.width,
@@ -1505,6 +2168,7 @@ impl TiffReader {
             metadata,
             sub_resolutions: Vec::new(),
             external_planes: Vec::new(),
+            ome_image_index: None,
         }
     }
 
@@ -1550,18 +2214,198 @@ impl TiffReader {
         }
     }
 
-    /// Return the companion-file pixel source for `plane_index`, if the current
-    /// series at the main resolution maps that plane to an external TIFF (multi-
-    /// file / binary-only OME-TIFF). Sub-resolutions never have external planes.
+    // OME may map a logical plane to a companion or to a missing local
+    // directory. Distinguish such slots from out-of-range plane requests.
+    fn ome_slot_without_local_ifd(&self, plane: u32) -> bool {
+        self.current_resolution == 0
+            && self.series.get(self.current_series).is_some_and(|s| {
+                s.ome_image_index.is_some()
+                    && matches!(s.plane_ifd_indices.get(plane as usize), Some(None))
+            })
+    }
+
     fn external_plane_for(&self, plane_index: u32) -> Option<ExternalPlane> {
-        if self.current_resolution != 0 {
-            return None;
+        let series = self.series.get(self.current_series)?;
+        if self.current_resolution == 0 {
+            if let Some(ext) = series
+                .external_planes
+                .get(plane_index as usize)
+                .and_then(Option::as_ref)
+            {
+                return Some(ext.clone());
+            }
         }
-        self.series
-            .get(self.current_series)?
-            .external_planes
-            .get(plane_index as usize)
-            .and_then(|p| p.clone())
+        let idx = self.resolve_ifd_index(plane_index).ok()?;
+        self.external_sub_ifds.get(&idx).cloned()
+    }
+
+    // A companion plane names a physical IFD, not another logical OME plane.
+    fn with_tile_companion<T>(
+        &self,
+        ext: &ExternalPlane,
+        plane: u32,
+        op: impl FnOnce(&Ifd, &mut BufReader<File>, bool) -> Result<T>,
+    ) -> Result<T> {
+        let mut cache = self
+            .companion_readers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let file = cache
+            .get(&ext.path)?
+            .file
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let index = file.physical_index(ext)?;
+        let ifd = file
+            .ifds
+            .get(index)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane))?;
+        op(ifd, &mut file.parser.reader, file.parser.little_endian)
+    }
+
+    fn compressed_ifd_index(&self, plane: u32) -> Result<usize> {
+        let index = self.resolve_ifd_index(plane)?;
+        if self.synthetic_jpeg2000_ifds.contains_key(&index) {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "Synthetic JPEG 2000 levels have no independent compressed tiles".into(),
+            ));
+        }
+        Ok(index)
+    }
+
+    fn with_ndpi_tiles<T>(
+        &self,
+        plane: u32,
+        ifd: &Ifd,
+        path: &Path,
+        little_endian: bool,
+        op: impl FnOnce(&mut CachedNdpiStrip) -> Result<T>,
+    ) -> Result<Option<T>> {
+        if ifd.image_width().unwrap_or(0) <= 2048
+            || ifd.image_length().unwrap_or(0) <= 2048
+            || !matches!(ifd.compression(), Compression::Jpeg | Compression::JpegNew)
+            || ifd.get(65426).is_none()
+        {
+            return Ok(None);
+        }
+        let key = (self.current_series, self.current_resolution, plane);
+        let mut cache = self.ndpi_strip.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(strip) = cache.as_mut().filter(|s| s.key == key) {
+            return op(strip).map(Some);
+        }
+        let info = Self::ifd_info(ifd, little_endian)?;
+        if info.strip_offsets.len() != 1
+            || info.strip_byte_counts.len() != 1
+            || info.rows_per_strip < info.height
+        {
+            return Ok(None);
+        }
+        let (Some(markers), Some(&offset), Some(&len)) = (
+            info.ndpi_restart_markers,
+            info.strip_offsets.first(),
+            info.strip_byte_counts.first(),
+        ) else {
+            return Ok(None);
+        };
+        let mut file = File::open(path)?;
+        let tiles = jpeg_restart::NdpiTiles::new(
+            &mut file,
+            offset,
+            len,
+            markers,
+            info.jpeg_tables.as_deref(),
+            info.width,
+            info.height,
+        )?;
+        op(cache.insert(CachedNdpiStrip { key, file, tiles })).map(Some)
+    }
+
+    fn ifd_tile_grid(ifd: &Ifd) -> Result<crate::TileGrid> {
+        let w = ifd.image_width().unwrap_or(0);
+        let h = ifd.image_length().unwrap_or(0);
+        let width = ifd.tile_width().unwrap_or(w);
+        let height = ifd
+            .tile_length()
+            .unwrap_or_else(|| ifd.get_u32(tag::ROWS_PER_STRIP).unwrap_or(h).min(h));
+        if width == 0 || height == 0 {
+            return Err(BioFormatsError::Format("Zero TIFF tile dimension".into()));
+        }
+        Ok(crate::TileGrid {
+            last_size: None,
+            columns: w.div_ceil(width),
+            rows: h.div_ceil(height),
+            first: crate::TileBounds {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            codec: crate::TileCodec::Tiff(ifd.compression()),
+        })
+    }
+
+    fn read_stored_tile(
+        ifd: &Ifd,
+        reader: &mut BufReader<File>,
+        little_endian: bool,
+        col: u32,
+        row: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        let grid = Self::ifd_tile_grid(ifd)?;
+        grid.bounding_box(col, row)?;
+        let index = usize::try_from(u64::from(row) * u64::from(grid.columns) + u64::from(col))
+            .map_err(|_| BioFormatsError::Format("TIFF tile index overflow".into()))?;
+        let (offsets, counts) = if ifd.is_tiled() {
+            (tag::TILE_OFFSETS, tag::TILE_BYTE_COUNTS)
+        } else {
+            (tag::STRIP_OFFSETS, tag::STRIP_BYTE_COUNTS)
+        };
+        let get = |key| match ifd.get(key)? {
+            IfdValue::Long(v) | IfdValue::IFD(v) => v.get(index).copied().map(u64::from),
+            IfdValue::Long8(v) | IfdValue::IFD8(v) => v.get(index).copied(),
+            IfdValue::Short(v) => v.get(index).copied().map(u64::from),
+            IfdValue::Byte(v) => v.get(index).copied().map(u64::from),
+            other => other.as_vec_u64().get(index).copied(),
+        };
+        let Some(offset) = get(offsets).or_else(|| get(tag::STRIP_OFFSETS)) else {
+            return Ok(None);
+        };
+        let length = match get(counts).or_else(|| get(tag::STRIP_BYTE_COUNTS)) {
+            Some(n) => n,
+            None if ifd.get(counts).is_none() => {
+                let info = Self::ifd_info(ifd, little_endian)?;
+                let (_, length, ..) = tiff_compressed_block(&info, col.into(), row.into())?;
+                length
+            }
+            None => return Ok(None),
+        };
+        if length == 0 || offset == 0 {
+            return Ok(None);
+        }
+        // LZW decoders may estimate extra input for incomplete strips,
+        // but the stored byte count is the boundary for raw tile access.
+        let tables = match ifd.get(tag::JPEG_TABLES) {
+            Some(IfdValue::Undefined(t) | IfdValue::Byte(t))
+                if matches!(ifd.compression(), Compression::Jpeg | Compression::JpegNew) =>
+            {
+                Some(t)
+            }
+            _ => None,
+        };
+        if length > i32::MAX as u64
+            || offset.saturating_add(length) > reader.get_ref().metadata()?.len()
+        {
+            return Err(BioFormatsError::Format(
+                "TIFF tile extends beyond file".into(),
+            ));
+        }
+        let mut bytes = crate::common::io::read_bytes_at(reader, offset, length as usize)?;
+        // Read exactly the stored length, then drop duplicate JPEG markers.
+        // Skipping SOI before a full-length read would consume adjacent data.
+        if let Some(tables) = tables {
+            bytes = merge_jpeg_tables(tables, &bytes);
+        }
+        Ok(Some(bytes))
     }
 
     fn compressed_info_for_ifd(
@@ -1570,12 +2414,12 @@ impl TiffReader {
         plane_index: u32,
         level: u32,
     ) -> Result<CompressedExtractionSupport> {
-        let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let ifd = file
-            .ifds
-            .get(ifd_index)
-            .ok_or_else(|| BioFormatsError::Format(format!("TIFF IFD {ifd_index} out of range")))?;
-        let info = Self::ifd_info(ifd, self.is_little_endian())?;
+        if self.synthetic_jpeg2000_ifds.contains_key(&ifd_index) {
+            return Ok(CompressedExtractionSupport::NotSupported {
+                reason: "Synthetic JPEG 2000 levels have no independent compressed tiles".into(),
+            });
+        }
+        let info = self.physical_layout(ifd_index)?;
         let Some(codec) = tiff_lossy_codec(&info) else {
             return Ok(CompressedExtractionSupport::NotSupported {
                 reason: format!(
@@ -1620,13 +2464,13 @@ impl TiffReader {
         row: u64,
         preferred_modes: &[CompressedTileMode],
     ) -> Result<CompressedTile> {
+        if self.synthetic_jpeg2000_ifds.contains_key(&ifd_index) {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "Synthetic JPEG 2000 levels have no independent compressed tiles".into(),
+            ));
+        }
         let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
-        let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let ifd = file
-            .ifds
-            .get(ifd_index)
-            .ok_or_else(|| BioFormatsError::Format(format!("TIFF IFD {ifd_index} out of range")))?;
-        let info = Self::ifd_info(ifd, self.is_little_endian())?;
+        let info = self.physical_layout(ifd_index)?;
         let codec = tiff_lossy_codec(&info).ok_or_else(|| {
             BioFormatsError::UnsupportedFormat(format!(
                 "TIFF compression {:?} is not a supported lossy block codec",
@@ -1706,15 +2550,12 @@ impl TiffReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        if !self.companion_readers.contains_key(&plane.path) {
-            let mut reader = TiffReader::new();
-            reader.set_id(&plane.path)?;
-            self.companion_readers.insert(plane.path.clone(), reader);
-        }
+        let output_le = self.metadata().is_little_endian;
         let reader = self
             .companion_readers
-            .get_mut(&plane.path)
-            .expect("companion reader just inserted");
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&plane.path)?;
 
         // The OME-XML `<TiffData IFD=N>` references a PHYSICAL IFD in the
         // companion file, not a logical plane. Read that IFD directly. Going
@@ -1724,7 +2565,24 @@ impl TiffReader {
         // so `open_bytes(0)` on C1 would return C0's pixels. The physical IFD 0
         // of C1 is the C1 data we want. (Java's OMETiffReader likewise indexes
         // the companion by IFD.)
-        reader.read_physical_ifd_region(plane.ifd, x, y, w, h)
+        let file = reader
+            .file
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let idx = file.physical_index(plane)?;
+        let le = file.parser.little_endian;
+        let sample_bytes = if le == output_le {
+            1
+        } else {
+            reader.physical_layout(idx)?.pixel_type.bytes_per_sample()
+        };
+        let mut bytes = reader.read_physical_ifd_region(idx, x, y, w, h)?;
+        if sample_bytes > 1 {
+            for sample in bytes.chunks_exact_mut(sample_bytes) {
+                sample.reverse();
+            }
+        }
+        Ok(bytes)
     }
 
     /// Read a region from a PHYSICAL IFD index, bypassing all series / logical-
@@ -1742,9 +2600,10 @@ impl TiffReader {
         self.get_samples(ifd_index, x, y, w, h)
     }
 
-    fn blank_plane_region(&self, w: u32, h: u32) -> Result<Vec<u8>> {
+    fn blank_plane_region(&self, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
         let meta = self.metadata();
-        let samples = if meta.is_rgb { meta.size_c.max(1) } else { 1 };
+        crate::common::region::validate_region("TIFF", meta.size_x, meta.size_y, x, y, w, h)?;
+        let samples = crate::common::ome_metadata::rgb_channel_count(meta);
         let len = checked_mul_usize(w as usize, h as usize, "OME blank plane pixels")
             .and_then(|v| checked_mul_usize(v, samples as usize, "OME blank plane samples"))
             .and_then(|v| {
@@ -1754,49 +2613,18 @@ impl TiffReader {
                     "OME blank plane bytes",
                 )
             })?;
-        Ok(vec![0; len])
-    }
-
-    fn resolution_metadata(&self, level: usize) -> Result<Option<ImageMetadata>> {
-        if level == 0 {
-            return Ok(None);
-        }
-
-        let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let series = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::SeriesOutOfRange(self.current_series))?;
-        let sub_ifds = series.sub_resolutions.get(level - 1).ok_or_else(|| {
-            BioFormatsError::Format(format!("resolution level {level} out of range"))
-        })?;
-        let first_ifd = sub_ifds
-            .first()
-            .and_then(|&idx| file.ifds.get(idx))
-            .ok_or_else(|| {
-                BioFormatsError::Format(format!("resolution level {level} has no planes"))
-            })?;
-
-        let mut meta = series.metadata.clone();
-        meta.size_x = first_ifd.image_width().unwrap_or(meta.size_x);
-        meta.size_y = first_ifd.image_length().unwrap_or(meta.size_y);
-        meta.image_count = sub_ifds.len() as u32;
-        Ok(Some(meta))
+        let mut out = checked_vec_with_capacity(len, "OME blank plane")?;
+        out.resize(len, 0);
+        Ok(out)
     }
 
     /// Read raw bytes for one plane from the file.
     fn get_samples(&mut self, ifd_index: usize, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
-        let ifd = file
-            .ifds
-            .get(ifd_index)
-            .ok_or(BioFormatsError::PlaneOutOfRange(ifd_index as u32))?;
-        let little_endian = file.parser.little_endian;
-        let mut info = Self::ifd_info(ifd, little_endian)?;
-        if let Some(&reduce) = self.synthetic_jpeg2000_ifds.get(&ifd_index) {
-            info.jpeg2000_reduce = reduce;
-        }
+        let mut info = self.physical_layout(ifd_index)?;
+        let little_endian = self.is_little_endian();
         if info.compression == Compression::Nikon {
+            let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+            let info = Arc::make_mut(&mut info);
             info.nikon_compression_options = super::nikon::extract_compression_options(
                 &mut file.parser,
                 &file.ifds,
@@ -1805,10 +2633,29 @@ impl TiffReader {
         }
         validate_region(&info, x, y, w, h)?;
 
-        if info.is_tiled {
-            self.get_tiled_samples(&info, x, y, w, h, 0)
+        let mut data = if info.is_tiled {
+            self.get_tiled_samples(&info, x, y, w, h, 0)?
         } else {
-            self.get_stripped_samples(&info, x, y, w, h, 0)
+            self.get_stripped_samples(&info, x, y, w, h, 0)?
+        };
+        // Predictors and cropping operate on stored samples. Widen only once,
+        // after assembling the requested region in its final channel order.
+        match (info.decoded_bits(), info.sample_format) {
+            (16, 3) | (17..=24, _) => widen_samples(data, &info, little_endian),
+            (bits, 2) if bits > 1 && bits % 8 != 0 => {
+                // Packed signed samples use two's complement at the declared
+                // depth. Fill the unused high bits only after inversion.
+                let bytes = usize::from(bits.div_ceil(8));
+                let high = if little_endian { bytes - 1 } else { 0 };
+                let sign = 1u8 << (bits % 8 - 1);
+                for sample in data.chunks_exact_mut(bytes) {
+                    if sample[high] & sign != 0 {
+                        sample[high] |= !(sign - 1);
+                    }
+                }
+                Ok(data)
+            }
+            _ => Ok(data),
         }
     }
 
@@ -1837,15 +2684,15 @@ impl TiffReader {
             ));
         }
 
-        let bytes_per_sample = (info.bits_per_sample as u32 + 7) / 8;
+        let bytes_per_sample = (info.decoded_bits() as u32 + 7) / 8;
         let effective_spp = info.samples_per_pixel as u32;
-        let packed_row_layout = info.bits_per_sample % 8 != 0;
-        let subbyte_samples = info.bits_per_sample < 8;
+        let packed_row_layout = info.decoded_bits() % 8 != 0;
+        let subbyte_samples = info.decoded_bits() < 8;
         let ycbcr = info.photometric == Photometric::YCbCr && !jpeg_ycbcr;
         let row_bytes = if ycbcr {
             checked_ycbcr_strip_bytes(info.width, 1, info.ycbcr_subsampling)?
         } else if packed_row_layout {
-            checked_packed_row_bytes(info.width, effective_spp, info.bits_per_sample)?
+            checked_packed_row_bytes(info.width, effective_spp, info.decoded_bits())?
         } else {
             checked_row_bytes(info.width, effective_spp, bytes_per_sample)?
         };
@@ -1872,25 +2719,10 @@ impl TiffReader {
             .reader
             .seek(SeekFrom::End(0))
             .map_err(BioFormatsError::Io)?;
-        let mut contiguous_strips = info.width > 0 && info.planar_config == 1;
-        if contiguous_strips {
-            for i in 1..info.strip_offsets.len() {
-                let prev_end = info.strip_offsets[i - 1]
-                    .checked_add(info.strip_byte_counts[i - 1])
-                    .unwrap_or(u64::MAX);
-                if info.strip_offsets[i] != prev_end
-                    || info.strip_offsets[i]
-                        .checked_add(info.strip_byte_counts[i])
-                        .is_none_or(|end| end > file_len)
-                {
-                    contiguous_strips = false;
-                    break;
-                }
-            }
-        }
+        let contiguous_end = info.contiguous_strip_end.filter(|&end| end <= file_len);
 
         if (effective_spp == 1 || info.planar_config == 1)
-            && info.bits_per_sample % 8 == 0
+            && info.decoded_bits() % 8 == 0
             && info.photometric != Photometric::MinIsWhite
             && info.photometric != Photometric::Cmyk
             && info.photometric != Photometric::YCbCr
@@ -1901,137 +2733,55 @@ impl TiffReader {
             && info.strip_offsets[0]
                 .checked_add(info.strip_byte_counts[0])
                 .is_some_and(|end| end <= file_len)
-            && (info.strip_offsets.len() == 1 || contiguous_strips)
+            && (info.strip_offsets.len() == 1 || contiguous_end.is_some())
         {
-            let mut strip_offsets = info.strip_offsets.as_slice();
-            let mut strip_byte_counts = info.strip_byte_counts.as_slice();
-            let single_offset;
-            let single_count;
-            let mut tile_length = rows_per_strip as u64;
-            if contiguous_strips {
-                single_offset = [info.strip_offsets[0]];
-                single_count = [info
-                    .strip_byte_counts
-                    .iter()
-                    .try_fold(0u64, |sum, &count| sum.checked_add(count))
-                    .ok_or_else(|| {
-                        BioFormatsError::Format("TIFF contiguous strip byte count overflows".into())
-                    })?];
-                strip_offsets = &single_offset;
-                strip_byte_counts = &single_count;
-                tile_length = info.height as u64;
+            // This branch has a single physical strip or an equivalent
+            // contiguous run. Batch dense rows and never consume unrelated
+            // bytes after a short final strip.
+            let offset = info.strip_offsets[0];
+            let mut count = contiguous_end.map_or(info.strip_byte_counts[0], |end| end - offset);
+            // Some writers report the number of pixels instead of bytes.
+            if count == u64::from(info.width) * u64::from(info.height) && bytes_per_sample > 1 {
+                count = count
+                    .saturating_mul(u64::from(bytes_per_sample))
+                    .min(file_len - offset);
             }
-
-            let tile_width = info.width as u64;
-            let column = (x as u64) / tile_width;
-            let first_tile = ((y as u64) / tile_length)
-                .checked_add(column)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| {
-                    BioFormatsError::Format("TIFF first strip index overflows".into())
-                })?;
-            let mut last_tile = ((y as u64 + h as u64) / tile_length)
-                .checked_add(column)
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| BioFormatsError::Format("TIFF last strip index overflows".into()))?;
-            last_tile = last_tile.min(strip_offsets.len() - 1);
-
-            let bytes = (info.bits_per_sample / 8) as usize;
-            let bpp =
-                checked_mul_usize(bytes, effective_spp as usize, "TIFF direct bytes per pixel")?;
-            let out_len = checked_mul_usize(
-                h as usize,
-                checked_mul_usize(w as usize, bpp, "TIFF direct output row")?,
-                "TIFF direct output",
-            )?;
+            let stride = row_bytes as u64;
+            let row_len = checked_row_bytes(w, effective_spp, bytes_per_sample)?;
+            let out_len = checked_mul_usize(h as usize, row_len, "TIFF direct output")?;
             let mut out = checked_vec_with_capacity(out_len, "TIFF direct output")?;
             out.resize(out_len, 0);
-            let mut offset = 0usize;
-
-            for tile in first_tile..=last_tile {
-                let mut byte_count = *strip_byte_counts.get(tile).ok_or_else(|| {
-                    BioFormatsError::Format("TIFF direct strip byte count is missing".into())
+            let first = stride
+                .checked_mul(u64::from(y))
+                .and_then(|n| {
+                    n.checked_add(
+                        u64::from(x) * u64::from(effective_spp) * u64::from(bytes_per_sample),
+                    )
+                })
+                .ok_or_else(|| {
+                    BioFormatsError::Format("TIFF direct crop offset overflows".into())
                 })?;
-                if byte_count == (w as u64).saturating_mul(h as u64) && bytes_per_sample > 1 {
-                    byte_count = byte_count.saturating_mul(bytes_per_sample as u64);
-                }
-                let Some(&strip_offset) = strip_offsets.get(tile) else {
-                    continue;
-                };
-                if strip_offset >= file_len {
-                    continue;
-                }
-
-                if w as u64 == tile_width && h == info.height {
-                    let len = (out.len() - offset).min(byte_count as usize);
-                    file.parser
-                        .reader
-                        .seek(SeekFrom::Start(strip_offset))
-                        .map_err(BioFormatsError::Io)?;
-                    file.parser
-                        .reader
-                        .read_exact(&mut out[offset..offset + len])
-                        .map_err(BioFormatsError::Io)?;
-                    offset += len;
+            let available = count.saturating_sub(first);
+            if available > 0 {
+                let whole = (available / stride + u64::from(available % stride >= row_len as u64))
+                    .min(u64::from(h)) as usize;
+                let tail = if whole < h as usize && available % stride < row_len as u64 {
+                    (available % stride) as usize
                 } else {
-                    let row_skip = (y as u64)
-                        .checked_mul(bpp as u64)
-                        .and_then(|v| v.checked_mul(tile_width))
-                        .ok_or_else(|| {
-                            BioFormatsError::Format("TIFF direct row skip overflows".into())
-                        })?;
-                    file.parser
-                        .reader
-                        .seek(SeekFrom::Start(strip_offset.saturating_add(row_skip)))
-                        .map_err(BioFormatsError::Io)?;
-                    for _ in 0..h {
-                        let x_skip = (x as u64).checked_mul(bpp as u64).ok_or_else(|| {
-                            BioFormatsError::Format("TIFF direct x skip overflows".into())
-                        })?;
-                        file.parser
-                            .reader
-                            .seek(SeekFrom::Current(i64::try_from(x_skip).map_err(|_| {
-                                BioFormatsError::Format("TIFF direct x skip overflows i64".into())
-                            })?))
-                            .map_err(BioFormatsError::Io)?;
-                        let row_len = (out.len() - offset).min(checked_mul_usize(
-                            w as usize,
-                            bpp,
-                            "TIFF direct row length",
-                        )?);
-                        if row_len == 0 {
-                            break;
-                        }
-                        file.parser
-                            .reader
-                            .read_exact(&mut out[offset..offset + row_len])
-                            .map_err(BioFormatsError::Io)?;
-                        offset += row_len;
-                        let skip = (bpp as u64)
-                            .checked_mul(
-                                tile_width.saturating_sub(x as u64).saturating_sub(w as u64),
-                            )
-                            .ok_or_else(|| {
-                                BioFormatsError::Format(
-                                    "TIFF direct row tail skip overflows".into(),
-                                )
-                            })?;
-                        let current = file
-                            .parser
-                            .reader
-                            .stream_position()
-                            .map_err(BioFormatsError::Io)?;
-                        if current.saturating_add(skip) < file_len {
-                            file.parser
-                                .reader
-                                .seek(SeekFrom::Current(i64::try_from(skip).map_err(|_| {
-                                    BioFormatsError::Format(
-                                        "TIFF direct row tail skip overflows i64".into(),
-                                    )
-                                })?))
-                                .map_err(BioFormatsError::Io)?;
-                        }
-                    }
+                    0
+                };
+                // The seek to EOF above emptied the parser's BufReader. Keep
+                // it empty throughout this branch, including the final partial
+                // row. Otherwise each sparse seek discards an entire buffer.
+                debug_assert!(file.parser.reader.buffer().is_empty());
+                let raw = file.parser.reader.get_mut();
+                let (rows, rest) = out.split_at_mut(whole * row_len);
+                if !rows.is_empty() {
+                    crate::common::io::read_raw_rows(raw, offset + first, stride, row_len, rows)?;
+                }
+                if tail != 0 {
+                    raw.seek(SeekFrom::Start(offset + first + whole as u64 * stride))?;
+                    raw.read_exact(&mut rest[..tail])?;
                 }
             }
 
@@ -2104,7 +2854,7 @@ impl TiffReader {
                         .checked_div(band.band_width as usize * band.band_height.max(1) as usize)
                         .filter(|&c| c > 0)
                         .unwrap_or(effective_spp as usize);
-                    if info.bits_per_sample == 8
+                    if info.decoded_bits() == 8
                         && !packed_row_layout
                         && !subbyte_samples
                         && !matches!(
@@ -2223,7 +2973,7 @@ impl TiffReader {
                         .checked_div(band.band_width as usize * band.band_height.max(1) as usize)
                         .filter(|&c| c > 0)
                         .unwrap_or(effective_spp as usize);
-                    if info.bits_per_sample == 8
+                    if info.decoded_bits() == 8
                         && !packed_row_layout
                         && !subbyte_samples
                         && !matches!(
@@ -2292,8 +3042,16 @@ impl TiffReader {
         // materialising the entire gigapixel plane (observed: 144 GiB on the
         // 6.5 GB Hamamatsu slide). Refuse it instead of OOMing. Real small
         // single-strip planes (< cap) and multi-strip/tiled reads are unaffected.
-        if !used_window && info.strip_offsets.len() == 1 && info.rows_per_strip >= info.height {
-            let bps = ((info.bits_per_sample as u64) + 7) / 8;
+        // JPEG 2000 strips decode only the requested window (see
+        // decompress_with_jpeg2000_reduce), so plane_rows holds w-wide rows.
+        let jpeg2000_window =
+            info.compression == Compression::Jpeg2000 && !ycbcr && !packed_row_layout;
+        if !used_window
+            && !jpeg2000_window
+            && info.strip_offsets.len() == 1
+            && info.rows_per_strip >= info.height
+        {
+            let bps = ((info.decoded_bits() as u64) + 7) / 8;
             let plane_bytes = (info.width as u64)
                 .saturating_mul(info.height as u64)
                 .saturating_mul(info.samples_per_pixel as u64)
@@ -2307,17 +3065,13 @@ impl TiffReader {
             }
         }
 
-        for strip_idx in (0..info.strip_offsets.len()).take_while(|_| !used_window) {
+        let strips = strip_window(y, y_end, rows_per_strip, info.strip_offsets.len());
+        for strip_idx in strips.take_while(|_| !used_window) {
             let strip_start_row = checked_strip_start_row(strip_idx, rows_per_strip)?;
             let strip_end_row = strip_start_row
                 .checked_add(rows_per_strip)
                 .unwrap_or(u32::MAX)
                 .min(info.height);
-
-            // Skip strips entirely above or below the requested region
-            if strip_end_row <= y || strip_start_row >= y_end {
-                continue;
-            }
 
             let offset = info.strip_offsets[strip_idx];
             let mut byte_count = info.strip_byte_counts[strip_idx] as usize;
@@ -2345,6 +3099,12 @@ impl TiffReader {
                 checked_mul_usize(strip_rows as usize, row_bytes, "TIFF strip byte count")?
             };
 
+            // Crop rows within this strip to the requested y range
+            let row_start = y.saturating_sub(strip_start_row) as usize;
+            let row_end = y_end.saturating_sub(strip_start_row).min(strip_rows) as usize;
+            let window = jpeg2000_window
+                .then_some((x, row_start as u32, w, (row_end - row_start) as u32));
+
             let strip_data = if let Some(mut compressed) =
                 get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?
             {
@@ -2355,7 +3115,7 @@ impl TiffReader {
                     expected,
                     info.predictor,
                     effective_spp as u16,
-                    info.bits_per_sample,
+                    info.decoded_bits(),
                     info.width,
                     strip_rows,
                     file.parser.little_endian,
@@ -2363,20 +3123,28 @@ impl TiffReader {
                     info.nikon_compression_options.as_ref(),
                     jpeg_color_for(info),
                     info.jpeg2000_reduce,
+                    info.t4_options,
+                    window,
                 )?;
+                if window.is_some() {
+                    plane_rows.extend_from_slice(&decoded);
+                    continue;
+                }
                 if info.compression != Compression::Nikon {
                     normalize_decompressed_block(&mut decoded, expected);
                 } else {
                     decoded.truncate(expected);
                 }
                 decoded
+            } else if window.is_some() {
+                let len = checked_row_bytes(w, effective_spp, bytes_per_sample)?
+                    .checked_mul(row_end - row_start)
+                    .ok_or_else(|| BioFormatsError::Format("TIFF strip window overflows".into()))?;
+                plane_rows.resize(plane_rows.len() + len, 0);
+                continue;
             } else {
                 vec![0; expected]
             };
-
-            // Crop rows within this strip to the requested y range
-            let row_start = y.saturating_sub(strip_start_row) as usize;
-            let row_end = y_end.saturating_sub(strip_start_row).min(strip_rows) as usize;
 
             if ycbcr {
                 // Decode this strip's subsampled YCbCr to planar RGB covering the
@@ -2475,54 +3243,17 @@ impl TiffReader {
             return Ok(out);
         }
 
-        if subbyte_samples {
-            let unpacked = unpack_bytes_subbyte(
-                &plane_rows,
-                info.width,
-                h,
-                effective_spp,
-                info.bits_per_sample,
-            );
-            let mut out = crop_unpacked_rows(&unpacked, info.width, effective_spp, x, w, h);
-            apply_photometric(
-                &mut out,
-                info.photometric,
-                info.bits_per_sample,
-                file.parser.little_endian,
-            );
-            if planarize_rgb {
-                out = split_channels(&out, w, h, effective_spp, 1, "TIFF RGB output")?;
-            }
-            return Ok(out);
-        }
-
         if packed_row_layout {
-            // bits_per_sample is >= 8 but not a multiple of 8 (e.g. 12-bit). Java's
-            // TiffParser.unpackBytes reads each sample MSB-first via readBits and
-            // writes it as bytes_per_sample little/big-endian bytes, with per-row
-            // skipBits padding. Unpack to byte-aligned samples so we can crop columns.
-            let unpacked = unpack_bytes_packed(
+            let mut out = unpack_bytes_packed(
                 &plane_rows,
                 info.width,
                 h,
                 effective_spp,
-                info.bits_per_sample,
+                info.decoded_bits(),
                 file.parser.little_endian,
-            );
-            let mut out = crop_unpacked_rows(
-                &unpacked,
-                info.width,
-                effective_spp * bytes_per_sample,
-                x,
-                w,
-                h,
-            );
-            apply_photometric(
-                &mut out,
-                info.photometric,
-                info.bits_per_sample,
-                file.parser.little_endian,
-            );
+                x..x + w,
+            )?;
+            apply_photometric(&mut out, info, file.parser.little_endian);
             if planarize_rgb {
                 out = split_channels(
                     &out,
@@ -2536,14 +3267,18 @@ impl TiffReader {
             return Ok(out);
         }
 
-        apply_photometric(
-            &mut plane_rows,
-            info.photometric,
-            info.bits_per_sample,
-            file.parser.little_endian,
-        );
+        apply_photometric(&mut plane_rows, info, file.parser.little_endian);
 
-        let mut out = if x == 0 && w == info.width {
+        if jpeg2000_window
+            && !(x == 0 && w == info.width)
+            && plane_rows.len()
+                != h as usize * checked_row_bytes(w, effective_spp, bytes_per_sample)?
+        {
+            return Err(BioFormatsError::InvalidData(
+                "TIFF decoded plane window is missing rows".into(),
+            ));
+        }
+        let mut out = if (x == 0 && w == info.width) || jpeg2000_window {
             plane_rows
         } else {
             let x_start = checked_row_bytes(x, effective_spp, bytes_per_sample)?;
@@ -2590,18 +3325,16 @@ impl TiffReader {
         h: u32,
     ) -> Result<Vec<u8>> {
         let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
-        let bytes_per_sample = (info.bits_per_sample as u32 + 7) / 8;
-        let subbyte = info.bits_per_sample < 8;
-        let packed_samples = info.bits_per_sample % 8 != 0;
+        let bytes_per_sample = (info.decoded_bits() as u32 + 7) / 8;
+        let packed_samples = info.decoded_bits() % 8 != 0;
         // For sub-byte planar samples, each channel's row is stored as packed bits
         // (one sample per pixel) padded to a byte boundary, matching Java's per-row
         // skipBits handling in TiffParser.unpackBytes.
         let channel_row_bytes = if packed_samples {
-            checked_packed_row_bytes(info.width, 1, info.bits_per_sample)?
+            checked_packed_row_bytes(info.width, 1, info.decoded_bits())?
         } else {
             checked_row_bytes(info.width, 1, bytes_per_sample)?
         };
-        let unpacked_channel_row_bytes = (info.width * bytes_per_sample) as usize;
         let rows_per_strip = if info.rows_per_strip == 0 || info.rows_per_strip >= info.height {
             info.height
         } else {
@@ -2629,21 +3362,19 @@ impl TiffReader {
         let y_end = y
             .checked_add(h)
             .ok_or_else(|| BioFormatsError::Format("TIFF region y range overflows".into()))?;
+        let jpeg2000_window = info.compression == Compression::Jpeg2000 && !packed_samples;
 
         for channel in 0..info.samples_per_pixel as usize {
             let channel_capacity =
                 checked_mul_usize(h as usize, channel_row_bytes, "TIFF channel row bytes")?;
             let mut channel_rows =
                 checked_vec_with_capacity(channel_capacity, "TIFF channel rows")?;
-            for strip in 0..strips_per_channel as usize {
+            for strip in strip_window(y, y_end, rows_per_strip, strips_per_channel as usize) {
                 let strip_start_row = checked_strip_start_row(strip, rows_per_strip)?;
                 let strip_end_row = strip_start_row
                     .checked_add(rows_per_strip)
                     .unwrap_or(u32::MAX)
                     .min(info.height);
-                if strip_end_row <= y || strip_start_row >= y_end {
-                    continue;
-                }
 
                 let strip_idx = channel
                     .checked_mul(strips_per_channel as usize)
@@ -2673,6 +3404,12 @@ impl TiffReader {
                     channel_row_bytes,
                     "TIFF strip byte count",
                 )?;
+                let row_start = y.saturating_sub(strip_start_row) as usize;
+                let row_end = y_end.saturating_sub(strip_start_row).min(strip_rows) as usize;
+                // JPEG 2000 strips decode only the requested window, so
+                // channel_rows holds w-wide rows.
+                let window = jpeg2000_window
+                    .then_some((x, row_start as u32, w, (row_end - row_start) as u32));
                 let strip_data = if let Some(mut compressed) =
                     get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?
                 {
@@ -2683,7 +3420,7 @@ impl TiffReader {
                         expected,
                         info.predictor,
                         1,
-                        info.bits_per_sample,
+                        info.decoded_bits(),
                         info.width,
                         strip_rows,
                         file.parser.little_endian,
@@ -2691,19 +3428,25 @@ impl TiffReader {
                         info.nikon_compression_options.as_ref(),
                         jpeg_color_for(info),
                         info.jpeg2000_reduce,
+                        info.t4_options,
+                        window,
                     )?;
+                    if window.is_some() {
+                        channel_rows.extend_from_slice(&decoded);
+                        continue;
+                    }
                     if info.compression != Compression::Nikon {
                         normalize_decompressed_block(&mut decoded, expected);
                     } else {
                         decoded.truncate(expected);
                     }
                     decoded
+                } else if window.is_some() {
+                    channel_rows.resize(channel_rows.len() + (row_end - row_start) * x_len, 0);
+                    continue;
                 } else {
                     vec![0; expected]
                 };
-
-                let row_start = y.saturating_sub(strip_start_row) as usize;
-                let row_end = y_end.saturating_sub(strip_start_row).min(strip_rows) as usize;
                 for row in row_start..row_end {
                     let rs = checked_mul_usize(row, channel_row_bytes, "TIFF strip row offset")?;
                     let re = rs.checked_add(channel_row_bytes).ok_or_else(|| {
@@ -2719,76 +3462,32 @@ impl TiffReader {
                 }
             }
 
-            if subbyte {
-                // Unpack the packed bits of this channel into one byte per sample,
-                // then apply photometric inversion and crop, matching Java's
-                // per-sample unpacking in TiffParser.unpackBytes.
-                let mut unpacked =
-                    unpack_bytes_subbyte(&channel_rows, info.width, h, 1, info.bits_per_sample);
-                apply_photometric(
-                    &mut unpacked,
-                    info.photometric,
-                    info.bits_per_sample,
-                    file.parser.little_endian,
-                );
-                let cropped = crop_unpacked_rows(&unpacked, info.width, 1, x, w, h);
-                out.extend_from_slice(&cropped);
-                continue;
-            }
-
             if packed_samples {
                 let mut unpacked = unpack_bytes_packed(
                     &channel_rows,
                     info.width,
                     h,
                     1,
-                    info.bits_per_sample,
+                    info.decoded_bits(),
                     file.parser.little_endian,
-                );
-                apply_photometric(
-                    &mut unpacked,
-                    info.photometric,
-                    info.bits_per_sample,
-                    file.parser.little_endian,
-                );
-                if x == 0 && w == info.width {
-                    out.extend_from_slice(&unpacked);
-                } else {
-                    let x_end = x_start.checked_add(x_len).ok_or_else(|| {
-                        BioFormatsError::Format("TIFF crop x range overflows".into())
-                    })?;
-                    for row in 0..h as usize {
-                        let row_start = checked_mul_usize(
-                            row,
-                            unpacked_channel_row_bytes,
-                            "TIFF channel row offset",
-                        )?;
-                        let row_end = row_start
-                            .checked_add(unpacked_channel_row_bytes)
-                            .ok_or_else(|| {
-                                BioFormatsError::Format("TIFF channel row range overflows".into())
-                            })?;
-                        let src = unpacked.get(row_start..row_end).ok_or_else(|| {
-                            BioFormatsError::InvalidData(format!(
-                                "TIFF decoded channel {channel} row {row} is missing"
-                            ))
-                        })?;
-                        out.extend_from_slice(src.get(x_start..x_end).ok_or_else(|| {
-                            BioFormatsError::Format("TIFF crop range is outside decoded row".into())
-                        })?);
-                    }
-                }
+                    x..x + w,
+                )?;
+                apply_photometric(&mut unpacked, info, file.parser.little_endian);
+                out.extend_from_slice(&unpacked);
                 continue;
             }
 
-            apply_photometric(
-                &mut channel_rows,
-                info.photometric,
-                info.bits_per_sample,
-                file.parser.little_endian,
-            );
+            apply_photometric(&mut channel_rows, info, file.parser.little_endian);
 
-            if x == 0 && w == info.width {
+            if jpeg2000_window
+                && !(x == 0 && w == info.width)
+                && channel_rows.len() != h as usize * x_len
+            {
+                return Err(BioFormatsError::InvalidData(format!(
+                    "TIFF decoded channel {channel} window is missing rows"
+                )));
+            }
+            if (x == 0 && w == info.width) || jpeg2000_window {
                 out.extend_from_slice(&channel_rows);
             } else {
                 let full_row = channel_row_bytes;
@@ -2842,28 +3541,25 @@ impl TiffReader {
         let planarize_rgb = should_planarize_chunky_rgb(info, self.path.as_deref());
 
         let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
-        let bytes_per_sample = (info.bits_per_sample as u32 + 7) / 8;
+        let bytes_per_sample = (info.decoded_bits() as u32 + 7) / 8;
         let effective_spp = info.samples_per_pixel as u32;
-        let subbyte = info.bits_per_sample < 8;
-        let packed_samples = info.bits_per_sample % 8 != 0;
-        let packed_tile_row_bytes =
-            packed_row_bytes(info.tile_width, effective_spp, info.bits_per_sample);
-        let unpacked_tile_row_bytes = (info.tile_width * effective_spp * bytes_per_sample) as usize;
-        let raw_tile_row_bytes = if packed_samples {
-            packed_tile_row_bytes
-        } else {
-            unpacked_tile_row_bytes
-        };
-        let raw_tile_data_bytes = raw_tile_row_bytes * info.tile_height as usize;
-        let tiles_across = (info.width + info.tile_width - 1) / info.tile_width;
+        let tile_stride =
+            checked_packed_row_bytes(info.tile_width, effective_spp, info.decoded_bits())?;
+        let raw_tile_data_bytes =
+            checked_mul_usize(tile_stride, info.tile_height as usize, "TIFF tile bytes")?;
+        let tiles_across = info.width.div_ceil(info.tile_width);
 
         let tx_start = x / info.tile_width;
-        let tx_end = (x + w + info.tile_width - 1) / info.tile_width;
+        let tx_end = (x + w).div_ceil(info.tile_width);
         let ty_start = y / info.tile_height;
-        let ty_end = (y + h + info.tile_height - 1) / info.tile_height;
+        let ty_end = (y + h).div_ceil(info.tile_height);
 
-        let out_row_bytes = (w * effective_spp * bytes_per_sample) as usize;
-        let mut out = vec![0u8; h as usize * out_row_bytes];
+        let out_row_bytes = checked_row_bytes(w, effective_spp, bytes_per_sample)?;
+        let len = checked_mul_usize(h as usize, out_row_bytes, "TIFF tiled crop")?;
+        let mut out = checked_vec_with_capacity(len, "TIFF tiled crop")?;
+        out.resize(len, 0);
+        let jpeg2000_window =
+            info.compression == Compression::Jpeg2000 && info.decoded_bits() % 8 == 0;
 
         for ty in ty_start..ty_end {
             for tx in tx_start..tx_end {
@@ -2873,7 +3569,17 @@ impl TiffReader {
                 }
                 let offset = info.tile_offsets[tile_idx];
                 let byte_count = info.tile_byte_counts[tile_idx] as usize;
-                let mut tile_data = if let Some(mut compressed) =
+                // A JPEG 2000 tile decodes only the part of it the request
+                // covers (the rectangle copy_tile_overlap copies).
+                let (tile_x0, tile_y0) = (tx * info.tile_width, ty * info.tile_height);
+                let window = jpeg2000_window.then(|| {
+                    let (sx, sy) = (x.saturating_sub(tile_x0), y.saturating_sub(tile_y0));
+                    let (dx, dy) = (tile_x0.saturating_sub(x), tile_y0.saturating_sub(y));
+                    let width = (info.tile_width - sx).min(w - dx);
+                    let height = (info.tile_height - sy).min(h - dy);
+                    (sx, sy, width, height)
+                });
+                let tile_data = if let Some(mut compressed) =
                     get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?
                 {
                     apply_fill_order(&mut compressed, info.fill_order, info.compression);
@@ -2883,7 +3589,7 @@ impl TiffReader {
                         raw_tile_data_bytes,
                         info.predictor,
                         effective_spp as u16,
-                        info.bits_per_sample,
+                        info.decoded_bits(),
                         info.tile_width,
                         info.tile_height,
                         file.parser.little_endian,
@@ -2891,62 +3597,29 @@ impl TiffReader {
                         info.nikon_compression_options.as_ref(),
                         jpeg_color_for(info),
                         info.jpeg2000_reduce,
+                        info.t4_options,
+                        window,
                     )?;
-                    normalize_decompressed_block(&mut decoded, raw_tile_data_bytes);
+                    if window.is_none() {
+                        normalize_decompressed_block(&mut decoded, raw_tile_data_bytes);
+                    }
                     decoded
+                } else if let Some((_, _, width, height)) = window {
+                    let row = checked_row_bytes(width, effective_spp, bytes_per_sample)?;
+                    vec![0; row * height as usize]
                 } else {
                     vec![0; raw_tile_data_bytes]
                 };
-                if subbyte {
-                    tile_data = unpack_bytes_subbyte(
-                        &tile_data,
-                        info.tile_width,
-                        info.tile_height,
-                        effective_spp,
-                        info.bits_per_sample,
-                    );
-                } else if packed_samples {
-                    tile_data = unpack_bytes_packed(
-                        &tile_data,
-                        info.tile_width,
-                        info.tile_height,
-                        effective_spp,
-                        info.bits_per_sample,
-                        file.parser.little_endian,
-                    );
-                }
-                apply_photometric(
-                    &mut tile_data,
-                    info.photometric,
-                    info.bits_per_sample,
+                copy_tile_overlap(
+                    info,
+                    &tile_data,
+                    effective_spp,
                     file.parser.little_endian,
-                );
-
-                // Determine overlap between tile and requested region
-                let tile_x0 = tx * info.tile_width;
-                let tile_y0 = ty * info.tile_height;
-
-                let src_x = x.saturating_sub(tile_x0) as usize;
-                let src_y = y.saturating_sub(tile_y0) as usize;
-                let dst_x = tile_x0.saturating_sub(x) as usize;
-                let dst_y = tile_y0.saturating_sub(y) as usize;
-
-                let copy_w = ((info.tile_width - src_x as u32).min(w - dst_x as u32)) as usize;
-                let copy_h = ((info.tile_height - src_y as u32).min(h - dst_y as u32)) as usize;
-                let copy_bytes = copy_w * effective_spp as usize * bytes_per_sample as usize;
-                let src_row_bytes = unpacked_tile_row_bytes;
-
-                for row in 0..copy_h {
-                    let src_off = ((src_y + row) * src_row_bytes)
-                        + src_x * effective_spp as usize * bytes_per_sample as usize;
-                    let dst_off = ((dst_y + row) * out_row_bytes)
-                        + dst_x * effective_spp as usize * bytes_per_sample as usize;
-                    if src_off + copy_bytes <= tile_data.len() && dst_off + copy_bytes <= out.len()
-                    {
-                        out[dst_off..dst_off + copy_bytes]
-                            .copy_from_slice(&tile_data[src_off..src_off + copy_bytes]);
-                    }
-                }
+                    (tile_x0, tile_y0),
+                    (x, y, w, h),
+                    window.is_some(),
+                    &mut out,
+                )?;
             }
         }
 
@@ -3012,7 +3685,7 @@ impl TiffReader {
                     tile_data_bytes,
                     info.predictor,
                     info.samples_per_pixel,
-                    info.bits_per_sample,
+                    info.decoded_bits(),
                     info.tile_width,
                     info.tile_height,
                     file.parser.little_endian,
@@ -3020,6 +3693,8 @@ impl TiffReader {
                     info.nikon_compression_options.as_ref(),
                     jpeg_color_for(info),
                     info.jpeg2000_reduce,
+                    info.t4_options,
+                    None,
                 )?;
                 normalize_decompressed_block(&mut tile_data, tile_data_bytes);
 
@@ -3077,32 +3752,31 @@ impl TiffReader {
         h: u32,
     ) -> Result<Vec<u8>> {
         let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
-        let bytes_per_sample = (info.bits_per_sample as u32 + 7) / 8;
-        let subbyte = info.bits_per_sample < 8;
-        let packed_samples = info.bits_per_sample % 8 != 0;
-        // For sub-byte planar samples, each tile stores packed bits (one sample per
-        // pixel) with byte-aligned rows; we unpack to one byte per sample below.
-        let tile_data_bytes = if packed_samples {
-            packed_row_bytes(info.tile_width, 1, info.bits_per_sample) * info.tile_height as usize
-        } else {
-            (info.tile_width * bytes_per_sample) as usize * info.tile_height as usize
-        };
-        let tile_row_bytes = (info.tile_width * bytes_per_sample) as usize;
-        let tiles_across = (info.width + info.tile_width - 1) / info.tile_width;
-        let tiles_down = (info.height + info.tile_height - 1) / info.tile_height;
+        let bytes_per_sample = (info.decoded_bits() as u32 + 7) / 8;
+        let tile_stride = checked_packed_row_bytes(info.tile_width, 1, info.decoded_bits())?;
+        let tile_data_bytes =
+            checked_mul_usize(tile_stride, info.tile_height as usize, "TIFF tile bytes")?;
+        let tiles_across = info.width.div_ceil(info.tile_width);
+        let tiles_down = info.height.div_ceil(info.tile_height);
         let tiles_per_channel = (tiles_across * tiles_down) as usize;
 
         let tx_start = x / info.tile_width;
-        let tx_end = (x + w + info.tile_width - 1) / info.tile_width;
+        let tx_end = (x + w).div_ceil(info.tile_width);
         let ty_start = y / info.tile_height;
-        let ty_end = (y + h + info.tile_height - 1) / info.tile_height;
+        let ty_end = (y + h).div_ceil(info.tile_height);
 
-        let out_row_bytes = (w * bytes_per_sample) as usize;
-        let mut out =
-            Vec::with_capacity(h as usize * out_row_bytes * info.samples_per_pixel as usize);
-
-        for channel in 0..info.samples_per_pixel as usize {
-            let mut channel_out = vec![0u8; h as usize * out_row_bytes];
+        let out_row_bytes = checked_row_bytes(w, 1, bytes_per_sample)?;
+        let channel_len = checked_mul_usize(h as usize, out_row_bytes, "TIFF tile channel")?;
+        let len = checked_mul_usize(
+            channel_len,
+            info.samples_per_pixel as usize,
+            "TIFF tiled crop",
+        )?;
+        let mut out = checked_vec_with_capacity(len, "TIFF tiled crop")?;
+        out.resize(len, 0);
+        let jpeg2000_window =
+            info.compression == Compression::Jpeg2000 && info.decoded_bits() % 8 == 0;
+        for (channel, channel_out) in out.chunks_exact_mut(channel_len).enumerate() {
             for ty in ty_start..ty_end {
                 for tx in tx_start..tx_end {
                     let spatial_tile_idx = (ty * tiles_across + tx) as usize;
@@ -3114,7 +3788,17 @@ impl TiffReader {
                     }
                     let offset = info.tile_offsets[tile_idx];
                     let byte_count = info.tile_byte_counts[tile_idx] as usize;
-                    let mut tile_data = if let Some(mut compressed) =
+                    // A JPEG 2000 tile decodes only the part of it the
+                    // request covers (the rectangle copy_tile_overlap copies).
+                    let (tile_x0, tile_y0) = (tx * info.tile_width, ty * info.tile_height);
+                    let window = jpeg2000_window.then(|| {
+                        let (sx, sy) = (x.saturating_sub(tile_x0), y.saturating_sub(tile_y0));
+                        let (dx, dy) = (tile_x0.saturating_sub(x), tile_y0.saturating_sub(y));
+                        let width = (info.tile_width - sx).min(w - dx);
+                        let height = (info.tile_height - sy).min(h - dy);
+                        (sx, sy, width, height)
+                    });
+                    let tile_data = if let Some(mut compressed) =
                         get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?
                     {
                         apply_fill_order(&mut compressed, info.fill_order, info.compression);
@@ -3124,7 +3808,7 @@ impl TiffReader {
                             tile_data_bytes,
                             info.predictor,
                             1,
-                            info.bits_per_sample,
+                            info.decoded_bits(),
                             info.tile_width,
                             info.tile_height,
                             file.parser.little_endian,
@@ -3132,63 +3816,30 @@ impl TiffReader {
                             info.nikon_compression_options.as_ref(),
                             jpeg_color_for(info),
                             info.jpeg2000_reduce,
+                            info.t4_options,
+                            window,
                         )?;
-                        normalize_decompressed_block(&mut decoded, tile_data_bytes);
+                        if window.is_none() {
+                            normalize_decompressed_block(&mut decoded, tile_data_bytes);
+                        }
                         decoded
+                    } else if let Some((_, _, width, height)) = window {
+                        vec![0; checked_row_bytes(width, 1, bytes_per_sample)? * height as usize]
                     } else {
                         vec![0; tile_data_bytes]
                     };
-                    if subbyte {
-                        // Unpack the packed bits of this tile to one byte per sample.
-                        tile_data = unpack_bytes_subbyte(
-                            &tile_data,
-                            info.tile_width,
-                            info.tile_height,
-                            1,
-                            info.bits_per_sample,
-                        );
-                    } else if packed_samples {
-                        tile_data = unpack_bytes_packed(
-                            &tile_data,
-                            info.tile_width,
-                            info.tile_height,
-                            1,
-                            info.bits_per_sample,
-                            file.parser.little_endian,
-                        );
-                    }
-                    apply_photometric(
-                        &mut tile_data,
-                        info.photometric,
-                        info.bits_per_sample,
+                    copy_tile_overlap(
+                        info,
+                        &tile_data,
+                        1,
                         file.parser.little_endian,
-                    );
-
-                    let tile_x0 = tx * info.tile_width;
-                    let tile_y0 = ty * info.tile_height;
-                    let src_x = x.saturating_sub(tile_x0) as usize;
-                    let src_y = y.saturating_sub(tile_y0) as usize;
-                    let dst_x = tile_x0.saturating_sub(x) as usize;
-                    let dst_y = tile_y0.saturating_sub(y) as usize;
-                    let copy_w = ((info.tile_width - src_x as u32).min(w - dst_x as u32)) as usize;
-                    let copy_h = ((info.tile_height - src_y as u32).min(h - dst_y as u32)) as usize;
-                    let copy_bytes = copy_w * bytes_per_sample as usize;
-
-                    for row in 0..copy_h {
-                        let src_off =
-                            ((src_y + row) * tile_row_bytes) + src_x * bytes_per_sample as usize;
-                        let dst_off =
-                            ((dst_y + row) * out_row_bytes) + dst_x * bytes_per_sample as usize;
-                        if src_off + copy_bytes <= tile_data.len()
-                            && dst_off + copy_bytes <= channel_out.len()
-                        {
-                            channel_out[dst_off..dst_off + copy_bytes]
-                                .copy_from_slice(&tile_data[src_off..src_off + copy_bytes]);
-                        }
-                    }
+                        (tile_x0, tile_y0),
+                        (x, y, w, h),
+                        window.is_some(),
+                        channel_out,
+                    )?;
                 }
             }
-            out.extend_from_slice(&channel_out);
         }
 
         Ok(out)
@@ -3209,6 +3860,9 @@ impl TiffReader {
         let images = parse_ome_tiff_images(xml);
         let first_companion = images
             .iter()
+            // Omitted images do not participate in plane mapping or UUID
+            // resolution. Their stale filenames cannot back the reader.
+            .filter(|img| !img.tiff_data.iter().any(|td| td.plane_count == Some(0)))
             .flat_map(|img| img.tiff_data.iter())
             .find_map(|td| td.filename.as_deref())
             .and_then(|name| resolve_companion_path(base_dir, name))
@@ -3222,6 +3876,7 @@ impl TiffReader {
         let parser = TiffParser::new(BufReader::new(f))?;
         let little_endian = parser.little_endian;
         let mut tf = TiffFile {
+            sub_indices: HashMap::new(),
             parser,
             ifds: Vec::new(),
         };
@@ -3238,7 +3893,7 @@ impl TiffReader {
         self.current_resolution = 0;
         self.current_public_series = 0;
         self.current_resolution_metadata = None;
-        Ok(())
+        self.parse_sub_ifds()
     }
 }
 
@@ -3328,6 +3983,57 @@ fn split_channels(
     Ok(out)
 }
 
+// TIFF Technical Note 3 uses a 5/10 or 7/16 exponent/fraction layout.
+// Rebase the exponent exactly, including subnormal values and signed zero.
+fn expand_tiff_float(raw: u32, bits: u16) -> u32 {
+    let (mantissa, exponent) = if bits == 16 { (10, 5) } else { (16, 7) };
+    let sign = (raw >> (bits - 1)) << 31;
+    let max_exp = (1u32 << exponent) - 1;
+    let bias_delta = 127 - (max_exp >> 1);
+    let mut exp = (raw >> mantissa) & max_exp;
+    let mut fraction = raw & ((1 << mantissa) - 1);
+    if exp == max_exp {
+        exp = 255;
+    } else if exp != 0 {
+        exp += bias_delta;
+    } else if fraction != 0 {
+        let shift = mantissa + 1 - (32 - fraction.leading_zeros());
+        fraction = (fraction << shift) ^ (1 << mantissa);
+        exp = bias_delta + 1 - shift;
+    }
+    sign | (exp << 23) | (fraction << (23 - mantissa))
+}
+
+fn widen_samples(data: Vec<u8>, info: &IfdInfo, le: bool) -> Result<Vec<u8>> {
+    let width = usize::from(info.bits_per_sample.div_ceil(8));
+    let size = checked_mul_usize(data.len() / width, 4, "TIFF widened samples")?;
+    let mut out = checked_vec_with_capacity(size, "TIFF widened samples")?;
+    for bytes in data.chunks_exact(width) {
+        let mut word = [0; 4];
+        let raw = if le {
+            word[..width].copy_from_slice(bytes);
+            u32::from_le_bytes(word)
+        } else {
+            word[4 - width..].copy_from_slice(bytes);
+            u32::from_be_bytes(word)
+        };
+        let expanded = match info.sample_format {
+            3 => expand_tiff_float(raw, info.bits_per_sample),
+            2 => {
+                let shift = 32 - info.bits_per_sample;
+                (((raw << shift) as i32) >> shift) as u32
+            }
+            _ => raw,
+        };
+        out.extend(if le {
+            expanded.to_le_bytes()
+        } else {
+            expanded.to_be_bytes()
+        });
+    }
+    Ok(out)
+}
+
 fn pixel_type_from_bps_format(
     bps: u16,
     sample_format: u16,
@@ -3352,20 +4058,14 @@ fn pixel_type_from_bps_format(
     match (rounded, sample_format) {
         (8, 2) => PixelType::Int8,
         (8, _) => PixelType::Uint8,
-        // 16-bit is exposed as a 2-byte integer type to stay consistent with the
-        // ceil(bits/8)=2 byte stride; there is no Float16 type in this crate.
+        (16, 3) => PixelType::Float32,
         (16, 2) => PixelType::Int16,
         (16, _) => PixelType::Uint16,
-        // 24-bit float (e.g. some FITS/scientific encodings): Java maps to FLOAT.
-        // NOTE: the unpacking stride for 24-bit is 3 bytes (ceil(24/8)) whereas
-        // Float32 is 4 bytes; 24-bit samples are vanishingly rare in practice.
         (24, _) => PixelType::Float32,
         (32, 2) => PixelType::Int32,
         (32, 3) => PixelType::Float32,
         (32, _) => PixelType::Uint32,
         (64, 3) => PixelType::Float64,
-        // 64-bit integer data is unsupported (no Int64/Uint64 type); Java throws
-        // for this case. Keep the prior fallback rather than mis-report a stride.
         _ => PixelType::Uint8,
     }
 }
@@ -3443,89 +4143,132 @@ fn get_tile_bytes_or_zero<R: Read + Seek>(
     Ok(Some(buf))
 }
 
-fn jpeg2000_resolution_levels_from_tiff_ifd<R: Read + Seek>(
-    reader: &mut R,
+/// Read only JP2 box headers and codestream marker headers up to COD.
+/// The first strip may contain the entire image. Do not copy the other
+/// offsets or materialize the compressed image during metadata discovery.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Jpeg2000Layout {
+    levels: u8,
+    x0: u32,
+    y0: u32,
+}
+
+// Each TIFF tile or strip is an independent JPEG 2000 grid. Reduce
+// its endpoints separately, including the visible part of the last block.
+fn reduced_grid(length: u32, block: u32, origin: u32, level: u8) -> (u32, u32) {
+    let block = block.max(1);
+    let scale = 1u64 << level.min(32);
+    let start = u64::from(origin);
+    let reduced =
+        |n: u32| ((start + u64::from(n)).div_ceil(scale) - start.div_ceil(scale)).max(1) as u32;
+    let full = length.saturating_sub(1) / block;
+    let step = reduced(block);
+    (full * step + reduced(length - full * block), step)
+}
+
+fn jpeg2000_layout_from_tiff_ifd<R: Read + Seek>(
+    reader: &mut BufReader<R>,
     ifd: &Ifd,
-) -> Result<Option<u8>> {
-    let (offset, byte_count) = if ifd.is_tiled() {
-        let offsets = ifd.get_vec_u64(tag::TILE_OFFSETS);
-        let counts = ifd.get_vec_u64(tag::TILE_BYTE_COUNTS);
-        match (offsets.first(), counts.first()) {
-            (Some(&offset), Some(&count)) => (offset, count as usize),
-            _ => return Ok(None),
-        }
+) -> Result<Option<Jpeg2000Layout>> {
+    let (offset_tag, count_tag) = if ifd.is_tiled() {
+        (tag::TILE_OFFSETS, tag::TILE_BYTE_COUNTS)
     } else {
-        let offsets = ifd.get_vec_u64(tag::STRIP_OFFSETS);
-        let counts = ifd.get_vec_u64(tag::STRIP_BYTE_COUNTS);
-        match (offsets.first(), counts.first()) {
-            (Some(&offset), Some(&count)) => (offset, count as usize),
-            _ => return Ok(None),
-        }
+        (tag::STRIP_OFFSETS, tag::STRIP_BYTE_COUNTS)
     };
-    let Some(data) = get_tile_bytes_or_zero(reader, offset, byte_count)? else {
+    let (Some(offset), Some(count)) = (ifd.get_u64(offset_tag), ifd.get_u64(count_tag)) else {
         return Ok(None);
     };
-    Ok(jpeg2000_resolution_levels_from_bytes(&data))
-}
-
-fn jpeg2000_codestream_offset(data: &[u8]) -> Option<usize> {
-    if data.len() >= 2 && data[..2] == [0xff, 0x4f] {
-        return Some(0);
+    let end = reader
+        .seek(SeekFrom::End(0))?
+        .min(offset.saturating_add(count));
+    let mut pos = offset;
+    let mut remaining = end.saturating_sub(pos);
+    if remaining < 8 {
+        return Ok(None);
     }
-    let mut pos = 0usize;
-    while pos.checked_add(8)? <= data.len() {
-        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().ok()?) as usize;
-        let typ = &data[pos + 4..pos + 8];
-        let (header, box_len) = if len == 1 {
-            if pos.checked_add(16)? > data.len() {
-                return None;
+    reader.seek(SeekFrom::Start(pos))?;
+    let mut header = [0; 8];
+    reader.read_exact(&mut header)?;
+    if header.starts_with(&[0xff, 0x4f]) {
+        reader.seek_relative(-6)?;
+        remaining -= 2;
+    } else {
+        loop {
+            let size = u32::from_be_bytes(header[..4].try_into().unwrap());
+            let (len, prefix) = match size {
+                0 => (remaining, 8),
+                1 if remaining >= 16 => {
+                    let mut extended = [0; 8];
+                    reader.read_exact(&mut extended)?;
+                    (u64::from_be_bytes(extended), 16)
+                }
+                _ => (u64::from(size), 8),
+            };
+            if len < prefix || len > remaining {
+                return Ok(None);
             }
-            (
-                16usize,
-                u64::from_be_bytes(data[pos + 8..pos + 16].try_into().ok()?) as usize,
-            )
-        } else if len == 0 {
-            (8usize, data.len().saturating_sub(pos))
-        } else {
-            (8usize, len)
-        };
-        if box_len < header || pos.checked_add(box_len)? > data.len() {
-            return None;
+            if &header[4..] == b"jp2c" {
+                remaining = len - prefix;
+                if remaining < 2 {
+                    return Ok(None);
+                }
+                let mut soc = [0; 2];
+                reader.read_exact(&mut soc)?;
+                if soc != [0xff, 0x4f] {
+                    return Ok(None);
+                }
+                remaining -= 2;
+                break;
+            }
+            remaining -= len;
+            if remaining < 8 {
+                return Ok(None);
+            }
+            pos += len;
+            reader.seek(SeekFrom::Start(pos))?;
+            reader.read_exact(&mut header)?;
         }
-        if typ == b"jp2c" {
-            return Some(pos + header);
-        }
-        pos += box_len;
     }
-    None
-}
 
-fn jpeg2000_resolution_levels_from_bytes(data: &[u8]) -> Option<u8> {
-    let mut pos = jpeg2000_codestream_offset(data)?;
-    if data.get(pos..pos + 2)? != [0xff, 0x4f] {
-        return None;
+    let mut layout = Jpeg2000Layout::default();
+    while remaining >= 4 {
+        let mut marker = [0; 4];
+        reader.read_exact(&mut marker)?;
+        if marker[0] != 0xff || matches!(marker[1], 0x90 | 0x93 | 0xd9) {
+            break;
+        }
+        let len = u16::from_be_bytes([marker[2], marker[3]]);
+        if len < 2 || u64::from(len) + 2 > remaining {
+            break;
+        }
+        if marker[1] == 0x52 {
+            if len < 8 {
+                break;
+            }
+            let mut coding_style = [0; 6];
+            reader.read_exact(&mut coding_style)?;
+            // ISO 15444-1 allows at most 32 decomposition levels and
+            // OpenJPEG rejects more. Do not clone directories per level
+            // for a value that can never decode.
+            if coding_style[5] > 32 {
+                return Ok(None);
+            }
+            layout.levels = coding_style[5];
+            return Ok(Some(layout));
+        }
+        remaining -= u64::from(len) + 2;
+        if marker[1] == 0x51 && len >= 20 {
+            // SIZ: Rsiz, Xsiz, Ysiz, XOsiz, YOsiz.
+            let mut siz = [0; 18];
+            reader.read_exact(&mut siz)?;
+            layout.x0 = u32::from_be_bytes(siz[10..14].try_into().unwrap());
+            layout.y0 = u32::from_be_bytes(siz[14..18].try_into().unwrap());
+            reader.seek_relative(i64::from(len) - 20)?;
+        } else {
+            reader.seek_relative(i64::from(len) - 2)?;
+        }
     }
-    pos += 2;
-    while pos + 4 <= data.len() {
-        if data[pos] != 0xff {
-            return None;
-        }
-        let marker = data[pos + 1];
-        pos += 2;
-        if matches!(marker, 0x90 | 0x93 | 0xd9) {
-            return None;
-        }
-        let len = u16::from_be_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
-        if len < 2 || pos + len > data.len() {
-            return None;
-        }
-        let body = &data[pos + 2..pos + len];
-        if marker == 0x52 {
-            return body.get(5).copied();
-        }
-        pos += len;
-    }
-    None
+    Ok(None)
 }
 
 fn normalize_decompressed_block(decoded: &mut Vec<u8>, expected: usize) {
@@ -3666,6 +4409,31 @@ fn apply_fill_order(data: &mut [u8], fill_order: u16, compression: Compression) 
     }
 }
 
+fn ome_uuid_value(body: &str) -> Option<String> {
+    use quick_xml::events::Event;
+    // Most UUIDs are plain text. XML character data can also be split
+    // across comments, CDATA and character references.
+    if !body.contains('<') {
+        let value = crate::common::xml::decode_xml_escaped_str(body.trim());
+        return (!value.is_empty()).then_some(value);
+    }
+    let mut reader = quick_xml::Reader::from_str(body);
+    let mut value = String::new();
+    loop {
+        match reader.read_event().ok()? {
+            Event::Text(text) => value.push_str(&text.decode().ok()?),
+            Event::CData(text) => value.push_str(&text.decode().ok()?),
+            Event::GeneralRef(reference) => {
+                value.push_str(&crate::common::xml::decode_xml_ref(&reference)?);
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_owned())
+}
+
 fn parse_ome_tiff_images(xml: &str) -> Vec<OmeTiffImage> {
     let mut images = Vec::new();
     let image_positions = start_tag_positions(xml, "Image");
@@ -3744,9 +4512,8 @@ fn parse_ome_tiff_images(xml: &str) -> Vec<OmeTiffImage> {
                     let uuid = uuid_pos.and_then(|up| {
                         let tag = start_tag_at(body, up);
                         let start = up + tag.len();
-                        let end = body[start..].find("</UUID>").map(|rel| start + rel)?;
-                        let value = body[start..end].trim();
-                        (!value.is_empty()).then(|| value.to_string())
+                        let end = matching_end_tag_start(body, up, "UUID")?;
+                        ome_uuid_value(body.get(start..end)?)
                     });
                     (filename, uuid)
                 };
@@ -3763,6 +4530,7 @@ fn parse_ome_tiff_images(xml: &str) -> Vec<OmeTiffImage> {
             .collect();
 
         images.push(OmeTiffImage {
+            xml_index: image_idx,
             size_x,
             size_y,
             size_z,
@@ -3780,66 +4548,113 @@ fn parse_ome_tiff_images(xml: &str) -> Vec<OmeTiffImage> {
     images
 }
 
-/// Open a companion TIFF and read the `IfdInfo` for the IFD a given external
-/// plane points at. Used to derive sample-layout metadata (RGB/indexed/LUT) when
-/// every plane of an OME image lives in companion files (binary-only OME-TIFF).
-fn external_plane_ifd_info(plane: &ExternalPlane) -> Option<IfdInfo> {
-    let f = File::open(&plane.path).ok()?;
-    let parser = TiffParser::new(BufReader::new(f)).ok()?;
-    let little_endian = parser.little_endian;
-    let mut tf = TiffFile {
-        parser,
-        ifds: Vec::new(),
-    };
-    tf.ifds = tf.parser.read_ifds().ok()?;
-    let ifd = tf.ifds.get(plane.ifd).or_else(|| tf.ifds.first())?;
-    TiffReader::ifd_info(ifd, little_endian).ok()
+/// OMETiffReader builds one UUID table across all images before mapping
+/// planes. A UUID-only entry can precede the entry declaring its FileName.
+struct CompanionPaths<'a> {
+    by_name: HashMap<&'a str, Option<PathBuf>>,
+    names_by_uuid: HashMap<&'a str, &'a str>,
 }
 
-/// Resolve, for each `<TiffData>`, the companion file its pixels live in (if any).
-/// Returns `None` for a TiffData whose pixels are in the current file (no
-/// `<UUID FileName>`, or a FileName equal to the current file). Returns
-/// `Some(path)` for a companion file that exists. A FileName that does not
-/// resolve to an existing file is a format error, matching Java Bio-Formats'
-/// OMETiffReader `setId` behavior.
-fn resolve_tiff_data_companions(
-    image: &OmeTiffImage,
-    base_dir: Option<&Path>,
-    current_path: Option<&Path>,
-    current_uuid: Option<&str>,
-) -> Result<Vec<Option<Option<PathBuf>>>> {
-    image
-        .tiff_data
-        .iter()
-        .map(|td| {
-            let Some(name) = td.filename.as_deref() else {
-                return Ok(None); // pixels in current file
-            };
-            let resolved = resolve_companion_path(base_dir, name);
-            // If the FileName points back at the current file, treat as local.
-            if let (Some(resolved), Some(cur)) = (resolved.as_ref(), current_path) {
-                if paths_equal(resolved, cur) {
-                    return Ok(None);
+impl<'a> CompanionPaths<'a> {
+    fn new(
+        images: &'a [OmeTiffImage],
+        base_dir: Option<&Path>,
+        current_path: Option<&Path>,
+        current_uuid: Option<&str>,
+    ) -> Result<Self> {
+        let mut by_name = HashMap::new();
+        let mut names_by_uuid = HashMap::new();
+        let mut local = current_uuid;
+        let mut has_unbound = false;
+        for image in images {
+            if image.tiff_data.iter().any(|td| td.plane_count == Some(0)) {
+                continue;
+            }
+            for td in &image.tiff_data {
+                let Some(name) = td.filename.as_deref() else {
+                    has_unbound |= td.uuid.is_some();
+                    continue;
+                };
+                // Repeated planes in one file need only one filesystem lookup.
+                if let std::collections::hash_map::Entry::Vacant(slot) = by_name.entry(name) {
+                    let path = match resolve_companion_path(base_dir, name) {
+                        Some(path) if current_path.is_some_and(|cur| paths_equal(&path, cur)) => {
+                            None
+                        }
+                        Some(path) => Some(path),
+                        // A renamed local file is a fallback for this UUID
+                        // only. Never cache it as an alias for other UUIDs.
+                        None if td.uuid.as_deref() == current_uuid => continue,
+                        None => {
+                            let uuid = td
+                                .uuid
+                                .as_deref()
+                                .map(|u| format!(" associated with UUID {u}"))
+                                .unwrap_or_default();
+                            return Err(BioFormatsError::Format(format!(
+                                "Missing file {name}{uuid}."
+                            )));
+                        }
+                    };
+                    slot.insert(path);
+                }
+                if let Some(uuid) = td.uuid.as_deref() {
+                    if by_name[name].is_none() {
+                        local.get_or_insert(uuid);
+                    }
+                    if let Some(previous) = names_by_uuid.insert(uuid, name) {
+                        if previous != name {
+                            let same = match (&by_name[previous], &by_name[name]) {
+                                (Some(a), Some(b)) => paths_equal(a, b),
+                                (None, None) => true,
+                                _ => false,
+                            };
+                            if !same {
+                                return Err(BioFormatsError::Format(format!(
+                                    "Inconsistent filenames for UUID {uuid}: {name} does not match {previous}."
+                                )));
+                            }
+                        }
+                    }
                 }
             }
-            if resolved.is_none() && td.uuid.as_deref() == current_uuid {
-                return Ok(None);
-            }
-            match resolved {
-                Some(path) => Ok(Some(Some(path))),
-                None => {
-                    let uuid = td
-                        .uuid
-                        .as_deref()
-                        .map(|u| format!(" associated with UUID {u}"))
-                        .unwrap_or_default();
-                    Err(BioFormatsError::Format(format!(
-                        "Missing file {name}{uuid}."
-                    )))
+        }
+        // A missing binding must not silently substitute this TIFF's IFD
+        // for a different file's plane. With no root UUID, Java treats the
+        // first unbound UUID as local. A standalone XML has no local IFD.
+        if has_unbound {
+            for image in images {
+                if image.tiff_data.iter().any(|td| td.plane_count == Some(0)) {
+                    continue;
+                }
+                for td in &image.tiff_data {
+                    let Some(uuid) = td.uuid.as_deref() else {
+                        continue;
+                    };
+                    if td.filename.is_none()
+                        && !names_by_uuid.contains_key(uuid)
+                        && (current_path.is_none() || *local.get_or_insert(uuid) != uuid)
+                    {
+                        return Err(BioFormatsError::Format(format!(
+                            "Missing filename for UUID {uuid}."
+                        )));
+                    }
                 }
             }
+        }
+        Ok(Self {
+            by_name,
+            names_by_uuid,
         })
-        .collect()
+    }
+
+    fn for_plane(&self, td: &OmeTiffData) -> Option<&PathBuf> {
+        let name = td
+            .filename
+            .as_deref()
+            .or_else(|| self.names_by_uuid.get(td.uuid.as_deref()?).copied())?;
+        self.by_name.get(name)?.as_ref()
+    }
 }
 
 /// Compare two paths by canonicalised form when possible, falling back to a
@@ -3901,20 +4716,27 @@ fn resolve_companion_path(base_dir: Option<&Path>, filename: &str) -> Option<Pat
 
 /// Build both the local logical-plane -> IFD map and the logical-plane ->
 /// companion-file map for one OME image. `companions[i]` describes where
-/// `image.tiff_data[i]`'s pixels live (see `resolve_tiff_data_companions`).
+/// `image.tiff_data[i]`'s pixels live (see `CompanionPaths`).
 fn build_ome_plane_maps(
     image: &OmeTiffImage,
     physical_ifd_count: usize,
-    companions: &[Option<Option<PathBuf>>],
-) -> (Vec<Option<usize>>, Vec<Option<ExternalPlane>>) {
+    companions: &[Option<&PathBuf>],
+) -> Result<(Vec<Option<usize>>, Vec<Option<ExternalPlane>>)> {
     let plane_count = image
         .size_z
         .saturating_mul(image.effective_c)
         .saturating_mul(image.size_t) as usize;
-    let mut map = vec![None; plane_count];
-    let mut external: Vec<Option<ExternalPlane>> = vec![None; plane_count];
+    let mut map = checked_vec_with_capacity(plane_count, "OME local plane map")?;
+    let mut external = if companions.iter().any(Option::is_some) {
+        let mut slots = checked_vec_with_capacity(plane_count, "OME external plane map")?;
+        slots.resize(plane_count, None);
+        slots
+    } else {
+        Vec::new()
+    };
+    map.resize(plane_count, None);
     if plane_count == 0 {
-        return (map, external);
+        return Ok((map, external));
     }
 
     if image.tiff_data.is_empty() {
@@ -3923,7 +4745,7 @@ fn build_ome_plane_maps(
                 *slot = Some(plane);
             }
         }
-        return (map, external);
+        return Ok((map, external));
     }
 
     let mut z_one_indexed: Option<bool> = None;
@@ -3950,106 +4772,81 @@ fn build_ome_plane_maps(
         }
     }
 
-    // For each TiffData index, where do its pixels live? The closure returns
-    // `None` for a local TiffData (pixels in the current file) and `Some(opt)`
-    // for a companion TiffData (`opt` = resolved path, or `None` if missing).
-    let companion_for =
-        |i: usize| -> Option<&Option<PathBuf>> { companions.get(i).and_then(|c| c.as_ref()) };
-
-    let mut explicit_starts = vec![false; plane_count];
-    for (i, td) in image.tiff_data.iter().enumerate() {
-        let (first_z, first_c, first_t) =
+    let logical_start = |td: &OmeTiffData| {
+        let (z, c, t) =
             normalize_ome_tiff_coordinates(td, z_one_indexed, c_one_indexed, t_one_indexed);
-        if let Some(logical) = ome_plane_index(
-            first_z,
-            first_c,
-            first_t,
+        ome_plane_index(
+            z,
+            c,
+            t,
             image.size_z,
             image.effective_c,
             image.size_t,
             image.dimension_order,
-        ) {
-            explicit_starts[logical] = true;
-            match companion_for(i) {
-                // Pixels in a companion file: record (or leave blank if missing).
-                Some(comp) => {
-                    if let Some(path) = comp {
-                        external[logical] = Some(ExternalPlane {
-                            path: path.clone(),
-                            ifd: td.ifd,
-                        });
-                    }
-                }
-                // Pixels in the current file.
-                None => {
-                    if td.ifd < physical_ifd_count {
-                        map[logical] = Some(td.ifd);
-                    }
-                }
-            }
-        }
-    }
-
+        )
+    };
+    // OMETiffReader fills an omitted PlaneCount up to the next previously
+    // confirmed plane. Explicit ranges confirm every member, implicit ones
+    // only their first. Future explicit records must not truncate an earlier
+    // fill, since a later replacement need not cover its entire tail.
+    let mut certain = image
+        .tiff_data
+        .iter()
+        .any(|td| td.plane_count.is_none())
+        .then(|| vec![false; plane_count]);
+    let mut implicit_end = 0;
     for (i, td) in image.tiff_data.iter().enumerate() {
-        let (first_z, first_c, first_t) =
-            normalize_ome_tiff_coordinates(td, z_one_indexed, c_one_indexed, t_one_indexed);
-        let Some(start_logical) = ome_plane_index(
-            first_z,
-            first_c,
-            first_t,
-            image.size_z,
-            image.effective_c,
-            image.size_t,
-            image.dimension_order,
-        ) else {
+        let Some(start_logical) = logical_start(td) else {
             continue;
         };
-        let companion = companion_for(i);
-        let limit = td
-            .plane_count
-            .unwrap_or_else(|| plane_count.saturating_sub(start_logical));
-        let mut z = first_z;
-        let mut c = first_c;
-        let mut t = first_t;
+        let companion = companions[i];
+        let available = plane_count - start_logical;
+        let limit = td.plane_count.unwrap_or(available).min(available);
+        if let Some(certain) = &mut certain {
+            if td.plane_count.is_some() {
+                certain[start_logical..start_logical + limit].fill(true);
+            } else if i >= implicit_end {
+                // Consecutive implicit records can share one scan. Each new
+                // start replaces the preceding fill through the next boundary.
+                implicit_end = i;
+                for next in image.tiff_data[i..]
+                    .iter()
+                    .take_while(|d| d.plane_count.is_none())
+                {
+                    if let Some(index) = logical_start(next) {
+                        certain[index] = true;
+                    }
+                    implicit_end += 1;
+                }
+            }
+        }
+        // The logical index already follows DimensionOrder, so advancing
+        // one plane increments the index in all six orders.
         for offset in 0..limit {
-            if offset > 0 && !advance_ome_plane(&mut z, &mut c, &mut t, image) {
+            let logical = start_logical + offset;
+            if offset > 0
+                && td.plane_count.is_none()
+                && certain.as_ref().is_some_and(|c| c[logical])
+            {
                 break;
             }
-            let Some(logical) = ome_plane_index(
-                z,
-                c,
-                t,
-                image.size_z,
-                image.effective_c,
-                image.size_t,
-                image.dimension_order,
-            ) else {
-                break;
-            };
-            if offset > 0 && td.plane_count.is_none() && explicit_starts[logical] {
-                break;
-            }
-            let ifd_index = td.ifd + offset;
-            match companion {
-                Some(comp) => {
-                    if let Some(path) = comp {
-                        external[logical] = Some(ExternalPlane {
-                            path: path.clone(),
-                            ifd: ifd_index,
-                        });
-                    }
-                }
-                None => {
-                    if ifd_index >= physical_ifd_count {
-                        break;
-                    }
-                    map[logical] = Some(ifd_index);
-                }
+            // Java replaces the entire plane binding when a later explicit
+            // TiffData overlaps an earlier range. A stale companion would
+            // otherwise take precedence even over a valid local directory.
+            // checked_add keeps an overflowing IFD unbound on 32-bit hosts.
+            let ifd = td.ifd.checked_add(offset);
+            map[logical] = ifd.filter(|&n| companion.is_none() && n < physical_ifd_count);
+            if let Some(slot) = external.get_mut(logical) {
+                *slot = companion.zip(ifd).map(|(path, ifd)| ExternalPlane {
+                    sub_offset: None,
+                    path: path.clone(),
+                    ifd,
+                });
             }
         }
     }
 
-    (map, external)
+    Ok((map, external))
 }
 
 fn normalize_ome_tiff_coordinates(
@@ -4108,7 +4905,9 @@ fn xml_attr(tag_text: &str, attr: &str) -> Option<String> {
             i += 1;
         }
         if local_xml_name(name).eq_ignore_ascii_case(attr) {
-            return Some(tag_text[value_start..i].to_string());
+            return Some(crate::common::xml::decode_xml_escaped_str(
+                &tag_text[value_start..i],
+            ));
         }
         i += usize::from(i < bytes.len());
     }
@@ -4370,6 +5169,22 @@ fn next_xml_tag<'a>(xml: &'a str, from: usize) -> Option<XmlTag<'a>> {
     let mut search_from = from;
     while let Some(rel) = xml.get(search_from..)?.find('<') {
         let pos = search_from + rel;
+        // Literal markup inside a description or commented-out TiffData
+        // must never be treated as a physical file or plane reference.
+        let rest = &xml[pos..];
+        let terminator = if rest.starts_with("<!--") {
+            Some("-->")
+        } else if rest.starts_with("<![CDATA[") {
+            Some("]]>")
+        } else if rest.starts_with("<?") {
+            Some("?>")
+        } else {
+            None
+        };
+        if let Some(end) = terminator {
+            search_from = pos + rest.find(end)? + end.len();
+            continue;
+        }
         if let Some(tag) = parse_xml_tag_at(xml, pos) {
             return Some(tag);
         }
@@ -4462,7 +5277,7 @@ fn parse_ome_pixel_type(value: &str) -> (PixelType, u8) {
     }
 }
 
-fn ome_plane_index(
+pub(super) fn ome_plane_index(
     z: u32,
     c: u32,
     t: u32,
@@ -4484,53 +5299,53 @@ fn ome_plane_index(
     } as usize)
 }
 
-fn advance_ome_plane(z: &mut u32, c: &mut u32, t: &mut u32, image: &OmeTiffImage) -> bool {
-    fn advance_axis(value: &mut u32, limit: u32) -> bool {
-        *value += 1;
-        if *value < limit {
-            true
-        } else {
-            *value = 0;
-            false
-        }
+// A compressed tile needs full decompression, but only the overlap with
+// the requested window needs expansion and photometric conversion. Use
+// the same offsets for chunky tiles and for each separate color plane.
+// `windowed`: `tile` holds only the overlap rectangle (byte-aligned
+// samples), as decoded for a JPEG 2000 tile window.
+fn copy_tile_overlap(
+    info: &IfdInfo,
+    tile: &[u8],
+    samples: u32,
+    le: bool,
+    (tx, ty): (u32, u32),
+    (x, y, w, h): (u32, u32, u32, u32),
+    windowed: bool,
+    out: &mut [u8],
+) -> Result<()> {
+    let (sx, sy) = (x.saturating_sub(tx), y.saturating_sub(ty));
+    let (dx, dy) = (tx.saturating_sub(x), ty.saturating_sub(y));
+    let width = (info.tile_width - sx).min(w - dx);
+    let height = (info.tile_height - sy).min(h - dy);
+    let bytes = usize::from(info.decoded_bits().div_ceil(8)) * samples as usize;
+    let stride = checked_packed_row_bytes(info.tile_width, samples, info.decoded_bits())?;
+    let row_len = width as usize * bytes;
+    let expanded;
+    let (source, step) = if windowed {
+        (tile, row_len)
+    } else if info.decoded_bits() % 8 != 0 {
+        let source = &tile[sy as usize * stride..];
+        expanded = unpack_bytes_packed(
+            source,
+            info.tile_width,
+            height,
+            samples,
+            info.decoded_bits(),
+            le,
+            sx..sx + width,
+        )?;
+        (expanded.as_slice(), row_len)
+    } else {
+        (&tile[sy as usize * stride + sx as usize * bytes..], stride)
+    };
+    for row in 0..height as usize {
+        let start = ((dy as usize + row) * w as usize + dx as usize) * bytes;
+        let dst = &mut out[start..start + row_len];
+        dst.copy_from_slice(&source[row * step..row * step + row_len]);
+        apply_photometric(dst, info, le);
     }
-
-    match image.dimension_order {
-        DimensionOrder::XYZCT => {
-            advance_axis(z, image.size_z)
-                || advance_axis(c, image.effective_c)
-                || advance_axis(t, image.size_t)
-        }
-        DimensionOrder::XYZTC => {
-            advance_axis(z, image.size_z)
-                || advance_axis(t, image.size_t)
-                || advance_axis(c, image.effective_c)
-        }
-        DimensionOrder::XYCZT => {
-            advance_axis(c, image.effective_c)
-                || advance_axis(z, image.size_z)
-                || advance_axis(t, image.size_t)
-        }
-        DimensionOrder::XYCTZ => {
-            advance_axis(c, image.effective_c)
-                || advance_axis(t, image.size_t)
-                || advance_axis(z, image.size_z)
-        }
-        DimensionOrder::XYTCZ => {
-            advance_axis(t, image.size_t)
-                || advance_axis(c, image.effective_c)
-                || advance_axis(z, image.size_z)
-        }
-        DimensionOrder::XYTZC => {
-            advance_axis(t, image.size_t)
-                || advance_axis(z, image.size_z)
-                || advance_axis(c, image.effective_c)
-        }
-    }
-}
-
-fn packed_row_bytes(width: u32, samples_per_pixel: u32, bits_per_sample: u16) -> usize {
-    (width as usize * samples_per_pixel as usize * bits_per_sample as usize + 7) / 8
+    Ok(())
 }
 
 fn checked_mul_usize(a: usize, b: usize, context: &str) -> Result<usize> {
@@ -4540,7 +5355,7 @@ fn checked_mul_usize(a: usize, b: usize, context: &str) -> Result<usize> {
 
 fn checked_vec_with_capacity<T>(capacity: usize, context: &str) -> Result<Vec<T>> {
     const MAX_TIFF_BUFFER_BYTES: usize = 1 << 31;
-    if capacity > MAX_TIFF_BUFFER_BYTES {
+    if capacity.saturating_mul(std::mem::size_of::<T>()) > MAX_TIFF_BUFFER_BYTES {
         return Err(BioFormatsError::Format(format!(
             "{context} is too large to allocate"
         )));
@@ -4576,6 +5391,12 @@ fn checked_packed_row_bytes(
         .ok_or_else(|| BioFormatsError::Format("TIFF packed row bytes overflow".into()))
 }
 
+// The validated window is half-open. Start at its first strip even
+// when a file contains hundreds of thousands of single-row strips.
+fn strip_window(y: u32, end: u32, rows: u32, count: usize) -> std::ops::Range<usize> {
+    (y / rows) as usize..(end.div_ceil(rows) as usize).min(count)
+}
+
 fn checked_strip_start_row(strip_idx: usize, rows_per_strip: u32) -> Result<u32> {
     let row = (strip_idx as u64)
         .checked_mul(rows_per_strip as u64)
@@ -4584,37 +5405,8 @@ fn checked_strip_start_row(strip_idx: usize, rows_per_strip: u32) -> Result<u32>
         .map_err(|_| BioFormatsError::Format("TIFF strip row offset overflows u32".into()))
 }
 
-fn unpack_bytes_subbyte(
-    data: &[u8],
-    width: u32,
-    height: u32,
-    samples_per_pixel: u32,
-    bits_per_sample: u16,
-) -> Vec<u8> {
-    let row_samples = width as usize * samples_per_pixel as usize;
-    let row_bytes = packed_row_bytes(width, samples_per_pixel, bits_per_sample);
-    let mask = ((1u16 << bits_per_sample) - 1) as u8;
-    let mut out = Vec::with_capacity(row_samples * height as usize);
-
-    for row in 0..height as usize {
-        let row_start = row * row_bytes;
-        let row_data = data.get(row_start..row_start + row_bytes).unwrap_or(&[]);
-        for sample in 0..row_samples {
-            let bit = sample * bits_per_sample as usize;
-            let byte = row_data.get(bit / 8).copied().unwrap_or(0);
-            let shift = 8 - bits_per_sample as usize - (bit % 8);
-            out.push((byte >> shift) & mask);
-        }
-    }
-
-    out
-}
-
-/// Unpack packed samples whose bit depth is not a multiple of 8 (e.g. 12-bit),
-/// reading MSB-first within each byte-aligned row, and emitting each sample as
-/// `ceil(bits_per_sample/8)` little/big-endian bytes. Mirrors the `noDiv8` path
-/// of Java's TiffParser.unpackBytes, including the per-row skipBits padding (rows
-/// are byte-aligned because each row occupies `packed_row_bytes` bytes).
+/// Decode only the requested columns, retaining TIFF's MSB-first bit
+/// order and byte-aligned row padding. A sample may span multiple bytes.
 fn unpack_bytes_packed(
     data: &[u8],
     width: u32,
@@ -4622,38 +5414,49 @@ fn unpack_bytes_packed(
     samples_per_pixel: u32,
     bits_per_sample: u16,
     little_endian: bool,
-) -> Vec<u8> {
-    let row_samples = width as usize * samples_per_pixel as usize;
-    let row_bytes = packed_row_bytes(width, samples_per_pixel, bits_per_sample);
-    let bytes_per_sample = ((bits_per_sample as usize) + 7) / 8;
-    let bps = bits_per_sample as usize;
-    let mut out = vec![0u8; row_samples * bytes_per_sample * height as usize];
-
+    columns: std::ops::Range<u32>,
+) -> Result<Vec<u8>> {
+    let row_bytes = checked_packed_row_bytes(width, samples_per_pixel, bits_per_sample)?;
+    let first = columns.start as usize * samples_per_pixel as usize;
+    let end = columns.end as usize * samples_per_pixel as usize;
+    let bits = bits_per_sample as usize;
+    let bytes = bits.div_ceil(8);
+    let output_row = checked_mul_usize(end - first, bytes, "TIFF expanded row")?;
+    let len = checked_mul_usize(output_row, height as usize, "TIFF expanded samples")?;
+    let mut out = checked_vec_with_capacity(len, "TIFF expanded samples")?;
+    let mask = (1u64 << bits) - 1;
     for row in 0..height as usize {
-        let row_start = row * row_bytes;
-        let row_data = data.get(row_start..row_start + row_bytes).unwrap_or(&[]);
-        for sample in 0..row_samples {
-            let mut value: u64 = 0;
-            let bit_base = sample * bps;
-            for k in 0..bps {
-                let bit = bit_base + k;
-                let byte = row_data.get(bit / 8).copied().unwrap_or(0);
-                let bit_val = (byte >> (7 - (bit % 8))) & 1;
-                value = (value << 1) | bit_val as u64;
+        let start = row * row_bytes;
+        let Some(src) = data.get(start..start + row_bytes) else {
+            // Some Nikon decoders return a short strip. Preserve blank rows.
+            out.resize(out.len() + output_row, 0);
+            continue;
+        };
+        if matches!(bits, 1 | 2 | 4) {
+            for sample in first..end {
+                let bit = sample * bits;
+                out.push((src[bit / 8] >> (8 - bits - bit % 8)) & mask as u8);
             }
-            let out_base = (row * row_samples + sample) * bytes_per_sample;
-            for b in 0..bytes_per_sample {
-                let shift = if little_endian {
-                    8 * b
+        } else {
+            for sample in first..end {
+                let bit = sample * bits;
+                let next = bit + bits;
+                let mut word = 0u64;
+                for &byte in &src[bit / 8..next.div_ceil(8)] {
+                    word = (word << 8) | u64::from(byte);
+                }
+                let value = (word >> ((8 - next % 8) % 8)) & mask;
+                if bytes == 1 {
+                    out.push(value as u8);
+                } else if little_endian {
+                    out.extend_from_slice(&value.to_le_bytes()[..bytes]);
                 } else {
-                    8 * (bytes_per_sample - 1 - b)
-                };
-                out[out_base + b] = ((value >> shift) & 0xff) as u8;
+                    out.extend_from_slice(&value.to_be_bytes()[8 - bytes..]);
+                }
             }
         }
     }
-
-    out
+    Ok(out)
 }
 
 fn crop_unpacked_rows(
@@ -4682,12 +5485,15 @@ fn crop_unpacked_rows(
     out
 }
 
-fn apply_photometric(
-    data: &mut [u8],
-    photometric: Photometric,
-    bits_per_sample: u16,
-    little_endian: bool,
-) {
+fn apply_photometric(data: &mut [u8], info: &IfdInfo, little_endian: bool) {
+    let photometric = info.photometric;
+    // Invert signed codec output through the sign extension. For unsigned
+    // samples the maximum still comes from the declared precision.
+    let bits_per_sample = if info.sample_format == 2 {
+        info.decoded_bits()
+    } else {
+        info.bits_per_sample
+    };
     if photometric != Photometric::MinIsWhite && photometric != Photometric::Cmyk {
         return;
     }
@@ -4707,7 +5513,7 @@ fn apply_photometric(
     // `value = maxValue - value` with `maxValue = 2^bps - 1` over that stride, so
     // 12-bit, 32-bit, etc. WhiteIsZero/CMYK images are inverted instead of being
     // silently passed through.
-    let bytes_per_sample = ((bits_per_sample as usize) + 7) / 8;
+    let bytes_per_sample = usize::from(info.decoded_bits().div_ceil(8));
     if bytes_per_sample == 0 {
         return;
     }
@@ -4756,11 +5562,10 @@ fn ycbcr_decoded_by_jpeg(info: &IfdInfo) -> bool {
 /// RGB (2) WITHOUT applying the YCbCr→RGB transform (ImageIO emits the stored
 /// components as-is); libjpeg/`jpeg_decoder` would otherwise assume YCbCr and
 /// corrupt the pixels. YCbCr-photometric JPEGs keep the default conversion.
+// TiffParser.getTile: `codecOptions.ycbcr = photometric == Y_CB_CR && ...`.
 fn jpeg_color_for(info: &IfdInfo) -> JpegColor {
-    if matches!(info.compression, Compression::Jpeg | Compression::JpegNew)
-        && info.photometric == Photometric::Rgb
-    {
-        JpegColor::Rgb
+    if info.photometric == Photometric::YCbCr {
+        JpegColor::YCbCr
     } else {
         JpegColor::Default
     }
@@ -5071,6 +5876,8 @@ impl crate::common::reader::FormatReader for TiffReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        // Synthetic IFD indices and active companion readers belong to the previous file.
+        self.close()?;
         self.path = Some(path.to_path_buf());
         let base_dir = path.parent();
 
@@ -5090,6 +5897,7 @@ impl crate::common::reader::FormatReader for TiffReader {
 
         // We need to read IFDs. Move parser into a temporary to call read_ifds.
         let mut tf = TiffFile {
+            sub_indices: HashMap::new(),
             parser,
             ifds: Vec::new(),
         };
@@ -5106,7 +5914,70 @@ impl crate::common::reader::FormatReader for TiffReader {
         for ifd in &tf.ifds {
             Self::ifd_info(ifd, little_endian)?;
         }
-        self.series = Self::build_series(&tf.ifds, little_endian);
+        // Java TiffReader.initStandardMetadata: ImageJ saves stacks larger
+        // than 4 GB as one IFD followed by all pixel data. Since we know
+        // where the pixel data is, create fake IFDs for the other planes.
+        // Unlike Java, stop at the declared `images=` count.
+        // Java reaches this branch only when slices * channels * frames
+        // does not already match the single IFD.
+        let comment = tf.ifds[0]
+            .get_str(tag::IMAGE_DESCRIPTION)
+            .filter(|comment| check_comment_imagej(comment));
+        let [images, slices, channels, frames] =
+            ["images=", "slices=", "channels=", "frames="].map(|key| {
+                comment
+                    .and_then(|comment| {
+                        comment
+                            .split('\n')
+                            .find_map(|token| token.strip_prefix(key))
+                            .and_then(|value| value.trim().parse::<u64>().ok())
+                    })
+                    .unwrap_or(1)
+            });
+        if tf.ifds.len() == 1
+            && images > 1
+            && slices.saturating_mul(channels).saturating_mul(frames) > 1
+            && tf.ifds[0].compression() == Compression::None
+            && !tf.ifds[0].is_tiled()
+        {
+            let mut first_ifd = tf.ifds[0].clone();
+            first_ifd.entries.remove(&tag::IMAGE_DESCRIPTION);
+            // Java's IFD copy constructor shares values; a Rust clone copies
+            // them per plane. ImageJ's metadata tags (Java IMAGEJ_TAG 50839
+            // and its 50838 byte counts) can hold megabytes of Info/overlay
+            // data and are read only from the first IFD.
+            first_ifd.entries.remove(&50838);
+            first_ifd.entries.remove(&50839);
+            let info = Self::ifd_info(&first_ifd, little_endian)?;
+            let plane_size = u64::from(info.width)
+                * u64::from(info.height)
+                * u64::from(info.samples_per_pixel)
+                * info.pixel_type.bytes_per_sample() as u64;
+            let strip_offsets = info.strip_offsets.clone();
+            let strip_byte_counts = info.strip_byte_counts.clone();
+            if let (Some(&last_offset), Some(&last_count)) =
+                (strip_offsets.last(), strip_byte_counts.last())
+            {
+                let end_of_first_plane = last_offset.saturating_add(last_count);
+                let length = tf.parser.reader.get_ref().metadata()?.len();
+                let total_bytes = length.saturating_sub(end_of_first_plane);
+                let total_planes = (total_bytes / plane_size.max(1) + 1).min(images);
+                let mut prev_offsets = strip_offsets;
+                for _ in 1..total_planes {
+                    let mut offsets = vec![0u64; prev_offsets.len()];
+                    offsets[0] = prev_offsets[prev_offsets.len() - 1].saturating_add(last_count);
+                    for j in 1..offsets.len() {
+                        offsets[j] = offsets[j - 1].saturating_add(strip_byte_counts[j - 1]);
+                    }
+                    let mut ifd = first_ifd.clone();
+                    ifd.entries
+                        .insert(tag::STRIP_OFFSETS, IfdValue::Long8(offsets.clone()));
+                    tf.ifds.push(ifd);
+                    prev_offsets = offsets;
+                }
+            }
+        }
+        self.series = Self::build_series(&tf.ifds, little_endian, self.thumbnail_ifds_hidden);
         if self.series.is_empty() {
             return Err(BioFormatsError::Format(
                 "TIFF file contains no readable image series".into(),
@@ -5189,7 +6060,10 @@ impl crate::common::reader::FormatReader for TiffReader {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.ndpi_strip = std::sync::Mutex::new(None);
+        self.active_layout = Mutex::new(None);
         self.file = None;
+        self.described_series = None;
         self.series.clear();
         self.current_series = 0;
         self.current_resolution = 0;
@@ -5197,7 +6071,8 @@ impl crate::common::reader::FormatReader for TiffReader {
         self.current_resolution_metadata = None;
         self.ome_xml = None;
         self.path = None;
-        self.companion_readers.clear();
+        self.companion_readers = Default::default();
+        self.external_sub_ifds.clear();
         self.synthetic_jpeg2000_ifds.clear();
         Ok(())
     }
@@ -5210,14 +6085,16 @@ impl crate::common::reader::FormatReader for TiffReader {
         let Some((core_series, resolution)) = self.public_series_to_core(series) else {
             return Err(BioFormatsError::SeriesOutOfRange(series));
         };
-        self.current_series = core_series;
-        self.current_resolution = resolution;
-        self.current_public_series = series;
-        self.current_resolution_metadata = if resolution == 0 {
+        let metadata = if resolution == 0 {
             None
         } else {
             Some(self.metadata_at(core_series, resolution)?)
         };
+        self.select_description(core_series);
+        self.current_series = core_series;
+        self.current_resolution = resolution;
+        self.current_public_series = series;
+        self.current_resolution_metadata = metadata;
         Ok(())
     }
 
@@ -5236,6 +6113,10 @@ impl crate::common::reader::FormatReader for TiffReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
+        if self.ome_slot_without_local_ifd(plane_index) {
+            let m = self.metadata();
+            return self.open_bytes_region(plane_index, 0, 0, m.size_x, m.size_y);
+        }
         if let Some(ext) = self.external_plane_for(plane_index) {
             let (w, h) = {
                 let m = self.metadata();
@@ -5243,7 +6124,7 @@ impl crate::common::reader::FormatReader for TiffReader {
             };
             return match self.read_external_plane(&ext, 0, 0, w, h) {
                 Ok(bytes) => Ok(bytes),
-                Err(BioFormatsError::PlaneOutOfRange(_)) => self.blank_plane_region(w, h),
+                Err(BioFormatsError::PlaneOutOfRange(_)) => self.blank_plane_region(0, 0, w, h),
                 Err(err) => Err(err),
             };
         }
@@ -5266,9 +6147,12 @@ impl crate::common::reader::FormatReader for TiffReader {
         if let Some(ext) = self.external_plane_for(plane_index) {
             return match self.read_external_plane(&ext, x, y, w, h) {
                 Ok(bytes) => Ok(bytes),
-                Err(BioFormatsError::PlaneOutOfRange(_)) => self.blank_plane_region(w, h),
+                Err(BioFormatsError::PlaneOutOfRange(_)) => self.blank_plane_region(x, y, w, h),
                 Err(err) => Err(err),
             };
+        }
+        if self.ome_slot_without_local_ifd(plane_index) {
+            return self.blank_plane_region(x, y, w, h);
         }
         let ifd_index = self.resolve_ifd_index(plane_index)?;
         self.get_samples(ifd_index, x, y, w, h)
@@ -5276,7 +6160,9 @@ impl crate::common::reader::FormatReader for TiffReader {
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         // Return a small center crop (max 256x256) as a thumbnail.
-        if let Some(ext) = self.external_plane_for(plane_index) {
+        if self.ome_slot_without_local_ifd(plane_index)
+            || self.external_plane_for(plane_index).is_some()
+        {
             let (w, h) = {
                 let m = self.metadata();
                 (m.size_x, m.size_y)
@@ -5285,7 +6171,7 @@ impl crate::common::reader::FormatReader for TiffReader {
             let th = h.min(256);
             let tx = (w - tw) / 2;
             let ty = (h - th) / 2;
-            return self.read_external_plane(&ext, tx, ty, tw, th);
+            return self.open_bytes_region(plane_index, tx, ty, tw, th);
         }
         let ifd_index = self.resolve_ifd_index(plane_index)?;
         let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
@@ -5299,23 +6185,99 @@ impl crate::common::reader::FormatReader for TiffReader {
         self.get_samples(ifd_index, tx, ty, tw, th)
     }
 
+    fn lookup_table(&mut self, plane: u32) -> Result<Option<crate::LookupTable>> {
+        if let Some(ext) = self.external_plane_for(plane) {
+            return match self.with_tile_companion(&ext, plane, |ifd, _, _| Ok(ifd_palette(ifd))) {
+                Err(BioFormatsError::PlaneOutOfRange(_)) => Ok(None),
+                result => result,
+            };
+        }
+        // A declared blank OME plane has no physical ColorMap. Keep
+        // rejecting out-of-range logical indices as for pixel reads.
+        if self.ome_slot_without_local_ifd(plane) {
+            return Ok(None);
+        }
+        let idx = self.resolve_ifd_index(plane)?;
+        Ok(self.ifd(idx).and_then(ifd_palette))
+    }
+
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        let grid = |ifd: &Ifd, path: &Path, le| {
+            if let Some(grid) = self.with_ndpi_tiles(plane, ifd, path, le, |s| Ok(s.tiles.grid))? {
+                return Ok(grid);
+            }
+            Self::ifd_tile_grid(ifd)
+        };
+        if let Some(ext) = self.external_plane_for(plane) {
+            return self.with_tile_companion(&ext, plane, |ifd, _, le| grid(ifd, &ext.path, le));
+        }
+        let index = self.compressed_ifd_index(plane)?;
+        grid(
+            self.ifd(index)
+                .ok_or(BioFormatsError::PlaneOutOfRange(plane))?,
+            self.path
+                .as_deref()
+                .ok_or(BioFormatsError::NotInitialized)?,
+            self.is_little_endian(),
+        )
+    }
+
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        let ndpi = |ifd: &Ifd, path: &Path, le| {
+            if ifd.planar_configuration() == 2 && ifd.samples_per_pixel() > 1 {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "Planar RGB compressed TIFF tiles".into(),
+                ));
+            }
+            self.with_ndpi_tiles(plane, ifd, path, le, |s| {
+                s.tiles.compressed_tile(&mut s.file, col, row)
+            })
+        };
+        if let Some(ext) = self.external_plane_for(plane) {
+            return self.with_tile_companion(&ext, plane, |ifd, reader, le| {
+                if let Some(bytes) = ndpi(ifd, &ext.path, le)? {
+                    return Ok(bytes);
+                }
+                Self::read_stored_tile(ifd, reader, le, col, row)
+            });
+        }
+        let index = self.compressed_ifd_index(plane)?;
+        let ifd = self
+            .ifd(index)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane))?;
+        let path = self
+            .path
+            .as_deref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        if let Some(bytes) = ndpi(ifd, path, self.is_little_endian())? {
+            return Ok(bytes);
+        }
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        Self::read_stored_tile(
+            &file.ifds[index],
+            &mut file.parser.reader,
+            file.parser.little_endian,
+            col,
+            row,
+        )
+    }
+
     fn compressed_level_info(
         &self,
         plane_index: u32,
         level: u32,
     ) -> Result<CompressedExtractionSupport> {
-        let level_usize = level as usize;
+        let level_usize = self.core_resolution(level as usize)?;
         let s = self.series.get(self.current_series).ok_or_else(|| {
             BioFormatsError::Format(format!(
                 "TIFF reader has no initialized series for current series {}",
                 self.current_series
             ))
         })?;
-        if level_usize == 0
-            && s.external_planes
-                .get(plane_index as usize)
-                .and_then(|p| p.as_ref())
-                .is_some()
+        if s.external_planes
+            .get(plane_index as usize)
+            .and_then(|p| p.as_ref())
+            .is_some()
         {
             return Ok(CompressedExtractionSupport::NotSupported {
                 reason: "compressed extraction for multi-file OME-TIFF companion planes is not supported".into(),
@@ -5333,18 +6295,17 @@ impl crate::common::reader::FormatReader for TiffReader {
         row: u64,
         preferred_modes: &[CompressedTileMode],
     ) -> Result<CompressedTile> {
-        let level_usize = level as usize;
+        let level_usize = self.core_resolution(level as usize)?;
         let s = self.series.get(self.current_series).ok_or_else(|| {
             BioFormatsError::Format(format!(
                 "TIFF reader has no initialized series for current series {}",
                 self.current_series
             ))
         })?;
-        if level_usize == 0
-            && s.external_planes
-                .get(plane_index as usize)
-                .and_then(|p| p.as_ref())
-                .is_some()
+        if s.external_planes
+            .get(plane_index as usize)
+            .and_then(|p| p.as_ref())
+            .is_some()
         {
             return Err(BioFormatsError::UnsupportedFormat(
                 "compressed extraction for multi-file OME-TIFF companion planes is not supported"
@@ -5364,17 +6325,16 @@ impl crate::common::reader::FormatReader for TiffReader {
     }
 
     fn set_resolution(&mut self, level: usize) -> Result<()> {
-        let max = self.resolution_count();
-        if level >= max {
-            return Err(BioFormatsError::Format(format!(
-                "resolution level {} out of range (max {})",
-                level,
-                max - 1
-            )));
+        let resolution = self.core_resolution(level)?;
+        if resolution != self.current_resolution {
+            let metadata = if resolution == 0 {
+                None
+            } else {
+                Some(self.metadata_at(self.current_series, resolution)?)
+            };
+            self.current_resolution = resolution;
+            self.current_resolution_metadata = metadata;
         }
-        self.current_resolution = level;
-        self.current_public_series = self.core_to_public_series(self.current_series, level);
-        self.current_resolution_metadata = self.resolution_metadata(level)?;
         Ok(())
     }
 
@@ -5402,7 +6362,9 @@ impl crate::common::reader::FormatReader for TiffReader {
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
         if let Some(xml) = self.ome_xml.as_deref() {
-            return Some(crate::common::ome_metadata::OmeMetadata::from_ome_xml(xml));
+            let mut ome = crate::common::ome_metadata::OmeMetadata::from_ome_xml(xml);
+            self.project_ome_levels(&mut ome);
+            return Some(ome);
         }
         let meta = self.metadata();
         if std::ptr::eq(meta, crate::common::reader::uninitialized_metadata()) {
@@ -5450,6 +6412,122 @@ mod tests {
     use crate::common::reader::FormatReader;
     use crate::common::writer::FormatWriter;
     use std::fs;
+
+    #[test]
+    fn subbyte_samples_cross_byte_boundaries_and_skip_row_padding() {
+        for bits in [1u16, 2, 3, 4, 5, 6, 7] {
+            let max = ((1u16 << bits) - 1) as u8;
+            let mut packed = Vec::new();
+            let mut expected = Vec::new();
+            for start in [0u8, 3] {
+                let mut row = 0u64;
+                for i in 0..7 {
+                    let value = (start + i) & max;
+                    row = (row << bits) | u64::from(value);
+                    expected.push(value);
+                }
+                let aligned = (row << (64 - 7 * bits)).to_be_bytes();
+                packed.extend_from_slice(&aligned[..(7 * bits as usize).div_ceil(8)]);
+            }
+            assert_eq!(
+                unpack_bytes_packed(&packed, 7, 2, 1, bits, true, 0..7).unwrap(),
+                expected
+            );
+            assert_eq!(
+                unpack_bytes_packed(&packed, 7, 2, 1, bits, true, 3..6).unwrap(),
+                [&expected[3..6], &expected[10..13]].concat()
+            );
+        }
+    }
+
+    #[test]
+    fn strip_window_visits_only_intersecting_rows() {
+        assert_eq!(strip_window(99_999, 100_000, 1, 100_000), 99_999..100_000);
+        assert_eq!(strip_window(5, 12, 4, 50), 1..3);
+        assert_eq!(strip_window(7, 13, 4, 3), 1..3);
+        assert!(strip_window(8, 10, 4, 2).is_empty());
+        assert_eq!(strip_window(u32::MAX - 1, u32::MAX, 2, usize::MAX).len(), 1);
+    }
+
+    #[test]
+    fn packed_strip_crop_preserves_sample_order_and_endianness() {
+        let packed = [0xab, 0xcd, 0xef, 0x12, 0x30, 0x45, 0x06, 0x78, 0x9a, 0xb0];
+        for le in [false, true] {
+            let expected: Vec<_> = [0xdefu16, 0x123, 0x678, 0x9ab]
+                .into_iter()
+                .flat_map(|v| if le { v.to_le_bytes() } else { v.to_be_bytes() })
+                .collect();
+            assert_eq!(
+                unpack_bytes_packed(&packed, 3, 2, 1, 12, le, 1..3).unwrap(),
+                expected
+            );
+        }
+
+        let page = TinyIfdSpec {
+            width: 3,
+            height: 2,
+            bits_per_sample: 4,
+            samples_per_pixel: 3,
+            photometric: 2,
+            new_subfile_type: None,
+            description: None,
+            color_map: None,
+            pixels: vec![0x12, 0x34, 0x56, 0x78, 0x90, 0xab, 0xcd, 0xef, 0x12, 0x30],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packed.tif");
+        fs::write(&path, synthetic_tiff_chain(&[page])).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
+            [4, 7, 13, 1, 5, 8, 14, 2, 6, 9, 15, 3]
+        );
+    }
+
+    #[test]
+    fn generic_tiff_levels_scale_pixel_size_per_axis_in_both_views() {
+        use crate::common::metadata::MetadataValue;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("calibrated.tif");
+        let mut meta = ImageMetadata {
+            size_x: 4,
+            size_y: 3,
+            ..Default::default()
+        };
+        meta.series_metadata
+            .insert("PhysicalSizeX".into(), MetadataValue::Float(0.25));
+        meta.series_metadata
+            .insert("PhysicalSizeY".into(), MetadataValue::Float(0.5));
+        let mut writer = crate::tiff::PyramidOmeTiffWriter::new().with_ome_xml("generic".into());
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        writer.save_bytes(0, &[1; 12]).unwrap();
+        writer.add_resolution_level(vec![vec![2; 4]]);
+        writer.close().unwrap();
+        for flat in [false, true] {
+            let mut reader = TiffReader::new();
+            reader.set_flattened_resolutions(flat).unwrap();
+            reader.set_id(&path).unwrap();
+            if flat {
+                reader.set_series(1).unwrap();
+            } else {
+                reader.set_resolution(1).unwrap();
+            }
+            let size = |r: &TiffReader| {
+                let ome = r.ome_metadata().unwrap();
+                (ome.images[0].physical_size_x, ome.images[0].physical_size_y)
+            };
+            assert_eq!(size(&reader), (Some(0.5), Some(0.75)));
+            reader.set_series(0).unwrap();
+            assert_eq!(size(&reader), (Some(0.25), Some(0.5)));
+            reader.flatten_resolutions_into_series().unwrap();
+            assert!(reader.series[1].external_planes.is_empty());
+            reader.set_series(1).unwrap();
+            assert_eq!(reader.open_bytes(0).unwrap(), [2; 4]);
+            assert_eq!(size(&reader), (Some(0.5), Some(0.75)));
+        }
+    }
 
     #[test]
     fn ifd_x_resolution_matches_java_get_x_resolution() {
@@ -5598,6 +6676,530 @@ mod tests {
         maker_note
     }
 
+    /// A 300-byte TIFF whose single strip is a 9/7 codestream declaring
+    /// 33000 x 33000 samples: a small crop cannot take the region path, and
+    /// decoding the whole strip took 6.6 GB RSS / 139 s. The 1 GiB
+    /// single-strip valve must still refuse it.
+    #[test]
+    fn huge_irreversible_jpeg2000_single_strip_window_is_refused() {
+        let size = 33_000u32;
+        let mut cs = vec![0xff, 0x4f, 0xff, 0x51, 0, 41, 0, 0];
+        for v in [size, size, 0, 0, size, size, 0, 0] {
+            cs.extend_from_slice(&v.to_be_bytes());
+        }
+        cs.extend_from_slice(&[0, 1, 7, 1, 1]);
+        // COD: LRCP, one layer, no MCT, 5 levels, 64x64 blocks, 9/7.
+        cs.extend_from_slice(&[0xff, 0x52, 0, 12, 0, 0, 0, 1, 0, 5, 4, 4, 0, 0]);
+        // QCD: scalar expounded, 2 guard bits, 16 subbands.
+        cs.extend_from_slice(&[0xff, 0x5c, 0, 35, 0x42]);
+        for _ in 0..16 {
+            cs.extend_from_slice(&0x4100u16.to_be_bytes());
+        }
+        cs.extend_from_slice(&[0xff, 0x90, 0, 10, 0, 0, 0, 0, 0, 0, 0, 1, 0xff, 0x93]);
+        cs.extend_from_slice(&[0; 64]);
+        cs.extend_from_slice(&[0xff, 0xd9]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge97.tif");
+        fs::write(&path, synthetic_jpeg2000_tiff(&cs, size, size)).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        let err = reader.open_bytes_region(0, 100, 100, 16, 16).unwrap_err();
+        assert!(err.to_string().contains("could not be windowed"), "{err}");
+    }
+
+    #[test]
+    fn odd_jpeg2000_tiff_retains_native_edges_and_block_boundaries() {
+        assert_eq!(reduced_grid(131, 131, 3, 1), (65, 65));
+        assert_eq!(reduced_grid(18, 9, 0, 1), (10, 5));
+        assert_eq!(reduced_grid(19, 9, 0, 2), (7, 3));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("odd.tif");
+        let component = openjp2::ImageComponent::new(65, 67, 8, false, vec![23; 65 * 67]).unwrap();
+        let image =
+            openjp2::Image::new(65, 67, openjp2::ColorSpace::Unknown, vec![component]).unwrap();
+        let bytes = openjp2::Encoder::new()
+            .resolutions(4)
+            .encode(&image)
+            .unwrap();
+        fs::write(&path, synthetic_jpeg2000_tiff(&bytes, 65, 67)).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+        for (level, (w, h)) in [(65, 67), (33, 34), (17, 17), (9, 9)]
+            .into_iter()
+            .enumerate()
+        {
+            reader.set_resolution(level).unwrap();
+            assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (w, h));
+            assert_eq!(
+                reader.open_bytes_region(0, w - 1, h - 1, 1, 1).unwrap(),
+                [23]
+            );
+        }
+    }
+
+    /// One JPEG-2000 TIFF configuration for the window-decode regression test.
+    #[derive(Clone, Copy, Debug)]
+    struct J2kTiffCase {
+        width: u32,
+        height: u32,
+        /// `Some((tw, th))` for tiles, else strips of `rows` rows.
+        tile: Option<(u32, u32)>,
+        rows: u32,
+        spp: u16,
+        planar: bool,
+        prec: u8,
+        signed: bool,
+        little_endian: bool,
+        origin: (u32, u32),
+        irreversible: bool,
+        photometric: u16,
+    }
+
+    /// Builds the TIFF and, per level 0..=3, the reference plane assembled
+    /// from whole-block decodes exactly as the reader did before window
+    /// decoding (planar output: channel, row, column; file byte order).
+    fn j2k_tiff_case(case: J2kTiffCase) -> (Vec<u8>, Vec<(u32, u32, Vec<u8>)>) {
+        let J2kTiffCase { width, height, tile, rows, spp, planar, prec, signed, .. } = case;
+        let (bw, bh) = tile.unwrap_or((width, rows));
+        let across = width.div_ceil(bw);
+        let down = height.div_ceil(bh);
+        let (ox, oy) = case.origin;
+        let comps_per_block = if planar { 1 } else { spp as usize };
+        let max = 1i64 << prec;
+        // (codestream, block x, block y, first channel)
+        let mut blocks = Vec::new();
+        for channel in 0..if planar { spp as usize } else { 1 } {
+            for by in 0..down {
+                for bx in 0..across {
+                    let block_h = if tile.is_some() { bh } else { bh.min(height - by * bh) };
+                    let comps = (0..comps_per_block)
+                        .map(|c| {
+                            let ch = channel + c;
+                            let data = (0..bw * block_h)
+                                .map(|i| {
+                                    let (px, py) = (bx * bw + i % bw, by * bh + i / bw);
+                                    let v = (i64::from(px) * 29 + i64::from(py) * 13
+                                        + i64::from(px * py) % 7
+                                        + ch as i64 * 501)
+                                        % max;
+                                    (if signed { v - max / 2 } else { v }) as i32
+                                })
+                                .collect();
+                            openjp2::ImageComponent::new(bw, block_h, prec, signed, data).unwrap()
+                        })
+                        .collect();
+                    let image =
+                        openjp2::Image::new(bw, block_h, openjp2::ColorSpace::Unknown, comps)
+                            .unwrap()
+                            .with_origin(ox, oy);
+                    let bytes = openjp2::Encoder::new()
+                        .resolutions(4)
+                        .irreversible(case.irreversible)
+                        .encode(&image)
+                        .unwrap();
+                    blocks.push((bytes, bx, by, channel));
+                }
+            }
+        }
+
+        let bps = if prec <= 8 { 1usize } else { 2 };
+        let mut levels = Vec::new();
+        for reduce in 0..4u32 {
+            let level = reduce as u8;
+            let (rw, rtw) = reduced_grid(width, bw, ox, level);
+            let (rh, rth) = reduced_grid(height, bh, oy, level);
+            let mut plane = vec![0u8; spp as usize * (rw * rh) as usize * bps];
+            for (bytes, bx, by, channel) in &blocks {
+                let decoded = crate::common::codec::decompress_jpeg2000_with_endianness_and_reduce(
+                    bytes,
+                    case.little_endian,
+                    reduce,
+                )
+                .unwrap();
+                let block_h = if tile.is_some() {
+                    rth
+                } else {
+                    rth.min(rh - by * rth)
+                };
+                for y in 0..block_h {
+                    for x in 0..rtw {
+                        let (px, py) = (bx * rtw + x, by * rth + y);
+                        if px >= rw || py >= rh {
+                            continue;
+                        }
+                        for c in 0..comps_per_block {
+                            let src = (((y * rtw + x) as usize) * comps_per_block + c) * bps;
+                            let dst = ((channel + c) * (rw * rh) as usize
+                                + (py * rw + px) as usize)
+                                * bps;
+                            plane[dst..dst + bps].copy_from_slice(&decoded[src..src + bps]);
+                        }
+                    }
+                }
+            }
+            if case.photometric == 0 {
+                for v in &mut plane {
+                    *v = 255 - *v;
+                }
+            }
+            levels.push((rw, rh, plane));
+        }
+
+        // TIFF writer: entries sorted by tag, arrays out of line.
+        let le = case.little_endian;
+        let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let u32b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let offsets_tag = if tile.is_some() { tag::TILE_OFFSETS } else { tag::STRIP_OFFSETS };
+        let counts_tag =
+            if tile.is_some() { tag::TILE_BYTE_COUNTS } else { tag::STRIP_BYTE_COUNTS };
+        let bits = if prec == 12 { 12 } else { prec as u16 };
+        let mut entries: Vec<(u16, u16, Vec<u32>)> = vec![
+            (tag::IMAGE_WIDTH, 4, vec![width]),
+            (tag::IMAGE_LENGTH, 4, vec![height]),
+            (tag::BITS_PER_SAMPLE, 3, vec![u32::from(bits); spp as usize]),
+            (tag::COMPRESSION, 3, vec![33003]),
+            (tag::PHOTOMETRIC_INTERPRETATION, 3, vec![u32::from(case.photometric)]),
+            (offsets_tag, 4, vec![0; blocks.len()]),
+            (tag::SAMPLES_PER_PIXEL, 3, vec![u32::from(spp)]),
+            (counts_tag, 4, blocks.iter().map(|b| b.0.len() as u32).collect()),
+            (tag::PLANAR_CONFIGURATION, 3, vec![if planar { 2 } else { 1 }]),
+            (tag::SAMPLE_FORMAT, 3, vec![if signed { 2 } else { 1 }; spp as usize]),
+        ];
+        if let Some((tw, th)) = tile {
+            entries.push((tag::TILE_WIDTH, 4, vec![tw]));
+            entries.push((tag::TILE_LENGTH, 4, vec![th]));
+        } else {
+            entries.push((tag::ROWS_PER_STRIP, 4, vec![rows]));
+        }
+        if case.photometric == 3 {
+            entries.push((tag::COLOR_MAP, 3, (0..3 * 256).map(|i| i * 85).collect()));
+        }
+        entries.sort_by_key(|e| e.0);
+        let ifd_len = 2 + entries.len() as u32 * 12 + 4;
+        let mut extra_pos = 8 + ifd_len;
+        let mut extra_len = 0;
+        for (_, ty, values) in &entries {
+            let size = if *ty == 3 { 2 } else { 4 } * values.len() as u32;
+            if size > 4 {
+                extra_len += size;
+            }
+        }
+        let mut block_pos = extra_pos + extra_len;
+        for e in entries.iter_mut().filter(|e| e.0 == offsets_tag) {
+            for (v, b) in e.2.iter_mut().zip(&blocks) {
+                *v = block_pos;
+                block_pos += b.0.len() as u32;
+            }
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(if le { b"II" } else { b"MM" });
+        out.extend_from_slice(&u16b(42));
+        out.extend_from_slice(&u32b(8));
+        out.extend_from_slice(&u16b(entries.len() as u16));
+        let mut extra = Vec::new();
+        for (tag, ty, values) in &entries {
+            out.extend_from_slice(&u16b(*tag));
+            out.extend_from_slice(&u16b(*ty));
+            out.extend_from_slice(&u32b(values.len() as u32));
+            let mut payload = Vec::new();
+            for &v in values {
+                if *ty == 3 {
+                    payload.extend_from_slice(&u16b(v as u16));
+                } else {
+                    payload.extend_from_slice(&u32b(v));
+                }
+            }
+            if payload.len() <= 4 {
+                payload.resize(4, 0);
+                out.extend_from_slice(&payload);
+            } else {
+                out.extend_from_slice(&u32b(extra_pos));
+                extra_pos += payload.len() as u32;
+                extra.extend_from_slice(&payload);
+            }
+        }
+        out.extend_from_slice(&u32b(0));
+        out.extend_from_slice(&extra);
+        for b in &blocks {
+            out.extend_from_slice(&b.0);
+        }
+        (out, levels)
+    }
+
+    /// JPEG-2000 strips/tiles decode only the requested window, at the
+    /// synthetic level's reduction. Every crop must equal the whole-block
+    /// decode + crop the reader used before.
+    #[test]
+    fn jpeg2000_tiff_window_decode_matches_whole_block_crop() {
+        let base = J2kTiffCase {
+            width: 65,
+            height: 67,
+            tile: None,
+            rows: 67,
+            spp: 1,
+            planar: false,
+            prec: 8,
+            signed: false,
+            little_endian: true,
+            origin: (0, 0),
+            irreversible: false,
+            photometric: 1,
+        };
+        let cases = [
+            base,
+            J2kTiffCase { origin: (3, 5), irreversible: true, ..base },
+            J2kTiffCase { rows: 24, prec: 16, little_endian: false, ..base },
+            J2kTiffCase { rows: 17, prec: 12, origin: (3, 5), ..base },
+            J2kTiffCase { prec: 16, signed: true, origin: (3, 5), ..base },
+            J2kTiffCase { spp: 3, photometric: 2, ..base },
+            J2kTiffCase {
+                spp: 3,
+                planar: true,
+                rows: 25,
+                photometric: 2,
+                prec: 16,
+                little_endian: false,
+                ..base
+            },
+            J2kTiffCase { tile: Some((32, 32)), origin: (3, 5), ..base },
+            J2kTiffCase { tile: Some((48, 16)), spp: 3, photometric: 2, irreversible: true, ..base },
+            J2kTiffCase {
+                tile: Some((16, 32)),
+                spp: 3,
+                planar: true,
+                photometric: 2,
+                prec: 12,
+                little_endian: false,
+                ..base
+            },
+            J2kTiffCase { tile: Some((65, 67)), prec: 16, signed: true, ..base },
+            J2kTiffCase { photometric: 0, origin: (3, 5), ..base },
+            J2kTiffCase { photometric: 3, rows: 18, ..base },
+        ];
+        let mut seed = 0x9e37_79b9_u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n.max(1)
+        };
+        let dir = tempfile::tempdir().unwrap();
+        for (index, case) in cases.into_iter().enumerate() {
+            let (tiff, levels) = j2k_tiff_case(case);
+            let path = dir.path().join(format!("window-{index}.tif"));
+            fs::write(&path, tiff).unwrap();
+            let mut reader = TiffReader::new();
+            reader.set_flattened_resolutions(false).unwrap();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.resolution_count(), 4, "{case:?}");
+            let bps = if case.prec <= 8 { 1usize } else { 2 };
+            for (level, (rw, rh, plane)) in levels.iter().enumerate() {
+                reader.set_resolution(level).unwrap();
+                assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (*rw, *rh));
+                let mut windows = vec![
+                    (0, 0, *rw, *rh),
+                    (0, 0, 1, 1),
+                    (rw - 1, rh - 1, 1, 1),
+                    (rw - 1, 0, 1, *rh),
+                    (0, rh - 1, *rw, 1),
+                ];
+                for _ in 0..10 {
+                    let x = next(*rw);
+                    let y = next(*rh);
+                    windows.push((x, y, 1 + next(rw - x), 1 + next(rh - y)));
+                }
+                for (x, y, w, h) in windows {
+                    let mut expected = Vec::new();
+                    for c in 0..case.spp as usize {
+                        for row in y..y + h {
+                            let start = (c * (rw * rh) as usize + (row * rw + x) as usize) * bps;
+                            expected.extend_from_slice(&plane[start..start + w as usize * bps]);
+                        }
+                    }
+                    assert_eq!(
+                        reader.open_bytes_region(0, x, y, w, h).unwrap(),
+                        expected,
+                        "{case:?} level {level} window ({x},{y},{w},{h})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg2000_tiff_preserves_unpacked_twelve_bit_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("twelve.tif");
+        let component =
+            openjp2::ImageComponent::new(65, 67, 12, false, vec![0xabc; 65 * 67]).unwrap();
+        let image =
+            openjp2::Image::new(65, 67, openjp2::ColorSpace::Unknown, vec![component]).unwrap();
+        let bytes = openjp2::Encoder::new()
+            .resolutions(4)
+            .encode(&image)
+            .unwrap();
+        let mut tiff = synthetic_jpeg2000_tiff(&bytes, 65, 67);
+        let bits = 10 + 2 * 12 + 8;
+        tiff[bits..bits + 2].copy_from_slice(&12u16.to_le_bytes());
+        fs::write(&path, tiff).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+        for level in 0..4 {
+            reader.set_resolution(level).unwrap();
+            let (w, h) = (reader.metadata().size_x, reader.metadata().size_y);
+            assert_eq!(reader.metadata().bits_per_pixel, 12);
+            assert_eq!(
+                reader.open_bytes_region(0, w - 1, h - 1, 1, 1).unwrap(),
+                [0xbc, 0x0a]
+            );
+        }
+        reader.set_resolution(0).unwrap();
+        let ifd = reader.ifd_mut(0).unwrap();
+        let start = ifd.get_u32(tag::STRIP_OFFSETS).unwrap();
+        ifd.entries
+            .insert(tag::TILE_WIDTH, IfdValue::Long(vec![65]));
+        ifd.entries
+            .insert(tag::TILE_LENGTH, IfdValue::Long(vec![67]));
+        ifd.entries
+            .insert(tag::TILE_OFFSETS, IfdValue::Long(vec![start]));
+        ifd.entries.insert(
+            tag::TILE_BYTE_COUNTS,
+            IfdValue::Long(vec![bytes.len() as u32]),
+        );
+        ifd.entries
+            .insert(tag::PHOTOMETRIC_INTERPRETATION, IfdValue::Short(vec![0]));
+        assert_eq!(
+            reader.open_bytes_region(0, 63, 66, 2, 1).unwrap(),
+            [0x43, 5, 0x43, 5]
+        );
+    }
+
+    #[test]
+    fn jpeg2000_layout_stops_at_cod_and_respects_box_boundaries() {
+        let mut stream = vec![
+            0xff, 0x4f, 0xff, 0x51, 0, 4, 1, 2, 0xff, 0x52, 0, 8, 0, 0, 0, 0, 0, 3,
+        ];
+        stream.resize(1 << 20, 0);
+        for boxed in [false, true] {
+            let mut payload = Vec::new();
+            if boxed {
+                payload.extend(256u32.to_be_bytes());
+                payload.extend(b"free");
+                payload.resize(256, 0);
+                payload.extend(1u32.to_be_bytes());
+                payload.extend(b"jp2c");
+                payload.extend((16 + stream.len() as u64).to_be_bytes());
+            }
+            payload.extend(&stream);
+            let file = synthetic_jpeg2000_tiff(&payload, 128, 128);
+            let mut parser = TiffParser::new(std::io::Cursor::new(file)).unwrap();
+            let mut ifd = parser.read_ifds().unwrap().remove(0);
+            let mut reader = BufReader::with_capacity(64, parser.reader);
+            assert_eq!(
+                jpeg2000_layout_from_tiff_ifd(&mut reader, &ifd)
+                    .unwrap()
+                    .map(|l| l.levels),
+                Some(3)
+            );
+            assert!(reader.get_ref().position() < 1024);
+            if boxed {
+                // A COD marker in a following box must not be used.
+                let offset = ifd.get_u64(tag::STRIP_OFFSETS).unwrap() as usize + 256 + 8;
+                reader.get_mut().get_mut()[offset..offset + 8]
+                    .copy_from_slice(&24u64.to_be_bytes());
+            } else {
+                ifd.entries
+                    .insert(tag::STRIP_BYTE_COUNTS, IfdValue::Long(vec![17]));
+            }
+            assert_eq!(
+                jpeg2000_layout_from_tiff_ifd(&mut reader, &ifd).unwrap(),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn ndpi_marker_offsets_carry_across_multiple_wraps() {
+        let bytes = synthetic_jpeg_stripped_tiff();
+        let mut parser = TiffParser::new(std::io::Cursor::new(bytes)).unwrap();
+        let mut ifd = parser.read_ifds().unwrap().remove(0);
+        ifd.entries
+            .insert(65426, IfdValue::Long(vec![1, u32::MAX, 10, u32::MAX, 5, 6]));
+        let markers = TiffReader::ifd_info(&ifd, true)
+            .unwrap()
+            .ndpi_restart_markers
+            .unwrap();
+        let wrap = 1u64 << 32;
+        assert_eq!(
+            markers,
+            [
+                1,
+                wrap - 1,
+                wrap + 10,
+                2 * wrap - 1,
+                2 * wrap + 5,
+                2 * wrap + 6
+            ]
+        );
+    }
+
+    #[test]
+    fn compressed_tiff_keeps_active_companion_open_between_grid_and_tiles() {
+        let path = std::env::temp_dir().join(format!("bf-tile-base-{}.tif", std::process::id()));
+        let companion = path.with_extension("other.tif");
+        fs::write(&path, synthetic_jpeg_stripped_tiff()).unwrap();
+        fs::copy(&path, &companion).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        reader.series[0].external_planes = vec![Some(ExternalPlane {
+            sub_offset: None,
+            path: companion.clone(),
+            ifd: 0,
+        })];
+        reader.tile_grid(0).unwrap();
+        fs::remove_file(companion).unwrap();
+        assert_eq!(
+            reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+            [0xff, 0xd8, 0xff, 0xd9]
+        );
+        reader.close().unwrap();
+        assert!(reader.companion_readers.lock().unwrap().0.is_empty());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compressed_tiff_respects_stored_byte_counts_at_eof() {
+        let path = std::env::temp_dir().join(format!(
+            "bioformats-rs-compressed-end-{}.tif",
+            std::process::id()
+        ));
+        fs::write(&path, synthetic_jpeg_stripped_tiff()).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        let ifd = &mut reader.file.as_mut().unwrap().ifds[0];
+        ifd.entries.insert(
+            tag::JPEG_TABLES,
+            IfdValue::Undefined(vec![0xff, 0xd8, 1, 2, 0xff, 0xd9]),
+        );
+        assert_eq!(
+            reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+            [0xff, 0xd8, 1, 2, 0xff, 0xd9]
+        );
+
+        let ifd = &mut reader.file.as_mut().unwrap().ifds[0];
+        ifd.entries.remove(&tag::JPEG_TABLES);
+        ifd.entries.remove(&tag::ROWS_PER_STRIP);
+        ifd.entries
+            .insert(tag::COMPRESSION, IfdValue::Short(vec![5]));
+        assert_eq!(
+            reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+            [0xff, 0xd8, 0xff, 0xd9]
+        );
+        fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn compressed_api_exposes_jpeg_strip_file_range() {
         let path = std::env::temp_dir().join(format!(
@@ -5609,6 +7211,11 @@ mod tests {
         let mut reader = TiffReader::new();
         reader.set_id(&path).unwrap();
 
+        let bounds = reader.tile_bounding_box(0, 0, 0).unwrap();
+        assert_eq!((bounds.width, bounds.height), (2, 2));
+        let raw = reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap();
+        assert!(raw.starts_with(&[0xff, 0xd8]));
+        assert!(reader.open_compressed_bytes(0, 1, 0).is_err());
         let support = reader.compressed_level_info(0, 0).unwrap();
         let info = match support {
             CompressedExtractionSupport::Supported(info) => info,
@@ -5646,6 +7253,98 @@ mod tests {
 
         let _ = fs::remove_file(path);
     }
+
+    #[test]
+    fn rgb_photometric_jpeg_follows_jfif_and_component_id_markers() {
+        use image::{codecs::jpeg::JpegEncoder, ColorType};
+
+        // Photometric RGB with a JFIF (YCbCr, ids 1/2/3) strip, as written by
+        // tools that embed standalone JPEG files: Java's ImageIO converts.
+        let mut jfif = Vec::new();
+        JpegEncoder::new_with_quality(&mut jfif, 100)
+            .encode(&[200, 30, 40].repeat(64), 8, 8, ColorType::Rgb8.into())
+            .unwrap();
+        assert_eq!(&jfif[2..4], &[0xff, 0xe0]);
+        let app0_len = u16::from_be_bytes([jfif[4], jfif[5]]) as usize;
+        let mut ids_only = jfif[..2].to_vec();
+        ids_only.extend_from_slice(&jfif[4 + app0_len..]);
+
+        let dir = tempfile::tempdir().unwrap();
+        for (name, compressed) in [("jfif", jfif), ("ids123", ids_only)] {
+            let entry_count = 10u16;
+            let pixel_offset = 8 + 2 + u32::from(entry_count) * 12 + 4;
+            let mut data = Vec::new();
+            data.extend_from_slice(b"II");
+            push_u16_le(&mut data, 42);
+            push_u32_le(&mut data, 8);
+            push_u16_le(&mut data, entry_count);
+            push_ifd_long(&mut data, tag::IMAGE_WIDTH, 8);
+            push_ifd_long(&mut data, tag::IMAGE_LENGTH, 8);
+            push_ifd_short(&mut data, tag::BITS_PER_SAMPLE, 8);
+            push_ifd_short(&mut data, tag::COMPRESSION, 7);
+            push_ifd_short(&mut data, tag::PHOTOMETRIC_INTERPRETATION, 2);
+            push_ifd_long(&mut data, tag::STRIP_OFFSETS, pixel_offset);
+            push_ifd_short(&mut data, tag::SAMPLES_PER_PIXEL, 3);
+            push_ifd_long(&mut data, tag::ROWS_PER_STRIP, 8);
+            push_ifd_long(&mut data, tag::STRIP_BYTE_COUNTS, compressed.len() as u32);
+            push_ifd_short(&mut data, tag::PLANAR_CONFIGURATION, 1);
+            push_u32_le(&mut data, 0);
+            data.extend_from_slice(&compressed);
+            let path = dir.path().join(format!("{name}.tif"));
+            fs::write(&path, data).unwrap();
+
+            let mut reader = TiffReader::new();
+            reader.set_id(&path).unwrap();
+            let plane = reader.open_bytes(0).unwrap();
+            let pixel = if reader.metadata().is_interleaved {
+                [plane[0], plane[1], plane[2]]
+            } else {
+                [plane[0], plane[64], plane[128]]
+            };
+            for (got, want) in pixel.iter().zip([200i32, 30, 40]) {
+                assert!((*got as i32 - want).abs() <= 3, "{name}: {pixel:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn flattened_compressed_level_zero_uses_selected_subifd() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("flat.tif");
+        let mut bytes = synthetic_jpeg_stripped_tiff();
+        let reduced_offset = bytes.len() as u32;
+        bytes.extend([0xff, 0xd8, 0xff, 0xd9]);
+        fs::write(&path, bytes).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        // Model a vendor wrapper grouping a second strip as a pyramid level.
+        let mut reduced = reader.ifd(0).unwrap().clone();
+        for (tag, value) in [
+            (tag::IMAGE_WIDTH, 1),
+            (tag::IMAGE_LENGTH, 1),
+            (tag::ROWS_PER_STRIP, 1),
+            (tag::STRIP_OFFSETS, reduced_offset),
+        ] {
+            reduced.entries.insert(tag, IfdValue::Long(vec![value]));
+        }
+        reader.file.as_mut().unwrap().ifds.push(reduced);
+        reader.series[0].sub_resolutions.push(vec![1]);
+        reader.set_series(1).unwrap();
+        reader.set_resolution(0).unwrap();
+        assert_eq!(reader.series(), 1);
+        let CompressedExtractionSupport::Supported(info) =
+            reader.compressed_level_info(0, 0).unwrap()
+        else {
+            panic!("expected compressed sublevel");
+        };
+        assert_eq!((info.level, info.width, info.height), (0, 1, 1));
+        let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+        assert!(
+            matches!(tile.bytes, CompressedBytes::FileRange { offset, .. } if offset == u64::from(reduced_offset))
+        );
+        assert!(reader.read_compressed_tile(0, 1, 0, 0, &[]).is_err());
+    }
+
     #[test]
     fn jpeg2000_compressed_tiff_synthesizes_internal_resolutions_like_java() {
         let jp2_path = std::env::temp_dir().join(format!(
@@ -5691,14 +7390,211 @@ mod tests {
         reader.set_resolution(1).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (4, 4));
         assert_eq!(reader.open_bytes(0).unwrap().len(), 16);
+        assert!(reader.tile_grid(0).is_err());
+        assert!(reader.open_compressed_bytes(0, 0, 0).is_err());
+        assert!(matches!(
+            reader.compressed_level_info(0, 1).unwrap(),
+            CompressedExtractionSupport::NotSupported { .. }
+        ));
+        assert!(reader.read_compressed_tile(0, 1, 0, 0, &[]).is_err());
 
+        // A flattened sublevel still reports logical level 0. Selecting
+        // it must not jump to the full-size image or expose its codestream.
+        let mut flat = TiffReader::new();
+        flat.set_id(&tiff_path).unwrap();
+        flat.set_series(1).unwrap();
+        assert_eq!(
+            (flat.series(), flat.resolution(), flat.resolution_count()),
+            (1, 0, 1)
+        );
+        flat.set_resolution(0).unwrap();
+        assert!(flat.set_resolution(1).is_err());
+        assert_eq!(
+            (
+                flat.series(),
+                flat.metadata().size_x,
+                flat.metadata().size_y
+            ),
+            (1, 4, 4)
+        );
+        assert_eq!(flat.open_bytes(0).unwrap(), reader.open_bytes(0).unwrap());
+        assert!(matches!(
+            flat.compressed_level_info(0, 0).unwrap(),
+            CompressedExtractionSupport::NotSupported { reason } if reason.contains("Synthetic JPEG 2000")
+        ));
+        assert!(flat.read_compressed_tile(0, 0, 0, 0, &[]).is_err());
+        assert!(flat.compressed_level_info(0, 1).is_err());
+        flat.set_series(0).unwrap();
+        flat.series[0].sub_resolutions.clear();
+        flat.series[0].plane_ifd_indices = vec![None, Some(0)];
+        flat.synthesize_jpeg2000_sub_ifds().unwrap();
+        assert!(flat.series[0].sub_resolutions.is_empty());
+        flat.series[0].plane_ifd_indices = vec![Some(0), Some(0)];
+        let alias = flat.series[0].clone();
+        flat.series.push(alias);
+        let before = flat.file.as_ref().unwrap().ifds.len();
+        flat.synthesize_jpeg2000_sub_ifds().unwrap();
+        let levels = &flat.series[0].sub_resolutions;
+        assert!(!levels.is_empty());
+        assert_eq!(flat.file.as_ref().unwrap().ifds.len(), before + levels.len());
+        assert_eq!(levels, &flat.series.last().unwrap().sub_resolutions);
+        assert!(levels
+            .iter()
+            .all(|level| level.len() == 2 && level[0] == level[1]));
+
+        // Two 9-row codestreams reduce to 5+5 rows, one 18-row
+        // codestream reduces to 9. Neither plane may be cropped or padded.
+        let mut single = flat.ifd(0).unwrap().clone();
+        single
+            .entries
+            .insert(tag::IMAGE_LENGTH, IfdValue::Long(vec![18]));
+        single
+            .entries
+            .insert(tag::ROWS_PER_STRIP, IfdValue::Long(vec![18]));
+        let mut double = single.clone();
+        double
+            .entries
+            .insert(tag::ROWS_PER_STRIP, IfdValue::Long(vec![9]));
+        let before = flat.file.as_ref().unwrap().ifds.len();
+        flat.file.as_mut().unwrap().ifds.extend([single, double]);
+        flat.series[0].plane_ifd_indices = vec![Some(before), Some(before + 1)];
+        flat.series[0].sub_resolutions.clear();
+        flat.synthesize_jpeg2000_sub_ifds().unwrap();
+        assert_eq!(flat.file.as_ref().unwrap().ifds.len(), before + 2);
+        assert!(flat.series[0].sub_resolutions.is_empty());
+        // Even when both pages already have levels from other images,
+        // their shared logical stack must still pass the grid check.
+        let stack = flat.series[0].clone();
+        flat.series[0].plane_ifd_indices = vec![Some(before)];
+        let second = flat.series.last_mut().unwrap();
+        second.sub_resolutions.clear();
+        second.plane_ifd_indices = vec![Some(before + 1)];
+        flat.series.push(stack);
+        flat.synthesize_jpeg2000_sub_ifds().unwrap();
+        assert!(flat.series.last().unwrap().sub_resolutions.is_empty());
+        flat.close().unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mixed = dir.path().join("mixed.tif");
+        let page = |pixels| TinyIfdSpec {
+            width: 8,
+            height: 8,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: None,
+            color_map: None,
+            pixels,
+        };
+        let mut bytes = synthetic_tiff_chain(&[page(jp2.clone()), page(plane.clone())]);
+        // Only the first page is JPEG 2000. Both share the same dimensions.
+        let compression = 10 + 3 * 12 + 8;
+        bytes[compression..compression + 2].copy_from_slice(&33003u16.to_le_bytes());
+        fs::write(&mixed, bytes).unwrap();
+        flat.set_id(&mixed).unwrap();
+        assert_eq!(flat.series_count(), 1);
+        assert_eq!(flat.open_bytes(1).unwrap(), plane);
+        flat.close().unwrap();
+
+        // Each strip contains its own complete 8x8 codestream. The two
+        // independently reduced strips must both contribute four rows.
+        let striped = dir.path().join("striped.tif");
+        let mut bytes = synthetic_jpeg2000_tiff(&jp2, 8, 16);
+        let offset = (bytes.len() - jp2.len()) as u32;
+        let count = jp2.len() as u32;
+        bytes.extend_from_slice(&jp2);
+        for (entry, values) in [(5, [offset, offset + count]), (8, [count, count])] {
+            let pos = 10 + entry * 12;
+            let array = bytes.len() as u32;
+            bytes[pos + 4..pos + 8].copy_from_slice(&2u32.to_le_bytes());
+            bytes[pos + 8..pos + 12].copy_from_slice(&array.to_le_bytes());
+            bytes.extend(values.into_iter().flat_map(u32::to_le_bytes));
+        }
+        let rows = 10 + 7 * 12 + 8;
+        bytes[rows..rows + 4].copy_from_slice(&8u32.to_le_bytes());
+        fs::write(&striped, bytes).unwrap();
+        flat.set_id(&striped).unwrap();
+        flat.set_series(1).unwrap();
+        let expected = reader.open_bytes(0).unwrap().repeat(2);
+        assert_eq!(flat.open_bytes(0).unwrap(), expected);
+        assert_eq!(
+            flat.open_bytes_region(0, 0, 3, 4, 2).unwrap(),
+            expected[12..20]
+        );
+        flat.close().unwrap();
+
+        // Reusing the reader must not accidentally mask physical IFDs.
+        let other_path = tiff_path.with_extension("physical.tif");
+        fs::write(&other_path, synthetic_jpeg_stripped_tiff()).unwrap();
+        reader.set_id(&other_path).unwrap();
+        assert!(reader.synthetic_jpeg2000_ifds.is_empty());
+        assert!(reader.tile_grid(0).is_ok());
+        fs::remove_file(other_path).unwrap();
         let _ = fs::remove_file(jp2_path);
         let _ = fs::remove_file(tiff_path);
     }
 
     #[test]
+    fn implicit_ome_ranges_respect_only_already_confirmed_planes() {
+        let xml = r#"<OME><Image><Pixels DimensionOrder="XYCZT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="4" SizeT="1">
+            <TiffData FirstC="0" IFD="0"/>
+            <TiffData FirstC="1" IFD="7" PlaneCount="1"/>
+          </Pixels></Image></OME>"#;
+        let mut image = parse_ome_tiff_images(xml).remove(0);
+        let path = PathBuf::from("other.tif");
+        // A later explicit record replaces C1 alone, leaving C2 and C3 intact.
+        let (local, external) = build_ome_plane_maps(&image, 8, &[Some(&path), None]).unwrap();
+        assert_eq!(local, [None, Some(7), None, None]);
+        assert_eq!(external[2].as_ref().unwrap().ifd, 2);
+        assert_eq!(external[3].as_ref().unwrap().ifd, 3);
+
+        // A later implicit record replaces C1 but cannot overwrite C2
+        // and C3, which were confirmed by the preceding explicit range.
+        image.tiff_data[0].plane_count = Some(4);
+        image.tiff_data[1].plane_count = None;
+        let (local, external) = build_ome_plane_maps(&image, 8, &[None, Some(&path)]).unwrap();
+        assert_eq!(local, [Some(0), None, Some(2), Some(3)]);
+        assert_eq!(external[1].as_ref().unwrap().ifd, 7);
+
+        // Adjacent implicit records in reverse order preserve both starts.
+        image.tiff_data[0].plane_count = None;
+        image.tiff_data.swap(0, 1);
+        let (local, external) = build_ome_plane_maps(&image, 8, &[Some(&path), None]).unwrap();
+        assert_eq!(local, [Some(0), None, None, None]);
+        assert_eq!(external[3].as_ref().unwrap().ifd, 9);
+    }
+
+    #[test]
+    fn ome_plane_map_replaces_the_whole_binding_and_does_not_wrap_ifds() {
+        let xml = r#"<OME><Image ID="Image:0">
+          <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="2" SizeT="1">
+            <TiffData IFD="0" FirstC="0" PlaneCount="2"/>
+            <TiffData IFD="0" FirstC="1" PlaneCount="1"/>
+          </Pixels></Image></OME>"#;
+        let mut image = parse_ome_tiff_images(xml).remove(0);
+        let path = PathBuf::from("other.tif");
+        let (local, external) = build_ome_plane_maps(&image, 2, &[Some(&path), None]).unwrap();
+        assert_eq!(local, [None, Some(0)]);
+        assert_eq!(external[0].as_ref().unwrap().ifd, 0);
+        assert!(external[1].is_none());
+        let (local, external) = build_ome_plane_maps(&image, 2, &[None, Some(&path)]).unwrap();
+        assert_eq!(local, [Some(0), None]);
+        assert!(external[0].is_none());
+        assert_eq!(external[1].as_ref().unwrap().ifd, 0);
+
+        image.tiff_data.truncate(1);
+        image.tiff_data[0].ifd = usize::MAX;
+        let (local, external) = build_ome_plane_maps(&image, 2, &[Some(&path)]).unwrap();
+        assert_eq!(local, [None, None]);
+        assert_eq!(external[0].as_ref().unwrap().ifd, usize::MAX);
+        assert!(external[1].is_none());
+    }
+
+    #[test]
     fn ome_tiff_plane_map_accepts_one_indexed_tiffdata_coordinates() {
         let image = OmeTiffImage {
+            xml_index: 0,
             size_x: 1,
             size_y: 1,
             size_z: 1,
@@ -5732,9 +7628,9 @@ mod tests {
         };
 
         let companions = vec![None, None];
-        let (map, external) = build_ome_plane_maps(&image, 2, &companions);
+        let (map, external) = build_ome_plane_maps(&image, 2, &companions).unwrap();
         assert_eq!(map, vec![Some(0), Some(1)]);
-        assert!(external.iter().all(Option::is_none));
+        assert!(external.is_empty());
     }
 
     fn synthetic_nikon_compressed_tiff() -> Vec<u8> {
@@ -5905,6 +7801,7 @@ mod tests {
 
         let mut reader = TiffReader::new();
         reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
         let bytes = reader
             .open_bytes(0)
             .expect("Nikon decoder should mirror Bio-Formats EOF bit padding");
@@ -5924,6 +7821,9 @@ mod tests {
 
         let mut reader = TiffReader::new();
         reader.set_id(&path).unwrap();
+        let count = reader.series_count();
+        reader.add_nikon_raw_sub_ifd_series().unwrap();
+        assert_eq!(reader.series_count(), count);
 
         let mut raw_series = None;
         for series in 0..reader.series_count() {
@@ -6050,6 +7950,132 @@ mod tests {
         }
 
         data
+    }
+
+    #[test]
+    fn active_layout_reuses_offsets_until_directory_mutation_or_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("strips.tif");
+        let page = TinyIfdSpec {
+            width: 2,
+            height: 4,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: None,
+            color_map: None,
+            pixels: (0..8).collect(),
+        };
+        fs::write(&path, synthetic_tiff_chain(&[page])).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        let ifd = reader.ifd_mut(0).unwrap();
+        let start = ifd.get_u32(tag::STRIP_OFFSETS).unwrap();
+        let mut offsets = vec![start, start + 2, start + 4, start + 6];
+        ifd.entries
+            .insert(tag::STRIP_OFFSETS, IfdValue::Long(offsets.clone()));
+        ifd.entries
+            .insert(tag::STRIP_BYTE_COUNTS, IfdValue::Long(vec![2; 4]));
+        ifd.entries
+            .insert(tag::ROWS_PER_STRIP, IfdValue::Long(vec![1]));
+        let layout = reader.physical_layout(0).unwrap();
+        assert_eq!(layout.contiguous_strip_end, Some(u64::from(start) + 8));
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 1, 2).unwrap(), [3, 5]);
+        reader.compressed_level_info(0, 0).unwrap();
+        assert!(Arc::ptr_eq(&layout, &reader.physical_layout(0).unwrap()));
+
+        offsets.reverse();
+        reader
+            .ifd_mut(0)
+            .unwrap()
+            .entries
+            .insert(tag::STRIP_OFFSETS, IfdValue::Long(offsets));
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 1, 2).unwrap(), [5, 3]);
+        let reordered = reader.physical_layout(0).unwrap();
+        assert!(!Arc::ptr_eq(&layout, &reordered));
+        assert_eq!(reordered.contiguous_strip_end, None);
+
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 1, 2).unwrap(), [3, 5]);
+        assert_eq!(reader.physical_layout(0).unwrap().strip_offsets.len(), 1);
+    }
+
+    #[test]
+    fn sparse_direct_strip_reads_leave_no_discarded_read_ahead() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.tif");
+        let page = TinyIfdSpec {
+            width: 16384,
+            height: 8,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: None,
+            color_map: None,
+            pixels: (0..8).flat_map(|i| std::iter::repeat_n(i, 16384)).collect(),
+        };
+        fs::write(&path, synthetic_tiff_chain(&[page])).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        let offset = reader.ifd(0).unwrap().get_u64(tag::STRIP_OFFSETS).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 2, 1, 4).unwrap(),
+            [2, 3, 4, 5]
+        );
+        let input = &mut reader.file.as_mut().unwrap().parser.reader;
+        assert!(input.buffer().is_empty());
+        assert_eq!(
+            input.get_mut().stream_position().unwrap(),
+            offset + 5 * 16384 + 2
+        );
+        assert_eq!(reader.open_bytes_region(0, 1, 6, 1, 2).unwrap(), [6, 7]);
+        assert_eq!(reader.open_bytes_region(0, 0, 0, 2, 1).unwrap(), [0, 0]);
+    }
+
+    #[test]
+    fn short_raw_strip_crops_do_not_read_the_following_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.tif");
+        let page = |pixels| TinyIfdSpec {
+            width: 3,
+            height: 2,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: None,
+            color_map: None,
+            pixels,
+        };
+        fs::write(
+            &path,
+            synthetic_tiff_chain(&[page(vec![1, 2, 3, 4, 5]), page(vec![7; 6])]),
+        )
+        .unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 0]);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
+            [2, 3, 5, 0]
+        );
+        assert_eq!(reader.open_bytes_region(0, 2, 1, 1, 1).unwrap(), [0]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [7; 6]);
+
+        // A short interior strip is followed immediately by the second
+        // strip. The latter must still start at the next scanline.
+        let ifd = reader.ifd_mut(0).unwrap();
+        let start = ifd.get_u32(tag::STRIP_OFFSETS).unwrap();
+        ifd.entries
+            .insert(tag::STRIP_OFFSETS, IfdValue::Long(vec![start, start + 2]));
+        ifd.entries
+            .insert(tag::STRIP_BYTE_COUNTS, IfdValue::Long(vec![2, 3]));
+        ifd.entries
+            .insert(tag::ROWS_PER_STRIP, IfdValue::Long(vec![1]));
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 0, 3, 4, 5]);
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), [4, 5]);
     }
 
     #[test]
@@ -6390,6 +8416,40 @@ mod tests {
     }
 
     #[test]
+    fn imagej_last_page_axes_leave_first_description_and_split_pages_intact() {
+        use crate::common::metadata::MetadataValue;
+        let last = "ImageJ=1.53c\nimages=2\nslices=2";
+        let pages = ["Microscope acquisition", last].map(|s| TinyIfdSpec {
+            width: 1,
+            height: 1,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: Some(s),
+            color_map: None,
+            pixels: vec![42],
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.tif");
+        fs::write(&path, synthetic_tiff_chain(&pages)).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_z, 2);
+        assert!(matches!(
+            reader.metadata().series_metadata.get("ImageDescription"),
+            Some(MetadataValue::String(s)) if s == "Microscope acquisition"
+        ));
+        assert_eq!(reader.open_bytes_region(1, 0, 0, 1, 1).unwrap(), [42]);
+        reader.split_ifds_into_single_ifd_series_xyczt().unwrap();
+        reader.set_series(1).unwrap();
+        assert!(matches!(
+            reader.metadata().series_metadata.get("ImageDescription"),
+            Some(MetadataValue::String(s)) if s == last
+        ));
+    }
+
+    #[test]
     fn imagej_comment_reshapes_axes_when_product_matches_ifd_count() {
         let comment = "ImageJ=1.53c\nimages=6\nchannels=3\nslices=2\nframes=1";
         let specs: Vec<_> = (0..6)
@@ -6467,6 +8527,51 @@ mod tests {
     }
 
     #[test]
+    fn generic_tiff_hides_reduced_ifds_like_java_thumbnail_ifds() {
+        // Generic pyramid TIFFs (OpenSlide CMU-1.tiff, Philips-1.tiff) mark
+        // every reduced level NewSubfileType=1; Java TiffReader reports 1 series.
+        let spec = |w: u32, subfile: Option<u32>, v: u8| TinyIfdSpec {
+            width: w,
+            height: 1,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: subfile,
+            description: None,
+            color_map: None,
+            pixels: vec![v; w as usize],
+        };
+        let specs = vec![spec(4, None, 7), spec(2, Some(1), 9), spec(1, Some(1), 11)];
+        let path = std::env::temp_dir().join(format!(
+            "bioformats-rs-generic-reduced-hidden-{}.tif",
+            std::process::id()
+        ));
+        fs::write(&path, synthetic_tiff_chain(&specs)).unwrap();
+
+        let mut reader = TiffReader::new();
+        reader.set_thumbnail_ifds_hidden(true);
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.metadata().image_count, 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![7; 4]);
+
+        let public = crate::ImageReader::open(&path).unwrap();
+        assert_eq!(public.series_count(), 1);
+
+        // Every directory flagged reduced: Java throws on its empty IFD list;
+        // keep them visible rather than failing to open the file.
+        let specs = vec![spec(4, Some(1), 7), spec(2, Some(1), 9)];
+        fs::write(&path, synthetic_tiff_chain(&specs)).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_thumbnail_ifds_hidden(true);
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![7; 4]);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn ome_multisample_non_rgb_tiff_is_rgb_style_planar_metadata() {
         let xml = r#"<OME><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="3" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="3"/><TiffData IFD="0" PlaneCount="1"/></Pixels></Image></OME>"#;
         let path = std::env::temp_dir().join(format!(
@@ -6531,6 +8636,55 @@ mod tests {
     }
 
     #[test]
+    fn ome_core_modulo_and_flattened_pyramid_annotations() {
+        use crate::common::ome_metadata::OmeAnnotation;
+        let xml = r#"<OME>
+          <Image ID="Image:0">
+            <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="3" SizeT="1">
+              <Channel ID="Channel:0:0" SamplesPerPixel="3"><AnnotationRef ID="Modulo:1"/></Channel>
+              <TiffData IFD="0" PlaneCount="1"/>
+            </Pixels>
+            <AnnotationRef ID="Modulo:empty"/>
+            <AnnotationRef ID="Modulo:0"/>
+          </Image>
+          <StructuredAnnotations>
+            <MapAnnotation ID="Map:0" Namespace="openmicroscopy.org/PyramidResolution"><Value><M K="1">1 1</M></Value></MapAnnotation>
+            <MapAnnotation ID="Map:1" Namespace="other"><Value><M K="a">b</M></Value></MapAnnotation>
+            <XMLAnnotation ID="Modulo:empty"/>
+            <XMLAnnotation ID="Modulo:0"><Value><Modulo><ModuloAlongZ Type="angle"><Label>angle0</Label></ModuloAlongZ></Modulo></Value></XMLAnnotation>
+            <XMLAnnotation ID="Modulo:1"><Value><Modulo><ModuloAlongT Type="phase"/></Modulo></Value></XMLAnnotation>
+          </StructuredAnnotations>
+        </OME>"#;
+        let path = tempfile::NamedTempFile::new().unwrap();
+        fs::write(
+            path.path(),
+            synthetic_chunky_multisample_gray_tiff(Some(xml)),
+        )
+        .unwrap();
+        for flat in [false, true] {
+            let mut reader = TiffReader::new();
+            reader.set_flattened_resolutions(flat).unwrap();
+            reader.set_id(path.path()).unwrap();
+            assert_eq!(
+                reader.metadata().modulo_z.as_ref().unwrap().labels,
+                ["angle0"]
+            );
+            assert!(reader.metadata().modulo_t.is_none());
+            let ome = reader.ome_metadata().unwrap();
+            assert!(ome.images[0].modulo_t.is_none());
+            assert_eq!(ome.images[0].modulo_z.as_ref().unwrap().labels, ["angle0"]);
+            assert!(
+                matches!(&ome.annotations[0], OmeAnnotation::MapAnnotation { id: Some(id), values, .. }
+                if id == "Map:0" && values.is_empty() == flat)
+            );
+            assert!(
+                matches!(&ome.annotations[1], OmeAnnotation::MapAnnotation { values, .. }
+                if values.len() == 1 && values[0].1 == "b")
+            );
+        }
+    }
+
+    #[test]
     fn ome_tiff_reconciles_size_c_with_ifd_samples_per_pixel() {
         let xml = r#"<OME><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="1"/><TiffData IFD="0" PlaneCount="1"/></Pixels></Image></OME>"#;
         let path = std::env::temp_dir().join(format!(
@@ -6545,6 +8699,10 @@ mod tests {
         assert_eq!(meta.image_count, 1);
         assert_eq!(meta.size_c, 3);
         assert!(meta.is_rgb);
+
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].pixels.as_ref().unwrap().size_c, 3);
+        assert_eq!(ome.images[0].channels[0].samples_per_pixel, 3);
 
         let _ = fs::remove_file(&path);
     }
@@ -6576,6 +8734,11 @@ mod tests {
         assert_eq!(meta.bits_per_pixel, 16);
         assert_eq!(reader.open_bytes(0).unwrap(), vec![0x34, 0x12]);
 
+        let ome = reader.ome_metadata().unwrap();
+        let pixels = ome.images[0].pixels.as_ref().unwrap();
+        assert_eq!(pixels.pixel_type, PixelType::Uint16);
+        assert_eq!(pixels.bits_per_pixel, 16);
+
         let _ = fs::remove_file(&path);
     }
 
@@ -6601,6 +8764,7 @@ mod tests {
 
         let mut reader = TiffReader::new();
         reader.set_id(&path).unwrap();
+        assert!(std::ptr::eq(reader.series_list(), reader.series.as_slice()));
         let meta = reader.metadata();
         assert_eq!(meta.image_count, 1);
         assert_eq!(meta.size_z, 1);
@@ -6608,7 +8772,47 @@ mod tests {
         assert_eq!(meta.size_t, 1);
         assert_eq!(reader.open_bytes(0).unwrap(), vec![42]);
 
+        let ome = reader.ome_metadata().unwrap();
+        let pixels = ome.images[0].pixels.as_ref().unwrap();
+        assert_eq!((pixels.size_z, pixels.size_c, pixels.size_t), (1, 1, 1));
+        assert_eq!(ome.images[0].channels.len(), 1);
+
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn oversized_ome_axes_fall_back_only_for_a_local_ifd_chain() {
+        let xml = r#"<OME><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="1" SizeY="1" SizeZ="65536" SizeC="1" SizeT="65536"><TiffData IFD="0"/></Pixels></Image></OME>"#;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.ome.tif");
+        let page = TinyIfdSpec {
+            width: 1,
+            height: 1,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: Some(xml),
+            color_map: None,
+            pixels: vec![42],
+        };
+        fs::write(&path, synthetic_tiff_chain(&[page])).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), [42]);
+
+        let aliases = xml.replace("65536", "1").replace("SizeZ=\"1\"", "SizeZ=\"2\"")
+            .replace(r#"<TiffData IFD="0"/>"#, r#"<TiffData IFD="0" PlaneCount="1"/><TiffData FirstZ="1" IFD="0" PlaneCount="1"/>"#);
+        let file = reader.file.as_ref().unwrap();
+        let series = TiffReader::build_ome_series(&file.ifds, &aliases, true, None, Some(&path))
+            .unwrap()
+            .unwrap();
+        assert_eq!(series[0].plane_ifd_indices, [Some(0), Some(0)]);
+
+        // A companion dataset cannot collapse to the physical local chain.
+        let image = &parse_ome_tiff_images(xml)[0];
+        assert!(build_ome_plane_maps(image, 0, &[Some(&path)]).is_err());
     }
 
     #[test]
@@ -6635,7 +8839,43 @@ mod tests {
         reader.set_id(&path).unwrap();
         assert_eq!(reader.series_count(), 0);
 
+        assert!(reader.ome_metadata().unwrap().images.is_empty());
+
+        reader.close().unwrap();
+        let xml = xml.replace("</OME>", r#"
+          <Image ID="Image:1" Name="retained"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1">
+            <Channel ID="Channel:1:0" SamplesPerPixel="1"/><TiffData IFD="0" PlaneCount="1"/>
+          </Pixels></Image>
+          <Plate ID="Plate:0" Rows="1" Columns="1"><Well ID="Well:0" Row="0" Column="0">
+            <WellSample ID="WellSample:0" Index="0"><ImageRef ID="Image:1"/></WellSample>
+          </Well></Plate></OME>"#);
+        let mut specs = specs;
+        specs[0].description = Some(&xml);
+        fs::write(&path, synthetic_tiff_chain(&specs)).unwrap();
+        for flat in [false, true] {
+            reader.set_flattened_resolutions(flat).unwrap();
+            reader.set_id(&path).unwrap();
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(ome.images.len(), 1);
+            assert_eq!(ome.images[0].name.as_deref(), Some("retained"));
+            assert_eq!(ome.plates[0].wells[0].well_samples[0].image_ref, Some(0));
+            assert_eq!(reader.open_bytes(0).unwrap(), [42]);
+            reader.close().unwrap();
+        }
+
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unbound_foreign_uuid_cannot_use_local_pixels() {
+        let xml = r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><TiffData IFD="0"><UUID>urn:uuid:b</UUID></TiffData></Pixels></Image></OME>"#;
+        let images = parse_ome_tiff_images(xml);
+        assert_eq!(images[0].tiff_data[0].uuid.as_deref(), Some("urn:uuid:b"));
+        let path = Some(Path::new("local.tif"));
+        assert!(CompanionPaths::new(&images, None, path, Some("urn:uuid:a")).is_err());
+        assert!(CompanionPaths::new(&images, None, path, Some("urn:uuid:b")).is_ok());
+        assert!(CompanionPaths::new(&images, None, path, None).is_ok());
+        assert!(CompanionPaths::new(&images, None, None, None).is_err());
     }
 
     #[test]
@@ -6665,6 +8905,741 @@ mod tests {
 
         assert!(err.contains("Missing file missing-companion.ome.tif"));
         assert!(err.contains("urn:uuid:missing-test"));
+    }
+
+    // Small single-strip files. The optional second IFD is either an ordinary
+    // page of a different sample format, or a child at half width.
+    fn sample_file(
+        le: bool,
+        bits: u16,
+        format: u16,
+        value: u64,
+        second: Option<u16>,
+        pyramid: bool,
+    ) -> Vec<u8> {
+        let short = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let long = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
+        let mut bytes = if le { b"II".to_vec() } else { b"MM".to_vec() };
+        bytes.extend(short(42));
+        bytes.extend(long(8));
+        for (page, fmt) in std::iter::once(format).chain(second).enumerate() {
+            let child = page == 0 && pyramid;
+            let n = 10 + u16::from(child);
+            let start = bytes.len() as u32 + 6 + 12 * u32::from(n);
+            let width = if page != 0 && pyramid { 1 } else { 2 };
+            let length = width * u32::from(bits / 8);
+            let next = start + length;
+            bytes.extend(short(n));
+            for (key, v) in [
+                (256, width),
+                (257, 1),
+                (258, bits.into()),
+                (259, 1),
+                (262, 1),
+                (273, start),
+                (277, 1),
+                (278, 1),
+                (279, length),
+                (330, next),
+                (339, fmt.into()),
+            ] {
+                if key == 330 && !child {
+                    continue;
+                }
+                let is_long = matches!(key, 256 | 257 | 273 | 278 | 279 | 330);
+                bytes.extend(short(key));
+                bytes.extend(short(if is_long { 4 } else { 3 }));
+                bytes.extend(long(1));
+                if is_long {
+                    bytes.extend(long(v));
+                } else {
+                    bytes.extend(short(v as u16));
+                    bytes.extend([0, 0]);
+                }
+            }
+            bytes.extend(long(if second.is_some() && page == 0 && !child {
+                next
+            } else {
+                0
+            }));
+            if width == 2 {
+                bytes.resize(bytes.len() + usize::from(bits / 8), 0);
+            }
+            let size = usize::from(bits / 8);
+            if le {
+                bytes.extend(&value.to_le_bytes()[..size]);
+            } else {
+                bytes.extend(&value.to_be_bytes()[8 - size..]);
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn signed_packed_samples_extend_after_photometric_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("signed-packed.tif");
+        for le in [false, true] {
+            for bits in [3u16, 7, 9, 12, 15, 17, 20, 23, 25, 31] {
+                // A zero followed by -1, with each row padded to a byte.
+                let mut file = sample_file(le, bits, 2, 0, None, false);
+                file.truncate(file.len() - 2 * usize::from(bits / 8));
+                let row_len = usize::from((2 * bits).div_ceil(8));
+                let count = row_len as u32;
+                // StripByteCounts in the ninth directory entry.
+                let pos = 10 + 8 * 12 + 8;
+                file[pos..pos + 4].copy_from_slice(&if le {
+                    count.to_le_bytes()
+                } else {
+                    count.to_be_bytes()
+                });
+                let packed = ((1u64 << bits) - 1) << (row_len * 8 - 2 * bits as usize);
+                file.extend(&packed.to_be_bytes()[8 - row_len..]);
+                fs::write(&path, file).unwrap();
+                let mut reader = TiffReader::new();
+                reader.set_id(&path).unwrap();
+                let bytes = reader.metadata().pixel_type.bytes_per_sample();
+                let zeros = vec![0; bytes];
+                let negative = vec![255; bytes];
+                assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), negative);
+                assert_eq!(
+                    reader.open_bytes(0).unwrap(),
+                    [&zeros[..], &negative[..]].concat()
+                );
+                reader
+                    .ifd_mut(0)
+                    .unwrap()
+                    .entries
+                    .insert(tag::PHOTOMETRIC_INTERPRETATION, IfdValue::Short(vec![0]));
+                assert_eq!(
+                    reader.open_bytes(0).unwrap(),
+                    [&negative[..], &zeros[..]].concat()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn packed_tile_crops_cross_columns_and_rows_in_both_layouts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("packed-tiles.tif");
+        for planar in [false, true] {
+            // Four 2x2 tiles, two samples per pixel. The second sample
+            // counts down while the first counts up across the raster.
+            let mut pixels = Vec::new();
+            for channel in 0..if planar { 2 } else { 1 } {
+                for base in [0u8, 2, 8, 10] {
+                    for row in [base, base + 4] {
+                        if planar {
+                            let pair = row * 16 + row + 1;
+                            pixels.push(if channel == 0 { pair } else { !pair });
+                        } else {
+                            for n in [row, row + 1] {
+                                pixels.push(n * 16 + (15 - n));
+                            }
+                        }
+                    }
+                }
+            }
+            let page = TinyIfdSpec {
+                width: 4,
+                height: 4,
+                bits_per_sample: 4,
+                samples_per_pixel: 2,
+                photometric: 1,
+                new_subfile_type: None,
+                description: None,
+                color_map: None,
+                pixels,
+            };
+            fs::write(&path, synthetic_tiff_chain(&[page])).unwrap();
+            let mut reader = TiffReader::new();
+            reader.set_id(&path).unwrap();
+            let ifd = reader.ifd_mut(0).unwrap();
+            let start = ifd.get_u32(tag::STRIP_OFFSETS).unwrap();
+            let len = if planar { 2 } else { 4 };
+            let n = 16 / len;
+            ifd.entries.insert(
+                tag::PLANAR_CONFIGURATION,
+                IfdValue::Short(vec![if planar { 2 } else { 1 }]),
+            );
+            ifd.entries.insert(tag::TILE_WIDTH, IfdValue::Long(vec![2]));
+            ifd.entries
+                .insert(tag::TILE_LENGTH, IfdValue::Long(vec![2]));
+            ifd.entries.insert(
+                tag::TILE_OFFSETS,
+                IfdValue::Long((0..n).map(|i| start + i * len).collect()),
+            );
+            ifd.entries
+                .insert(tag::TILE_BYTE_COUNTS, IfdValue::Long(vec![len; n as usize]));
+            assert_eq!(
+                reader.open_bytes_region(0, 1, 1, 2, 2).unwrap(),
+                [5, 6, 9, 10, 10, 9, 6, 5]
+            );
+        }
+    }
+
+    #[test]
+    fn widen_tiff_samples_after_full_and_regional_reads() {
+        let path = std::env::temp_dir().join(format!("bf-widen-{}.tif", std::process::id()));
+        for le in [false, true] {
+            for (bits, fmt, value, expected) in [
+                (16, 3, 0x3c00, 1f32.to_bits()),
+                (16, 3, 1, 2f32.powi(-24).to_bits()),
+                (16, 3, 0xfc00, f32::NEG_INFINITY.to_bits()),
+                (24, 3, 0x3f0000, 1f32.to_bits()),
+                (24, 1, 0x80abcd, 0x80abcd),
+                (24, 2, 0xfffffe, 0xfffffffe),
+            ] {
+                fs::write(&path, sample_file(le, bits, fmt, value, None, false)).unwrap();
+                let mut reader = TiffReader::new();
+                reader.set_id(&path).unwrap();
+                let word = if le {
+                    expected.to_le_bytes()
+                } else {
+                    expected.to_be_bytes()
+                };
+                assert_eq!(reader.metadata().pixel_type.bytes_per_sample(), 4);
+                assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), word);
+                assert_eq!(reader.open_bytes(0).unwrap(), [[0; 4], word].concat());
+            }
+            fs::write(&path, sample_file(le, 64, 1, 1, None, false)).unwrap();
+            assert!(TiffReader::new().set_id(&path).is_err());
+            fs::write(&path, sample_file(le, 32, 1, 1, Some(3), false)).unwrap();
+            let mut reader = TiffReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.series_count(), 2);
+            reader.set_series(1).unwrap();
+            assert_eq!(reader.metadata().pixel_type, crate::PixelType::Float32);
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn companion_ignores_omitted_images_and_literal_file_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.companion.ome");
+        fs::write(
+            dir.path().join("pixels.tif"),
+            sample_file(true, 16, 1, 0x1234, None, false),
+        )
+        .unwrap();
+        fs::write(&path, r#"<OME>
+          <Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint16" SizeX="2" SizeY="1" SizeZ="1" SizeC="1" SizeT="1">
+            <TiffData PlaneCount="0"><UUID FileName="deleted.tif">urn:uuid:a</UUID></TiffData>
+          </Pixels></Image>
+          <Image ID="Image:1"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="2" SizeY="1" SizeZ="1" SizeC="2" SizeT="1">
+            <!-- <TiffData><UUID FileName="unused.tif">urn:uuid:b</UUID></TiffData> -->
+            <TiffData FirstC="0" PlaneCount="1"><UUID>urn:<!-- old --><![CDATA[uuid:]]>&#98;</UUID></TiffData>
+            <TiffData FirstC="1" PlaneCount="1"><UUID FileName="pixels.tif">urn:uuid:b</UUID></TiffData>
+          </Pixels></Image>
+        </OME>"#).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), [0, 0, 0x34, 0x12]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [0, 0, 0x34, 0x12]);
+    }
+
+    #[test]
+    fn external_pyramid_uses_per_plane_ifds_and_normalizes_endian() {
+        let dir = std::env::temp_dir().join(format!("bf-mixed-pyramid-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.companion.ome");
+        fs::write(
+            dir.join("a&b.tif"),
+            sample_file(true, 16, 1, 0x1234, Some(1), true),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("b.tif"),
+            sample_file(false, 16, 1, 0x5678, Some(1), true),
+        )
+        .unwrap();
+        fs::write(&path,r#"<OME>
+          <Plate ID="Plate:0" Rows="1" Columns="1"><Well ID="Well:0" Row="0" Column="0">
+          <WellSample ID="WellSample:0" Index="0"><ImageRef ID="Image:1"/></WellSample>
+          </Well></Plate>
+          <Image ID="Image:0" Name="first"><Pixels ID="Pixels:0" PhysicalSizeX="0.5" PhysicalSizeY="2" DimensionOrder="XYCZT" Type="uint16" SizeX="2" SizeY="1" SizeZ="1" SizeC="2" SizeT="1">
+          <Channel ID="Channel:0:0" SamplesPerPixel="1"/><Channel ID="Channel:0:1" SamplesPerPixel="1"/>
+          <TiffData IFD="0" FirstC="0" PlaneCount="1"><UUID FileName="a&amp;b.tif">urn:uuid:a</UUID></TiffData>
+          <TiffData IFD="0" FirstC="1" PlaneCount="1"><ome:UUID xmlns:ome="http://www.openmicroscopy.org/Schemas/OME/2016-06">urn:uuid:&#98;</ome:UUID></TiffData>
+          </Pixels></Image><Image ID="Image:1" Name="second"><Pixels ID="Pixels:1" PhysicalSizeX="3" DimensionOrder="XYCZT" Type="uint16" SizeX="2" SizeY="1" SizeZ="1" SizeC="1" SizeT="1">
+          <Channel ID="Channel:1:0" SamplesPerPixel="1"/>
+          <TiffData IFD="0" FirstC="0" PlaneCount="1"><UUID FileName="b.tif">urn:uuid:b</UUID></TiffData>
+          </Pixels></Image></OME>"#).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.resolution_count(), 2);
+        assert_eq!(reader.open_bytes(1).unwrap(), [0, 0, 0x78, 0x56]);
+        reader.set_resolution(1).unwrap();
+        assert_eq!(reader.metadata().size_x, 1);
+        let source = reader.ome_xml_str().unwrap().to_owned();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 2);
+        assert_eq!(ome.images[0].pixels.as_ref().unwrap().size_x, 2);
+        assert_eq!(ome.images[0].physical_size_x, Some(0.5));
+        assert_eq!(ome.plates[0].wells[0].well_samples[0].image_ref, Some(1));
+        assert_eq!(reader.open_bytes(0).unwrap(), [0x34, 0x12]);
+        assert_eq!(
+            reader.open_bytes_region(1, 0, 0, 1, 1).unwrap(),
+            [0x78, 0x56]
+        );
+        assert_eq!(
+            reader.open_compressed_bytes(1, 0, 0).unwrap().unwrap(),
+            [0x56, 0x78]
+        );
+        reader.set_series(1).unwrap();
+        assert!(!reader.metadata().is_little_endian);
+        assert_eq!(reader.open_bytes(0).unwrap(), [0, 0, 0x56, 0x78]);
+        reader.close().unwrap();
+        for explicit in [false, true] {
+            reader.set_flattened_resolutions(!explicit).unwrap();
+            reader.set_id(&path).unwrap();
+            if explicit {
+                reader.flatten_resolutions_into_series().unwrap();
+            }
+            assert_eq!(reader.series_count(), 4);
+            reader.set_series(3).unwrap();
+            assert_eq!(reader.ome_xml_str(), Some(source.as_str()));
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(ome.images.len(), 4);
+            assert_eq!(ome.plates[0].wells[0].well_samples[0].image_ref, Some(2));
+            let xml = ome.to_ome_xml(reader.metadata());
+            for (i, image) in ome.images.iter().enumerate() {
+                let pixels = image.pixels.as_ref().unwrap();
+                assert_eq!(pixels.size_x, [2, 1, 2, 1][i]);
+                assert_eq!(pixels.is_little_endian, i < 2);
+                assert_eq!(
+                    image.name.as_deref(),
+                    Some(if i < 2 { "first" } else { "second" })
+                );
+                assert_eq!(image.physical_size_x, Some([0.5, 1., 3., 6.][i]));
+                assert_eq!(image.physical_size_y, (i < 2).then_some(2.));
+                for what in ["Image", "Pixels"] {
+                    assert_eq!(
+                        xml.matches(&format!(r#"<{what} ID="{what}:{i}""#)).count(),
+                        1
+                    );
+                }
+                assert_eq!(
+                    xml.matches(&format!(r#"<Channel ID="Channel:{i}:0""#))
+                        .count(),
+                    1
+                );
+            }
+            reader.close().unwrap();
+        }
+        let conflict = source.replace("urn:uuid:a", "urn:uuid:b");
+        fs::write(&path, conflict).unwrap();
+        let err = reader.set_id(&path).unwrap_err().to_string();
+        assert!(err.contains("Inconsistent filenames for UUID urn:uuid:b"));
+        for name in ["a&b.tif", "b.tif", "test.companion.ome"] {
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn inconsistent_companion_subifds_keep_only_readable_levels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.companion.ome");
+        fs::write(&path, r#"<OME><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint16" SizeX="2" SizeY="1" SizeC="2" SizeZ="1" SizeT="1">
+          <TiffData FirstC="0" IFD="0" PlaneCount="1"><UUID FileName="a.tif">urn:uuid:a</UUID></TiffData>
+          <TiffData FirstC="1" IFD="0" PlaneCount="1"><UUID FileName="b.tif">urn:uuid:b</UUID></TiffData>
+        </Pixels></Image></OME>"#).unwrap();
+        fs::write(
+            dir.path().join("a.tif"),
+            sample_file(true, 16, 1, 7, Some(1), true),
+        )
+        .unwrap();
+        for width in [None, Some(0u32), Some(2), Some(1)] {
+            let mut other = sample_file(true, 16, 1, 9, Some(1), true);
+            let pointer = 10 + 9 * 12 + 8;
+            let child =
+                u32::from_le_bytes(other[pointer..pointer + 4].try_into().unwrap()) as usize;
+            if let Some(width) = width {
+                other[child + 10..child + 14].copy_from_slice(&width.to_le_bytes());
+                other[child + 106..child + 110].copy_from_slice(&(width * 2).to_le_bytes());
+                other.resize(child + 126 + width as usize * 2, 0);
+            } else {
+                other[pointer..pointer + 4].fill(0);
+            }
+            fs::write(dir.path().join("b.tif"), other).unwrap();
+            let mut reader = TiffReader::new();
+            reader.set_flattened_resolutions(false).unwrap();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.open_bytes(1).unwrap(), [0, 0, 9, 0]);
+            assert_eq!(
+                reader.resolution_count(),
+                if width == Some(1) { 2 } else { 1 }
+            );
+            if width == Some(1) {
+                reader.set_resolution(1).unwrap();
+                assert_eq!(reader.open_bytes(1).unwrap(), [9, 0]);
+            }
+        }
+    }
+
+    #[test]
+    fn alternating_companion_discovery_groups_files_but_keeps_logical_plane_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.companion.ome");
+        for i in 0..3 {
+            fs::write(
+                dir.path().join(format!("{i}.tif")),
+                sample_file(i != 1, 16, 1, 100 + i, Some(1), true),
+            )
+            .unwrap();
+        }
+        let first = [2u32, 0, 1, 2, 0, 1];
+        let mut xml = String::from("<OME>");
+        for (s, &start) in first.iter().enumerate() {
+            xml.push_str(&format!(r#"<Image ID="Image:{s}"><Pixels ID="Pixels:{s}" DimensionOrder="XYCZT" Type="uint16" SizeX="2" SizeY="1" SizeC="3" SizeZ="1" SizeT="1">"#));
+            for c in 0..3 {
+                let i = (start + c) % 3;
+                xml.push_str(&format!(r#"<TiffData FirstC="{c}" IFD="0" PlaneCount="1"><UUID FileName="{i}.tif">urn:uuid:{i}</UUID></TiffData>"#));
+            }
+            xml.push_str("</Pixels></Image>");
+        }
+        xml.push_str("</OME>");
+        fs::write(&path, &xml).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), first.len());
+        // The appended directories record the actual file visit order.
+        let mut visits: Vec<_> = reader.external_sub_ifds.iter().collect();
+        visits.sort_unstable_by_key(|(index, _)| **index);
+        // Six series share the same three physical subdirectories.
+        assert_eq!(visits.len(), 3);
+        assert_eq!(
+            visits
+                .windows(2)
+                .filter(|v| v[0].1.path != v[1].1.path)
+                .count(),
+            2
+        );
+        let check = |meta: &ImageMetadata| {
+            assert!(
+                matches!(meta.series_metadata.get("ImageDescription"), Some(crate::common::metadata::MetadataValue::String(value)) if value == &xml)
+            );
+        };
+        check(&reader.metadata_at(5, 1).unwrap());
+        for (s, start) in first.into_iter().enumerate() {
+            reader.set_series(s).unwrap();
+            assert_eq!(reader.metadata().is_little_endian, start != 1);
+            check(reader.metadata());
+            assert_eq!(
+                reader
+                    .series
+                    .iter()
+                    .filter(|s| s.metadata.series_metadata.contains_key("ImageDescription"))
+                    .count(),
+                1
+            );
+            reader.set_resolution(1).unwrap();
+            check(reader.metadata());
+            for c in 0..3 {
+                let i = (start + c) % 3;
+                let pixels = |le| {
+                    if le {
+                        [100 + i as u8, 0]
+                    } else {
+                        [0, 100 + i as u8]
+                    }
+                };
+                assert_eq!(reader.open_bytes(c).unwrap(), pixels(start != 1));
+                assert_eq!(
+                    reader.open_compressed_bytes(c, 0, 0).unwrap().unwrap(),
+                    pixels(i != 1)
+                );
+            }
+        }
+        for s in reader.series_list() {
+            check(&s.metadata);
+        }
+        reader.flatten_resolutions_into_series().unwrap();
+        assert_eq!(reader.series_count(), 12);
+        reader.set_series(7).unwrap();
+        check(reader.metadata());
+        for s in reader.series_list_mut() {
+            check(&s.metadata);
+        }
+        reader.series_list_mut()[1]
+            .metadata
+            .series_metadata
+            .remove("ImageDescription");
+        reader.set_series(1).unwrap();
+        assert!(!reader
+            .metadata()
+            .series_metadata
+            .contains_key("ImageDescription"));
+    }
+
+    #[test]
+    fn companion_reads_share_a_bounded_working_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<_> = (0..=MAX_COMPANION_READERS)
+            .map(|i| {
+                let path = dir.path().join(format!("{i}.tif"));
+                fs::write(&path, sample_file(true, 16, 1, i as u64, None, false)).unwrap();
+                path
+            })
+            .collect();
+        let mut reader = TiffReader::new();
+        reader.set_id(&paths[0]).unwrap();
+        let series = &mut reader.series[0];
+        series.metadata.image_count = paths.len() as u32;
+        series.external_planes = paths
+            .iter()
+            .map(|path| {
+                Some(ExternalPlane {
+                    path: path.clone(),
+                    ifd: 0,
+                    sub_offset: None,
+                })
+            })
+            .collect();
+        for i in 0..MAX_COMPANION_READERS {
+            assert_eq!(reader.open_bytes(i as u32).unwrap(), [0, 0, i as u8, 0]);
+        }
+        // Looking up the first palette refreshes the same cache entry.
+        assert!(reader.lookup_table(0).unwrap().is_none());
+        reader.open_bytes(MAX_COMPANION_READERS as u32).unwrap();
+        {
+            let cache = reader.companion_readers.lock().unwrap();
+            assert_eq!(cache.0.len(), MAX_COMPANION_READERS);
+            assert!(cache.0.iter().any(|r| r.path.as_ref() == Some(&paths[0])));
+            assert!(!cache.0.iter().any(|r| r.path.as_ref() == Some(&paths[1])));
+        }
+        assert_eq!(reader.open_bytes(1).unwrap(), [0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn cached_sub_ifd_cannot_satisfy_missing_main_ifd() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pyramid.tif");
+        fs::write(&path, sample_file(true, 16, 1, 123, Some(1), true)).unwrap();
+        let mut file = TiffFile::open_physical(&path).unwrap();
+        let mut plane = ExternalPlane {
+            sub_offset: Some(file.ifds[0].get_vec_u64(tag::SUB_IFD)[0]),
+            path,
+            ifd: 0,
+        };
+        assert_eq!(file.physical_index(&plane).unwrap(), 1);
+        plane.ifd = 1;
+        plane.sub_offset = None;
+        assert!(matches!(
+            file.physical_index(&plane),
+            Err(BioFormatsError::PlaneOutOfRange(1))
+        ));
+    }
+
+    #[test]
+    fn missing_grouped_rgb_companion_returns_one_blank_sample_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.companion.ome");
+        fs::write(
+            dir.path().join("rgb.tif"),
+            synthetic_chunky_multisample_gray_tiff(None),
+        )
+        .unwrap();
+        fs::write(&path, r#"<OME><Image ID="Image:0">
+          <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="6" SizeT="1">
+            <Channel ID="Channel:0:0" SamplesPerPixel="3"/><Channel ID="Channel:0:1" SamplesPerPixel="3"/>
+            <TiffData IFD="0" PlaneCount="2"><UUID FileName="rgb.tif">urn:uuid:rgb</UUID></TiffData>
+          </Pixels></Image></OME>"#).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap().len(), 6);
+        assert_eq!(reader.open_bytes(1).unwrap(), [0; 6]);
+        assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 1).unwrap(), [0; 3]);
+        assert!(reader.open_bytes_region(1, 2, 0, 1, 1).is_err());
+        assert_eq!(reader.open_thumb_bytes(1).unwrap(), [0; 6]);
+    }
+
+    #[test]
+    fn multifile_dataset_does_not_replace_missing_local_planes_from_other_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local.ome.tif");
+        let xml = r#"<OME UUID="urn:uuid:local">
+          <Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="1" SizeT="1">
+            <TiffData IFD="0" PlaneCount="1"><UUID FileName="other.tif">urn:uuid:other</UUID></TiffData>
+          </Pixels></Image>
+          <Image ID="Image:1"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="2" SizeC="1" SizeT="1">
+            <TiffData IFD="0" PlaneCount="2"><UUID FileName="local.ome.tif">urn:uuid:local</UUID></TiffData>
+          </Pixels></Image>
+          <Image ID="Image:2"><Pixels ID="Pixels:2" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="1" SizeT="1">
+            <TiffData IFD="2" PlaneCount="1"><UUID>urn:uuid:local</UUID></TiffData>
+          </Pixels></Image></OME>"#;
+        fs::write(
+            dir.path().join("other.tif"),
+            sample_file(true, 8, 1, 21, None, false),
+        )
+        .unwrap();
+        let page = TinyIfdSpec {
+            width: 2,
+            height: 1,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: Some(xml),
+            color_map: None,
+            pixels: vec![30, 31],
+        };
+        fs::write(&local, synthetic_tiff_chain(&[page])).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&local).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [0, 21]);
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.metadata().image_count, 2);
+        assert_eq!(reader.open_bytes(0).unwrap(), [30, 31]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [0, 0]);
+        reader.set_series(2).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [0, 0]);
+    }
+
+    #[test]
+    fn mixed_stack_missing_local_ifd_keeps_declared_plane_and_region_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local.ome.tif");
+        let xml = r#"<OME UUID="urn:uuid:local"><Image ID="Image:0">
+          <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="3" SizeT="1">
+            <TiffData IFD="0" FirstC="0" PlaneCount="1"><UUID FileName="other.tif">urn:uuid:other</UUID></TiffData>
+            <TiffData IFD="0" FirstC="1" PlaneCount="2"><UUID>urn:uuid:local</UUID></TiffData>
+          </Pixels></Image></OME>"#;
+        fs::write(
+            dir.path().join("other.tif"),
+            sample_file(true, 8, 1, 21, None, false),
+        )
+        .unwrap();
+        let page = TinyIfdSpec {
+            width: 2,
+            height: 1,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: Some(xml),
+            color_map: None,
+            pixels: vec![30, 31],
+        };
+        fs::write(&local, synthetic_tiff_chain(&[page])).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&local).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [0, 21]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [30, 31]);
+        assert_eq!(reader.open_bytes(2).unwrap(), [0, 0]);
+        assert_eq!(reader.open_bytes_region(2, 1, 0, 1, 1).unwrap(), [0]);
+        assert_eq!(reader.open_thumb_bytes(2).unwrap(), [0, 0]);
+        assert!(reader.open_bytes_region(2, 2, 0, 1, 1).is_err());
+        assert!(reader.open_bytes(3).is_err());
+    }
+
+    #[test]
+    fn oversized_blank_ome_plane_keeps_small_regions_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.companion.ome");
+        fs::write(
+            dir.path().join("other.tif"),
+            sample_file(true, 8, 1, 21, None, false),
+        )
+        .unwrap();
+        fs::write(&path, r#"<OME><Image ID="Image:0">
+          <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="65536" SizeY="65536" SizeZ="1" SizeC="1" SizeT="1">
+            <Channel ID="Channel:0:0" SamplesPerPixel="1"/>
+            <TiffData IFD="8" PlaneCount="1"><UUID FileName="other.tif">urn:uuid:other</UUID></TiffData>
+          </Pixels></Image></OME>"#).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert!(reader.open_bytes(0).is_err());
+        assert_eq!(
+            reader.open_bytes_region(0, 65534, 65535, 2, 1).unwrap(),
+            [0, 0]
+        );
+    }
+
+    #[test]
+    fn alternating_companions_reuse_ifds_and_first_plane_palette() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("local.ome.tif");
+        let companion = dir.path().join("first.tif");
+        let xml = r#"<OME UUID="urn:uuid:local"><Image ID="Image:0">
+          <Pixels ID="Pixels:0" DimensionOrder="XYCZT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="2" SizeT="2">
+            <Channel ID="Channel:0:0" SamplesPerPixel="1"/><Channel ID="Channel:0:1" SamplesPerPixel="1"/>
+            <TiffData IFD="0" FirstC="0" PlaneCount="1"><UUID FileName="first.tif">urn:uuid:first</UUID></TiffData>
+            <TiffData IFD="0" FirstC="1" PlaneCount="1"><UUID>urn:uuid:local</UUID></TiffData>
+            <TiffData IFD="1" FirstC="0" FirstT="1" PlaneCount="1"><UUID FileName="first.tif">urn:uuid:first</UUID></TiffData>
+            <TiffData IFD="1" FirstC="1" FirstT="1" PlaneCount="1"><UUID>urn:uuid:local</UUID></TiffData>
+          </Pixels></Image></OME>"#;
+        for (path, channel, description) in [(&companion, 0, None), (&local, 1, Some(xml))] {
+            let mut map = vec![0; 768];
+            map[channel * 256 + 1] = 65535;
+            let page = TinyIfdSpec {
+                width: 1,
+                height: 1,
+                bits_per_sample: 8,
+                samples_per_pixel: 1,
+                photometric: 3,
+                new_subfile_type: None,
+                description,
+                color_map: Some(map),
+                pixels: vec![1],
+            };
+            fs::write(path, synthetic_tiff_chain(&[page])).unwrap();
+        }
+        let mut reader = TiffReader::new();
+        reader.set_id(&local).unwrap();
+        assert_eq!(
+            reader.metadata().lookup_table.as_ref().unwrap().red[1],
+            65535
+        );
+        assert_eq!(reader.lookup_table(0).unwrap().unwrap().red[1], 65535);
+        assert_eq!(reader.lookup_table(1).unwrap().unwrap().green[1], 65535);
+        for plane in [2, 3] {
+            assert!(reader.lookup_table(plane).unwrap().is_none());
+            assert_eq!(
+                crate::common::thumbnail::open_thumb_bytes(&mut reader, plane, None).unwrap(),
+                [0]
+            );
+        }
+        assert!(reader.lookup_table(4).is_err());
+        reader.close().unwrap();
+
+        let mut cache = CompanionFiles::default();
+        cache.get(&companion).unwrap().sub_indices.insert(17, 1);
+        cache.get(&local).unwrap().sub_indices.insert(17, 2);
+        assert_eq!(cache.get(&companion).unwrap().sub_indices[&17], 1);
+        assert_eq!(cache.get(&local).unwrap().sub_indices[&17], 2);
+    }
+
+    #[test]
+    fn tiff_palette_follows_selected_page() {
+        let path = std::env::temp_dir().join(format!("bf-page-colors-{}.tif", std::process::id()));
+        let pages = [0, 1].map(|channel| {
+            let mut map = vec![0; 768];
+            map[channel * 256 + 1] = 65535;
+            TinyIfdSpec {
+                width: 1,
+                height: 1,
+                bits_per_sample: 8,
+                samples_per_pixel: 1,
+                photometric: 3,
+                new_subfile_type: None,
+                description: None,
+                color_map: Some(map),
+                pixels: vec![1],
+            }
+        });
+        fs::write(&path, synthetic_tiff_chain(&pages)).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.lookup_table(0).unwrap().unwrap().red[1], 65535);
+        assert_eq!(reader.lookup_table(1).unwrap().unwrap().green[1], 65535);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -6824,5 +9799,168 @@ mod tests {
     fn non_imagej_comment_is_not_treated_as_imagej() {
         assert!(!check_comment_imagej("MetaMorph foo"));
         assert!(!check_comment_imagej("<OME ...>"));
+    }
+
+
+    #[test]
+    fn imagej_single_ifd_stack_recovers_contiguous_planes() {
+        // ImageJ writes stacks over 4 GB with one IFD followed by all
+        // pixel data (Java TiffReader creates fake IFDs for the rest).
+        let planes: Vec<Vec<u8>> = (0..3u8).map(|p| (0..6).map(|i| p * 10 + i).collect()).collect();
+        let mut bytes = synthetic_tiff_chain(&[TinyIfdSpec {
+            width: 3,
+            height: 2,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: Some("ImageJ=1.54f\nimages=3\nslices=3\n"),
+            color_map: None,
+            pixels: planes[0].clone(),
+        }]);
+        bytes.extend_from_slice(&planes[1]);
+        bytes.extend_from_slice(&planes[2]);
+        // Trailing directories after the data must not become a plane.
+        bytes.extend_from_slice(&[0xee; 8]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("imagej_big.tif");
+        fs::write(&path, bytes).unwrap();
+
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        let meta = reader.metadata();
+        assert_eq!((meta.image_count, meta.size_z, meta.size_t), (3, 3, 1));
+        for (i, plane) in planes.iter().enumerate() {
+            assert_eq!(&reader.open_bytes(i as u32).unwrap(), plane);
+        }
+        assert_eq!(reader.open_bytes_region(2, 1, 1, 2, 1).unwrap(), vec![24, 25]);
+    }
+
+    #[test]
+    fn imagej_single_ifd_recovery_does_not_copy_imagej_metadata_per_plane() {
+        // A >4 GB ImageJ stack often carries a large Info property in
+        // tag 50839. Thousands of recovered planes must not each own a copy.
+        let desc = b"ImageJ=1.54f\nimages=4\nslices=4\n\0";
+        let meta = vec![0x55u8; 4096];
+        let mut data = Vec::new();
+        data.extend_from_slice(b"II");
+        push_u16_le(&mut data, 42);
+        push_u32_le(&mut data, 8);
+        let entries = 12u16;
+        let desc_offset = 8 + 2 + u32::from(entries) * 12 + 4;
+        let meta_offset = desc_offset + desc.len() as u32;
+        let pixel_offset = meta_offset + meta.len() as u32;
+        push_u16_le(&mut data, entries);
+        push_ifd_long(&mut data, tag::IMAGE_WIDTH, 3);
+        push_ifd_long(&mut data, tag::IMAGE_LENGTH, 2);
+        push_ifd_short(&mut data, tag::BITS_PER_SAMPLE, 8);
+        push_ifd_short(&mut data, tag::COMPRESSION, 1);
+        push_ifd_short(&mut data, tag::PHOTOMETRIC_INTERPRETATION, 1);
+        push_ifd_ascii(&mut data, tag::IMAGE_DESCRIPTION, desc.len() as u32, desc_offset);
+        push_ifd_long(&mut data, tag::STRIP_OFFSETS, pixel_offset);
+        push_ifd_short(&mut data, tag::SAMPLES_PER_PIXEL, 1);
+        push_ifd_long(&mut data, tag::ROWS_PER_STRIP, 2);
+        push_ifd_long(&mut data, tag::STRIP_BYTE_COUNTS, 6);
+        push_ifd_long(&mut data, 50838, meta.len() as u32);
+        push_ifd_undefined(&mut data, 50839, &meta, meta_offset);
+        push_u32_le(&mut data, 0);
+        data.extend_from_slice(desc);
+        data.extend_from_slice(&meta);
+        data.extend((0..24u8).map(|i| i * 3));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("imagej_meta_big.tif");
+        fs::write(&path, data).unwrap();
+
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 4);
+        assert_eq!(reader.open_bytes(3).unwrap(), vec![54, 57, 60, 63, 66, 69]);
+        let ifds = &reader.file.as_ref().unwrap().ifds;
+        assert!(ifds[0].entries.contains_key(&50839));
+        for ifd in &ifds[1..] {
+            assert!(!ifd.entries.contains_key(&50838));
+            assert!(!ifd.entries.contains_key(&50839));
+        }
+    }
+
+    #[test]
+    fn synthetic_jpeg2000_levels_are_not_physical_pyramid_directories() {
+        // Three physical J2K levels, like a PyramidTiff/SVS file. Java
+        // wrappers enumerate only `ifds`; subResolutionIFDs are separate.
+        let pages: Vec<(u32, Vec<u8>)> = [(64u32, 4), (32, 3), (16, 2)]
+            .into_iter()
+            .map(|(size, resolutions)| {
+                let data = (0..size * size).map(|i| (i % 251) as i32).collect();
+                let component = openjp2::ImageComponent::new(size, size, 8, false, data).unwrap();
+                let image =
+                    openjp2::Image::new(size, size, openjp2::ColorSpace::Unknown, vec![component])
+                        .unwrap();
+                let encoder = openjp2::Encoder::new().resolutions(resolutions);
+                (size, encoder.encode(&image).unwrap())
+            })
+            .collect();
+        let mut data = Vec::new();
+        data.extend_from_slice(b"II");
+        push_u16_le(&mut data, 42);
+        push_u32_le(&mut data, 0);
+        let mut next_field = 4;
+        for (size, codestream) in &pages {
+            let pixel_offset = data.len() as u32;
+            data.extend_from_slice(codestream);
+            if data.len() % 2 == 1 {
+                data.push(0);
+            }
+            let ifd = data.len() as u32;
+            data[next_field..next_field + 4].copy_from_slice(&ifd.to_le_bytes());
+            push_u16_le(&mut data, 9);
+            push_ifd_long(&mut data, tag::IMAGE_WIDTH, *size);
+            push_ifd_long(&mut data, tag::IMAGE_LENGTH, *size);
+            push_ifd_short(&mut data, tag::BITS_PER_SAMPLE, 8);
+            push_ifd_short(&mut data, tag::COMPRESSION, 33003);
+            push_ifd_short(&mut data, tag::PHOTOMETRIC_INTERPRETATION, 1);
+            push_ifd_long(&mut data, tag::STRIP_OFFSETS, pixel_offset);
+            push_ifd_short(&mut data, tag::SAMPLES_PER_PIXEL, 1);
+            push_ifd_long(&mut data, tag::ROWS_PER_STRIP, *size);
+            push_ifd_long(&mut data, tag::STRIP_BYTE_COUNTS, codestream.len() as u32);
+            next_field = data.len();
+            push_u32_le(&mut data, 0);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pyramid.tif");
+        fs::write(&path, data).unwrap();
+
+        let mut reader = TiffReader::new();
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+        // The generic reader still synthesizes levels for each page.
+        assert!(!reader.synthetic_jpeg2000_ifds.is_empty());
+        assert_eq!(reader.resolution_count(), 4);
+        assert_eq!(reader.ifd_count(), 3);
+        // PyramidTiffReader-style regrouping sees one core per physical IFD.
+        reader.split_ifds_into_single_ifd_series_xyczt().unwrap();
+        assert_eq!(reader.series_count(), 3);
+        for (series, (size, _)) in pages.iter().enumerate() {
+            reader.set_series(series).unwrap();
+            assert_eq!(reader.resolution_count(), 1);
+            assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (*size, *size));
+            assert_eq!(reader.open_bytes(0).unwrap().len(), (size * size) as usize);
+        }
+    }
+
+    #[test]
+    fn jpeg2000_layout_rejects_more_than_32_decomposition_levels() {
+        for (levels, expected) in [(32u8, Some(32)), (33, None), (255, None)] {
+            let stream = [0xff, 0x4f, 0xff, 0x52, 0, 8, 0, 0, 0, 1, 0, levels, 0, 0];
+            let file = synthetic_jpeg2000_tiff(&stream, 8, 8);
+            let mut parser = TiffParser::new(std::io::Cursor::new(file)).unwrap();
+            let ifd = parser.read_ifds().unwrap().remove(0);
+            let mut reader = BufReader::new(parser.reader);
+            assert_eq!(
+                jpeg2000_layout_from_tiff_ifd(&mut reader, &ifd)
+                    .unwrap()
+                    .map(|l| l.levels),
+                expected
+            );
+        }
     }
 }

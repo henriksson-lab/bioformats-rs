@@ -594,17 +594,19 @@ impl FormatReader for PcoRawReader {
 // ---------------------------------------------------------------------------
 /// PCO camera raw B16 binary format (`.b16`).
 ///
-/// Header is 216 bytes; width at offset 4 (u16 LE), height at offset 6 (u16 LE).
-/// Pixel data starts at offset 216 as 16-bit little-endian grayscale values.
+/// PCO Camware Appendix A uses a PCO- signature, variable-length header
+/// and 32-bit dimensions. Also accept legacy 216-byte headers.
 pub struct PcoB16Reader {
-    path: Option<PathBuf>,
+    file: Option<std::fs::File>,
+    offset: u64,
     meta: Option<ImageMetadata>,
 }
 
 impl PcoB16Reader {
     pub fn new() -> Self {
         PcoB16Reader {
-            path: None,
+            file: None,
+            offset: 0,
             meta: None,
         }
     }
@@ -627,44 +629,63 @@ impl FormatReader for PcoB16Reader {
         )
     }
 
-    fn is_this_type_by_bytes(&self, _header: &[u8]) -> bool {
-        false
+    fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
+        header
+            .get(..4)
+            .is_some_and(|sig| sig.eq_ignore_ascii_case(b"PCO-"))
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
         let file_size = f.metadata().map_err(BioFormatsError::Io)?.len();
-        let mut header = [0u8; 216];
-        let n = f.read(&mut header).map_err(BioFormatsError::Io)?;
-        let (w, h) = if n >= 8 {
-            let w = u16::from_le_bytes([header[4], header[5]]) as u32;
-            let h = u16::from_le_bytes([header[6], header[7]]) as u32;
-            if w == 0 || h == 0 {
-                return Err(BioFormatsError::UnsupportedFormat(
-                    "PCO B16 header contains zero image dimensions".into(),
-                ));
-            } else {
-                (w, h)
-            }
-        } else {
+        if file_size < 24 {
             return Err(BioFormatsError::UnsupportedFormat(
                 "PCO B16 header is too short to contain dimensions".into(),
             ));
+        }
+        let mut header = [0; 24];
+        f.read_exact(&mut header)?;
+        let (w, h, offset) = if self.is_this_type_by_bytes(&header) {
+            let field = |i: usize| u32::from_le_bytes(header[i..i + 4].try_into().unwrap());
+            let offset = field(8);
+            if offset < 24 {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "Invalid PCO B16 header length".into(),
+                ));
+            }
+            (field(12), field(16), u64::from(offset))
+        } else {
+            (
+                u16::from_le_bytes([header[4], header[5]]) as u32,
+                u16::from_le_bytes([header[6], header[7]]) as u32,
+                216,
+            )
         };
+        if w == 0 || h == 0 {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "PCO B16 header contains zero image dimensions".into(),
+            ));
+        }
         let expected = (w as u64)
             .checked_mul(h as u64)
             .and_then(|pixels| pixels.checked_mul(2))
-            .and_then(|bytes| bytes.checked_add(216))
+            .and_then(|bytes| bytes.checked_add(offset))
             .ok_or_else(|| {
                 BioFormatsError::UnsupportedFormat("PCO B16 declared dimensions overflow".into())
             })?;
+        if !self.is_this_type_by_bytes(&header) && file_size > expected {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "Legacy B16 payload length disagrees with dimensions".into(),
+            ));
+        }
         if file_size < expected {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "PCO B16 file is too short for declared dimensions {w}x{h}"
             )));
         }
-        self.path = Some(path.to_path_buf());
+        self.file = Some(f);
+        self.offset = offset;
         self.meta = Some(ImageMetadata {
             size_x: w,
             size_y: h,
@@ -677,7 +698,8 @@ impl FormatReader for PcoB16Reader {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.file = None;
+        self.offset = 0;
         self.meta = None;
         Ok(())
     }
@@ -709,29 +731,30 @@ impl FormatReader for PcoB16Reader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let n_bytes = meta.size_x as usize * meta.size_y as usize * 2;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(216)).map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; n_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
         &mut self,
         plane_index: u32,
-        _x: u32,
-        _y: u32,
+        x: u32,
+        y: u32,
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("PCO B16", &full, meta, 1, _x, _y, w, h)
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        crate::common::region::validate_region("PCO B16", meta.size_x, meta.size_y, x, y, w, h)?;
+        let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let width = u64::from(meta.size_x);
+        let start = self.offset + (u64::from(y) * width + u64::from(x)) * 2;
+        let size = usize::try_from(u64::from(w) * u64::from(h) * 2)
+            .map_err(|_| BioFormatsError::Format("B16 region size overflow".into()))?;
+        let mut out = vec![0; size];
+        crate::common::io::read_raw_rows(f, start, width * 2, w as usize * 2, &mut out)?;
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -3819,6 +3842,30 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn pco_b16_routes_variable_length_camware_headers() {
+        let root = temp_dir("camware_b16");
+        let path = root.join("frame.B16");
+        let mut bytes = vec![0; 512];
+        bytes[..4].copy_from_slice(b"PCO-");
+        bytes[4..8].copy_from_slice(&524u32.to_le_bytes());
+        bytes[8..12].copy_from_slice(&512u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&3u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&2u32.to_le_bytes());
+        bytes.extend(1u8..=12);
+        fs::write(&path, bytes).unwrap();
+        let mut reader = crate::ImageReader::open(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(),
+            [9, 10, 11, 12]
+        );
+        assert_eq!(
+            reader.open_bytes(0).unwrap(),
+            (1u8..=12).collect::<Vec<_>>()
+        );
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn pco_b16_reads_declared_dimensions_and_pixels() {
         let root = temp_dir("pco_b16");

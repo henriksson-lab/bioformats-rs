@@ -49,7 +49,7 @@ pub use crate::common::compressed::{
     ColorChannel, CompressedBytes, CompressedExtractionConstraint, CompressedExtractionSupport,
     CompressedFileRange, CompressedLevelInfo, CompressedPlane, CompressedPlaneBytes,
     CompressedTile, CompressedTileMode, Jpeg2000Container, JpegColorSpace, JpegPlaneInfo,
-    JpegSubsampling, LossyCodec,
+    JpegSubsampling, LossyCodec, TileBounds, TileCodec, TileGrid,
 };
 pub use crate::common::ome_metadata::{
     create_lsid, OmeAnnotation, OmeChannel, OmeDataset, OmeDetector, OmeDichroic, OmeExperiment,

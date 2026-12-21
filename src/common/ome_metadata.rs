@@ -961,15 +961,27 @@ impl OmeMetadata {
             }
             if let Some(v) = img.physical_size_x {
                 let unit = img.physical_size_x_unit.as_deref().unwrap_or("µm");
-                let _ = write!(xml, r#" PhysicalSizeX="{v}" PhysicalSizeXUnit="{unit}""#);
+                let _ = write!(
+                    xml,
+                    r#" PhysicalSizeX="{v}" PhysicalSizeXUnit="{}""#,
+                    xml_escape(unit)
+                );
             }
             if let Some(v) = img.physical_size_y {
                 let unit = img.physical_size_y_unit.as_deref().unwrap_or("µm");
-                let _ = write!(xml, r#" PhysicalSizeY="{v}" PhysicalSizeYUnit="{unit}""#);
+                let _ = write!(
+                    xml,
+                    r#" PhysicalSizeY="{v}" PhysicalSizeYUnit="{}""#,
+                    xml_escape(unit)
+                );
             }
             if let Some(v) = img.physical_size_z {
                 let unit = img.physical_size_z_unit.as_deref().unwrap_or("µm");
-                let _ = write!(xml, r#" PhysicalSizeZ="{v}" PhysicalSizeZUnit="{unit}""#);
+                let _ = write!(
+                    xml,
+                    r#" PhysicalSizeZ="{v}" PhysicalSizeZUnit="{}""#,
+                    xml_escape(unit)
+                );
             }
             if let Some(v) = img.time_increment {
                 let _ = write!(xml, r#" TimeIncrement="{v}" TimeIncrementUnit="s""#);
@@ -1266,11 +1278,23 @@ impl OmeMetadata {
 }
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            // Camera metadata can contain binary controls. XML 1.0 forbids
+            // these even as character references. Keep the source intact.
+            '\0'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{fffe}' | '\u{ffff}' => {
+                out.push(char::REPLACEMENT_CHARACTER);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn ome_pixel_type_str(pt: crate::pixel::PixelType) -> &'static str {
@@ -1588,6 +1612,18 @@ impl OmeMetadata {
 
     /// Populate the OME image/channel/modulo fields supported by this crate.
     pub fn populate_pixels(&mut self, meta: &ImageMetadata, image_index: usize) -> Result<()> {
+        let image = self.populate_pixel_layout(meta, image_index);
+        image.modulo_z = meta.modulo_z.clone();
+        image.modulo_c = meta.modulo_c.clone();
+        image.modulo_t = meta.modulo_t.clone();
+        Ok(())
+    }
+
+    pub(crate) fn populate_pixel_layout(
+        &mut self,
+        meta: &ImageMetadata,
+        image_index: usize,
+    ) -> &mut OmeImage {
         if self.images.len() <= image_index {
             self.images.resize_with(image_index + 1, OmeImage::default);
         }
@@ -1607,10 +1643,7 @@ impl OmeMetadata {
             }
         }
 
-        image.modulo_z = meta.modulo_z.clone();
-        image.modulo_c = meta.modulo_c.clone();
-        image.modulo_t = meta.modulo_t.clone();
-        Ok(())
+        image
     }
 
     /// Verify that the minimum OME metadata derivable from [`ImageMetadata`] exists.
@@ -1626,7 +1659,14 @@ impl OmeMetadata {
             ));
         }
 
-        let effective_c = effective_size_c(meta);
+        let samples_per_pixel = rgb_channel_count(meta);
+        if !meta.size_c.is_multiple_of(samples_per_pixel) {
+            return Err(BioFormatsError::InvalidData(format!(
+                "OME SizeC {} is not divisible by SamplesPerPixel={samples_per_pixel}",
+                meta.size_c
+            )));
+        }
+        let effective_c = meta.size_c / samples_per_pixel;
         let expected_planes = meta
             .size_z
             .checked_mul(effective_c)
@@ -1642,7 +1682,7 @@ impl OmeMetadata {
         let image = self.images.get(image_index).ok_or_else(|| {
             BioFormatsError::InvalidData(format!("missing OME Image at index {image_index}"))
         })?;
-        let expected_channels = effective_size_c(meta) as usize;
+        let expected_channels = effective_c as usize;
         if image.channels.len() < expected_channels {
             return Err(BioFormatsError::InvalidData(format!(
                 "OME Image {image_index} has {} channels but requires {expected_channels}",
@@ -1665,18 +1705,14 @@ impl OmeMetadata {
                 "minimum metadata requires SamplesPerPixel for every channel".into(),
             ));
         }
-        if meta.is_rgb {
-            let samples_per_pixel = rgb_channel_count(meta);
-            if image
-                .channels
-                .iter()
-                .take(expected_channels)
-                .any(|channel| channel.samples_per_pixel != samples_per_pixel)
-            {
-                return Err(BioFormatsError::InvalidData(format!(
-                    "RGB metadata requires OME channels with SamplesPerPixel={samples_per_pixel}"
-                )));
-            }
+        if image
+            .channels
+            .iter()
+            .any(|channel| channel.samples_per_pixel != samples_per_pixel)
+        {
+            return Err(BioFormatsError::InvalidData(format!(
+                "Image metadata requires OME channels with SamplesPerPixel={samples_per_pixel}"
+            )));
         }
         Ok(())
     }
@@ -1825,6 +1861,7 @@ impl OmeMetadata {
     /// `ImageDescription` tags.
     pub fn from_ome_xml(xml: &str) -> Self {
         let mut images = Vec::new();
+        let modulo = ModuloIndex::new(xml);
 
         for img_start in all_tag_positions(xml, "Image") {
             let img_tag = start_tag_at(xml, img_start);
@@ -2005,9 +2042,7 @@ impl OmeMetadata {
                     })
                 });
             let planes = pixels_xml.map(parse_planes).unwrap_or_default();
-            let modulo_z = parse_modulo(xml, img_xml, "Z");
-            let modulo_c = parse_modulo(xml, img_xml, "C");
-            let modulo_t = parse_modulo(xml, img_xml, "T");
+            let [modulo_z, modulo_c, modulo_t] = modulo.for_image(img_xml);
 
             images.push(OmeImage {
                 pixels,
@@ -2306,38 +2341,195 @@ fn pad_channels_to_declared_size_c(channels: &mut Vec<OmeChannel>, pixels_tag: &
 /// Note: the upstream `TypeDescription` attribute is parsed by Java but the
 /// crate's `ModuloAnnotation` struct has no matching field, so it is ignored.
 fn parse_modulo_element(scope_xml: &str, dim: &str) -> Option<crate::metadata::ModuloAnnotation> {
+    if !scope_xml.contains("ModuloAlong") {
+        return None;
+    }
     let tag_name = format!("ModuloAlong{}", dim);
-    let pos = all_tag_positions(scope_xml, &tag_name).into_iter().next()?;
-    let t = start_tag_at(scope_xml, pos);
-
-    // Collect explicit <Label> children within this ModuloAlong* element.
-    let elem_start = pos + t.len();
-    let elem_end = find_end_tag(scope_xml, &tag_name, elem_start).unwrap_or(elem_start);
-    let elem_body = scope_xml.get(elem_start..elem_end).unwrap_or("");
+    use quick_xml::events::Event;
+    // Search actual elements. A comment or CDATA payload may itself
+    // contain a complete example Modulo block, including closing tags.
+    let mut reader = quick_xml::Reader::from_str(scope_xml);
+    let (tag, elem_body) = loop {
+        let event = reader.read_event().ok()?;
+        let empty = matches!(&event, Event::Empty(_));
+        match event {
+            Event::Start(e) | Event::Empty(e)
+                if e.local_name()
+                    .as_ref()
+                    .eq_ignore_ascii_case(tag_name.as_bytes()) =>
+            {
+                let body = if empty {
+                    ""
+                } else {
+                    let span = reader.read_to_end(e.name()).ok()?;
+                    scope_xml.get(span.start as usize..span.end as usize)?
+                };
+                break (e, body);
+            }
+            Event::Eof => return None,
+            _ => {}
+        }
+    };
+    let attr = |name: &str| {
+        tag.attributes()
+            .flatten()
+            .find(|a| a.key.as_ref().eq_ignore_ascii_case(name.as_bytes()))
+            .and_then(|a| super::xml::decode_xml_attr(a, reader.decoder()))
+    };
+    // Java reads Label.getTextContent(), including whitespace and CDATA.
     let mut labels = Vec::new();
-    for lpos in all_tag_positions(elem_body, "Label") {
-        let ltag = start_tag_at(elem_body, lpos);
-        let lstart = lpos + ltag.len();
-        if let Some(lend) = find_end_tag(elem_body, "Label", lstart) {
-            labels.push(xml_unescape(elem_body[lstart..lend].trim()));
+    let mut reader = quick_xml::Reader::from_str(elem_body);
+    let mut label = None;
+    while let Ok(event) = reader.read_event() {
+        match event {
+            Event::Start(e) if e.local_name().as_ref().eq_ignore_ascii_case(b"Label") => {
+                label = Some(String::new())
+            }
+            Event::Empty(e) if e.local_name().as_ref().eq_ignore_ascii_case(b"Label") => {
+                labels.push(String::new())
+            }
+            Event::End(e) if e.local_name().as_ref().eq_ignore_ascii_case(b"Label") => {
+                if let Some(value) = label.take() {
+                    labels.push(value);
+                }
+            }
+            Event::Eof => break,
+            event => {
+                if let Some(value) = &mut label {
+                    match event {
+                        Event::Text(e) => value.push_str(&e.decode().ok()?),
+                        Event::CData(e) => value.push_str(&e.decode().ok()?),
+                        Event::GeneralRef(e) => value.push_str(&super::xml::decode_xml_ref(&e)?),
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
     Some(crate::metadata::ModuloAnnotation {
         parent_dimension: dim.to_string(),
-        modulo_type: xml_attr(t, "Type").unwrap_or_default(),
-        start: xml_attr(t, "Start")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0),
-        step: xml_attr(t, "Step")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1.0),
-        end: xml_attr(t, "End")
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.0),
-        unit: xml_attr(t, "Unit").unwrap_or_default(),
+        modulo_type: attr("Type").unwrap_or_default(),
+        start: attr("Start").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        step: attr("Step").and_then(|s| s.parse().ok()).unwrap_or(1.0),
+        end: attr("End").and_then(|s| s.parse().ok()).unwrap_or(0.0),
+        unit: attr("Unit").unwrap_or_default(),
         labels,
     })
+}
+
+/// Index linked XML annotations once per document, instead of scanning the
+/// whole acquisition three times for every image that has annotation links.
+pub(crate) struct ModuloIndex<'a> {
+    annotations: std::collections::HashMap<String, &'a str>,
+}
+
+impl<'a> ModuloIndex<'a> {
+    pub(crate) fn new(xml: &'a str) -> Self {
+        use quick_xml::events::Event;
+        let mut annotations = std::collections::HashMap::new();
+        if !xml.contains("ModuloAlong") {
+            return Self { annotations };
+        }
+        let mut reader = quick_xml::Reader::from_str(xml);
+        let mut in_annotations = false;
+        while let Ok(event) = reader.read_event() {
+            match event {
+                Event::Start(e) if in_annotations => {
+                    // Consume the entire child, so annotations in an
+                    // embedded XML document cannot replace a sibling.
+                    let Ok(span) = reader.read_to_end(e.name()) else {
+                        break;
+                    };
+                    if e.local_name()
+                        .as_ref()
+                        .eq_ignore_ascii_case(b"XMLAnnotation")
+                    {
+                        let id = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref().eq_ignore_ascii_case(b"ID"))
+                            .and_then(|a| super::xml::decode_xml_attr(a, reader.decoder()));
+                        if let Some(id) = id {
+                            annotations.insert(id, &xml[span.start as usize..span.end as usize]);
+                        }
+                    }
+                }
+                Event::Start(e)
+                    if e.local_name()
+                        .as_ref()
+                        .eq_ignore_ascii_case(b"StructuredAnnotations") =>
+                {
+                    in_annotations = true;
+                }
+                Event::End(_) if in_annotations => break,
+                Event::Eof => break,
+                _ => {}
+            }
+        }
+        Self { annotations }
+    }
+
+    fn scopes<'b>(&self, image: &'b str) -> Vec<&'b str>
+    where
+        'a: 'b,
+    {
+        use quick_xml::events::Event;
+        let mut scopes = Vec::new();
+        if !self.annotations.is_empty() {
+            // OMEXMLServiceImpl.getModuloAlong follows only the image's own
+            // links, in reference order. Channels and planes have their own.
+            // Before 2015-01 the schema also allowed Pixels/AnnotationRef;
+            // Java's 2013-06-to-2015-01.xsl upgrade appends those to the
+            // Image's links, after the Image's own.
+            let mut pixels_scopes = Vec::new();
+            let mut in_pixels = false;
+            let mut reader = quick_xml::Reader::from_str(image);
+            let mut depth = 0usize;
+            while let Ok(event) = reader.read_event() {
+                let opens = matches!(&event, Event::Start(_));
+                match event {
+                    Event::Start(e) | Event::Empty(e)
+                        if (depth == 1 || (depth == 2 && in_pixels))
+                            && e.local_name()
+                                .as_ref()
+                                .eq_ignore_ascii_case(b"AnnotationRef") =>
+                    {
+                        let id = e
+                            .attributes()
+                            .flatten()
+                            .find(|a| a.key.as_ref().eq_ignore_ascii_case(b"ID"))
+                            .and_then(|a| super::xml::decode_xml_attr(a, reader.decoder()));
+                        if let Some(scope) = id.and_then(|id| self.annotations.get(&id)) {
+                            if depth == 1 {
+                                scopes.push(*scope);
+                            } else {
+                                pixels_scopes.push(*scope);
+                            }
+                        }
+                    }
+                    Event::Start(e) if depth == 1 => {
+                        in_pixels = e.local_name().as_ref().eq_ignore_ascii_case(b"Pixels");
+                    }
+                    Event::End(_) => depth = depth.saturating_sub(1),
+                    Event::Eof => break,
+                    _ => {}
+                }
+                depth += usize::from(opens);
+            }
+            scopes.extend(pixels_scopes);
+        }
+        // Support legacy inline Modulo elements as a last resort.
+        if image.contains("ModuloAlong") {
+            scopes.push(image);
+        }
+        scopes
+    }
+
+    pub(crate) fn for_image(&self, image: &str) -> [Option<crate::metadata::ModuloAnnotation>; 3] {
+        let scopes = self.scopes(image);
+        ["Z", "C", "T"].map(|dim| scopes.iter().find_map(|s| parse_modulo_element(s, dim)))
+    }
 }
 
 /// Locate a `ModuloAlong{dim}` annotation for one OME `<Image>`.
@@ -2357,45 +2549,10 @@ pub fn parse_modulo(
     image_xml: &str,
     dim: &str,
 ) -> Option<crate::metadata::ModuloAnnotation> {
-    // 1) Resolve via StructuredAnnotations linked by AnnotationRef.
-    let annotation_ids: Vec<String> = all_tag_positions(image_xml, "AnnotationRef")
+    ModuloIndex::new(full_xml)
+        .scopes(image_xml)
         .into_iter()
-        .filter_map(|p| xml_attr(start_tag_at(image_xml, p), "ID"))
-        .collect();
-
-    if !annotation_ids.is_empty() {
-        if let Some(sa_pos) = all_tag_positions(full_xml, "StructuredAnnotations")
-            .into_iter()
-            .next()
-        {
-            let sa_start = sa_pos + start_tag_at(full_xml, sa_pos).len();
-            let sa_end =
-                find_end_tag(full_xml, "StructuredAnnotations", sa_start).unwrap_or(full_xml.len());
-            let sa_xml = &full_xml[sa_pos..sa_end.max(sa_pos)];
-
-            for ann_pos in all_tag_positions(sa_xml, "XMLAnnotation") {
-                let ann_tag = start_tag_at(sa_xml, ann_pos);
-                let ann_id = xml_attr(ann_tag, "ID");
-                if ann_id
-                    .as_deref()
-                    .map(|id| annotation_ids.iter().any(|r| r == id))
-                    != Some(true)
-                {
-                    continue;
-                }
-                let ann_body_start = ann_pos + ann_tag.len();
-                let ann_body_end =
-                    find_end_tag(sa_xml, "XMLAnnotation", ann_body_start).unwrap_or(sa_xml.len());
-                let ann_xml = &sa_xml[ann_pos..ann_body_end.max(ann_pos)];
-                if let Some(m) = parse_modulo_element(ann_xml, dim) {
-                    return Some(m);
-                }
-            }
-        }
-    }
-
-    // 2) Fallback: search the image's own XML (covers inline/legacy placement).
-    parse_modulo_element(image_xml, dim)
+        .find_map(|s| parse_modulo_element(s, dim))
 }
 
 fn parse_planes(pixels_xml: &str) -> Vec<OmePlane> {
@@ -2972,27 +3129,15 @@ fn parse_structured_annotations(xml: &str) -> Vec<OmeAnnotation> {
         let tag = start_tag_at(sa_xml, pos);
         let id = xml_attr(tag, "ID");
         let namespace = xml_attr(tag, "Namespace");
-        let ann_end = find_end_tag(sa_xml, "MapAnnotation", pos)
-            .map(|e| {
-                sa_xml[e..]
-                    .find('>')
-                    .map(|gt| e + gt + 1)
-                    .unwrap_or(sa_xml.len())
-            })
-            .unwrap_or(sa_xml.len());
-        let ann_xml = &sa_xml[pos..ann_end];
+        let ann_xml = xml_body_at(sa_xml, pos, tag, "MapAnnotation");
 
         // Parse <Value><M K="key">value</M></Value> entries
         let mut values = Vec::new();
         for m_pos in all_tag_positions(ann_xml, "M") {
             let m_tag = start_tag_at(ann_xml, m_pos);
             if let Some(key) = xml_attr(m_tag, "K") {
-                // Get inner text between > and </M>
-                let after_tag = m_pos + m_tag.len();
-                if let Some(close) = find_end_tag(ann_xml, "M", after_tag) {
-                    let val = xml_unescape(ann_xml[after_tag..close].trim());
-                    values.push((key, val));
-                }
+                let body = xml_body_at(ann_xml, m_pos, m_tag, "M");
+                values.push((key, xml_unescape(body.trim())));
             }
         }
         annotations.push(OmeAnnotation::MapAnnotation {
@@ -3007,15 +3152,7 @@ fn parse_structured_annotations(xml: &str) -> Vec<OmeAnnotation> {
         let tag = start_tag_at(sa_xml, pos);
         let id = xml_attr(tag, "ID");
         let namespace = xml_attr(tag, "Namespace");
-        let ann_end = find_end_tag(sa_xml, "CommentAnnotation", pos)
-            .map(|e| {
-                sa_xml[e..]
-                    .find('>')
-                    .map(|gt| e + gt + 1)
-                    .unwrap_or(sa_xml.len())
-            })
-            .unwrap_or(sa_xml.len());
-        let ann_xml = &sa_xml[pos..ann_end];
+        let ann_xml = xml_body_at(sa_xml, pos, tag, "CommentAnnotation");
         let value = xml_inner_text(ann_xml, "Value").unwrap_or_default();
         annotations.push(OmeAnnotation::CommentAnnotation {
             id,
@@ -3029,15 +3166,7 @@ fn parse_structured_annotations(xml: &str) -> Vec<OmeAnnotation> {
         let tag = start_tag_at(sa_xml, pos);
         let id = xml_attr(tag, "ID");
         let namespace = xml_attr(tag, "Namespace");
-        let ann_end = find_end_tag(sa_xml, "TagAnnotation", pos)
-            .map(|e| {
-                sa_xml[e..]
-                    .find('>')
-                    .map(|gt| e + gt + 1)
-                    .unwrap_or(sa_xml.len())
-            })
-            .unwrap_or(sa_xml.len());
-        let ann_xml = &sa_xml[pos..ann_end];
+        let ann_xml = xml_body_at(sa_xml, pos, tag, "TagAnnotation");
         let value = xml_inner_text(ann_xml, "Value").unwrap_or_default();
         annotations.push(OmeAnnotation::TagAnnotation {
             id,
@@ -3361,23 +3490,26 @@ fn metadata_by_suffix_filtered<'a>(
         }
     }
 
-    let mut keys: Vec<&str> = metadata.keys().map(String::as_str).collect();
-    keys.sort_unstable();
-    for suffix in suffixes {
-        let dotted_suffix = format!(".{suffix}");
-        for key in &keys {
+    // A dense acquisition may have thousands of unrelated plane keys.
+    // Pick the first matching alias and then the smallest full key without
+    // allocating and sorting a copy of every key for each metadata field.
+    metadata
+        .iter()
+        .filter_map(|(key, value)| {
+            let alias = suffixes.iter().position(|&suffix| {
+                key.strip_suffix(suffix)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+            })?;
             if excluded_prefixes
                 .iter()
                 .any(|prefix| key.starts_with(prefix))
             {
-                continue;
+                return None;
             }
-            if key.ends_with(&dotted_suffix) {
-                return metadata.get(*key);
-            }
-        }
-    }
-    None
+            Some((alias, key, value))
+        })
+        .min_by_key(|&(alias, key, _)| (alias, key))
+        .map(|(_, _, value)| value)
 }
 
 fn metadata_string_by_suffix(
@@ -3510,7 +3642,7 @@ fn metadata_u32_by_suffix(
     metadata_value_u32(metadata_by_suffix(metadata, suffixes))
 }
 
-fn rgb_channel_count(meta: &ImageMetadata) -> u32 {
+pub(crate) fn rgb_channel_count(meta: &ImageMetadata) -> u32 {
     if !meta.is_rgb {
         return 1;
     }
@@ -3537,7 +3669,7 @@ fn effective_size_c(meta: &ImageMetadata) -> u32 {
     }
 }
 
-fn zct_coords_from_order(
+pub(crate) fn zct_coords_from_order(
     order: crate::common::metadata::DimensionOrder,
     size_z: u32,
     size_c: u32,
@@ -3576,50 +3708,62 @@ fn zct_coords_from_order(
 }
 
 fn generic_planes_from_metadata(meta: &ImageMetadata) -> Vec<OmePlane> {
+    // Index only recognized plane fields. Readers such as SPE and SIF
+    // can expose a long acquisition with no generic plane keys at all.
+    const FIELDS: [&[&str]; 5] = [
+        &["delta_t", "delta_time", "timestamp", "time"],
+        &["exposure_time", "exposure", "integration_time"],
+        &["position_x", "stage_x", "x_position"],
+        &["position_y", "stage_y", "y_position"],
+        &["position_z", "stage_z", "z_position"],
+    ];
+    let mut entries: Vec<_> = meta
+        .series_metadata
+        .iter()
+        .filter_map(|(key, value)| {
+            let (prefix, tail) = key.rsplit_once("plane.")?;
+            if !prefix.is_empty() && !prefix.ends_with('.') {
+                return None;
+            }
+            let (number, name) = tail.split_once('.')?;
+            if number.starts_with('+') || (number.len() > 1 && number.starts_with('0')) {
+                return None;
+            }
+            let index = number.parse::<u32>().ok()?;
+            if index >= meta.image_count {
+                return None;
+            }
+            let (field, alias) = FIELDS.iter().enumerate().find_map(|(field, names)| {
+                names
+                    .iter()
+                    .position(|&n| n == name)
+                    .map(|alias| (field, alias))
+            })?;
+            Some((index, field, !prefix.is_empty(), alias, key, value))
+        })
+        .collect();
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    // Preserve metadata_by_suffix precedence. Exact keys win across
+    // aliases, then alias order and finally lexicographic full-key order.
+    // Select before parsing so an invalid preferred value stays absent.
+    entries.sort_unstable_by_key(|&(index, field, prefixed, alias, key, _)| {
+        (index, field, prefixed, alias, key)
+    });
+    entries.dedup_by_key(|entry| (entry.0, entry.1));
+    let c_size = effective_size_c(meta);
+    let z_size = meta.size_z.max(1);
+    let t_size = meta.size_t.max(1);
     let mut planes = Vec::new();
-    for plane_index in 0..meta.image_count {
-        let prefix = format!("plane.{plane_index}");
-        let delta_t = metadata_finite_f64_by_suffix(
-            &meta.series_metadata,
-            &[
-                &format!("{prefix}.delta_t"),
-                &format!("{prefix}.delta_time"),
-                &format!("{prefix}.timestamp"),
-                &format!("{prefix}.time"),
-            ],
-        );
-        let exposure_time = metadata_positive_f64_by_suffix(
-            &meta.series_metadata,
-            &[
-                &format!("{prefix}.exposure_time"),
-                &format!("{prefix}.exposure"),
-                &format!("{prefix}.integration_time"),
-            ],
-        );
-        let position_x = metadata_finite_f64_by_suffix(
-            &meta.series_metadata,
-            &[
-                &format!("{prefix}.position_x"),
-                &format!("{prefix}.stage_x"),
-                &format!("{prefix}.x_position"),
-            ],
-        );
-        let position_y = metadata_finite_f64_by_suffix(
-            &meta.series_metadata,
-            &[
-                &format!("{prefix}.position_y"),
-                &format!("{prefix}.stage_y"),
-                &format!("{prefix}.y_position"),
-            ],
-        );
-        let position_z = metadata_finite_f64_by_suffix(
-            &meta.series_metadata,
-            &[
-                &format!("{prefix}.position_z"),
-                &format!("{prefix}.stage_z"),
-                &format!("{prefix}.z_position"),
-            ],
-        );
+    for group in entries.chunk_by(|a, b| a.0 == b.0) {
+        let plane_index = group[0].0;
+        let mut values = [None; FIELDS.len()];
+        for &(_, field, _, _, _, value) in group {
+            values[field] = metadata_value_f64(Some(value)).filter(|n| n.is_finite());
+        }
+        let [delta_t, exposure, position_x, position_y, position_z] = values;
+        let exposure_time = exposure.filter(|&n| n > 0.0);
 
         if delta_t.is_some()
             || exposure_time.is_some()
@@ -3627,9 +3771,6 @@ fn generic_planes_from_metadata(meta: &ImageMetadata) -> Vec<OmePlane> {
             || position_y.is_some()
             || position_z.is_some()
         {
-            let c_size = effective_size_c(meta);
-            let z_size = meta.size_z.max(1);
-            let t_size = meta.size_t.max(1);
             let (the_z, the_c, the_t) =
                 zct_coords_from_order(meta.dimension_order, z_size, c_size, t_size, plane_index);
             planes.push(OmePlane {
@@ -4407,6 +4548,17 @@ fn xml_attr(tag_text: &str, attr: &str) -> Option<String> {
     None
 }
 
+/// A self-closing entry has an empty value, even if a later sibling
+/// with the same name has an explicit closing tag.
+fn xml_body_at<'a>(xml: &'a str, pos: usize, tag: &str, name: &str) -> &'a str {
+    if tag.ends_with("/>") {
+        return "";
+    }
+    let start = pos + tag.len();
+    let end = find_end_tag(xml, name, start).unwrap_or(start);
+    &xml[start..end]
+}
+
 /// Return the start-tag string beginning at `pos` (from `<` up to and including `>`).
 fn start_tag_at(xml: &str, pos: usize) -> &str {
     let mut quote = None;
@@ -4509,19 +4661,23 @@ fn xml_unescape(s: &str) -> String {
 /// unit; an unrecognised or absent unit means µm, as Java's
 /// `EnumerationException` fallback does. `None` for 0 and infinite values.
 pub fn get_physical_size(value: f64, unit: Option<&str>) -> Option<(f64, Option<String>)> {
-    if value == 0.0 || value >= f64::INFINITY || value.is_nan() {
+    if value == 0.0 || !value.is_finite() {
         return None;
     }
     match unit {
         Some(unit @ ("pixel" | "reference frame")) => Some((value, Some(unit.to_string()))),
-        Some(unit) => Some((microns_per_unit(unit).map_or(value, |m| value * m), None)),
+        Some(unit) => {
+            // Conversion itself can overflow or underflow a finite input.
+            let size = microns_per_unit(unit).map_or(value, |m| value * m);
+            (size != 0.0 && size.is_finite()).then_some((size, None))
+        }
         None => Some((value, None)),
     }
 }
 
 /// Micrometres per `UnitsLength` unit (ome-xml symbols); `None` for units that
 /// are not convertible lengths or are unknown.
-fn microns_per_unit(unit: &str) -> Option<f64> {
+pub(crate) fn microns_per_unit(unit: &str) -> Option<f64> {
     Some(match unit {
         "Ym" => 1e30,
         "Zm" => 1e27,
@@ -4575,6 +4731,94 @@ mod tests {
     use super::*;
     use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
     use crate::common::pixel_type::PixelType;
+
+    #[test]
+    fn original_camera_metadata_escapes_binary_controls_only_on_export() {
+        let mut meta = ImageMetadata::default();
+        let value = "SIF\0\x01\x03\u{ffff}\t\n\rµ<&";
+        meta.series_metadata
+            .insert("Camera\x0b".into(), MetadataValue::String(value.into()));
+        let mut ome = OmeMetadata::from_image_metadata(&meta);
+        ome.add_original_metadata_annotations(&meta, 0).unwrap();
+        ome.images[0].physical_size_x = Some(2.);
+        ome.images[0].physical_size_x_unit = Some("A&B".into());
+        let xml = ome.to_ome_xml(&meta);
+        assert!(xml.contains(r#"PhysicalSizeXUnit="A&amp;B""#));
+        assert!(xml.contains("<M K=\"Camera�\">SIF����\t\n\rµ&lt;&amp;</M>"));
+        let OmeAnnotation::MapAnnotation { values, .. } = ome.annotations.last().unwrap() else {
+            panic!("missing camera metadata");
+        };
+        assert_eq!(values[1].1, value);
+    }
+
+    #[test]
+    fn modulo_selects_xml_elements_and_preserves_cdata_with_closing_tags() {
+        let xml = r#"<OME xmlns:m="urn:test">
+          <Image ID="Image:0"><AnnotationRef ID="A&amp;B"/></Image>
+          <StructuredAnnotations>
+            <XMLAnnotation ID="A&amp;B"><Value>
+              <!-- <ModuloAlongZ Type="comment"/> -->
+              <m:ModuloAlongZ Type="angle" Unit="&#xB0;">
+                <m:Label><![CDATA[</m:ModuloAlongZ></XMLAnnotation>]]>end</m:Label>
+              </m:ModuloAlongZ>
+            </Value></XMLAnnotation>
+            <!-- <XMLAnnotation ID="A&amp;B"><Value><ModuloAlongZ Type="ignored"/></Value></XMLAnnotation> -->
+          </StructuredAnnotations>
+        </OME>"#;
+        let ome = OmeMetadata::from_ome_xml(xml);
+        let modulo = ome.images[0].modulo_z.as_ref().unwrap();
+        assert_eq!(modulo.modulo_type, "angle");
+        assert_eq!(modulo.unit, "°");
+        assert_eq!(modulo.labels, ["</m:ModuloAlongZ></XMLAnnotation>end"]);
+    }
+
+    #[test]
+    fn modulo_follows_pre_2015_pixels_annotation_refs_after_image_refs() {
+        // 2011-06 FLIM-ModuloAlongC.ome.tiff links the modulo from Pixels.
+        let xml = r#"<OME>
+          <Image ID="Image:0"><Pixels><TiffData/><SA:AnnotationRef ID="Annotation:3"/></Pixels></Image>
+          <Image ID="Image:1"><Pixels><SA:AnnotationRef ID="C"/></Pixels><AnnotationRef ID="Z"/></Image>
+          <SA:StructuredAnnotations>
+            <SA:XMLAnnotation ID="Annotation:3"><SA:Value><Modulo><ModuloAlongC Type="lifetime" Start="1" Step="1" End="8"/></Modulo></SA:Value></SA:XMLAnnotation>
+            <SA:XMLAnnotation ID="C"><SA:Value><ModuloAlongZ Type="pixels"/></SA:Value></SA:XMLAnnotation>
+            <SA:XMLAnnotation ID="Z"><SA:Value><ModuloAlongZ Type="image"/></SA:Value></SA:XMLAnnotation>
+          </SA:StructuredAnnotations>
+        </OME>"#;
+        let ome = OmeMetadata::from_ome_xml(xml);
+        let modulo = ome.images[0].modulo_c.as_ref().unwrap();
+        assert_eq!((modulo.modulo_type.as_str(), modulo.end), ("lifetime", 8.0));
+        assert_eq!(
+            ome.images[1].modulo_z.as_ref().unwrap().modulo_type,
+            "image"
+        );
+    }
+
+    #[test]
+    fn modulo_uses_direct_image_reference_order_and_bounds_empty_elements() {
+        let xml = r#"<OME>
+          <Image ID="Image:0"><Pixels/><AnnotationRef ID="B"/><AnnotationRef ID="A"/></Image>
+          <Image ID="Image:1"><Pixels/><AnnotationRef ID="empty"/></Image>
+          <StructuredAnnotations>
+            <XMLAnnotation ID="empty"/>
+            <XMLAnnotation ID="A"><Value><ModuloAlongZ Type="angle"/></Value></XMLAnnotation>
+            <XMLAnnotation ID="B"><Value><ModuloAlongZ Type="phase"><Label/><Label>second</Label><!--<Label>ignored</Label>--><Label> a &amp; <![CDATA[<b>]]>&#33; </Label></ModuloAlongZ></Value></XMLAnnotation>
+            <MapAnnotation ID="Map:0"/>
+            <MapAnnotation ID="Map:1"><Value><M K="1"/><M K="2">32 16</M></Value></MapAnnotation>
+          </StructuredAnnotations>
+        </OME>"#;
+        let ome = OmeMetadata::from_ome_xml(xml);
+        let modulo = ome.images[0].modulo_z.as_ref().unwrap();
+        assert_eq!(modulo.modulo_type, "phase");
+        assert_eq!(modulo.labels, ["", "second", " a & <b>! "]);
+        assert!(ome.images[1].modulo_z.is_none());
+        assert!(
+            matches!(&ome.annotations[0], OmeAnnotation::MapAnnotation { values, .. } if values.is_empty())
+        );
+        assert!(
+            matches!(&ome.annotations[1], OmeAnnotation::MapAnnotation { values, .. }
+            if values.len() == 2 && values[0].1.is_empty() && values[1].1 == "32 16")
+        );
+    }
 
     #[test]
     fn self_closing_channel_and_filter_set_do_not_inherit_sibling_children() {
@@ -4833,6 +5077,100 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
     }
 
     #[test]
+    fn metadata_suffix_matches_exact_then_alias_then_lexical_key() {
+        let mut metadata = std::collections::HashMap::new();
+        let aliases = ["detector.model", "detector.name"];
+        for (key, n) in [
+            ("a.detector.name", 1),
+            ("z.detector.model", 2),
+            ("y.detector.model", 3),
+            ("xlef.lms.detector.model", 4),
+            ("a.subdetector.model", 5),
+        ] {
+            metadata.insert(key.to_owned(), MetadataValue::Int(n));
+        }
+        let lookup = |m: &std::collections::HashMap<_, _>| {
+            metadata_by_suffix_filtered(m, &aliases, &["xlef.lms."]).map(ToString::to_string)
+        };
+        assert_eq!(lookup(&metadata).as_deref(), Some("3"));
+        metadata.insert("detector.name".into(), MetadataValue::Int(6));
+        assert_eq!(lookup(&metadata).as_deref(), Some("6"));
+        metadata.insert("detector.model".into(), MetadataValue::Int(7));
+        assert_eq!(lookup(&metadata).as_deref(), Some("7"));
+    }
+
+    #[test]
+    fn sparse_plane_fields_preserve_order_and_suffix_resolution() {
+        let mut meta = ImageMetadata {
+            size_z: 1,
+            size_c: 1,
+            size_t: 100_000,
+            image_count: 100_000,
+            dimension_order: DimensionOrder::XYCZT,
+            ..Default::default()
+        };
+        meta.series_metadata.insert(
+            "Line #01".into(),
+            MetadataValue::String("Andor Technology".into()),
+        );
+        assert!(generic_planes_from_metadata(&meta).is_empty());
+        for (key, value) in [
+            ("camera.plane.99999.time", 9.0),
+            ("camera.plane.2.stage_y", 4.0),
+            ("camera.plane.2.delta_t", 1.0),
+            ("plane.2.time", 2.0),
+            ("plane.100000.time", 3.0),
+        ] {
+            meta.series_metadata
+                .insert(key.into(), MetadataValue::Float(value));
+        }
+        let planes = generic_planes_from_metadata(&meta);
+        assert_eq!(planes.len(), 2);
+        assert_eq!((planes[0].the_t, planes[0].delta_t), (2, Some(2.0)));
+        assert_eq!(planes[0].position_y, Some(4.0));
+        assert_eq!((planes[1].the_t, planes[1].delta_t), (99_999, Some(9.0)));
+    }
+
+    #[test]
+    fn dense_plane_fields_keep_exact_alias_and_full_key_priority() {
+        let mut meta = ImageMetadata {
+            size_z: 1,
+            size_c: 1,
+            size_t: 128,
+            image_count: 128,
+            dimension_order: DimensionOrder::XYCZT,
+            ..Default::default()
+        };
+        for i in 0..128 {
+            for (name, value) in [
+                (format!("b.plane.{i}.delta_time"), 9.),
+                (format!("a.plane.{i}.delta_time"), i as f64),
+                (format!("a.plane.{i}.timestamp"), 3.),
+                (format!("plane.{i}.integration_time"), 0.5),
+                (format!("plane.{i}.position_y"), f64::NAN),
+                (format!("plane.{i}.y_position"), 2.),
+                (format!("plane.{i}.z_position"), -3.),
+                (format!("airplane.{i}.stage_x"), 1.),
+                (format!("plane.0{i}.stage_x"), 1.),
+                (format!("plane.+{i}.stage_x"), 1.),
+            ] {
+                meta.series_metadata
+                    .insert(name, MetadataValue::Float(value));
+            }
+        }
+        let planes = generic_planes_from_metadata(&meta);
+        assert_eq!(planes.len(), 128);
+        for (i, p) in planes.iter().enumerate() {
+            assert_eq!(p.delta_t, Some(i as f64));
+            assert_eq!(p.exposure_time, Some(0.5));
+            assert_eq!(
+                (p.position_x, p.position_y, p.position_z),
+                (None, None, Some(-3.))
+            );
+        }
+    }
+
+    #[test]
     fn rgb_metadata_uses_java_effective_channel_count() {
         let mut meta = ImageMetadata {
             size_x: 2,
@@ -4986,6 +5324,12 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         assert_eq!(get_physical_size(2.0, None), Some((2.0, None)));
         assert_eq!(get_physical_size(0.0, Some("pixel")), None);
         assert_eq!(get_physical_size(f64::INFINITY, None), None);
+        assert_eq!(get_physical_size(f64::NEG_INFINITY, None), None);
+        assert_eq!(get_physical_size(f64::NEG_INFINITY, Some("pixel")), None);
+        assert_eq!(get_physical_size(f64::MAX, Some("m")), None);
+        assert_eq!(get_physical_size(f64::from_bits(1), Some("nm")), None);
+        // Stage coordinates also use this helper and may be negative.
+        assert_eq!(get_physical_size(-2.0, None), Some((-2.0, None)));
     }
 
     #[test]

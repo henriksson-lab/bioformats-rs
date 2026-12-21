@@ -40,6 +40,7 @@ struct AmiraHeader {
     compression: AmiraCompression,
     /// Bounding box (x0 x1 y0 y1 z0 z1), used to derive physical pixel sizes.
     bounding_box: Option<[f64; 6]>,
+    unit: Option<String>,
 }
 
 /// Parse the Amira Mesh ASCII header (port of AmiraParameters.java).
@@ -62,6 +63,7 @@ fn parse_amira_header(path: &Path) -> Result<AmiraHeader> {
     let mut stream_sections: Vec<u32> = Vec::new();
     let mut compression = AmiraCompression::None;
     let mut bounding_box: Option<[f64; 6]> = None;
+    let mut unit = None;
 
     let mut line = String::new();
     loop {
@@ -126,39 +128,68 @@ fn parse_amira_header(path: &Path) -> Result<AmiraHeader> {
         }
 
         // "BoundingBox x0 x1 y0 y1 z0 z1" gives the voxel-centre extents.
-        if t.starts_with("BoundingBox") {
-            let vals: Vec<f64> = t
+        if let Some((_, tail)) = t.split_once("BoundingBox") {
+            let mut numbers = tail
                 .split_ascii_whitespace()
-                .skip(1)
-                .filter_map(|s| s.parse::<f64>().ok())
-                .collect();
-            if vals.len() >= 6 {
-                bounding_box = Some([vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]]);
+                .take(6)
+                .map(|v| v.trim_end_matches([',', '}']).parse::<f64>());
+            let mut bounds = [0.; 6];
+            if bounds.iter_mut().all(|slot| {
+                if let Some(Ok(v)) = numbers.next() {
+                    *slot = v;
+                    true
+                } else {
+                    false
+                }
+            }) {
+                bounding_box = Some(bounds);
+            }
+        }
+        if let Some((_, tail)) = t.split_once("Coordinates") {
+            let symbol = tail
+                .trim_start()
+                .trim_start_matches('"')
+                .split(['"', ',', '}', ' '])
+                .next()
+                .unwrap_or("");
+            if matches!(symbol, "nm" | "pm" | "mm" | "cm" | "m" | "um" | "µm" | "Å") {
+                unit = Some(if symbol == "um" { "µm" } else { symbol }.into());
             }
         }
 
         // Lattice data type: "Lattice { byte Data } @1" etc.
-        if t.starts_with("Lattice") && t.contains("Data") {
-            let lo = t.to_ascii_lowercase();
+        if t.starts_with("Lattice") && t.contains('{') && t.contains('@') {
+            let lo = t
+                .split_once('{')
+                .unwrap()
+                .1
+                .trim_start()
+                .to_ascii_lowercase();
+            let previous = pixel_type;
             // Order matters: check "ushort" before "short", "double" before
             // "float" is fine, and "int" must not match "point"-like tokens.
-            pixel_type = if lo.contains("double") {
+            pixel_type = if lo.starts_with("double") {
                 PixelType::Float64
-            } else if lo.contains("float") {
+            } else if lo.starts_with("float") {
                 PixelType::Float32
-            } else if lo.contains("ushort") || lo.contains("unsigned short") {
+            } else if lo.starts_with("ushort") || lo.starts_with("unsigned short") {
                 PixelType::Uint16
-            } else if lo.contains("short") {
+            } else if lo.starts_with("short") {
                 PixelType::Int16
-            } else if lo.contains("int") {
+            } else if lo.starts_with("int") {
                 PixelType::Int32
-            } else if lo.contains("byte") {
+            } else if lo.starts_with("byte") {
                 PixelType::Uint8
             } else {
                 return Err(BioFormatsError::UnsupportedFormat(format!(
                     "Amira Mesh: unsupported lattice data type in {t:?}"
                 )));
             };
+            if data_section.is_some() && pixel_type != previous {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "Amira Mesh: mixed lattice types".into(),
+                ));
+            }
             // Extract @N section number and optional compression token. The
             // stream descriptor looks like "... @1" or "... @1(HxByteRLE,12345)"
             // (the parenthesised string is the AmiraReader `compression` token).
@@ -198,7 +229,10 @@ fn parse_amira_header(path: &Path) -> Result<AmiraHeader> {
             stream_sections.sort_unstable();
             stream_sections.dedup();
             let mut channels = 0u32;
-            while stream_sections.contains(&(channels + 1)) {
+            for section in stream_sections {
+                if section != channels + 1 {
+                    break;
+                }
                 channels += 1;
             }
             let channels = channels.max(1);
@@ -213,6 +247,7 @@ fn parse_amira_header(path: &Path) -> Result<AmiraHeader> {
                 ascii,
                 compression,
                 bounding_box,
+                unit,
             });
         }
     }
@@ -238,30 +273,6 @@ fn checked_plane_bytes(format: &str, meta: &ImageMetadata) -> Result<u64> {
         .ok_or_else(|| BioFormatsError::Format(format!("{format}: plane size overflows")))
 }
 
-fn validate_payload_len(
-    format: &str,
-    path: &Path,
-    data_offset: u64,
-    meta: &ImageMetadata,
-) -> Result<()> {
-    let file_len = std::fs::metadata(path).map_err(BioFormatsError::Io)?.len();
-    let required_len = data_offset
-        .checked_add(
-            checked_plane_bytes(format, meta)?
-                .checked_mul(meta.image_count as u64)
-                .ok_or_else(|| {
-                    BioFormatsError::Format(format!("{format}: payload size overflows"))
-                })?,
-        )
-        .ok_or_else(|| BioFormatsError::Format(format!("{format}: payload size overflows")))?;
-    if file_len < required_len {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "{format}: pixel payload is shorter than declared ({file_len} < {required_len})"
-        )));
-    }
-    Ok(())
-}
-
 pub struct AmiraReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
@@ -270,9 +281,12 @@ pub struct AmiraReader {
     compression: AmiraCompression,
     /// Bounding box (x0 x1 y0 y1 z0 z1) for deriving physical pixel sizes.
     bounding_box: Option<[f64; 6]>,
+    unit: Option<String>,
     /// Lazily decoded full stack for compressed streams (HxZip/HxByteRLE).
     /// The whole stack is one compressed stream, so we decode once and slice.
     decoded_stack: Option<Vec<u8>>,
+    stream_offsets: Vec<u64>,
+    ascii_offsets: Vec<u64>,
 }
 
 impl AmiraReader {
@@ -284,6 +298,9 @@ impl AmiraReader {
             ascii: false,
             compression: AmiraCompression::None,
             bounding_box: None,
+            unit: None,
+            stream_offsets: Vec::new(),
+            ascii_offsets: Vec::new(),
             decoded_stack: None,
         }
     }
@@ -366,91 +383,105 @@ impl AmiraReader {
 
     /// Read one plane's worth of ASCII-encoded numbers and pack into bytes
     /// according to the pixel type. Numbers are whitespace-separated.
-    fn read_ascii_plane(&self, plane_index: u32) -> Result<Vec<u8>> {
+    fn read_ascii_plane(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let pixel_type = meta.pixel_type;
         let bps = pixel_type.bytes_per_sample();
-        let count = (meta.size_x * meta.size_y) as usize;
+        let count = usize::try_from(checked_plane_bytes("Amira Mesh", meta)?)
+            .map_err(|_| BioFormatsError::Format("Amira plane too large".into()))?
+            / bps;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
 
         let f = File::open(path).map_err(BioFormatsError::Io)?;
         let mut reader = BufReader::new(f);
-        reader
-            .seek(SeekFrom::Start(self.data_offset))
-            .map_err(BioFormatsError::Io)?;
-
-        // Read all of the remaining text and tokenize. ASCII Amira streams store
-        // values plane-major; skip the planes before the requested one.
-        let mut text = String::new();
-        reader
-            .read_to_string(&mut text)
-            .map_err(BioFormatsError::Io)?;
-        let skip = plane_index as usize * count;
-
-        let tokens: Vec<&str> = text
-            .split_ascii_whitespace()
-            .skip(skip)
-            .take(count)
-            .collect();
-        if tokens.len() != count {
-            return Err(BioFormatsError::InvalidData(format!(
-                "Amira ASCII plane {plane_index} has {} samples, expected {count}",
-                tokens.len()
-            )));
-        }
-
-        let mut out = vec![0u8; count * bps];
-        for (i, tok) in tokens.into_iter().enumerate() {
-            let dst = &mut out[i * bps..(i + 1) * bps];
-            match pixel_type {
-                PixelType::Float32 => {
-                    let v: f32 = tok.parse().map_err(|_| {
-                        BioFormatsError::InvalidData(format!(
+        let first = (plane_index as usize).min(self.ascii_offsets.len() - 1);
+        reader.seek(SeekFrom::Start(self.ascii_offsets[first]))?;
+        let mut out = vec![0; count * bps];
+        let mut token = Vec::new();
+        for plane in first..=plane_index as usize {
+            let mut input = reader.by_ref().bytes();
+            for i in 0..count {
+                loop {
+                    token.clear();
+                    for byte in &mut input {
+                        let byte = byte?;
+                        if byte.is_ascii_whitespace() {
+                            if !token.is_empty() {
+                                break;
+                            }
+                        } else {
+                            token.push(byte);
+                        }
+                    }
+                    if token.is_empty() {
+                        return Err(BioFormatsError::InvalidData(format!(
+                            "Amira ASCII plane {plane} has {i} samples, expected {count}"
+                        )));
+                    }
+                    if !token.starts_with(b"@") {
+                        break;
+                    }
+                }
+                if plane != plane_index as usize {
+                    continue;
+                }
+                let tok = std::str::from_utf8(&token).map_err(|_| {
+                    BioFormatsError::InvalidData("Amira ASCII invalid sample".into())
+                })?;
+                let dst = &mut out[i * bps..(i + 1) * bps];
+                match pixel_type {
+                    PixelType::Float32 => {
+                        let v: f32 = tok.parse().map_err(|_| {
+                            BioFormatsError::InvalidData(format!(
                             "Amira ASCII plane {plane_index} contains non-Float32 sample {tok:?}"
                         ))
-                    })?;
-                    dst.copy_from_slice(&v.to_le_bytes());
-                }
-                PixelType::Float64 => {
-                    let v: f64 = tok.parse().map_err(|_| {
-                        BioFormatsError::InvalidData(format!(
+                        })?;
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                    PixelType::Float64 => {
+                        let v: f64 = tok.parse().map_err(|_| {
+                            BioFormatsError::InvalidData(format!(
                             "Amira ASCII plane {plane_index} contains non-Float64 sample {tok:?}"
                         ))
-                    })?;
-                    dst.copy_from_slice(&v.to_le_bytes());
-                }
-                PixelType::Int32 => {
-                    let v: i32 = tok.parse().map_err(|_| {
-                        BioFormatsError::InvalidData(format!(
-                            "Amira ASCII plane {plane_index} contains non-Int32 sample {tok:?}"
-                        ))
-                    })?;
-                    dst.copy_from_slice(&v.to_le_bytes());
-                }
-                PixelType::Uint16 => {
-                    let v: u16 = tok.parse().map_err(|_| {
-                        BioFormatsError::InvalidData(format!(
+                        })?;
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                    PixelType::Int32 => {
+                        let v: i32 = tok.parse().map_err(|_| {
+                            BioFormatsError::InvalidData(format!(
+                                "Amira ASCII plane {plane_index} contains non-Int32 sample {tok:?}"
+                            ))
+                        })?;
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                    PixelType::Uint16 => {
+                        let v: u16 = tok.parse().map_err(|_| {
+                            BioFormatsError::InvalidData(format!(
                             "Amira ASCII plane {plane_index} contains non-Uint16 sample {tok:?}"
                         ))
-                    })?;
-                    dst.copy_from_slice(&v.to_le_bytes());
-                }
-                PixelType::Int16 => {
-                    let v: i16 = tok.parse().map_err(|_| {
-                        BioFormatsError::InvalidData(format!(
-                            "Amira ASCII plane {plane_index} contains non-Int16 sample {tok:?}"
-                        ))
-                    })?;
-                    dst.copy_from_slice(&v.to_le_bytes());
-                }
-                _ => {
-                    let v: i64 = tok.parse().map_err(|_| {
-                        BioFormatsError::InvalidData(format!(
+                        })?;
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                    PixelType::Int16 => {
+                        let v: i16 = tok.parse().map_err(|_| {
+                            BioFormatsError::InvalidData(format!(
+                                "Amira ASCII plane {plane_index} contains non-Int16 sample {tok:?}"
+                            ))
+                        })?;
+                        dst.copy_from_slice(&v.to_le_bytes());
+                    }
+                    _ => {
+                        let v: i64 = tok.parse().map_err(|_| {
+                            BioFormatsError::InvalidData(format!(
                             "Amira ASCII plane {plane_index} contains non-integer sample {tok:?}"
                         ))
-                    })?;
-                    dst[0] = v as u8;
+                        })?;
+                        dst[0] = v as u8;
+                    }
                 }
+            }
+            if self.ascii_offsets.len() == plane + 1 {
+                self.ascii_offsets.push(reader.stream_position()?);
             }
         }
         Ok(out)
@@ -486,6 +517,9 @@ impl FormatReader for AmiraReader {
         self.ascii = false;
         self.compression = AmiraCompression::None;
         self.bounding_box = None;
+        self.unit = None;
+        self.stream_offsets.clear();
+        self.ascii_offsets.clear();
         self.decoded_stack = None;
         let hdr = parse_amira_header(path)?;
         let image_count = hdr
@@ -522,8 +556,65 @@ impl FormatReader for AmiraReader {
         // Compressed (HxZip/HxByteRLE) streams are shorter than the decoded
         // payload, so length validation happens after decompression instead.
         if !hdr.ascii && hdr.compression == AmiraCompression::None {
-            validate_payload_len("Amira Mesh", path, hdr.data_offset, &meta)?;
+            let channel_bytes = checked_plane_bytes("Amira Mesh", &meta)?
+                .checked_mul(u64::from(meta.size_z))
+                .ok_or_else(|| {
+                    BioFormatsError::Format("Amira Mesh: channel size overflow".into())
+                })?;
+            let mut file = File::open(path)?;
+            let mut offset = hdr.data_offset;
+            let file_len = file.metadata()?.len();
+            let minimum = channel_bytes
+                .checked_mul(u64::from(hdr.channels))
+                .and_then(|n| offset.checked_add(n))
+                .ok_or_else(|| {
+                    BioFormatsError::Format("Amira Mesh: payload size overflows".into())
+                })?;
+            if file_len < minimum {
+                return Err(BioFormatsError::UnsupportedFormat(format!(
+                    "Amira Mesh: pixel payload is shorter than declared ({file_len} < {minimum})"
+                )));
+            }
+            let mut spare = file_len - minimum;
+            self.stream_offsets.push(offset);
+            for section in 2..=hdr.channels {
+                offset = offset.checked_add(channel_bytes).ok_or_else(|| {
+                    BioFormatsError::Format("Amira Mesh: payload offset overflow".into())
+                })?;
+                if spare == 0 {
+                    self.stream_offsets.push(offset);
+                    continue;
+                }
+                file.seek(SeekFrom::Start(offset))?;
+                // Some producers concatenate the raw streams. Others separate
+                // them with an @N line immediately after the known payload.
+                let mut probe = [0u8; 16];
+                let n = file.read(&mut probe)?;
+                let marker = format!("@{section}");
+                let tail = &probe[..n];
+                let tail = tail
+                    .strip_prefix(b"\r\n")
+                    .or_else(|| tail.strip_prefix(b"\n"))
+                    .unwrap_or(tail);
+                if let Some(after) = tail.strip_prefix(marker.as_bytes()) {
+                    if let Some(rest) = after
+                        .strip_prefix(b"\r\n")
+                        .or_else(|| after.strip_prefix(b"\n"))
+                    {
+                        let length = (n - rest.len()) as u64;
+                        spare = spare.checked_sub(length).ok_or_else(|| {
+                            BioFormatsError::InvalidData(
+                                "Amira Mesh: truncated stream after marker".into(),
+                            )
+                        })?;
+                        offset += length;
+                    }
+                }
+                self.stream_offsets.push(offset);
+            }
         }
+        self.ascii_offsets.push(hdr.data_offset);
+        self.unit = hdr.unit;
         self.meta = Some(meta);
         self.data_offset = hdr.data_offset;
         self.ascii = hdr.ascii;
@@ -537,6 +628,8 @@ impl FormatReader for AmiraReader {
         self.path = None;
         self.meta = None;
         self.decoded_stack = None;
+        self.ascii_offsets.clear();
+        self.stream_offsets.clear();
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -583,7 +676,8 @@ impl FormatReader for AmiraReader {
             return Ok(stack[start..end].to_vec());
         }
 
-        let offset = self.data_offset + plane_index as u64 * plane_bytes as u64;
+        let offset = self.stream_offsets[(plane_index / meta.size_z) as usize]
+            + u64::from(plane_index % meta.size_z) * plane_bytes as u64;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let mut f = File::open(path).map_err(BioFormatsError::Io)?;
         f.seek(SeekFrom::Start(offset))
@@ -604,6 +698,24 @@ impl FormatReader for AmiraReader {
         {
             let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
             validate_region("Amira", meta.size_x, meta.size_y, x, y, w, h)?;
+            if plane_index >= meta.image_count {
+                return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+            }
+            if !self.ascii && self.compression == AmiraCompression::None {
+                let bpp = meta.pixel_type.bytes_per_sample();
+                let stride = u64::from(meta.size_x) * bpp as u64;
+                let start = self.stream_offsets[(plane_index / meta.size_z) as usize]
+                    + u64::from(plane_index % meta.size_z)
+                        * checked_plane_bytes("Amira Mesh", meta)?
+                    + u64::from(y) * stride
+                    + u64::from(x) * bpp as u64;
+                let row = w as usize * bpp;
+                let mut out = vec![0; row * h as usize];
+                let mut file =
+                    File::open(self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?)?;
+                crate::common::io::read_raw_rows(&mut file, start, stride, row, &mut out)?;
+                return Ok(out);
+            }
         }
         let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
@@ -641,6 +753,9 @@ impl FormatReader for AmiraReader {
             img.physical_size_x = span(bb[1], bb[0], meta.size_x);
             img.physical_size_y = span(bb[3], bb[2], meta.size_y);
             img.physical_size_z = span(bb[5], bb[4], meta.size_z);
+            img.physical_size_x_unit = self.unit.clone();
+            img.physical_size_y_unit = self.unit.clone();
+            img.physical_size_z_unit = self.unit.clone();
         }
 
         Some(ome)
@@ -658,10 +773,6 @@ impl FormatReader for AmiraReader {
 //   Word 13 (off 48): LABREC — records in header
 //   Word 22 (off 84): LABBYT — total header bytes (metadata only in Java)
 
-fn r_f32_le_w(b: &[u8], off: usize) -> f32 {
-    f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
-}
-
 fn r_f32_w(b: &[u8], off: usize, little_endian: bool) -> f32 {
     let bytes = [b[off], b[off + 1], b[off + 2], b[off + 3]];
     if little_endian {
@@ -675,22 +786,9 @@ fn r_f32_w(b: &[u8], off: usize, little_endian: bool) -> f32 {
 // named header words (4-byte little-endian floats) plus the trailing date/time/
 // title strings and stores them under Java's exact key names. Header layout in
 // words (word N = byte offset (N-1)*4); some words Java skips are omitted here.
-fn read_spider_metadata(
-    path: &Path,
-    little_endian: bool,
-) -> Result<HashMap<String, MetadataValue>> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
-    // Read up to 1024 bytes (through the 160-byte title at byte 864), zero-
-    // padding short files so payload validation — not this read — reports any
-    // truncation. read_to_end may exceed 1024; truncate/pad to a fixed size.
-    let mut hdr = Vec::new();
-    f.take(1024)
-        .read_to_end(&mut hdr)
-        .map_err(BioFormatsError::Io)?;
-    hdr.resize(1024, 0);
-
-    let int_w = |off: usize| MetadataValue::Int(r_f32_w(&hdr, off, little_endian) as i32 as i64);
-    let float_w = |off: usize| MetadataValue::Float(r_f32_w(&hdr, off, little_endian) as f64);
+fn read_spider_metadata(hdr: &[u8], little_endian: bool) -> HashMap<String, MetadataValue> {
+    let int_w = |off: usize| MetadataValue::Int(r_f32_w(hdr, off, little_endian) as i32 as i64);
+    let float_w = |off: usize| MetadataValue::Float(r_f32_w(hdr, off, little_endian) as f64);
     let str_at = |off: usize, len: usize| {
         MetadataValue::String(
             String::from_utf8_lossy(&hdr[off..off + len])
@@ -742,60 +840,92 @@ fn read_spider_metadata(
     m.insert("CDAT".into(), str_at(844, 12));
     m.insert("CTIM".into(), str_at(856, 8));
     m.insert("CTIT".into(), str_at(864, 160));
-    Ok(m)
+    m
 }
 
-fn parse_spider_header(path: &Path) -> Result<(u32, u32, u32, u64, bool, bool)> {
-    let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-    let mut hdr = [0u8; 256]; // read first 256 bytes = enough for the key fields
-    f.read_exact(&mut hdr).map_err(BioFormatsError::Io)?;
+struct SpiderLayout {
+    width: u32,
+    height: u32,
+    planes: u32,
+    little_endian: bool,
+    header_size: u64,
+    index_size: u64,
+    planes_per_header: Option<u32>,
+    required_len: u64,
+}
 
-    // Java starts little-endian, then switches to big-endian only when NSLICE
-    // read as little-endian is not positive.
-    let little_endian = (r_f32_le_w(&hdr, 0) as i32) > 0;
-    let nslice_raw = r_f32_w(&hdr, 0, little_endian);
-    let nslice = if nslice_raw > 0.0 {
-        spider_positive_u32(nslice_raw, "NSLICE")?
-    } else {
-        1
+// SPIDER image_doc.html specifies a header per volume in a stack. IREC
+// is optional and cannot distinguish a simple volume from a stack.
+fn parse_spider_header(hdr: &[u8], file_len: u64) -> Result<SpiderLayout> {
+    let order = |little| {
+        [4, 44, 48].into_iter().all(|off| {
+            let v = r_f32_w(hdr, off, little);
+            v >= 1.0 && v.fract() == 0.0 && v < u32::MAX as f32
+        })
     };
-    let nrow = spider_positive_u32(r_f32_w(&hdr, 4, little_endian), "NROW")?;
-    let irec = r_f32_w(&hdr, 8, little_endian) as i32;
-    let _iform = r_f32_w(&hdr, 16, little_endian) as i32;
-    let nsam = spider_positive_u32(r_f32_w(&hdr, 44, little_endian), "NSAM")?;
-    let labrec = r_f32_w(&hdr, 48, little_endian) as u64;
-    let maxim = r_f32_w(&hdr, 100, little_endian);
-
-    let width = nsam;
-    let height = nrow;
-    // Java records IFORM as metadata but does not reject unknown values; the
-    // plane count is always max(NSLICE, 1), optionally scaled by MAXIM.
-    let base_image_count = nslice;
-
-    let image_count = if maxim > 0.0 {
-        (maxim * base_image_count as f32) as u32
+    let little_endian = order(true) || !order(false);
+    let word = |offset| r_f32_w(hdr, offset, little_endian);
+    let slices = spider_positive_u32(word(0).max(1.0), "NSLICE")?;
+    let height = spider_positive_u32(word(4), "NROW")?;
+    let width = spider_positive_u32(word(44), "NSAM")?;
+    let labrec = spider_positive_u32(word(48), "LABREC")?;
+    let istack = word(92);
+    let volumes = spider_positive_u32(word(100).max(1.0), "MAXIM")?;
+    let overflow = || BioFormatsError::Format("Spider: payload size overflows".into());
+    let planes = slices.checked_mul(volumes).ok_or_else(overflow)?;
+    let row_bytes = u64::from(width) * 4;
+    let header_size = row_bytes.checked_mul(labrec.into()).ok_or_else(overflow)?;
+    // Indexed stacks add ceil(MAXINDX / NX) records after the global
+    // header. Expose the stored volumes in physical order.
+    let index_size = if istack < 0. {
+        let entries = spider_positive_u32(-istack, "MAXINDX")?;
+        u64::from(entries.div_ceil(width)) * row_bytes
     } else {
-        base_image_count
+        0
     };
-
-    let header_size = labrec * nsam as u64 * 4;
-    let plane_size = width as u64 * height as u64 * 4;
-    let plane_size_i64 = plane_size as i64;
-    let one_header_per_slice =
-        irec as i64 * nsam as i64 * 4 != plane_size_i64 && (irec - 1) as i64 * 4 != plane_size_i64;
-
-    Ok((
+    let plain_len = row_bytes
+        .checked_mul(height.into())
+        .and_then(|n| n.checked_mul(planes.into()))
+        .and_then(|n| n.checked_add(header_size))
+        .and_then(|n| n.checked_add(index_size))
+        .ok_or_else(overflow)?;
+    let with_headers = |n: u32| {
+        header_size
+            .checked_mul(n.into())
+            .and_then(|bytes| plain_len.checked_add(bytes))
+            .ok_or_else(overflow)
+    };
+    let (planes_per_header, required_len) = if istack != 0.0 {
+        (Some(slices), with_headers(volumes)?)
+    } else if file_len == plain_len {
+        (None, plain_len)
+    } else if volumes > 1 && file_len == with_headers(volumes)? {
+        (Some(slices), file_len)
+    } else {
+        // Preserve the Java layout for legacy files with implicit
+        // per-slice headers, only when those headers actually fit.
+        let irec = word(8);
+        let implicit = irec != height as f32 && irec - 1.0 != width as f32 * height as f32;
+        if implicit && file_len >= with_headers(planes)? {
+            (Some(1), with_headers(planes)?)
+        } else {
+            (None, plain_len)
+        }
+    };
+    Ok(SpiderLayout {
         width,
         height,
-        image_count,
-        header_size,
+        planes,
         little_endian,
-        one_header_per_slice,
-    ))
+        header_size,
+        index_size,
+        planes_per_header,
+        required_len,
+    })
 }
 
 fn spider_positive_u32(value: f32, label: &str) -> Result<u32> {
-    if !value.is_finite() || value <= 0.0 || value.fract() != 0.0 || value > u32::MAX as f32 {
+    if !value.is_finite() || value <= 0.0 || value.fract() != 0.0 || value >= u32::MAX as f32 {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "Spider: invalid {label} dimension {value}"
         )));
@@ -803,89 +933,10 @@ fn spider_positive_u32(value: f32, label: &str) -> Result<u32> {
     Ok(value as u32)
 }
 
-fn validate_spider_payload_len(
-    path: &Path,
-    header_size: u64,
-    meta: &ImageMetadata,
-    one_header_per_slice: bool,
-) -> Result<()> {
-    let file_len = std::fs::metadata(path).map_err(BioFormatsError::Io)?.len();
-    let plane_bytes = checked_plane_bytes("Spider", meta)?;
-    let required_len = if meta.image_count == 0 {
-        header_size
-    } else {
-        let last_plane = meta.image_count as u64 - 1;
-        let mut offset =
-            header_size
-                .checked_add(last_plane.checked_mul(plane_bytes).ok_or_else(|| {
-                    BioFormatsError::Format("Spider: payload size overflows".into())
-                })?)
-                .ok_or_else(|| BioFormatsError::Format("Spider: payload size overflows".into()))?;
-        if one_header_per_slice {
-            offset = offset
-                .checked_add((last_plane + 1).checked_mul(header_size).ok_or_else(|| {
-                    BioFormatsError::Format("Spider: payload size overflows".into())
-                })?)
-                .ok_or_else(|| BioFormatsError::Format("Spider: payload size overflows".into()))?;
-        }
-        offset
-            .checked_add(plane_bytes)
-            .ok_or_else(|| BioFormatsError::Format("Spider: payload size overflows".into()))?
-    };
-    if file_len < required_len {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "Spider: pixel payload is shorter than declared ({file_len} < {required_len})"
-        )));
-    }
-    Ok(())
-}
-
 fn spider_type_matches_stream_len(header: &[u8], stream_len: u64) -> bool {
-    if header.len() < 104 {
-        return false;
-    }
-    // Java SpiderReader.isThisType(stream) does not just check plausible
-    // float fields; it verifies the declared pixel and header byte counts
-    // against the stream length.
-    let mut little_endian = false;
-    let mut size = match (r_f32_w(header, 0, little_endian) as i64).checked_mul(4) {
-        Some(v) => v,
-        None => return false,
-    };
-    if size == 0 {
-        little_endian = true;
-        size = match (r_f32_w(header, 0, little_endian) as i64).checked_mul(4) {
-            Some(v) => v,
-            None => return false,
-        };
-    }
-    size = match size
-        .checked_mul(r_f32_w(header, 8, little_endian) as i64)
-        .and_then(|v| v.checked_mul(r_f32_w(header, 44, little_endian) as i64))
-    {
-        Some(v) => v,
-        None => return false,
-    };
-    let header_size = match (r_f32_w(header, 44, little_endian) as i64)
-        .checked_mul(r_f32_w(header, 48, little_endian) as i64)
-        .and_then(|v| v.checked_mul(4))
-    {
-        Some(v) => v,
-        None => return false,
-    };
-    let slices = r_f32_w(header, 100, little_endian) as i64;
-    if slices > 0 {
-        size = match size.checked_mul(slices) {
-            Some(v) => v,
-            None => return false,
-        };
-    }
-    size > 0
-        && (size
-            .checked_add(header_size)
-            .map(|v| v == stream_len as i64)
-            .unwrap_or(false)
-            || size == stream_len as i64)
+    header.len() >= 104
+        && parse_spider_header(header, stream_len)
+            .is_ok_and(|layout| layout.header_size >= 104 && layout.required_len == stream_len)
 }
 
 pub(crate) fn is_spider_file(path: &Path) -> bool {
@@ -905,19 +956,21 @@ pub(crate) fn is_spider_file(path: &Path) -> bool {
 }
 
 pub struct SpiderReader {
-    path: Option<PathBuf>,
+    file: Option<File>,
+    index_size: u64,
     meta: Option<ImageMetadata>,
     data_offset: u64,
-    one_header_per_slice: bool,
+    planes_per_header: Option<u32>,
 }
 
 impl SpiderReader {
     pub fn new() -> Self {
         SpiderReader {
-            path: None,
+            file: None,
+            index_size: 0,
             meta: None,
             data_offset: 0,
-            one_header_per_slice: false,
+            planes_per_header: None,
         }
     }
 }
@@ -945,12 +998,31 @@ impl FormatReader for SpiderReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.path = None;
+        self.file = None;
         self.meta = None;
         self.data_offset = 0;
-        self.one_header_per_slice = false;
-        let (width, height, image_count, data_offset, little_endian, one_header_per_slice) =
-            parse_spider_header(path)?;
+        self.planes_per_header = None;
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut hdr = [0; 1024];
+        file.read_exact(&mut hdr[..104])?;
+        let SpiderLayout {
+            width,
+            height,
+            planes: image_count,
+            little_endian,
+            header_size: data_offset,
+            index_size,
+            planes_per_header,
+            required_len,
+        } = parse_spider_header(&hdr, file_len)?;
+        if data_offset < 104 || file_len < required_len {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "Spider: header or pixel payload is shorter than declared ({file_len} < {required_len})"
+            )));
+        }
+        let end = data_offset.min(hdr.len() as u64) as usize;
+        file.read_exact(&mut hdr[104..end])?;
         let meta = ImageMetadata {
             size_x: width,
             size_y: height,
@@ -968,7 +1040,7 @@ impl FormatReader for SpiderReader {
             resolution_count: 1,
             thumbnail: false,
             series_metadata: {
-                let mut m = read_spider_metadata(path, little_endian)?;
+                let mut m = read_spider_metadata(&hdr, little_endian);
                 m.insert("format".into(), MetadataValue::String("Spider EM".into()));
                 m
             },
@@ -977,18 +1049,18 @@ impl FormatReader for SpiderReader {
             modulo_c: None,
             modulo_t: None,
         };
-        validate_spider_payload_len(path, data_offset, &meta, one_header_per_slice)?;
         self.meta = Some(meta);
         self.data_offset = data_offset;
-        self.one_header_per_slice = one_header_per_slice;
-        self.path = Some(path.to_path_buf());
+        self.planes_per_header = planes_per_header;
+        self.file = Some(file);
+        self.index_size = index_size;
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.file = None;
         self.meta = None;
-        self.one_header_per_slice = false;
+        self.planes_per_header = None;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -1012,21 +1084,7 @@ impl FormatReader for SpiderReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let plane_bytes = checked_plane_bytes("Spider", meta)? as usize;
-        let mut offset = self.data_offset + plane_index as u64 * plane_bytes as u64;
-        if self.one_header_per_slice {
-            offset += (plane_index as u64 + 1) * self.data_offset;
-        }
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -1037,13 +1095,24 @@ impl FormatReader for SpiderReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        {
-            let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-            validate_region("Spider", meta.size_x, meta.size_y, x, y, w, h)?;
-        }
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("Spider", &full, meta, 1, x, y, w, h)
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("Spider", meta.size_x, meta.size_y, x, y, w, h)?;
+        let headers = 1 + self
+            .planes_per_header
+            .map_or(0, |step| u64::from(plane_index / step) + 1);
+        let row_stride = u64::from(meta.size_x) * 4;
+        let first = self.index_size
+            + self.data_offset * headers
+            + (u64::from(plane_index) * u64::from(meta.size_y) + u64::from(y)) * row_stride
+            + u64::from(x) * 4;
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let row_bytes = w as usize * 4;
+        let mut pixels = vec![0; row_bytes * h as usize];
+        crate::common::io::read_raw_rows(file, first, row_stride, row_bytes, &mut pixels)?;
+        Ok(pixels)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1067,6 +1136,31 @@ mod amira_tests {
         ))
     }
 
+    #[test]
+    fn amira_stream_markers_units_and_random_ascii_planes() {
+        let path = temp_amira_path("markers");
+        for (format, payload) in [
+            (
+                "BINARY-LITTLE-ENDIAN",
+                &b"\x01\x02\x03\x04\r\n@2\r\n\x05\x06\x07\x08"[..],
+            ),
+            ("ASCII", &b"1 2 3 4\n@2\n5 6 7 8"[..]),
+        ] {
+            let mut bytes=format!("# AmiraMesh {format} 2.1\ndefine Lattice 2 1 2\nParameters {{\nBoundingBox 0 3 0 0 0 7,\nUnits {{ Coordinates \"nm\" }}\n}}\nLattice {{ byte Data }} @1\nLattice {{ byte Labels }} @2\n@1\n").into_bytes();
+            bytes.extend_from_slice(payload);
+            std::fs::write(&path, bytes).unwrap();
+            let mut reader = AmiraReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.open_bytes_region(3, 1, 0, 1, 1).unwrap(), [8]);
+            assert_eq!(reader.open_bytes(2).unwrap(), [5, 6]);
+            assert_eq!(reader.open_bytes(0).unwrap(), [1, 2]);
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(ome.images[0].physical_size_x, Some(3.));
+            assert_eq!(ome.images[0].physical_size_z, Some(7.));
+            assert_eq!(ome.images[0].physical_size_x_unit.as_deref(), Some("nm"));
+        }
+        std::fs::remove_file(path).unwrap();
+    }
     #[test]
     fn amira_raw_streams_are_reported_as_non_rgb_channels_like_java() {
         let path = temp_amira_path("two_stream_channels");
@@ -1202,6 +1296,56 @@ mod spider_tests {
         );
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn spider_volume_offsets_ignore_optional_irec_and_honor_stack_headers() {
+        for istack in [0., 2., -3.] {
+            let stack = istack != 0.;
+            let mut hdr = [0u8; 1024];
+            for (word, value) in [
+                (0, 2.),
+                (1, 2.),
+                (4, 3.),
+                (11, 2.),
+                (12, 128.),
+                (21, 1024.),
+                (22, 8.),
+            ] {
+                put_f32(&mut hdr, word, value);
+            }
+            if stack {
+                put_f32(&mut hdr, 23, istack);
+                put_f32(&mut hdr, 25, 2.);
+            }
+            let mut data = hdr.to_vec();
+            if istack < 0. {
+                data.extend_from_slice(&[0; 16]);
+            }
+            for volume in 0..if stack { 2 } else { 1 } {
+                if stack {
+                    data.extend_from_slice(&hdr);
+                }
+                for n in 0..8 {
+                    data.extend_from_slice(&((volume * 8 + n) as f32).to_le_bytes());
+                }
+            }
+            let path = std::env::temp_dir()
+                .join(format!("spider_volume_{}_{istack}.spi", std::process::id()));
+            std::fs::write(&path, &data).unwrap();
+            let mut reader = SpiderReader::new();
+            assert!(reader.is_this_type_by_bytes(&data));
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.metadata().image_count, if stack { 4 } else { 2 });
+            for plane in 0..reader.metadata().image_count {
+                let v = (plane * 4) as f32;
+                assert_eq!(
+                    reader.open_bytes_region(plane, 1, 0, 1, 2).unwrap(),
+                    [(v + 1.).to_le_bytes(), (v + 3.).to_le_bytes()].concat()
+                );
+            }
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

@@ -1,12 +1,26 @@
 use super::error::{BioFormatsError, Result};
 
 /// Decompress LZW-encoded data (TIFF variant — horizontal differencing applied separately).
+///
+/// Like Java's ome-codecs `LZWCodec`, a stream that ends without an
+/// end-of-information code (or is truncated) yields the samples decoded so
+/// far; callers pad the strip. Old-style (pre-TIFF 5.0, LSB-first, no early
+/// code-width change) streams are recognised as libtiff does: they start with
+/// a clear code read LSB-first, so the first byte is 0 and the second is odd.
 pub fn decompress_lzw(data: &[u8]) -> Result<Vec<u8>> {
     use weezl::{decode::Decoder, BitOrder};
-    let mut decoder = Decoder::with_tiff_size_switch(BitOrder::Msb, 8);
+    let mut decoder = if data.len() >= 2 && data[0] == 0 && data[1] & 1 != 0 {
+        Decoder::new(BitOrder::Lsb, 8)
+    } else {
+        Decoder::with_tiff_size_switch(BitOrder::Msb, 8)
+    };
+    let mut out = Vec::new();
     decoder
+        .into_vec(&mut out)
         .decode(data)
-        .map_err(|e| BioFormatsError::Codec(e.to_string()))
+        .status
+        .map_err(|e| BioFormatsError::Codec(e.to_string()))?;
+    Ok(out)
 }
 
 /// Decompress Deflate/Zlib data (TIFF compression 8 = Deflate, 32946 = deflate without header).
@@ -77,9 +91,7 @@ pub fn decompress_packbits(data: &[u8]) -> Result<Vec<u8>> {
             }
             let byte = data[i];
             i += 1;
-            for _ in 0..count {
-                out.push(byte);
-            }
+            out.resize(out.len() + count, byte);
         }
         // header == -128: NOP
     }
@@ -90,17 +102,123 @@ pub fn decompress_packbits(data: &[u8]) -> Result<Vec<u8>> {
 ///
 /// Standard baseline/progressive streams are decoded with `zune-jpeg` (faster,
 /// and numerically closer to libjpeg-turbo). Anything `zune-jpeg` cannot handle
-/// — lossless SOF3, CMYK/YCCK, Adobe-RGB, 16-bit, or any decode error — falls
-/// back to `jpeg-decoder`, which is the authoritative path for those cases. The
-/// output byte layout is identical to the previous `jpeg-decoder`-only path:
-/// interleaved RGB for YCbCr 3-component input, single-byte grayscale for
-/// 1-component input.
+/// — lossless SOF3, CMYK/YCCK, RGB, 16-bit, or any decode error — falls back to
+/// `jpeg-decoder`. 12-bit DCT streams use `decompress_jpeg_12bit` (neither crate
+/// supports them). Output is interleaved samples; 3-component input is RGB.
+///
+/// Java decodes through `ImageIO` (libjpeg 6b plus `imageioJPEG.c`), so the
+/// 3-component colour space follows its rules rather than either crate's:
+/// libjpeg takes YCbCr for JFIF, Adobe APP14 transform 1, component ids 1/2/3
+/// or any other ids, RGB for Adobe transform 0 or ids 'R','G','B'. ImageIO then
+/// refuses to convert when an Adobe marker has a transform other than 1, and,
+/// without JFIF/Adobe markers or a leading APP1 (its IS_EXIF), treats ids other
+/// than 1/2/3 with equal sampling factors as RGB.
 pub fn decompress_jpeg(data: &[u8]) -> Result<Vec<u8>> {
     let data = jpeg_payload(data);
+    let (mut jfif, mut adobe_transform, mut first_saved_marker) = (false, None, None);
+    let mut frame: Option<(u8, u8, Vec<(u8, u8)>)> = None;
+    let mut frame_size: Option<(u16, u16)> = None;
+    let mut pos = 2usize;
+    while pos + 4 <= data.len() && data[pos] == 0xff {
+        let marker = data[pos + 1];
+        if marker == 0xff {
+            pos += 1;
+            continue;
+        }
+        if marker == 0xda || marker == 0xd9 {
+            break;
+        }
+        let length = u16::from_be_bytes([data[pos + 2], data[pos + 3]]) as usize;
+        if length < 2 {
+            break;
+        }
+        let segment = &data[pos + 4..(pos + 2 + length).min(data.len())];
+        // ImageIO saves COM and APPn markers; IS_EXIF tests the first one.
+        if matches!(marker, 0xe0..=0xef | 0xfe) && first_saved_marker.is_none() {
+            first_saved_marker = Some(marker);
+        }
+        match marker {
+            // libjpeg examine_app0 / examine_app14 minimum lengths.
+            0xe0 if segment.len() >= 14 && segment.starts_with(b"JFIF\0") => jfif = true,
+            0xee if segment.len() >= 12 && segment.starts_with(b"Adobe") => {
+                adobe_transform = Some(segment[11])
+            }
+            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) && segment.len() >= 6 => {
+                let components = (0..segment[5] as usize)
+                    .filter_map(|c| segment.get(6 + 3 * c..8 + 3 * c))
+                    .map(|c| (c[0], c[1]))
+                    .collect();
+                frame = Some((marker, segment[0], components));
+                frame_size = Some((
+                    u16::from_be_bytes([segment[3], segment[4]]),
+                    u16::from_be_bytes([segment[1], segment[2]]),
+                ));
+            }
+            _ => {}
+        }
+        pos += 2 + length;
+    }
+    // An unparsed header leaves the decision to the decoders.
+    let (sof, precision, components) = frame.unwrap_or((0, 8, Vec::new()));
+    // Sequential Huffman scans spend at least two bits per 8x8 block (a DC
+    // code and an EOB), so a frame needing more luma blocks than the data can
+    // encode is corrupt; reject it before the decoders allocate the frame.
+    if matches!(sof, 0xc0 | 0xc1) {
+        if let Some(size) = frame_size {
+            let blocks = (size.0 as u64).div_ceil(8) * (size.1 as u64).div_ceil(8);
+            if blocks > 4 * data.len() as u64 {
+                return Err(BioFormatsError::Codec(format!(
+                    "JPEG: {}x{} frame cannot be encoded in {} bytes",
+                    size.0,
+                    size.1,
+                    data.len()
+                )));
+            }
+        }
+    }
+    // Java JPEGCodec falls back to LosslessJPEGCodec when ImageIO rejects SOF3.
+    if sof == 0xc3 {
+        return decompress_lossless_jpeg(data);
+    }
+    if precision == 12 && matches!(sof, 0xc0 | 0xc1) {
+        return decompress_jpeg_12bit(data);
+    }
+    let three = components.len() == 3 && sof != 0xc3;
+    let ids = [0, 1, 2].map(|c| components.get(c).map_or(0, |v| v.0));
+    // libjpeg default_decompress_parms: true = JCS_YCbCr.
+    let mut ycbcr = if jfif {
+        true
+    } else if let Some(transform) = adobe_transform {
+        transform != 0
+    } else {
+        ids != [b'R', b'G', b'B']
+    };
+    // imageioJPEG.c readImageHeader, JCS_YCbCr case.
+    if ycbcr {
+        if let Some(transform) = adobe_transform {
+            ycbcr = transform == 1;
+        } else if !jfif && first_saved_marker != Some(0xe1) {
+            let sampling = components.first().map_or(0, |c| c.1);
+            ycbcr = ids == [1, 2, 3] || components.iter().any(|c| c.1 != sampling);
+        }
+    }
+    if three && !ycbcr {
+        let mut decoder = jpeg_decoder::Decoder::new(data);
+        decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
+        return decoder
+            .decode()
+            .map_err(|e| BioFormatsError::Codec(e.to_string()));
+    }
     if let Some(out) = try_decompress_jpeg_zune(data) {
         return Ok(out);
     }
-    decompress_jpeg_fallback(data)
+    let mut decoder = jpeg_decoder::Decoder::new(data);
+    if three {
+        decoder.set_color_transform(jpeg_decoder::ColorTransform::YCbCr);
+    }
+    decoder
+        .decode()
+        .map_err(|e| BioFormatsError::Codec(e.to_string()))
 }
 
 pub(crate) fn jpeg_payload(data: &[u8]) -> &[u8] {
@@ -110,13 +228,563 @@ pub(crate) fn jpeg_payload(data: &[u8]) -> &[u8] {
         .unwrap_or(data)
 }
 
-/// Decode with `jpeg-decoder` (default color transform). The authoritative path
-/// for everything `zune-jpeg` does not handle.
-pub(crate) fn decompress_jpeg_fallback(data: &[u8]) -> Result<Vec<u8>> {
-    let mut decoder = jpeg_decoder::Decoder::new(jpeg_payload(data));
-    decoder
-        .decode()
-        .map_err(|e| BioFormatsError::Codec(e.to_string()))
+/// Decode a 12-bit sequential Huffman (SOF0/SOF1) single-component JPEG, the
+/// DICOM extended process 2/4 grayscale case, to little-endian u16 samples.
+/// Neither Rust crate (nor Java's 8-bit ImageIO) decodes 12-bit DCT data.
+fn decompress_jpeg_12bit(data: &[u8]) -> Result<Vec<u8>> {
+    const NATURAL: [usize; 64] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    ];
+    let error = |message: &str| BioFormatsError::Codec(format!("12-bit JPEG: {message}"));
+    // Huffman table per F.2.2.3: (huffval, mincode, maxcode, valptr) by length.
+    type Table = (Vec<u8>, [i32; 17], [i32; 17], [i32; 17]);
+    let mut tables: [[Option<Table>; 4]; 2] = Default::default();
+    // Entropy-coded segment bit reader (F.2.2.4/F.2.2.5); zeros past a marker.
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+        buffer: u32,
+        bits: u32,
+        at_marker: bool,
+    }
+    impl Bits<'_> {
+        fn bit(&mut self) -> i32 {
+            if self.bits == 0 {
+                self.buffer = 0;
+                if !self.at_marker && self.pos < self.data.len() {
+                    if self.data[self.pos] != 0xff {
+                        self.buffer = self.data[self.pos] as u32;
+                        self.pos += 1;
+                    } else if self.data.get(self.pos + 1) == Some(&0) {
+                        self.buffer = 0xff;
+                        self.pos += 2;
+                    } else {
+                        self.at_marker = true;
+                    }
+                }
+                self.bits = 8;
+            }
+            self.bits -= 1;
+            ((self.buffer >> self.bits) & 1) as i32
+        }
+        // DECODE (F.2.2.3)
+        fn decode(&mut self, table: &Table) -> Option<u8> {
+            let mut code = self.bit();
+            let mut l = 1;
+            while code > table.2[l] {
+                l += 1;
+                if l > 16 {
+                    return None;
+                }
+                code = (code << 1) | self.bit();
+            }
+            table
+                .0
+                .get((table.3[l] + code - table.1[l]) as usize)
+                .copied()
+        }
+        // RECEIVE and EXTEND (F.2.2.1)
+        fn receive_extend(&mut self, size: u8) -> i32 {
+            if size == 0 {
+                return 0;
+            }
+            let value = (0..size).fold(0, |v, _| (v << 1) | self.bit());
+            if value < 1 << (size - 1) {
+                value - (1 << size) + 1
+            } else {
+                value
+            }
+        }
+    }
+    let mut quant = [[0i32; 64]; 4];
+    let (mut width, mut height, mut quant_index) = (0usize, 0usize, 0usize);
+    let mut restart_interval = 0usize;
+    let mut out: Vec<u16> = Vec::new();
+    // cosines[x][u] = C(u)/2 * cos((2x+1)uπ/16)
+    let mut cosines = [[0f64; 8]; 8];
+    for (x, row) in cosines.iter_mut().enumerate() {
+        for (u, value) in row.iter_mut().enumerate() {
+            let c = if u == 0 {
+                std::f64::consts::FRAC_1_SQRT_2
+            } else {
+                1.0
+            };
+            *value = c / 2.0 * ((2 * x + 1) as f64 * u as f64 * std::f64::consts::PI / 16.0).cos();
+        }
+    }
+    let mut pos = 0usize;
+    loop {
+        while pos < data.len() && data[pos] != 0xff {
+            pos += 1;
+        }
+        while pos < data.len() && data[pos] == 0xff {
+            pos += 1;
+        }
+        let Some(&marker) = data.get(pos) else { break };
+        pos += 1;
+        match marker {
+            0x00 | 0x01 | 0xd0..=0xd8 => continue,
+            0xd9 => break,
+            _ => {}
+        }
+        let length = data
+            .get(pos..pos + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+            .filter(|&l| l >= 2)
+            .ok_or_else(|| error("bad segment length"))?;
+        let segment = data
+            .get(pos + 2..pos + length)
+            .ok_or_else(|| error("truncated segment"))?;
+        pos += length;
+        match marker {
+            0xdb => {
+                let mut s = segment;
+                while !s.is_empty() {
+                    let (wide, id) = (s[0] >> 4 != 0, (s[0] & 3) as usize);
+                    let size = if wide { 128 } else { 64 };
+                    let values = s.get(1..1 + size).ok_or_else(|| error("truncated DQT"))?;
+                    for (k, q) in quant[id].iter_mut().enumerate() {
+                        *q = if wide {
+                            u16::from_be_bytes([values[2 * k], values[2 * k + 1]]) as i32
+                        } else {
+                            values[k] as i32
+                        };
+                    }
+                    s = &s[1 + size..];
+                }
+            }
+            0xc4 => {
+                let mut s = segment;
+                while s.len() >= 17 {
+                    let (class, id) = ((s[0] >> 4).min(1) as usize, (s[0] & 3) as usize);
+                    let counts = &s[1..17];
+                    let total: usize = counts.iter().map(|&n| n as usize).sum();
+                    let huffval = s
+                        .get(17..17 + total)
+                        .ok_or_else(|| error("truncated DHT"))?;
+                    let (mut mincode, mut maxcode, mut valptr) = ([0; 17], [-1; 17], [0; 17]);
+                    let (mut code, mut k) = (0i32, 0i32);
+                    for l in 1..=16 {
+                        let n = counts[l - 1] as i32;
+                        if n > 0 {
+                            valptr[l] = k;
+                            mincode[l] = code;
+                            code += n;
+                            k += n;
+                            maxcode[l] = code - 1;
+                        }
+                        code <<= 1;
+                    }
+                    tables[class][id] = Some((huffval.to_vec(), mincode, maxcode, valptr));
+                    s = &s[17 + total..];
+                }
+            }
+            0xc0 | 0xc1 => {
+                if segment.len() < 9 || segment[0] != 12 || segment[5] != 1 {
+                    return Err(error("only single-component 12-bit frames are supported"));
+                }
+                height = u16::from_be_bytes([segment[1], segment[2]]) as usize;
+                width = u16::from_be_bytes([segment[3], segment[4]]) as usize;
+                quant_index = (segment[8] & 3) as usize;
+                // Every block costs at least two bits; refuse sizes the data
+                // cannot hold before allocating.
+                if width.div_ceil(8) * height.div_ceil(8) > data.len() * 4 {
+                    return Err(error("frame larger than the data"));
+                }
+                out = vec![0u16; width * height];
+            }
+            0xc2 | 0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                return Err(error("only sequential Huffman frames are supported"));
+            }
+            0xdd if segment.len() >= 2 => {
+                restart_interval = u16::from_be_bytes([segment[0], segment[1]]) as usize;
+            }
+            0xda => {
+                if width == 0 || height == 0 || segment.len() < 6 || segment[0] != 1 {
+                    return Err(error("unsupported scan"));
+                }
+                let dc = tables[0][(segment[2] >> 4 & 3) as usize]
+                    .as_ref()
+                    .ok_or_else(|| error("missing DC table"))?;
+                let ac = tables[1][(segment[2] & 3) as usize]
+                    .as_ref()
+                    .ok_or_else(|| error("missing AC table"))?;
+                let q = quant[quant_index];
+                let mut reader = Bits {
+                    data,
+                    pos,
+                    buffer: 0,
+                    bits: 0,
+                    at_marker: false,
+                };
+                let (blocks_x, blocks_y) = (width.div_ceil(8), height.div_ceil(8));
+                let mut predictor = 0i32;
+                for block in 0..blocks_x * blocks_y {
+                    if restart_interval > 0 && block > 0 && block % restart_interval == 0 {
+                        // Resynchronise after the RSTn marker (F.2.2.5); reset the predictor.
+                        let mut p = reader.pos;
+                        while p + 1 < data.len()
+                            && !(data[p] == 0xff && (0xd0..=0xd7).contains(&data[p + 1]))
+                        {
+                            p += 1;
+                        }
+                        reader = Bits {
+                            data,
+                            pos: (p + 2).min(data.len()),
+                            buffer: 0,
+                            bits: 0,
+                            at_marker: false,
+                        };
+                        predictor = 0;
+                    }
+                    let mut coefficients = [0i32; 64];
+                    let size = reader.decode(dc).filter(|&s| s <= 16);
+                    let size = size.ok_or_else(|| error("bad DC code"))?;
+                    predictor = predictor.wrapping_add(reader.receive_extend(size));
+                    coefficients[0] = predictor.wrapping_mul(q[0]);
+                    let mut k = 1;
+                    while k < 64 {
+                        let rs = reader.decode(ac).ok_or_else(|| error("bad AC code"))?;
+                        let (run, size) = ((rs >> 4) as usize, rs & 15);
+                        if size == 0 {
+                            if run != 15 {
+                                break;
+                            }
+                            k += 16;
+                            continue;
+                        }
+                        k += run;
+                        if k > 63 {
+                            return Err(error("coefficient index out of range"));
+                        }
+                        coefficients[NATURAL[k]] = reader.receive_extend(size).wrapping_mul(q[k]);
+                        k += 1;
+                    }
+                    // Separable float IDCT (A.3.3), level shift, clamp to 12 bits.
+                    let mut rows = [[0f64; 8]; 8];
+                    for v in 0..8 {
+                        for x in 0..8 {
+                            rows[v][x] = (0..8)
+                                .map(|u| cosines[x][u] * coefficients[v * 8 + u] as f64)
+                                .sum();
+                        }
+                    }
+                    let (bx, by) = (block % blocks_x * 8, block / blocks_x * 8);
+                    for y in 0..8.min(height - by) {
+                        for x in 0..8.min(width - bx) {
+                            let value: f64 = (0..8).map(|v| cosines[y][v] * rows[v][x]).sum();
+                            out[(by + y) * width + bx + x] =
+                                (value.round() + 2048.0).clamp(0.0, 4095.0) as u16;
+                        }
+                    }
+                }
+                pos = reader.pos;
+            }
+            _ => {}
+        }
+    }
+    if out.is_empty() {
+        return Err(error("no image data"));
+    }
+    Ok(out.iter().flat_map(|v| v.to_le_bytes()).collect())
+}
+
+/// Decode a lossless (process 14, SOF3) Huffman JPEG to interleaved samples:
+/// one byte per sample up to 8 bits of precision, else little-endian u16.
+///
+/// Follows ome-codecs `LosslessJPEGCodec.decompress` (marker loop over
+/// DHT/SOF3/SOS, Huffman-coded differences added to a per-sample prediction),
+/// which Java's `JPEGCodec` uses when ImageIO rejects SOF3. Where Java departs
+/// from ITU-T T.81 H.1.2 this follows the standard and libjpeg: the point
+/// transform is applied, predictor 4 is Ra + Rb - Rc and 5/6 shift
+/// arithmetically, restart intervals (DRI/RSTn) reset the prediction, every
+/// table in a DHT segment is read, and components may be coded in separate
+/// scans. `jpeg-decoder` (used before) gets the point transform, restarts and
+/// separate scans wrong.
+fn decompress_lossless_jpeg(data: &[u8]) -> Result<Vec<u8>> {
+    let error = |message: &str| BioFormatsError::Codec(format!("lossless JPEG: {message}"));
+    // DC Huffman table: 9-bit lookahead (length, value), then F.2.2.3 tables
+    // (huffval, mincode, maxcode, valptr) for longer codes.
+    type Table = (Vec<(u8, u8)>, Vec<u8>, [i32; 17], [i32; 17], [i32; 17]);
+    let mut tables: [Option<Table>; 4] = Default::default();
+    // Entropy-coded segment reader (F.2.2.4/F.2.2.5): bits are left-aligned
+    // in `buffer`; byte stuffing is removed and zeros are fed past a marker.
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+        buffer: u64,
+        count: u32,
+        at_marker: bool,
+    }
+    impl Bits<'_> {
+        fn fill(&mut self) {
+            while self.count <= 56 {
+                let mut byte = 0u8;
+                if !self.at_marker && self.pos < self.data.len() {
+                    if self.data[self.pos] != 0xff {
+                        byte = self.data[self.pos];
+                        self.pos += 1;
+                    } else if self.data.get(self.pos + 1) == Some(&0) {
+                        byte = 0xff;
+                        self.pos += 2;
+                    } else {
+                        self.at_marker = true;
+                    }
+                }
+                self.buffer |= (byte as u64) << (56 - self.count);
+                self.count += 8;
+            }
+        }
+        fn take(&mut self, n: u32) -> i32 {
+            let value = (self.buffer >> (64 - n)) as i32;
+            self.buffer <<= n;
+            self.count -= n;
+            value
+        }
+        // DECODE (F.2.2.3)
+        fn decode(&mut self, table: &Table) -> Option<u8> {
+            self.fill();
+            let (length, value) = table.0[(self.buffer >> 55) as usize];
+            if length > 0 {
+                self.take(length as u32);
+                return Some(value);
+            }
+            for l in 10..=16 {
+                let code = (self.buffer >> (64 - l)) as i32;
+                if code <= table.3[l] {
+                    self.take(l as u32);
+                    return table.1.get((table.4[l] + code - table.2[l]) as usize).copied();
+                }
+            }
+            None
+        }
+    }
+    let (mut width, mut height, mut precision, mut sampling) = (0usize, 0usize, 0u32, 0u8);
+    let mut component_ids: Vec<u8> = Vec::new();
+    let mut planes: Vec<Vec<u16>> = Vec::new();
+    let mut point_transforms: Vec<u32> = Vec::new();
+    let mut restart_interval = 0usize;
+    let mut pos = 0usize;
+    loop {
+        while pos < data.len() && data[pos] != 0xff {
+            pos += 1;
+        }
+        while pos < data.len() && data[pos] == 0xff {
+            pos += 1;
+        }
+        let Some(&marker) = data.get(pos) else { break };
+        pos += 1;
+        match marker {
+            0x00 | 0x01 | 0xd0..=0xd8 => continue,
+            0xd9 => break,
+            _ => {}
+        }
+        let length = data
+            .get(pos..pos + 2)
+            .map(|b| u16::from_be_bytes([b[0], b[1]]) as usize)
+            .filter(|&l| l >= 2)
+            .ok_or_else(|| error("bad segment length"))?;
+        let segment = data
+            .get(pos + 2..pos + length)
+            .ok_or_else(|| error("truncated segment"))?;
+        pos += length;
+        match marker {
+            0xc4 => {
+                let mut s = segment;
+                while s.len() >= 17 {
+                    let (class, id) = (s[0] >> 4, (s[0] & 3) as usize);
+                    let counts = &s[1..17];
+                    let total: usize = counts.iter().map(|&n| n as usize).sum();
+                    let huffval = s
+                        .get(17..17 + total)
+                        .ok_or_else(|| error("truncated DHT"))?;
+                    s = &s[17 + total..];
+                    if class != 0 {
+                        continue;
+                    }
+                    let mut lookahead = vec![(0u8, 0u8); 512];
+                    let (mut mincode, mut maxcode, mut valptr) = ([0; 17], [-1; 17], [0; 17]);
+                    let (mut code, mut k) = (0i32, 0i32);
+                    for l in 1..=16 {
+                        let n = counts[l - 1] as i32;
+                        if n > 0 {
+                            valptr[l] = k;
+                            mincode[l] = code;
+                            maxcode[l] = code + n - 1;
+                            if l <= 9 {
+                                for c in code..(code + n).min(1 << l) {
+                                    let value = huffval[(k + c - code) as usize];
+                                    let shift = 9 - l;
+                                    let first = (c as usize) << shift;
+                                    lookahead[first..first + (1 << shift)]
+                                        .fill((l as u8, value));
+                                }
+                            }
+                            code += n;
+                            k += n;
+                        }
+                        code <<= 1;
+                    }
+                    tables[id] = Some((lookahead, huffval.to_vec(), mincode, maxcode, valptr));
+                }
+            }
+            0xc3 => {
+                if segment.len() < 6 {
+                    return Err(error("truncated SOF3"));
+                }
+                precision = segment[0] as u32;
+                height = u16::from_be_bytes([segment[1], segment[2]]) as usize;
+                width = u16::from_be_bytes([segment[3], segment[4]]) as usize;
+                let n = segment[5] as usize;
+                let specs = segment
+                    .get(6..6 + 3 * n)
+                    .ok_or_else(|| error("truncated SOF3"))?;
+                if !(2..=16).contains(&precision) || width == 0 || height == 0 || n == 0 {
+                    return Err(error("unsupported frame header"));
+                }
+                // Equal sampling keeps every component at full size.
+                if specs.chunks(3).any(|c| c[1] != specs[1]) {
+                    return Err(error("subsampled components are not supported"));
+                }
+                // Every sample costs at least one bit; refuse sizes the data
+                // cannot hold before allocating.
+                if width * height * n > data.len().saturating_mul(8) {
+                    return Err(error("frame larger than the data"));
+                }
+                sampling = specs[1];
+                component_ids = specs.chunks(3).map(|c| c[0]).collect();
+                planes = vec![vec![0u16; width * height]; n];
+                point_transforms = vec![0; n];
+            }
+            0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+                return Err(error("only lossless Huffman frames are supported"));
+            }
+            0xdd if segment.len() >= 2 => {
+                restart_interval = u16::from_be_bytes([segment[0], segment[1]]) as usize;
+            }
+            0xda => {
+                let ns = segment.first().copied().unwrap_or(0) as usize;
+                // An interleaved MCU holds H x V samples per component.
+                if planes.is_empty()
+                    || ns == 0
+                    || segment.len() < 4 + 2 * ns
+                    || (ns > 1 && sampling != 0x11)
+                {
+                    return Err(error("unsupported scan"));
+                }
+                let mut scan = Vec::with_capacity(ns);
+                for spec in segment[1..1 + 2 * ns].chunks(2) {
+                    let index = component_ids
+                        .iter()
+                        .position(|&id| id == spec[0])
+                        .ok_or_else(|| error("scan names an unknown component"))?;
+                    let table = tables[(spec[1] >> 4 & 3) as usize]
+                        .as_ref()
+                        .ok_or_else(|| error("missing DC table"))?;
+                    scan.push((index, table));
+                }
+                let predictor = segment[1 + 2 * ns];
+                let point_transform = (segment[3 + 2 * ns] & 0xf) as u32;
+                if predictor > 7 || point_transform >= precision {
+                    return Err(error("bad predictor or point transform"));
+                }
+                for &(component, _) in &scan {
+                    point_transforms[component] = point_transform;
+                }
+                let initial = 1i32 << (precision - point_transform - 1);
+                let mut reader = Bits {
+                    data,
+                    pos,
+                    buffer: 0,
+                    count: 0,
+                    at_marker: false,
+                };
+                // H.1.2.1: the first sample of the image and of each restart
+                // interval is predicted from 2^(P-Pt-1), the rest of that line
+                // from Ra, the first sample of other lines from Rb.
+                let (mut restart_row, mut restart_index) = (0usize, 0usize);
+                for index in 0..width * height {
+                    let (row, col) = (index / width, index % width);
+                    if restart_interval > 0 && index > 0 && index % restart_interval == 0 {
+                        // Resynchronise after the RSTn marker (F.2.2.5).
+                        let mut p = reader.pos;
+                        while p + 1 < data.len()
+                            && !(data[p] == 0xff && (0xd0..=0xd7).contains(&data[p + 1]))
+                        {
+                            p += 1;
+                        }
+                        reader = Bits {
+                            data,
+                            pos: (p + 2).min(data.len()),
+                            buffer: 0,
+                            count: 0,
+                            at_marker: false,
+                        };
+                        (restart_row, restart_index) = (row, index);
+                    }
+                    for &(component, table) in &scan {
+                        let size = reader.decode(table).ok_or_else(|| error("bad code"))?;
+                        let difference = match size {
+                            0 => 0,
+                            1..=15 => {
+                                let value = reader.take(size as u32);
+                                if value < 1 << (size - 1) {
+                                    value - (1 << size) + 1
+                                } else {
+                                    value
+                                }
+                            }
+                            16 => 32768,
+                            _ => return Err(error("bad difference category")),
+                        };
+                        let plane = &mut planes[component];
+                        let prediction = if index == restart_index {
+                            initial
+                        } else if row == restart_row {
+                            plane[index - 1] as i32
+                        } else if col == 0 {
+                            plane[index - width] as i32
+                        } else {
+                            let a = plane[index - 1] as i32;
+                            let b = plane[index - width] as i32;
+                            let c = plane[index - width - 1] as i32;
+                            match predictor {
+                                1 => a,
+                                2 => b,
+                                3 => c,
+                                4 => a + b - c,
+                                5 => a + ((b - c) >> 1),
+                                6 => b + ((a - c) >> 1),
+                                7 => (a + b) >> 1,
+                                _ => 0,
+                            }
+                        };
+                        plane[index] = (prediction + difference) as u16;
+                    }
+                }
+                pos = reader.pos;
+            }
+            _ => {}
+        }
+    }
+    if planes.is_empty() {
+        return Err(error("no image data"));
+    }
+    let bytes = if precision <= 8 { 1 } else { 2 };
+    let mut out = Vec::with_capacity(width * height * planes.len() * bytes);
+    for index in 0..width * height {
+        for (plane, &shift) in planes.iter().zip(&point_transforms) {
+            let value = plane[index] << shift;
+            if bytes == 1 {
+                out.push(value as u8);
+            } else {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Attempt to decode a standard baseline/progressive JPEG with `zune-jpeg`.
@@ -252,7 +920,7 @@ pub fn decompress_jpeg2000_with_endianness(data: &[u8], little_endian: bool) -> 
     decompress_jpeg2000_with_endianness_and_reduce(data, little_endian, 0)
 }
 
-/// Decompress JPEG 2000 data at a reduced wavelet resolution. `reduce == 0`
+/// Decode a native JPEG 2000 wavelet level. `reduce == 0`
 /// decodes full resolution; `reduce == 1` decodes dimensions divided by 2, etc.
 pub fn decompress_jpeg2000_with_endianness_and_reduce(
     data: &[u8],
@@ -260,16 +928,24 @@ pub fn decompress_jpeg2000_with_endianness_and_reduce(
     reduce: u32,
 ) -> Result<Vec<u8>> {
     let format = openjp2::Format::detect(data).unwrap_or(openjp2::Format::J2k);
-    let image = openjp2::Decoder::new(format)
-        .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}")))?
-        .decode_slice(data)
-        .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}")))?;
-    pack_jpeg2000_image(&image, little_endian, reduce)
+    let err = |e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}"));
+    let image = openjp2::Decoder::new()
+        .format(format)
+        .reduce(reduce)
+        .decode(data)
+        .map_err(err)?;
+    pack_jpeg2000_window(&image, little_endian, 0, 0, image.width, image.height)
 }
 
-/// Decompress a rectangular JPEG 2000 region. The rectangle is expressed in
-/// full-resolution codestream coordinates; callers are responsible for mapping
-/// format-level tile/plane coordinates into that space.
+/// Decompress a rectangular JPEG 2000 region at wavelet level `reduce`
+/// (`0` = full resolution). The rectangle is expressed in absolute
+/// reference-grid coordinates of that level: at `reduce == 0` the
+/// full-resolution codestream grid (including the SIZ image origin), at
+/// `reduce == r` the reduced grid whose image area is
+/// `[ceil(x0 / 2^r), ceil(x1 / 2^r))`. Callers are responsible for mapping
+/// format-level tile/plane coordinates into that space. The output equals
+/// [`decompress_jpeg2000_with_endianness_and_reduce`] cropped to the
+/// rectangle.
 pub fn decompress_jpeg2000_region_with_endianness(
     data: &[u8],
     little_endian: bool,
@@ -277,6 +953,7 @@ pub fn decompress_jpeg2000_region_with_endianness(
     y: u32,
     width: u32,
     height: u32,
+    reduce: u32,
 ) -> Result<Vec<u8>> {
     if width == 0 || height == 0 {
         return Err(BioFormatsError::Codec(
@@ -284,42 +961,194 @@ pub fn decompress_jpeg2000_region_with_endianness(
         ));
     }
     let format = openjp2::Format::detect(data).unwrap_or(openjp2::Format::J2k);
-    if let Ok(image) = openjp2::Decoder::new(format)
-        .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000 region: {e:?}")))?
-        .decode_region_slice(data, x, y, width, height)
-    {
-        if image.width == width && image.height == height {
-            return pack_jpeg2000_image(&image, little_endian, 0);
+    // openjp2 takes the region on the full-resolution grid and decodes
+    // `[ceil(x / 2^r), ceil((x + w) / 2^r))`. Map the reduced-grid window
+    // `[x, x + w)` to its smallest full-resolution preimage
+    // `[x * 2^r, (x + w - 1) * 2^r + 1)`: both endpoints round back exactly
+    // and stay inside `[x0, x1)` whenever the window lies in the reduced
+    // image area.
+    let full_res = (reduce < 32)
+        .then(|| {
+            let scale = 1u64 << reduce;
+            let x0 = u64::from(x) * scale;
+            let y0 = u64::from(y) * scale;
+            let x1 = (u64::from(x) + u64::from(width) - 1) * scale + 1;
+            let y1 = (u64::from(y) + u64::from(height) - 1) * scale + 1;
+            Some((
+                u32::try_from(x0).ok()?,
+                u32::try_from(y0).ok()?,
+                u32::try_from(x1 - x0).ok()?,
+                u32::try_from(y1 - y0).ok()?,
+            ))
+        })
+        .flatten();
+    // OpenJPEG's partial 9/7 (irreversible) inverse wavelet can round a
+    // sample differently from the whole-image transform (C OpenJPEG 2.5
+    // behaves the same), so only codestreams whose every COD/COC selects
+    // the reversible 5/3 wavelet take the region path. Scan the main and
+    // tile-part headers; anything unexpected counts as irreversible.
+    let reversible = 'scan: {
+        let mut pos = 0usize;
+        if !data.starts_with(&[0xff, 0x4f]) {
+            // JP2: walk the top-level boxes to the contiguous codestream.
+            loop {
+                let Some(header) = data.get(pos..pos.saturating_add(8)) else {
+                    break 'scan false;
+                };
+                let size = u32::from_be_bytes(header[..4].try_into().unwrap()) as usize;
+                let (len, prefix) = match size {
+                    0 => (data.len() - pos, 8),
+                    1 => match data.get(pos + 8..pos.saturating_add(16)) {
+                        Some(x) => (u64::from_be_bytes(x.try_into().unwrap()) as usize, 16),
+                        None => break 'scan false,
+                    },
+                    _ => (size, 8),
+                };
+                if &header[4..] == b"jp2c" {
+                    pos += prefix;
+                    break;
+                }
+                if len < prefix {
+                    break 'scan false;
+                }
+                pos = pos.saturating_add(len);
+            }
+        }
+        if data.get(pos..pos + 2) != Some(&[0xff, 0x4f]) {
+            break 'scan false;
+        }
+        pos += 2;
+        let mut components = 0usize;
+        let mut tile_part_start = None;
+        loop {
+            let Some(&[0xff, marker]) = data.get(pos..pos + 2) else { break 'scan false };
+            match marker {
+                // SOD: skip the tile-part body (Psot = 0 runs to EOC).
+                0x93 => match tile_part_start.take() {
+                    Some((_, 0)) => break 'scan true,
+                    Some((start, psot)) => {
+                        pos = start + psot;
+                        continue;
+                    }
+                    None => break 'scan false,
+                },
+                0xd9 => break 'scan true,
+                _ => {}
+            }
+            let Some(len) = data
+                .get(pos + 2..pos + 4)
+                .map(|l| u16::from_be_bytes([l[0], l[1]]) as usize)
+            else {
+                break 'scan false;
+            };
+            let Some(body) = data.get(pos + 4..pos + 2 + len).filter(|_| len >= 2) else {
+                break 'scan false;
+            };
+            match marker {
+                0x51 if body.len() >= 36 => {
+                    components = u16::from_be_bytes([body[34], body[35]]) as usize
+                }
+                0x90 if body.len() >= 8 => {
+                    let psot = u32::from_be_bytes(body[2..6].try_into().unwrap()) as usize;
+                    tile_part_start = Some((pos, psot));
+                }
+                0x52 if body.get(9) != Some(&1) => break 'scan false,
+                0x53 if body.get(if components < 257 { 6 } else { 7 }) != Some(&1) => {
+                    break 'scan false
+                }
+                _ => {}
+            }
+            pos += 2 + len;
+        }
+    };
+    if let Some((full_x, full_y, full_w, full_h)) = full_res.filter(|_| reversible) {
+        if let Ok(image) = openjp2::Decoder::new()
+            .format(format)
+            .reduce(reduce)
+            .region(full_x, full_y, full_w, full_h)
+            .decode(data)
+        {
+            // An unaligned decode area can omit the component sample covering
+            // its left/top edge. Pack that case from the full reference grid.
+            // At a reduced level a component sample spans `dx` reduced-grid
+            // columns, so alignment is checked on the reduced grid.
+            if image.width == width
+                && image.height == height
+                && image
+                    .components
+                    .iter()
+                    .all(|c| x.is_multiple_of(c.dx.max(1)) && y.is_multiple_of(c.dy.max(1)))
+            {
+                return pack_jpeg2000_window(&image, little_endian, 0, 0, width, height);
+            }
         }
     }
 
-    let full = openjp2::Decoder::new(format)
-        .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000 region fallback: {e:?}")))?
-        .decode_slice(data)
+    // The fallback decodes every sample of the level. As with the TIFF
+    // reader's single-strip valve, refuse a level of more than 1 GiB rather
+    // than decode all of it for one window (a 300-byte 9/7 header declaring
+    // 40000 x 40000 took 6.6 GB and 139 s for a 256 x 256 crop).
+    if let Ok(info) = openjp2::Decoder::new().format(format).inspect(data) {
+        let scale = 1u64 << reduce.min(63);
+        let reduced = |origin: u32, size: u32| {
+            (u64::from(origin) + u64::from(size)).div_ceil(scale) - u64::from(origin).div_ceil(scale)
+        };
+        let precision = info.components.first().map_or(8, |c| c.precision);
+        let level_bytes = reduced(info.x0, info.width)
+            .saturating_mul(reduced(info.y0, info.height))
+            .saturating_mul(info.components.len() as u64)
+            .saturating_mul(u64::from(precision).div_ceil(8).next_power_of_two());
+        if level_bytes > 1 << 30 {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "JPEG 2000 region needs a whole-level decode of ~{} MiB; refusing to avoid exhausting memory",
+                level_bytes >> 20
+            )));
+        }
+    }
+    let full = openjp2::Decoder::new()
+        .format(format)
+        .reduce(reduce)
+        .decode(data)
         .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000 region fallback: {e:?}")))?;
-    let packed = pack_jpeg2000_image(&full, little_endian, 0)?;
-    crop_packed_jpeg2000_region(&packed, &full, x, y, width, height)
+    // The fallback still decodes all component planes. Interleave only
+    // the requested rectangle, without another full-image allocation.
+    // `full.x0` / `full.y0` are already on the reduced grid.
+    let x = x
+        .checked_sub(full.x0)
+        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region precedes image".into()))?;
+    let y = y
+        .checked_sub(full.y0)
+        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region precedes image".into()))?;
+    pack_jpeg2000_window(&full, little_endian, x, y, width, height)
 }
 
-fn pack_jpeg2000_image(
+fn pack_jpeg2000_window(
     image: &openjp2::Image,
     little_endian: bool,
-    reduce: u32,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
 ) -> Result<Vec<u8>> {
     let components = &image.components;
     if components.is_empty() {
         return Err(BioFormatsError::Codec("JPEG 2000: no components".into()));
     }
-    let full_width = components[0].width as usize;
-    let full_height = components[0].height as usize;
-    let divisor = 1usize.checked_shl(reduce).unwrap_or(usize::MAX).max(1);
-    let width = (full_width / divisor).max(1);
-    let height = (full_height / divisor).max(1);
+    let end_x = x
+        .checked_add(width)
+        .filter(|&v| v <= image.width)
+        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region outside image width".into()))?;
+    let end_y = y
+        .checked_add(height)
+        .filter(|&v| v <= image.height)
+        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region outside image height".into()))?;
     let n_components = components.len();
     let first_precision = components[0].precision;
-    let component_pixels = width.checked_mul(height).ok_or_else(|| {
-        BioFormatsError::Codec("JPEG 2000: component dimensions are too large".into())
-    })?;
+    let component_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| {
+            BioFormatsError::Codec("JPEG 2000: component dimensions are too large".into())
+        })?;
 
     for (idx, component) in components.iter().enumerate() {
         if component.precision != first_precision {
@@ -365,82 +1194,71 @@ fn pack_jpeg2000_image(
         .and_then(|v| v.checked_mul(bps))
         .ok_or_else(|| BioFormatsError::Codec("JPEG 2000: decoded image is too large".into()))?;
     let mut out = Vec::with_capacity(out_len);
-    // Interleave components pixel by pixel (RGBRGB...)
-    for y in 0..height {
-        for x in 0..width {
-            for c in 0..n_components {
-                let component = &components[c];
-                let cw = component.width as usize;
-                let ch = component.height as usize;
-                let target_cw = (cw / divisor).max(1);
-                let target_ch = (ch / divisor).max(1);
-                let cx = (x * cw / target_cw).min(cw - 1);
-                let cy = (y * ch / target_ch).min(ch - 1);
-                let val = component.data[cy * cw + cx];
-                if little_endian {
-                    let bytes = val.to_le_bytes();
-                    out.extend_from_slice(&bytes[..bps]);
-                } else {
-                    let bytes = val.to_be_bytes();
-                    out.extend_from_slice(&bytes[4 - bps..]);
+    // Map reference-grid coordinates to component samples. In particular
+    // a 4:2:2 chroma sample covers two adjacent luma pixels.
+    let coordinate = |pos: u32, origin: u32, step: u32, count: usize| {
+        let step = u64::from(step.max(1));
+        let origin = u64::from(origin);
+        let source = u64::from(pos) + origin;
+        ((source / step).saturating_sub(origin.div_ceil(step)) as usize).min(count - 1)
+    };
+    // Java ome-codecs JPEG2000Codec decodes through Bio-Formats' patched
+    // JAI J2KReadState.readSubsampledRaster: per tile it probes each band
+    // with a full-width row read, and if that throws
+    // ArrayIndexOutOfBoundsException (a subsampled component, e.g. Aperio
+    // TIFF compression 33003 4:2:2 tiles, which carry no MCT) it treats
+    // bands 0..2 as Y/Cb/Cr and converts them to RGB with its own
+    // coefficients. Codestreams with full-size components (MCT/ICT/RCT,
+    // grayscale, 33005 RGB) are untouched, as in Java.
+    let ycbcr = n_components == 3 && components.iter().any(|c| c.dx > 1 || c.dy > 1);
+    // Java reads Cb/Cr as raw (not DC-level-shifted) samples; openjp2 has
+    // already applied the unsigned level shift, so undo it.
+    let chroma_shift = if components[1 % n_components].signed {
+        0
+    } else {
+        1i32 << (prec.max(1) - 1).min(30)
+    };
+    let sample = |component: &openjp2::ImageComponent, row: u32, col: u32| {
+        let cw = component.width as usize;
+        let ch = component.height as usize;
+        let (cx, cy) = if component.width == image.width && component.height == image.height {
+            (col as usize, row as usize)
+        } else {
+            (
+                coordinate(col, image.x0, component.dx, cw),
+                coordinate(row, image.y0, component.dy, ch),
+            )
+        };
+        component.data[cy * cw + cx]
+    };
+    let mut emit = |val: i32| {
+        if little_endian {
+            let bytes = val.to_le_bytes();
+            out.extend_from_slice(&bytes[..bps]);
+        } else {
+            let bytes = val.to_be_bytes();
+            out.extend_from_slice(&bytes[4 - bps..]);
+        }
+    };
+    for row in y..end_y {
+        for col in x..end_x {
+            if ycbcr {
+                let y = sample(&components[0], row, col);
+                let cb = sample(&components[1], row, col) - chroma_shift;
+                let cr = sample(&components[2], row, col) - chroma_shift;
+                let red = (cr as f64 * 1.542 + y as f64) as i32;
+                let blue = (y as f64 + 1.772 * cb as f64 - 0.886) as i32;
+                let green =
+                    (y as f64 - 0.34413 * cb as f64 - 0.71414 * cr as f64 - 0.1228785) as i32;
+                emit(red.clamp(0, 255));
+                emit(green.clamp(0, 255));
+                emit(blue.clamp(0, 255));
+            } else {
+                for component in components {
+                    emit(sample(component, row, col));
                 }
             }
         }
-    }
-    Ok(out)
-}
-
-fn crop_packed_jpeg2000_region(
-    packed: &[u8],
-    image: &openjp2::Image,
-    x: u32,
-    y: u32,
-    width: u32,
-    height: u32,
-) -> Result<Vec<u8>> {
-    let components = &image.components;
-    if components.is_empty() {
-        return Err(BioFormatsError::Codec("JPEG 2000: no components".into()));
-    }
-    let image_width = components[0].width;
-    let image_height = components[0].height;
-    let x2 = x
-        .checked_add(width)
-        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region: width overflows".into()))?;
-    let y2 = y
-        .checked_add(height)
-        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region: height overflows".into()))?;
-    if x2 > image_width || y2 > image_height {
-        return Err(BioFormatsError::Codec(
-            "JPEG 2000 region: outside image bounds".into(),
-        ));
-    }
-    let precision = components[0].precision as usize;
-    let bytes_per_sample = if precision <= 8 {
-        1
-    } else if precision <= 16 {
-        2
-    } else {
-        4
-    };
-    let bytes_per_pixel = components
-        .len()
-        .checked_mul(bytes_per_sample)
-        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region: pixel size overflows".into()))?;
-    let row_bytes = image_width as usize * bytes_per_pixel;
-    let crop_row_bytes = width as usize * bytes_per_pixel;
-    let expected_full = row_bytes
-        .checked_mul(image_height as usize)
-        .ok_or_else(|| BioFormatsError::Codec("JPEG 2000 region: image size overflows".into()))?;
-    if packed.len() < expected_full {
-        return Err(BioFormatsError::Codec(
-            "JPEG 2000 region: decoded full image is shorter than expected".into(),
-        ));
-    }
-    let mut out = Vec::with_capacity(crop_row_bytes * height as usize);
-    for row in y as usize..y2 as usize {
-        let start = row * row_bytes + x as usize * bytes_per_pixel;
-        out.extend_from_slice(&packed[start..start + crop_row_bytes]);
     }
     Ok(out)
 }
@@ -463,6 +1281,19 @@ pub fn compress_jpeg2000(
     signed: bool,
     path: &std::path::Path,
 ) -> Result<()> {
+    let bytes = encode_jpeg2000(pixels, width, height, components, precision, signed)?;
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
+pub(crate) fn encode_jpeg2000(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    components: u32,
+    precision: u32,
+    signed: bool,
+) -> Result<Vec<u8>> {
     if width == 0 || height == 0 || components == 0 {
         return Err(BioFormatsError::Codec(
             "JPEG 2000 encode: zero-sized image".into(),
@@ -539,20 +1370,14 @@ pub fn compress_jpeg2000(
         components,
     )
     .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000 encode: {e:?}")))?;
-    let bytes = openjp2::Encoder::encode(
-        &image,
-        &openjp2::EncodeOptions {
-            format: openjp2::Format::Jp2,
-            irreversible: false,
-            use_mct: false,
-            rates: vec![0.0],
-            ..Default::default()
-        },
-    )
-    .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000 encode: {e:?}")))?;
-    std::fs::write(path, bytes).map_err(BioFormatsError::Io)?;
-
-    Ok(())
+    let bytes = openjp2::Encoder::new()
+        .format(openjp2::Format::Jp2)
+        .irreversible(false)
+        .mct(false)
+        .quality_layers(&[0.0])
+        .encode(&image)
+        .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000 encode: {e:?}")))?;
+    Ok(bytes)
 }
 
 /// Decompress JPEG-XR data.
@@ -647,63 +1472,31 @@ fn normalize_jpegxr_output(buf: &mut [u8], layout: JpegxrPixelLayout) {
 
 /// Decompress CCITT Group 3 (T.4) 1-bit fax compression.
 ///
-/// This implements the 1-dimensional Modified Huffman mode used by baseline
-/// TIFF Group 3 strips. Bits are read most-significant-bit first (TIFF
-/// FillOrder 1), and output pixels are packed one bit per pixel with white as 0
-/// and black as 1.
-pub fn decompress_ccitt_group3(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
-    let width = width as usize;
-    let height = height as usize;
-    if width == 0 || height == 0 {
-        return Ok(Vec::new());
-    }
+/// `t4_options` is the TIFF T4Options tag (292; 0 when absent). Bit 0 selects
+/// 2-dimensional Modified READ coding, where every row is preceded by an EOL
+/// and a one-bit 1D/2D tag; otherwise rows are 1-dimensional Modified Huffman
+/// with optional EOLs. EOLs are recognised with or without fill bits (bit 2),
+/// as libtiff does. Bits are read most-significant-bit first (TIFF FillOrder
+/// 1), and output pixels are packed one bit per pixel with white as 0 and
+/// black as 1.
+pub fn decompress_ccitt_group3(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    t4_options: u32,
+) -> Result<Vec<u8>> {
+    let mode = if t4_options & 1 != 0 {
+        CcittMode::Group3TwoD
+    } else {
+        CcittMode::Group3OneD
+    };
+    decompress_ccitt(data, width, height, mode)
+}
 
-    let row_bytes = width.div_ceil(8);
-    let mut out = vec![0u8; row_bytes * height];
-    let mut bits = MsbBitReader::new(data);
-
-    for row in 0..height {
-        bits.skip_ccitt_eols();
-        let mut x = 0usize;
-        let mut black = false;
-
-        while x < width {
-            let mut run = 0usize;
-            loop {
-                match decode_ccitt_run(&mut bits, black)? {
-                    CcittCode::Run(len) => {
-                        run += len as usize;
-                        if len < 64 {
-                            break;
-                        }
-                    }
-                    CcittCode::Eol => {
-                        if x == 0 {
-                            continue;
-                        }
-                        return Err(BioFormatsError::InvalidData(
-                            "CCITT Group 3: EOL before row is complete".into(),
-                        ));
-                    }
-                }
-            }
-
-            if x + run > width {
-                return Err(BioFormatsError::InvalidData(
-                    "CCITT Group 3: run exceeds row width".into(),
-                ));
-            }
-            if black {
-                for px in x..x + run {
-                    out[row * row_bytes + px / 8] |= 0x80 >> (px % 8);
-                }
-            }
-            x += run;
-            black = !black;
-        }
-    }
-
-    Ok(out)
+/// Decompress TIFF Compression 2 (CCITT modified Huffman RLE): 1D T.4 rows
+/// without EOL codes, each row starting on a byte boundary.
+pub fn decompress_ccitt_rle(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    decompress_ccitt(data, width, height, CcittMode::Rle)
 }
 
 /// Decompress CCITT Group 4 (T.6) 1-bit fax compression.
@@ -712,6 +1505,22 @@ pub fn decompress_ccitt_group3(data: &[u8], width: u32, height: u32) -> Result<V
 /// Bits are read most-significant-bit first (TIFF FillOrder 1), and output
 /// pixels are packed one bit per pixel with white as 0 and black as 1.
 pub fn decompress_ccitt_group4(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    decompress_ccitt(data, width, height, CcittMode::Group4)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CcittMode {
+    /// T.4 Modified Huffman rows, optional (fill-bit padded) EOLs.
+    Group3OneD,
+    /// T.4 Modified READ: every row is preceded by EOL + 1D/2D tag bit.
+    Group3TwoD,
+    /// TIFF Compression 2: Modified Huffman rows aligned to bytes, no EOLs.
+    Rle,
+    /// T.6: every row is 2D coded against the previous row, no EOLs.
+    Group4,
+}
+
+fn decompress_ccitt(data: &[u8], width: u32, height: u32, mode: CcittMode) -> Result<Vec<u8>> {
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 {
@@ -721,79 +1530,127 @@ pub fn decompress_ccitt_group4(data: &[u8], width: u32, height: u32) -> Result<V
     let row_bytes = width.div_ceil(8);
     let mut out = vec![0u8; row_bytes * height];
     let mut bits = MsbBitReader::new(data);
+    // The reference line above the first row is all white (T.4 4.2.1.3.4).
     let mut reference = vec![false; width];
 
     for row in 0..height {
+        let two_d_row = match mode {
+            CcittMode::Group4 => true,
+            CcittMode::Group3OneD | CcittMode::Rle => {
+                bits.skip_ccitt_eols(false);
+                false
+            }
+            CcittMode::Group3TwoD => match bits.skip_ccitt_eols(true) {
+                // Tag bit 1: next row is 1D coded; 0: next row is 2D coded.
+                Some(one_d) => !one_d,
+                None => {
+                    return Err(BioFormatsError::InvalidData(
+                        "CCITT Group 3 2D: missing EOL before row".into(),
+                    ))
+                }
+            },
+        };
+        if two_d_row && mode == CcittMode::Group3TwoD && row == 0 {
+            return Err(BioFormatsError::InvalidData(
+                "CCITT Group 3 2D: first row is not 1D coded".into(),
+            ));
+        }
+
         let mut coding = vec![false; width];
         let mut x = 0usize;
         let mut black = false;
 
-        while x < width {
-            match decode_group4_mode(&mut bits)? {
-                Group4Mode::Pass => {
-                    let (_, b2) = group4_reference_changing_elements(&reference, x, black);
-                    if b2 < x {
-                        return Err(BioFormatsError::InvalidData(
-                            "CCITT Group 4: pass mode moved backwards".into(),
-                        ));
-                    }
-                    if black {
-                        coding[x..b2].fill(true);
-                    }
-                    x = b2;
+        if !two_d_row {
+            while x < width {
+                let run = decode_ccitt_run_length(&mut bits, black, "CCITT Group 3")?;
+                if run > width - x {
+                    return Err(BioFormatsError::InvalidData(
+                        "CCITT Group 3: run exceeds row width".into(),
+                    ));
                 }
-                Group4Mode::Horizontal => {
-                    let run1 = decode_ccitt_run_length(&mut bits, black, "CCITT Group 4")?;
-                    let mid = x.checked_add(run1).ok_or_else(|| {
-                        BioFormatsError::InvalidData(
-                            "CCITT Group 4: horizontal run overflows".into(),
-                        )
-                    })?;
-                    if mid > width {
-                        return Err(BioFormatsError::InvalidData(
-                            "CCITT Group 4: horizontal run exceeds row width".into(),
-                        ));
+                if black {
+                    coding[x..x + run].fill(true);
+                }
+                x += run;
+                black = !black;
+            }
+            if mode == CcittMode::Rle {
+                bits.bit_pos = bits.bit_pos.div_ceil(8) * 8;
+            }
+        } else {
+            // a0 starts on an imaginary white element just before the row, so
+            // b1 may be at column 0; afterwards b1 must lie strictly right of a0.
+            let mut row_start = true;
+            while x < width {
+                match decode_group4_mode(&mut bits)? {
+                    Group4Mode::Pass => {
+                        let (_, b2) =
+                            group4_reference_changing_elements(&reference, x, row_start, black);
+                        if black {
+                            coding[x..b2].fill(true);
+                        }
+                        x = b2;
                     }
-                    if black {
-                        coding[x..mid].fill(true);
-                    }
+                    Group4Mode::Horizontal => {
+                        let run1 = decode_ccitt_run_length(&mut bits, black, "CCITT Group 4")?;
+                        let mid = x.checked_add(run1).ok_or_else(|| {
+                            BioFormatsError::InvalidData(
+                                "CCITT Group 4: horizontal run overflows".into(),
+                            )
+                        })?;
+                        if mid > width {
+                            return Err(BioFormatsError::InvalidData(
+                                "CCITT Group 4: horizontal run exceeds row width".into(),
+                            ));
+                        }
+                        if black {
+                            coding[x..mid].fill(true);
+                        }
 
-                    let run2 = decode_ccitt_run_length(&mut bits, !black, "CCITT Group 4")?;
-                    let next = mid.checked_add(run2).ok_or_else(|| {
-                        BioFormatsError::InvalidData(
-                            "CCITT Group 4: horizontal run overflows".into(),
-                        )
-                    })?;
-                    if next > width {
-                        return Err(BioFormatsError::InvalidData(
-                            "CCITT Group 4: horizontal run exceeds row width".into(),
+                        let run2 = decode_ccitt_run_length(&mut bits, !black, "CCITT Group 4")?;
+                        let next = mid.checked_add(run2).ok_or_else(|| {
+                            BioFormatsError::InvalidData(
+                                "CCITT Group 4: horizontal run overflows".into(),
+                            )
+                        })?;
+                        if next > width {
+                            return Err(BioFormatsError::InvalidData(
+                                "CCITT Group 4: horizontal run exceeds row width".into(),
+                            ));
+                        }
+                        if !black {
+                            coding[mid..next].fill(true);
+                        }
+                        if next == x {
+                            return Err(BioFormatsError::InvalidData(
+                                "CCITT Group 4: horizontal mode made no progress".into(),
+                            ));
+                        }
+                        x = next;
+                    }
+                    Group4Mode::Vertical(offset) => {
+                        let (b1, _) =
+                            group4_reference_changing_elements(&reference, x, row_start, black);
+                        let a1 = b1 as isize + offset as isize;
+                        if a1 < x as isize || a1 > width as isize {
+                            return Err(BioFormatsError::InvalidData(
+                                "CCITT Group 4: vertical run exceeds row width".into(),
+                            ));
+                        }
+                        let next = a1 as usize;
+                        if black {
+                            coding[x..next].fill(true);
+                        }
+                        x = next;
+                        black = !black;
+                    }
+                    Group4Mode::Extension => {
+                        return Err(BioFormatsError::UnsupportedFormat(
+                            "CCITT: uncompressed mode extension is not supported".into(),
                         ));
                     }
-                    if !black {
-                        coding[mid..next].fill(true);
-                    }
-                    if next == x {
-                        return Err(BioFormatsError::InvalidData(
-                            "CCITT Group 4: horizontal mode made no progress".into(),
-                        ));
-                    }
-                    x = next;
                 }
-                Group4Mode::Vertical(offset) => {
-                    let (b1, _) = group4_reference_changing_elements(&reference, x, black);
-                    let a1 = b1 as isize + offset as isize;
-                    if a1 < x as isize || a1 > width as isize {
-                        return Err(BioFormatsError::InvalidData(
-                            "CCITT Group 4: vertical run exceeds row width".into(),
-                        ));
-                    }
-                    let next = a1 as usize;
-                    if black {
-                        coding[x..next].fill(true);
-                    }
-                    x = next;
-                    black = !black;
-                }
+                row_start = false;
             }
         }
 
@@ -930,22 +1787,33 @@ pub fn decompress_msrle(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>>
 
 /// Microsoft Video 1 (MSVC / CRAM) codec.
 ///
-/// Ported from the Microsoft Video 1 algorithm described at
-/// <http://wiki.multimedia.cx/index.php?title=Microsoft_Video_1>, which is the
-/// reference the Java `MSVideoCodec` (via `ome.codecs.MSVideoCodec`) follows.
+/// Line-by-line port of `ome.codecs.MSVideoCodec.decompress` (wrapped by Java
+/// `loci.formats.codec.MSVideoCodec`). Arguments mirror the Java
+/// `CodecOptions` fields used there: `width`, `height`, `bitsPerSample` and
+/// `previousImage`.
 ///
-/// The image is divided into 4x4 blocks scanned bottom-to-top (block rows are
-/// laid out from the bottom of the image upward). Each block is one of:
-/// skip (copy from the previous frame — emitted as 0 here since this stateless
-/// helper has no prior frame), 1-color (solid), 2-color, or 8-color (each 2x2
-/// quadrant has its own 2-color pair).
+/// The image is divided into 4x4 blocks stored bottom-up. Each block is skip
+/// (copied from `previous_image`; left black when there is none), 1-color,
+/// 2-color or 8-color (each 2x2 quadrant has its own color pair).
 ///
-/// Two variants share the same control flow:
-/// * 8-bit (`bpp == 1`): each color is a single palette index; output is a
-///   width*height index plane (one byte per pixel).
-/// * 16-bit (`bpp == 2`): each color is an RGB555 value; output is
-///   width*height*3 interleaved RGB bytes.
-pub fn decompress_msvideo(data: &[u8], width: u32, height: u32, bpp: u32) -> Result<Vec<u8>> {
+/// Output (same shape as Java):
+/// * 8 bits per sample: a top-down width*height palette-index plane.
+/// * 16 bits per sample (RGB555): three top-down width*height planes (not
+///   interleaved, matching AVIReader's `interleaved = bmpBitsPerPixel != 16`).
+///   Deviation from Java, which returns the raw 5-bit values in B,G,R plane
+///   order: planes are R,G,B and each 5-bit value is expanded to 8 bits as
+///   `(v << 3) | (v >> 2)` (the RGB555->RGB24 expansion FFmpeg uses), so the
+///   UINT8 samples cover the full 0..255 range.
+///
+/// `previous_image` is the previous decoded frame in this function's own
+/// output layout (Java `options.previousImage`).
+pub fn decompress_msvideo(
+    data: &[u8],
+    width: u32,
+    height: u32,
+    bits_per_sample: u32,
+    previous_image: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let width = width as usize;
     let height = height as usize;
     if width == 0 || height == 0 {
@@ -953,219 +1821,208 @@ pub fn decompress_msvideo(data: &[u8], width: u32, height: u32, bpp: u32) -> Res
             "MSVideo: width and height must be non-zero".into(),
         ));
     }
-    let out_channels = match bpp {
-        1 => 1usize,
-        2 => 3usize,
-        other => {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "MSVideo: unsupported bit depth {} (only 8-bit and 16-bit are supported)",
-                other * 8
-            )))
-        }
-    };
-    let sixteen_bit = bpp == 2;
+    if bits_per_sample != 8 && bits_per_sample != 16 {
+        return Err(BioFormatsError::UnsupportedFormat(format!(
+            "MSVideo: unsupported bit depth {bits_per_sample} (only 8-bit and 16-bit are supported)"
+        )));
+    }
+    let plane = checked_video_output_len("MSVideo", width, height, 1)?;
+    checked_video_output_len("MSVideo", width, height, 3)?;
+    let channels = if bits_per_sample == 8 { 1 } else { 3 };
+    // A previous frame of the wrong size cannot be referenced.
+    let previous_image = previous_image.filter(|p| p.len() >= plane * channels);
 
-    let output_len = checked_video_output_len("MSVideo", width, height, out_channels)?;
-    let mut out = vec![0u8; output_len];
-
-    // MS Video 1 requires dimensions divisible by 4; round the block grid up so
-    // odd sizes still decode (extra pixels are clipped on write).
-    let blocks_wide = width.div_ceil(4);
-    let blocks_high = height.div_ceil(4);
-    let total_blocks = blocks_wide
-        .checked_mul(blocks_high)
-        .ok_or_else(|| BioFormatsError::InvalidData("MSVideo: block count overflows".into()))?;
-
-    // Writes one color into output pixel (px, py); for 8-bit the color is a
-    // palette index, for 16-bit it is an RGB555 value expanded to RGB888.
-    // Out-of-bounds pixels (odd dimensions) are clipped.
-    let put = |out: &mut [u8], px: usize, py: usize, color: u16| {
-        if px >= width || py >= height {
-            return;
-        }
-        if sixteen_bit {
-            // RGB555: red bits 14-10, green 9-5, blue 4-0 (5 bits each, scaled
-            // to 8 bits). Output order is R, G, B.
-            let r = (((color >> 10) & 0x1f) as u32 * 255 / 31) as u8;
-            let g = (((color >> 5) & 0x1f) as u32 * 255 / 31) as u8;
-            let b = ((color & 0x1f) as u32 * 255 / 31) as u8;
-            let off = (py * width + px) * 3;
-            out[off] = r;
-            out[off + 1] = g;
-            out[off + 2] = b;
-        } else {
-            out[py * width + px] = color as u8;
-        }
+    let mut fp = 0usize; // in.getFilePointer()
+    let overrun = || BioFormatsError::InvalidData("MSVideo: block data overruns input".into());
+    let read_short = |fp: &mut usize| -> Result<u16> {
+        let v = data
+            .get(*fp..*fp + 2)
+            .map(|s| u16::from_le_bytes([s[0], s[1]]))
+            .ok_or_else(overrun)?;
+        *fp += 2;
+        Ok(v)
     };
 
-    // Writes a 4x4 block where each of the 16 pixels selects between two colors
-    // according to `flags`. Bit 0 corresponds to the bottom-left pixel; bits run
-    // left-to-right then bottom-to-top:
-    //   bit indices by position:
-    //     12 13 14 15   (top row)
-    //      8  9 10 11
-    //      4  5  6  7
-    //      0  1  2  3   (bottom row)
-    // A set bit selects color_a (`ca`); a clear bit selects color_b (`cb`).
-    let put_2color =
-        |out: &mut [u8], base_x: usize, base_y: usize, flags: u16, ca: u16, cb: u16| {
-            for bit in 0..16usize {
-                let col = bit % 4;
-                let row_from_bottom = bit / 4;
-                let px = base_x + col;
-                // base_y is the top of the block; bit row 0 is the bottom row.
-                let py = base_y + (3 - row_from_bottom);
-                let color = if (flags >> bit) & 1 == 1 { ca } else { cb };
-                put(out, px, py, color);
-            }
-        };
+    // `x` and `y` are the lower-left corner of the current block; rows are
+    // stored bottom-up, so `y` counts from the bottom of the image.
+    let mut x = 0usize;
+    let mut y = 0usize;
+    let mut bytes = vec![0u8; plane];
+    let mut shorts = vec![0u16; plane];
 
-    let mut i = 0usize;
-    let mut block_index = 0usize; // in encoder (bottom-up) order
-
-    while block_index < total_blocks {
-        if i + 2 > data.len() {
-            // Out of data: remaining blocks keep the (zeroed) previous frame.
-            break;
-        }
-        let byte_a = data[i];
-        let byte_b = data[i + 1];
-        let flags = u16::from_le_bytes([byte_a, byte_b]);
-        i += 2;
-
-        // Block position: encoder order lays out block rows bottom-up, so block
-        // row 0 is the bottom-most strip of the image.
-        let block_row_from_bottom = block_index / blocks_wide;
-        let block_col = block_index % blocks_wide;
-        let block_row = blocks_high - 1 - block_row_from_bottom;
-        let base_x = block_col * 4;
-        let base_y = block_row * 4;
-
-        // End-of-stream marker.
-        if byte_a == 0 && byte_b == 0 {
+    while fp < data.len() && x < width && y < height {
+        let a = data[fp] as u16;
+        let b = data.get(fp + 1).copied().unwrap_or(0xff) as u16;
+        fp += 2;
+        if a == 0 && b == 0 && fp >= data.len() {
             break;
         }
 
-        // Skip run: 0x84 <= byte_b <= 0x87, skipping up to 1023 blocks.
-        if (0x84..=0x87).contains(&byte_b) {
-            let skip = (byte_b as usize - 0x84) * 256 + byte_a as usize;
-            block_index += skip.max(1);
+        if (0x84..0x88).contains(&b) {
+            // indicates that we are skipping some blocks
+            let skip = (b - 0x84) as usize * 256 + a as usize;
+            for _ in 0..skip {
+                if let Some(prev) = previous_image {
+                    'block: for i in 0..4 {
+                        for j in 0..4 {
+                            if x + j >= width {
+                                break;
+                            }
+                            if y + i >= height {
+                                break 'block;
+                            }
+                            let ndx = width * (y + i) + x + j;
+                            let old_ndx = width * (height - 1 - i - y) + x + j;
+                            if bits_per_sample == 8 {
+                                bytes[ndx] = prev[old_ndx];
+                            } else {
+                                // Recover the 5-bit components from the
+                                // expanded R,G,B planes ((v<<3)|(v>>2) >> 3 == v).
+                                let red = (prev[old_ndx] >> 3) as u16;
+                                let green = (prev[old_ndx + plane] >> 3) as u16;
+                                let blue = (prev[old_ndx + 2 * plane] >> 3) as u16;
+                                shorts[ndx] = (red << 10) | (green << 5) | blue;
+                            }
+                        }
+                    }
+                }
+                x += 4;
+                if x >= width {
+                    x = 0;
+                    y += 4;
+                }
+            }
             continue;
-        }
-
-        if sixteen_bit {
-            if byte_b < 0x80 {
-                // 2-color or 8-color, determined by the MSB of the first color.
-                if i + 2 > data.len() {
-                    return Err(BioFormatsError::InvalidData(
-                        "MSVideo: 16-bit block missing color".into(),
-                    ));
-                }
-                let first = u16::from_le_bytes([data[i], data[i + 1]]);
-                if first & 0x8000 != 0 {
-                    // 8-color block: 4 quadrants, each with its own 2-color pair.
-                    if i + 16 > data.len() {
-                        return Err(BioFormatsError::InvalidData(
-                            "MSVideo: 16-bit 8-color block overruns input".into(),
-                        ));
-                    }
-                    let mut colors = [0u16; 8];
-                    for c in &mut colors {
-                        *c = u16::from_le_bytes([data[i], data[i + 1]]) & 0x7fff;
-                        i += 2;
-                    }
-                    put_8color(&mut out, base_x, base_y, flags, &colors, &put);
-                } else {
-                    // 2-color block.
-                    if i + 4 > data.len() {
-                        return Err(BioFormatsError::InvalidData(
-                            "MSVideo: 16-bit 2-color block overruns input".into(),
-                        ));
-                    }
-                    let ca = u16::from_le_bytes([data[i], data[i + 1]]);
-                    let cb = u16::from_le_bytes([data[i + 2], data[i + 3]]);
-                    i += 4;
-                    put_2color(&mut out, base_x, base_y, flags, ca, cb);
-                }
-            } else {
-                // 1-color (solid) block: byte_a/byte_b form the 16-bit color.
-                let color = flags & 0x7fff;
-                for bit in 0..16usize {
-                    put(&mut out, base_x + bit % 4, base_y + (3 - bit / 4), color);
-                }
-            }
-            block_index += 1;
-            continue;
-        }
-
-        // 8-bit mode.
-        if byte_b < 0x80 {
-            // 2-color block: read color_a, color_b (palette indices).
-            if i + 2 > data.len() {
-                return Err(BioFormatsError::InvalidData(
-                    "MSVideo: 8-bit 2-color block overruns input".into(),
-                ));
-            }
-            let ca = data[i] as u16;
-            let cb = data[i + 1] as u16;
-            i += 2;
-            put_2color(&mut out, base_x, base_y, flags, ca, cb);
-        } else if byte_b >= 0x90 {
-            // 8-color block: 4 quadrants, each with a 2-color pair (8 bytes).
-            if i + 8 > data.len() {
-                return Err(BioFormatsError::InvalidData(
-                    "MSVideo: 8-bit 8-color block overruns input".into(),
-                ));
-            }
+        } else if b < 0x80 {
+            // 2-color (or, for 16-bit, 8-color when bit 15 of the first color
+            // is set) block; `b`/`a` hold the flag bits for the top/bottom rows.
             let mut colors = [0u16; 8];
-            for c in &mut colors {
-                *c = data[i] as u16;
-                i += 1;
+            let eight_color = if bits_per_sample == 8 {
+                let s = data.get(fp..fp + 2).ok_or_else(overrun)?;
+                colors[0] = s[0] as u16;
+                colors[1] = s[1] as u16;
+                fp += 2;
+                false
+            } else {
+                colors[0] = read_short(&mut fp)?;
+                colors[1] = read_short(&mut fp)?;
+                if colors[0] & 0x8000 == 0x8000 {
+                    for c in colors.iter_mut().skip(2) {
+                        *c = read_short(&mut fp)?;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            for i in 0..4usize {
+                for j in (0..4usize).rev() {
+                    // Columns past the right edge are clipped (Java would wrap
+                    // into the next row; MS Video 1 widths are multiples of 4).
+                    if x + j >= width || y + 3 - i >= height {
+                        continue;
+                    }
+                    let ndx = width * (y + (3 - i)) + x + j;
+                    let (first, second) = if !eight_color {
+                        (colors[0], colors[1])
+                    } else if j < 2 {
+                        if i < 2 {
+                            (colors[4], colors[5])
+                        } else {
+                            (colors[0], colors[1])
+                        }
+                    } else if i < 2 {
+                        (colors[6], colors[7])
+                    } else {
+                        (colors[2], colors[3])
+                    };
+                    let flag = if i < 2 { b } else { a };
+                    let bit = 1 << (4 - 4 * (i % 2) + j);
+                    let color = if flag & bit == bit { first } else { second };
+                    if bits_per_sample == 8 {
+                        bytes[ndx] = color as u8;
+                    } else {
+                        shorts[ndx] = color;
+                    }
+                }
             }
-            put_8color(&mut out, base_x, base_y, flags, &colors, &put);
+        } else if bits_per_sample == 8 && 0x90 <= b {
+            // 8-bit 8-color block: four 2x2 quadrants, each with a color pair.
+            // Java MSVideoCodec tests `0x90 < b`, treating 0x90 as a solid
+            // block and desynchronising the rest of the frame; FFmpeg
+            // (msvideo1.c) and the format use `byte_b >= 0x90`.
+            let colors = data.get(fp..fp + 8).ok_or_else(overrun)?;
+            fp += 8;
+            for i in 0..4usize {
+                for j in (0..4usize).rev() {
+                    if x + j >= width || y + 3 - i >= height {
+                        continue;
+                    }
+                    let ndx = width * (y + (3 - i)) + x + j;
+                    let (first, second) = if i < 2 {
+                        if j < 2 {
+                            (colors[4], colors[5])
+                        } else {
+                            (colors[6], colors[7])
+                        }
+                    } else if j < 2 {
+                        (colors[0], colors[1])
+                    } else {
+                        (colors[2], colors[3])
+                    };
+                    let flag = if i < 2 { b } else { a };
+                    let bit = 1 << (4 - 4 * (i % 2) + j);
+                    bytes[ndx] = if flag & bit == bit { first } else { second };
+                }
+            }
         } else {
-            // 1-color (solid) block: byte_a is the palette index for all pixels.
-            let color = byte_a as u16;
-            for bit in 0..16usize {
-                put(&mut out, base_x + bit % 4, base_y + (3 - bit / 4), color);
+            // 1-color block: `a` (8-bit) or `b:a` (16-bit RGB555) fills it.
+            for i in 0..4usize {
+                for j in 0..4usize {
+                    if x + j >= width || y + 3 - i >= height {
+                        continue;
+                    }
+                    let ndx = width * (y + (3 - i)) + x + j;
+                    if bits_per_sample == 8 {
+                        bytes[ndx] = a as u8;
+                    } else {
+                        shorts[ndx] = (b << 8) | a;
+                    }
+                }
             }
         }
-        block_index += 1;
+        x += 4;
+        if x >= width {
+            x = 0;
+            y += 4;
+        }
     }
 
+    if bits_per_sample == 8 {
+        // Flip the bottom-up rows to top-down.
+        let mut out = vec![0u8; plane];
+        for row in 0..height {
+            out[width * (height - row - 1)..width * (height - row)]
+                .copy_from_slice(&bytes[width * row..width * (row + 1)]);
+        }
+        return Ok(out);
+    }
+
+    let mut out = vec![0u8; plane * 3];
+    for row in 0..height {
+        for col in 0..width {
+            let ndx = row * width + col;
+            let flip = (height - row - 1) * width + col;
+            let s = shorts[ndx];
+            let red = ((s & 0x7c00) >> 10) as u8;
+            let green = ((s & 0x3e0) >> 5) as u8;
+            let blue = (s & 0x1f) as u8;
+            out[flip] = (red << 3) | (red >> 2);
+            out[flip + plane] = (green << 3) | (green >> 2);
+            out[flip + 2 * plane] = (blue << 3) | (blue >> 2);
+        }
+    }
     Ok(out)
-}
-
-/// Writes a Microsoft Video 1 8-color 4x4 block: each 2x2 quadrant uses its own
-/// color pair (`colors[2*q]`, `colors[2*q+1]`). `flags` provides the per-pixel
-/// selector bits using the same bottom-up bit layout as 2-color blocks.
-///
-/// Quadrant numbering by position:
-///   quad2 | quad3   (top half)
-///   quad0 | quad1   (bottom half)
-fn put_8color<F: Fn(&mut [u8], usize, usize, u16)>(
-    out: &mut [u8],
-    base_x: usize,
-    base_y: usize,
-    flags: u16,
-    colors: &[u16; 8],
-    put: &F,
-) {
-    for bit in 0..16usize {
-        let col = bit % 4;
-        let row_from_bottom = bit / 4;
-        // Quadrant: bottom-left=0, bottom-right=1, top-left=2, top-right=3.
-        let quad = (if row_from_bottom < 2 { 0 } else { 2 }) + usize::from(col >= 2);
-        let pair = quad * 2;
-        let color = if (flags >> bit) & 1 == 1 {
-            colors[pair + 1]
-        } else {
-            colors[pair]
-        };
-        let px = base_x + col;
-        let py = base_y + (3 - row_from_bottom);
-        put(out, px, py, color);
-    }
 }
 
 /// Motion JPEG-B codec.
@@ -1293,7 +2150,7 @@ pub fn decompress_qtrle(data: &[u8], width: u32, height: u32, bpp: u32) -> Resul
                     }
                 }
                 n if n < 0 => {
-                    let count = (-n) as usize;
+                    let count = n.unsigned_abs() as usize;
                     let pixel = read_qtrle_pixel(data, &mut i, chunk_size, bpp)?;
                     write_qtrle_pixels(
                         &mut out,
@@ -1615,76 +2472,98 @@ impl<'a> Lzo1xDecoder<'a> {
         }
     }
 
+    // Control flow of lzo1x_decompress (lzo1x_d.ch), as ported by Java's
+    // LZOCodec: a token below 16 is a literal run only at the top of the
+    // loop; after a literal run it is a 3-byte match 0x801+ back, and after
+    // a match with trailing literals it is a 2-byte M1 match.
     fn decode(&mut self) -> Result<Vec<u8>> {
+        enum State {
+            Loop,
+            FirstLiteralRun,
+            Match(usize),
+            MatchDone,
+            MatchNext(usize),
+        }
         if self.input.is_empty() {
             return Ok(Vec::new());
         }
 
-        let mut token = self.read_u8()? as usize;
-        if token > 17 {
-            let literal_len = token - 17;
-            self.copy_literals(literal_len)?;
-            token = self.read_u8()? as usize;
-            if token < 16 {
-                return Err(BioFormatsError::InvalidData(
-                    "LZO1X: invalid token after initial literal run".into(),
-                ));
+        let mut state = State::Loop;
+        if self.input[0] > 17 {
+            self.ip = 1;
+            let t = self.input[0] as usize - 17;
+            if t < 4 {
+                state = State::MatchNext(t);
+            } else {
+                self.copy_literals(t)?;
+                state = State::FirstLiteralRun;
             }
         }
 
         loop {
-            if token < 16 {
-                let literal_len = if token == 0 {
-                    self.extended_len(15)?
-                } else {
-                    token
-                } + 3;
-                self.copy_literals(literal_len)?;
-                token = self.read_u8()? as usize;
-                if token < 16 {
-                    let offset = 0x0801 + (token >> 2) + ((self.read_u8()? as usize) << 2);
-                    self.copy_match(offset, 3)?;
-                    token = self.copy_trailing_literals(token & 0x03)?;
-                    continue;
+            state = match state {
+                State::Loop => {
+                    let t = self.read_u8()? as usize;
+                    if t >= 16 {
+                        State::Match(t)
+                    } else {
+                        let len = if t == 0 { self.extended_len(15)? } else { t } + 3;
+                        self.copy_literals(len)?;
+                        State::FirstLiteralRun
+                    }
                 }
-            }
-
-            let trailing = if token >= 64 {
-                let len = (token >> 5) + 1;
-                let offset = 1 + ((token >> 2) & 0x07) + ((self.read_u8()? as usize) << 3);
-                self.copy_match(offset, len)?;
-                token & 0x03
-            } else if token >= 32 {
-                let len = token & 0x1f;
-                let len = if len == 0 {
-                    self.extended_len(31)?
-                } else {
-                    len
-                } + 2;
-                let pair = self.read_le_u16()? as usize;
-                let offset = 1 + (pair >> 2);
-                self.copy_match(offset, len)?;
-                pair & 0x03
-            } else {
-                let len = token & 0x07;
-                let len = if len == 0 { self.extended_len(7)? } else { len } + 2;
-                let pair = self.read_le_u16()? as usize;
-                let offset = 0x4000 + ((token & 0x08) << 11) + (pair >> 2);
-                if offset == 0x4000 {
-                    // End-of-stream marker (0x11 0x00 0x00). The stream is
-                    // complete; stop here and leave `ip` positioned just past
-                    // the marker regardless of any trailing bytes, so callers
-                    // that pack blocks back-to-back (e.g. Volocity clipping
-                    // planes, which skip a 4-byte trailer between blocks) can
-                    // resume decoding from `decoder.ip`. Java's LZOCodec also
-                    // terminates at the marker and ignores trailing input.
-                    return Ok(std::mem::take(&mut self.output));
+                State::FirstLiteralRun => {
+                    let t = self.read_u8()? as usize;
+                    if t >= 16 {
+                        State::Match(t)
+                    } else {
+                        let offset = 0x0801 + (t >> 2) + ((self.read_u8()? as usize) << 2);
+                        self.copy_match(offset, 3)?;
+                        State::MatchDone
+                    }
                 }
-                self.copy_match(offset + 1, len)?;
-                pair & 0x03
+                State::Match(t) => {
+                    let (offset, len) = if t >= 64 {
+                        let offset = 1 + ((t >> 2) & 0x07) + ((self.read_u8()? as usize) << 3);
+                        (offset, (t >> 5) + 1)
+                    } else if t >= 32 {
+                        let len = t & 0x1f;
+                        let len = if len == 0 {
+                            self.extended_len(31)?
+                        } else {
+                            len
+                        } + 2;
+                        (1 + (self.read_le_u16()? as usize >> 2), len)
+                    } else if t >= 16 {
+                        let len = t & 0x07;
+                        let len = if len == 0 { self.extended_len(7)? } else { len } + 2;
+                        let offset = ((t & 0x08) << 11) + (self.read_le_u16()? as usize >> 2);
+                        if offset == 0 {
+                            // End-of-stream marker (0x11 0x00 0x00). The stream is
+                            // complete; stop here and leave `ip` positioned just past
+                            // the marker regardless of any trailing bytes, so callers
+                            // that pack blocks back-to-back (e.g. Volocity clipping
+                            // planes, which skip a 4-byte trailer between blocks) can
+                            // resume decoding from `decoder.ip`. Java's LZOCodec also
+                            // terminates at the marker and ignores trailing input.
+                            return Ok(std::mem::take(&mut self.output));
+                        }
+                        (offset + 0x4000, len)
+                    } else {
+                        (1 + (t >> 2) + ((self.read_u8()? as usize) << 2), 2)
+                    };
+                    self.copy_match(offset, len)?;
+                    State::MatchDone
+                }
+                State::MatchDone => match self.input[self.ip - 2] & 0x03 {
+                    0 => State::Loop,
+                    t => State::MatchNext(t as usize),
+                },
+                State::MatchNext(t) => {
+                    self.copy_literals(t)?;
+                    State::Match(self.read_u8()? as usize)
+                }
             };
-
-            token = self.copy_trailing_literals(trailing)?;
         }
     }
 
@@ -1742,16 +2621,15 @@ impl<'a> Lzo1xDecoder<'a> {
             ));
         }
         let start = self.output.len() - offset;
-        for i in 0..len {
-            let value = self.output[start + i];
-            self.output.push(value);
+        if len <= offset {
+            self.output.extend_from_within(start..start + len);
+        } else {
+            for i in 0..len {
+                let value = self.output[start + i];
+                self.output.push(value);
+            }
         }
         Ok(())
-    }
-
-    fn copy_trailing_literals(&mut self, len: usize) -> Result<usize> {
-        self.copy_literals(len)?;
-        Ok(self.read_u8()? as usize)
     }
 }
 
@@ -1934,10 +2812,41 @@ impl<'a> MsbBitReader<'a> {
         self.bit_pos += len;
     }
 
-    fn skip_ccitt_eols(&mut self) {
-        while self.peek_bits(12) == Some(0b0000_0000_0001) {
-            self.skip_bits(12);
+    /// Skip any EOL codes (11 or more zero bits, so fill bits are accepted,
+    /// followed by a one bit). With `two_d`, each EOL is followed by a 1D/2D
+    /// tag bit. Returns the last tag bit (true = 1D; always true without
+    /// `two_d`), or `None` when no EOL was present.
+    fn skip_ccitt_eols(&mut self, two_d: bool) -> Option<bool> {
+        let mut tag = None;
+        loop {
+            let mut zeros = 0usize;
+            while self.peek_bits_at(zeros) == Some(0) {
+                zeros += 1;
+            }
+            if zeros < 11 || self.peek_bits_at(zeros).is_none() {
+                return tag;
+            }
+            if two_d {
+                match self.peek_bits_at(zeros + 1) {
+                    Some(bit) => {
+                        self.skip_bits(zeros + 2);
+                        tag = Some(bit == 1);
+                    }
+                    None => return tag,
+                }
+            } else {
+                self.skip_bits(zeros + 1);
+                tag = Some(true);
+            }
         }
+    }
+
+    fn peek_bits_at(&self, offset: usize) -> Option<u8> {
+        let pos = self.bit_pos + offset;
+        if pos >= self.data.len() * 8 {
+            return None;
+        }
+        Some((self.data[pos / 8] >> (7 - (pos % 8))) & 1)
     }
 }
 
@@ -1950,6 +2859,7 @@ enum Group4Mode {
     Pass,
     Horizontal,
     Vertical(i8),
+    Extension,
 }
 
 fn decode_group4_mode(bits: &mut MsbBitReader<'_>) -> Result<Group4Mode> {
@@ -1989,18 +2899,28 @@ fn decode_group4_mode(bits: &mut MsbBitReader<'_>) -> Result<Group4Mode> {
         bits.skip_bits(7);
         return Ok(Group4Mode::Vertical(-3));
     }
+    if bits.peek_bits(7) == Some(0b0000001) {
+        bits.skip_bits(7);
+        return Ok(Group4Mode::Extension);
+    }
 
     Err(BioFormatsError::InvalidData(
         "CCITT Group 4: invalid two-dimensional mode code".into(),
     ))
 }
 
+/// Find b1 (first changing element of the reference line right of a0 = `x`
+/// with the colour opposite to a0's) and b2 (the next changing element after
+/// b1). At the start of a row a0 is the imaginary element before column 0, so
+/// a changing element at column 0 itself is eligible.
 fn group4_reference_changing_elements(
     reference: &[bool],
     x: usize,
+    row_start: bool,
     current_black: bool,
 ) -> (usize, usize) {
-    let b1 = group4_next_transition_to(reference, x, !current_black);
+    let start = if row_start { x } else { x + 1 };
+    let b1 = group4_next_transition_to(reference, start, !current_black);
     let b2 = if b1 >= reference.len() {
         reference.len()
     } else {
@@ -2168,6 +3088,20 @@ const CCITT_WHITE_CODES: &[(u8, u16, u16)] = &[
     (9, 0b010011010, 1600),
     (6, 0b011000, 1664),
     (9, 0b010011011, 1728),
+    // Extended make-up codes shared by white and black runs (T.4 Table 3b).
+    (11, 0b00000001000, 1792),
+    (11, 0b00000001100, 1856),
+    (11, 0b00000001101, 1920),
+    (12, 0b000000010010, 1984),
+    (12, 0b000000010011, 2048),
+    (12, 0b000000010100, 2112),
+    (12, 0b000000010101, 2176),
+    (12, 0b000000010110, 2240),
+    (12, 0b000000010111, 2304),
+    (12, 0b000000011100, 2368),
+    (12, 0b000000011101, 2432),
+    (12, 0b000000011110, 2496),
+    (12, 0b000000011111, 2560),
 ];
 
 const CCITT_BLACK_CODES: &[(u8, u16, u16)] = &[
@@ -2262,6 +3196,19 @@ const CCITT_BLACK_CODES: &[(u8, u16, u16)] = &[
     (13, 0b0000001011011, 1600),
     (13, 0b0000001100100, 1664),
     (13, 0b0000001100101, 1728),
+    (11, 0b00000001000, 1792),
+    (11, 0b00000001100, 1856),
+    (11, 0b00000001101, 1920),
+    (12, 0b000000010010, 1984),
+    (12, 0b000000010011, 2048),
+    (12, 0b000000010100, 2112),
+    (12, 0b000000010101, 2176),
+    (12, 0b000000010110, 2240),
+    (12, 0b000000010111, 2304),
+    (12, 0b000000011100, 2368),
+    (12, 0b000000011101, 2432),
+    (12, 0b000000011110, 2496),
+    (12, 0b000000011111, 2560),
 ];
 
 /// Apply TIFF horizontal differencing predictor (predictor = 2).
@@ -2520,8 +3467,8 @@ pub fn decompress_cinepak(
         if pos + 12 > data.len() {
             break;
         }
-        let _strip_id = rd_be_u16(data, pos)?;
-        let strip_size = rd_be_u16(data, pos + 2)? as usize;
+        // One-byte strip id (0x10 intra, 0x11 inter) and a 24-bit size.
+        let strip_size = u32::from_be_bytes([0, data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let top = rd_be_u16(data, pos + 4)? as usize;
         let _left = rd_be_u16(data, pos + 6)? as usize;
         let bottom = rd_be_u16(data, pos + 8)? as usize;
@@ -2530,30 +3477,32 @@ pub fn decompress_cinepak(
         let strip_end = (pos + strip_size).min(data.len()).max(strip_data_start);
         pos = strip_data_start;
 
-        // Strip vertical bounds: some encoders store absolute, others relative.
-        let strip_top = if bottom > top { top } else { strip_y0 };
-        let strip_bottom = if bottom > top {
-            bottom
+        // FFmpeg cinepak_decode_frame: a zero top edge means the strip is
+        // relative (y1 = previous strip's y2, y2 = y1 + height, as FFmpeg's
+        // encoder writes), otherwise top and bottom are absolute rows.
+        let (strip_top, strip_bottom) = if top == 0 {
+            (strip_y0, strip_y0 + bottom)
         } else {
-            (strip_y0 + (bottom)).max(strip_y0)
+            (top, bottom)
         };
-        let _ = strip_bottom;
 
         // Decode the chunks inside this strip.
         cinepak_decode_strip(
-            &mut out, width, height, channels, prev, grayscale, &mut v1, &mut v4, data, pos,
-            strip_end, strip_top,
+            &mut out,
+            width,
+            height,
+            channels,
+            prev,
+            &mut v1,
+            &mut v4,
+            data,
+            pos,
+            strip_end,
+            strip_top,
+            strip_bottom,
         )?;
 
-        strip_y0 = strip_top + {
-            // advance by the strip height (in macroblocks * 4)
-            let h = bottom.saturating_sub(top);
-            if h > 0 {
-                h
-            } else {
-                0
-            }
-        };
+        strip_y0 = strip_bottom;
         pos = strip_end;
     }
 
@@ -2567,42 +3516,49 @@ fn cinepak_decode_strip(
     height: usize,
     channels: usize,
     prev: &[u8],
-    grayscale: bool,
     v1: &mut CinepakCodebook,
     v4: &mut CinepakCodebook,
     data: &[u8],
     mut pos: usize,
     strip_end: usize,
     strip_top: usize,
+    strip_bottom: usize,
 ) -> Result<()> {
     let mb_per_row = width.div_ceil(4);
+    // FFmpeg cinepak_decode_vectors walks y1..y2 in 4-row steps.
+    let strip_mb_rows = strip_bottom.saturating_sub(strip_top).div_ceil(4);
     while pos + 4 <= strip_end {
-        let chunk_id = rd_be_u16(data, pos)?;
-        let chunk_size = rd_be_u16(data, pos + 2)? as usize;
+        // FFmpeg cinepak.c: a one-byte chunk id and a 24-bit size.
+        let chunk_id = data[pos];
+        let chunk_size = u32::from_be_bytes([0, data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let chunk_data = pos + 4;
         let chunk_end = (pos + chunk_size).min(strip_end).max(chunk_data);
         pos = chunk_end;
 
+        // Codebooks: bit 0x02 selects V1 (else V4), 0x01 a selective update,
+        // 0x04 4-byte luma-only entries.
         match chunk_id {
-            // V4 codebook
-            0x2000 => cinepak_read_codebook(v4, data, chunk_data, chunk_end, grayscale, false)?,
-            0x2200 => cinepak_read_codebook(v4, data, chunk_data, chunk_end, grayscale, true)?,
-            // V1 codebook
-            0x2100 => cinepak_read_codebook(v1, data, chunk_data, chunk_end, grayscale, false)?,
-            0x2300 => cinepak_read_codebook(v1, data, chunk_data, chunk_end, grayscale, true)?,
-            // Intra-coded vectors (0x3000) and inter-coded (0x3100).
-            0x3000 | 0x3100 => {
-                let inter = chunk_id == 0x3100;
+            0x20..=0x27 => cinepak_read_codebook(
+                if chunk_id & 0x02 != 0 { &mut *v1 } else { &mut *v4 },
+                data,
+                chunk_data,
+                chunk_end,
+                chunk_id & 0x04 != 0,
+                chunk_id & 0x01 != 0,
+            )?,
+            // Intra-coded vectors (0x30) and inter-coded (0x31).
+            0x30 | 0x31 => {
+                let inter = chunk_id == 0x31;
                 cinepak_decode_vectors(
                     out, width, height, channels, prev, v1, v4, data, chunk_data, chunk_end,
-                    strip_top, mb_per_row, inter,
+                    strip_top, strip_mb_rows, mb_per_row, inter,
                 )?;
             }
             // V1-only vectors (no selector flags).
-            0x3200 => {
+            0x32 => {
                 cinepak_decode_v1_only(
                     out, width, height, channels, v1, data, chunk_data, chunk_end, strip_top,
-                    mb_per_row,
+                    strip_mb_rows, mb_per_row,
                 )?;
             }
             _ => {
@@ -2626,11 +3582,10 @@ fn cinepak_decode_vectors(
     mut pos: usize,
     end: usize,
     strip_top: usize,
+    strip_mb_rows: usize,
     mb_per_row: usize,
     inter: bool,
 ) -> Result<()> {
-    // Macroblock rows remaining from the strip top to the bottom of the image.
-    let strip_mb_rows = height.saturating_sub(strip_top).div_ceil(4).max(1);
     let mut mb_index = 0usize;
     let total_mb = mb_per_row * strip_mb_rows;
 
@@ -2724,10 +3679,11 @@ fn cinepak_decode_v1_only(
     mut pos: usize,
     end: usize,
     strip_top: usize,
+    strip_mb_rows: usize,
     mb_per_row: usize,
 ) -> Result<()> {
     let mut mb_index = 0usize;
-    while pos < end {
+    while pos < end && mb_index < mb_per_row * strip_mb_rows {
         let mb_x = (mb_index % mb_per_row) * 4;
         let mb_y = strip_top + (mb_index / mb_per_row) * 4;
         if mb_y >= height {
@@ -2764,6 +3720,166 @@ mod tests {
         out
     }
 
+    /// Solid (200, 50, 100) 16x16 JPEG from the `image` encoder (JFIF, ids
+    /// 1/2/3), with the JFIF segment removed and `patch` applied to the
+    /// segment list before SOS.
+    fn patched_rgb_jpeg(patch: impl Fn(&mut Vec<u8>, &mut Vec<u8>)) -> Vec<u8> {
+        let pixels: Vec<u8> = [200u8, 50, 100].repeat(256);
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
+            .encode(&pixels, 16, 16, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let (mut header, mut sof) = (vec![0xff, 0xd8], Vec::new());
+        let mut pos = 2;
+        while jpeg[pos + 1] != 0xda {
+            let len = u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]) as usize;
+            match jpeg[pos + 1] {
+                0xe0 => {}
+                0xc0 => sof.extend_from_slice(&jpeg[pos..pos + 2 + len]),
+                _ => header.extend_from_slice(&jpeg[pos..pos + 2 + len]),
+            }
+            pos += 2 + len;
+        }
+        patch(&mut header, &mut sof);
+        header.extend_from_slice(&sof);
+        let mut scan = jpeg[pos..].to_vec();
+        // Keep the scan's component selectors in step with the frame.
+        for c in 0..3 {
+            scan[5 + 2 * c] = sof[10 + 3 * c];
+        }
+        header.extend_from_slice(&scan);
+        header
+    }
+
+    #[test]
+    fn jpeg_color_space_follows_imageio_markers() {
+        let ycbcr = [101i32, 128, 199];
+        let near = |out: &[u8], want: [i32; 3]| {
+            out[..3]
+                .iter()
+                .zip(want)
+                .all(|(&a, b)| (a as i32 - b).abs() <= 2)
+        };
+        let set_ids = |sof: &mut Vec<u8>, ids: [u8; 3], sampling: u8| {
+            for (c, id) in ids.into_iter().enumerate() {
+                sof[10 + 3 * c] = id;
+                sof[11 + 3 * c] = sampling;
+            }
+        };
+        // Default ids 1/2/3 without markers: YCbCr, converted back to RGB.
+        let plain = patched_rgb_jpeg(|_, sof| set_ids(sof, [1, 2, 3], 0x11));
+        assert!(near(&decompress_jpeg(&plain).unwrap(), [200, 50, 100]));
+        // Adobe APP14 transform 0: components emitted without conversion.
+        let adobe = patched_rgb_jpeg(|header, sof| {
+            header.extend_from_slice(b"\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00\x00");
+            set_ids(sof, [1, 2, 3], 0x11);
+        });
+        assert!(near(&decompress_jpeg(&adobe).unwrap(), ycbcr));
+        // Truncated APP14 (pydicom SC_rgb_jpeg.dcm) is ignored by libjpeg;
+        // ids 0/1/2 with equal sampling are then RGB for ImageIO.
+        let truncated = patched_rgb_jpeg(|header, sof| {
+            header.extend_from_slice(b"\xff\xee\x00\x0cAdobe\x00\x00\x00\x00\x00");
+            set_ids(sof, [0, 1, 2], 0x11);
+        });
+        assert!(near(&decompress_jpeg(&truncated).unwrap(), ycbcr));
+        // Component ids 'R','G','B'.
+        let rgb_ids = patched_rgb_jpeg(|_, sof| set_ids(sof, *b"RGB", 0x11));
+        assert!(near(&decompress_jpeg(&rgb_ids).unwrap(), ycbcr));
+    }
+
+    #[test]
+    fn jpeg_12bit_sequential_grayscale_decodes() {
+        // Two flat 8x8 blocks (3048 and 1048) in a hand-built SOF1 stream.
+        let mut jpeg = vec![0xff, 0xd8];
+        jpeg.extend_from_slice(&[0xff, 0xdb, 0, 131, 0x10]);
+        jpeg.extend(std::iter::repeat_n([0u8, 1], 64).flatten());
+        jpeg.extend_from_slice(&[0xff, 0xc1, 0, 11, 12, 0, 8, 0, 16, 1, 1, 0x11, 0]);
+        // DC: two 2-bit codes for categories 13 and 14. AC: one 1-bit EOB.
+        jpeg.extend_from_slice(&[0xff, 0xc4, 0, 21, 0x00, 0, 2]);
+        jpeg.extend_from_slice(&[0; 14]);
+        jpeg.extend_from_slice(&[13, 14]);
+        jpeg.extend_from_slice(&[0xff, 0xc4, 0, 20, 0x10, 1]);
+        jpeg.extend_from_slice(&[0; 15]);
+        jpeg.push(0);
+        jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0x00, 0, 63, 0]);
+        // DC 8000 (category 13), diff -16000 (category 14, 383), EOB each.
+        let fields: [(u32, u32); 6] = [(0b00, 2), (8000, 13), (0, 1), (0b01, 2), (383, 14), (0, 1)];
+        let (mut acc, mut n) = (0u64, 0u32);
+        for (value, bits) in fields {
+            acc = (acc << bits) | value as u64;
+            n += bits;
+        }
+        let pad = 8 - n % 8;
+        acc = (acc << pad) | ((1 << pad) - 1);
+        n += pad;
+        for i in (0..n / 8).rev() {
+            let byte = (acc >> (8 * i)) as u8;
+            jpeg.push(byte);
+            if byte == 0xff {
+                jpeg.push(0);
+            }
+        }
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        let out = decompress_jpeg(&jpeg).unwrap();
+        let samples: Vec<u16> = out
+            .chunks(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(samples.len(), 128);
+        for (i, &v) in samples.iter().enumerate() {
+            assert_eq!(v, if i % 16 < 8 { 3048 } else { 1048 }, "sample {i}");
+        }
+    }
+
+    #[test]
+    fn jpeg_frame_larger_than_payload_can_encode_is_rejected_before_decoding() {
+        // SOI, SOF0 declaring 65535 x 65535 x 1, then a few hundred bytes.
+        let mut data = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0xff, 0xff, 0xff, 0xff, 1];
+        data.extend_from_slice(&[1, 0x11, 0]);
+        data.extend(std::iter::repeat_n(0u8, 300));
+        let err = decompress_jpeg(&data).expect_err("corrupt frame size");
+        assert!(err.to_string().contains("cannot be encoded"), "{err}");
+    }
+
+    #[test]
+    fn jpeg_12bit_out_of_range_coefficients_clamp_without_overflow() {
+        // One 8x8 block whose 63 AC coefficients are all 32767 * 65535; the
+        // IDCT sum at (0,0) exceeds i32 and must clamp to 4095, not overflow.
+        let mut jpeg = vec![0xff, 0xd8];
+        jpeg.extend_from_slice(&[0xff, 0xdb, 0, 131, 0x10]);
+        jpeg.extend(std::iter::repeat_n([0xffu8, 0xff], 64).flatten());
+        jpeg.extend_from_slice(&[0xff, 0xc1, 0, 11, 12, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        // DC: category 0 is code "0". AC: run 0 / size 15 is code "0".
+        let mut counts = [0u8; 16];
+        counts[0] = 1;
+        for (class, symbol) in [(0x00u8, 0u8), (0x10, 0x0f)] {
+            jpeg.extend_from_slice(&[0xff, 0xc4, 0, 20, class]);
+            jpeg.extend_from_slice(&counts);
+            jpeg.push(symbol);
+        }
+        jpeg.extend_from_slice(&[0xff, 0xda, 0, 8, 1, 1, 0x00, 0, 63, 0]);
+        // "0" (DC), then 63 x ("0" + fifteen 1 bits), padded with 1 bits.
+        let mut bits = vec![0u8];
+        for _ in 0..63 {
+            bits.push(0);
+            bits.extend([1; 15]);
+        }
+        while bits.len() % 8 != 0 {
+            bits.push(1);
+        }
+        for chunk in bits.chunks(8) {
+            let byte = chunk.iter().fold(0u8, |v, &b| (v << 1) | b);
+            jpeg.push(byte);
+            if byte == 0xff {
+                jpeg.push(0);
+            }
+        }
+        jpeg.extend_from_slice(&[0xff, 0xd9]);
+        let out = decompress_jpeg(&jpeg).unwrap();
+        assert_eq!(out.len(), 128);
+        assert_eq!(u16::from_le_bytes([out[0], out[1]]), 4095);
+    }
+
     #[test]
     fn jpeg_payload_skips_prefix_before_soi() {
         let prefixed = b"BIOFORMATS\xff\xd8jpeg";
@@ -2796,7 +3912,7 @@ mod tests {
              10011",
         );
 
-        let out = decompress_ccitt_group3(&data, 8, 1).expect("CCITT Group 3 decode");
+        let out = decompress_ccitt_group3(&data, 8, 1, 0).expect("CCITT Group 3 decode");
 
         assert_eq!(out, vec![0x00]);
     }
@@ -2810,7 +3926,7 @@ mod tests {
              1000",
         );
 
-        let out = decompress_ccitt_group3(&data, 10, 1).expect("CCITT Group 3 decode");
+        let out = decompress_ccitt_group3(&data, 10, 1, 0).expect("CCITT Group 3 decode");
 
         assert_eq!(out, vec![0b0011_1110, 0x00]);
     }
@@ -2818,7 +3934,7 @@ mod tests {
     #[test]
     fn ccitt_group3_rejects_overlong_run() {
         let data = bits_to_bytes("10100");
-        let err = decompress_ccitt_group3(&data, 8, 1).expect_err("overlong run must fail");
+        let err = decompress_ccitt_group3(&data, 8, 1, 0).expect_err("overlong run must fail");
 
         assert!(matches!(
             err,
@@ -2866,6 +3982,124 @@ mod tests {
         assert_eq!(out, vec![0b0011_1100, 0x00, 0x00, 0x00]);
     }
 
+    // The CCITT fixtures below are single strips written by libtiff 4.x
+    // (`tiffcp -c g4|g3:1d|g3:2d|g3:2d:fill`, Pillow `tiff_ccitt`) from known
+    // bilevel images; `expected` is the stored bit data (1 = CCITT black).
+
+    #[test]
+    fn ccitt_group4_b1_lies_strictly_right_of_a0() {
+        // 10x2 random image: horizontal mode ends exactly on a reference
+        // changing element, which must not be taken as the next b1.
+        let data = [0x26, 0xa8, 0xbe, 0x08, 0x25, 0x7b, 0x80, 0x08, 0x00, 0x80];
+        let out = decompress_ccitt_group4(&data, 10, 2).expect("CCITT Group 4 decode");
+        assert_eq!(out, vec![0x99, 0x40, 0x79, 0x80]);
+    }
+
+    const CCITT_RAND_13X5: [u8; 10] = [0x24, 0xd8, 0x3f, 0x48, 0x61, 0x28, 0x06, 0x28, 0x30, 0x48];
+
+    #[test]
+    fn ccitt_libtiff_fixtures_decode_odd_width_random_image() {
+        let g4 = [
+            0x2e, 0x8b, 0xa2, 0xf8, 0x58, 0x86, 0x15, 0xd1, 0xee, 0xc2, 0xc4, 0x25, 0xe0, 0x81,
+            0x0a, 0x58, 0x00, 0x80, 0x08,
+        ];
+        let g3_1d = [
+            0x00, 0x17, 0x4e, 0x9f, 0x1f, 0x00, 0x17, 0x21, 0xd3, 0xa0, 0x01, 0x1f, 0xb4, 0xe8,
+            0x74, 0x00, 0x39, 0xc2, 0x1d, 0x00, 0x0b, 0xf8, 0x9d, 0x00,
+        ];
+        let g3_2d = [
+            0x00, 0x1b, 0xa7, 0x4f, 0x8f, 0x80, 0x0a, 0x21, 0x85, 0x70, 0x01, 0x8f, 0xda, 0x74,
+            0x3a, 0x00, 0x10, 0x84, 0xbc, 0x00, 0x6f, 0xe2, 0x74,
+        ];
+        let g3_2d_fill = [
+            0x00, 0x01, 0xba, 0x74, 0xf8, 0xf8, 0x00, 0x01, 0x44, 0x30, 0xae, 0x00, 0x01, 0x8f,
+            0xda, 0x74, 0x3a, 0x00, 0x01, 0x08, 0x4b, 0xc0, 0x01, 0xbf, 0x89, 0xd0,
+        ];
+        let rle = [
+            0x74, 0xe9, 0xf1, 0xf0, 0x72, 0x1d, 0x3a, 0x1f, 0xb4, 0xe8, 0x74, 0xce, 0x10, 0xe8,
+            0x7f, 0x13, 0xa0,
+        ];
+
+        assert_eq!(
+            decompress_ccitt_group4(&g4, 13, 5).unwrap(),
+            CCITT_RAND_13X5
+        );
+        assert_eq!(
+            decompress_ccitt_group3(&g3_1d, 13, 5, 0).unwrap(),
+            CCITT_RAND_13X5
+        );
+        assert_eq!(
+            decompress_ccitt_group3(&g3_2d, 13, 5, 1).unwrap(),
+            CCITT_RAND_13X5
+        );
+        assert_eq!(
+            decompress_ccitt_group3(&g3_2d_fill, 13, 5, 5).unwrap(),
+            CCITT_RAND_13X5
+        );
+        assert_eq!(decompress_ccitt_rle(&rle, 13, 5).unwrap(), CCITT_RAND_13X5);
+
+        // Trailing RTC (six EOLs; each carries a tag bit in 2D coding).
+        let mut g3_1d_rtc = g3_1d.to_vec();
+        g3_1d_rtc.extend(bits_to_bytes(&"000000000001".repeat(6)));
+        assert_eq!(
+            decompress_ccitt_group3(&g3_1d_rtc, 13, 5, 0).unwrap(),
+            CCITT_RAND_13X5
+        );
+        let mut g3_2d_rtc = g3_2d.to_vec();
+        g3_2d_rtc.extend(bits_to_bytes(&"0000000000011".repeat(6)));
+        assert_eq!(
+            decompress_ccitt_group3(&g3_2d_rtc, 13, 5, 1).unwrap(),
+            CCITT_RAND_13X5
+        );
+    }
+
+    #[test]
+    fn ccitt_group3_one_row_2d_strip_follows_t4_options() {
+        // Last 1-row strip of a 31-wide `tiffcp -c g3:2d -r 5` image: EOL, tag
+        // bit 1, then a 1D row. Read as 1D coding the same bits also decode to
+        // a full row that ends cleanly, so only T4Options bit 0 tells them apart.
+        let data = [0x00, 0x1c, 0x51, 0x45, 0x14, 0x43, 0x80];
+        let expected = vec![0x1c, 0x71, 0xc7, 0x1c];
+        assert_eq!(decompress_ccitt_group3(&data, 31, 1, 1).unwrap(), expected);
+        assert_ne!(decompress_ccitt_group3(&data, 31, 1, 0).unwrap(), expected);
+    }
+
+    #[test]
+    fn ccitt_decodes_extended_makeup_codes() {
+        // 2600x2: row 0 = 2000 white then 600 black; row 1 = 1900 black then
+        // 700 white. Runs >= 1792 need the shared extended make-up codes.
+        let mut expected = vec![0u8; 2 * 325];
+        for px in 2000..2600 {
+            expected[px / 8] |= 0x80 >> (px % 8);
+        }
+        for px in 0..1900 {
+            expected[325 + px / 8] |= 0x80 >> (px % 8);
+        }
+        let g4 = [
+            0x20, 0x25, 0x50, 0x1b, 0x40, 0xb9, 0x35, 0x01, 0x80, 0xa8, 0x59, 0xd2, 0xc3, 0x70,
+            0x01, 0x00, 0x10,
+        ];
+        let g3_1d = [
+            0x00, 0x10, 0x12, 0xa8, 0x0d, 0xa0, 0x5c, 0x00, 0x4d, 0x40, 0x60, 0x2a, 0x33, 0xa5,
+            0x80,
+        ];
+        assert_eq!(decompress_ccitt_group4(&g4, 2600, 2).unwrap(), expected);
+        assert_eq!(
+            decompress_ccitt_group3(&g3_1d, 2600, 2, 0).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn ccitt_group4_rejects_uncompressed_mode_extension() {
+        let data = bits_to_bytes("0000001111");
+        let err = decompress_ccitt_group4(&data, 8, 1).expect_err("extension must fail");
+        assert!(matches!(
+            err,
+            BioFormatsError::UnsupportedFormat(message) if message.contains("uncompressed mode")
+        ));
+    }
+
     #[test]
     fn msrle_decodes_encoded_absolute_delta_and_bottom_up_rows() {
         let data = [
@@ -2903,7 +4137,7 @@ mod tests {
             100,  // color_a (selected by set bits)
             200,  // color_b (selected by clear bits)
         ];
-        let out = decompress_msvideo(&data, 4, 4, 1).expect("MSVideo 8-bit decode");
+        let out = decompress_msvideo(&data, 4, 4, 8, None).expect("MSVideo 8-bit decode");
         // Rows 0..2 (top three display rows) are color_b; row 3 (bottom) is color_a.
         let mut expected = vec![200u8; 16];
         for px in expected.iter_mut().skip(12) {
@@ -2916,8 +4150,20 @@ mod tests {
     fn msvideo_8bit_decodes_solid_block() {
         // 1-color block: 0x80 <= byte_b < 0x90 and byte_b < 0x90 => solid fill of byte_a.
         let data = [42u8, 0x80];
-        let out = decompress_msvideo(&data, 4, 4, 1).expect("MSVideo 8-bit solid");
+        let out = decompress_msvideo(&data, 4, 4, 8, None).expect("MSVideo 8-bit solid");
         assert_eq!(out, vec![42u8; 16]);
+    }
+
+    #[test]
+    fn msvideo_8bit_byte_b_0x90_is_an_eight_color_block() {
+        // FFmpeg msvideo1.c: byte_b >= 0x90 selects 8-color coding (8 bytes of
+        // colours follow). Java treats 0x90 as a solid block of byte_a (0).
+        // byte_a = 0 clears the bottom quadrants' flags, so they take the
+        // second colour of pairs 0/1 and 2/3.
+        let data = [0u8, 0x90, 1, 2, 3, 4, 5, 6, 7, 8];
+        let out = decompress_msvideo(&data, 4, 4, 8, None).expect("MSVideo 8-bit 8-color");
+        assert!(out.iter().all(|&v| (1..=8).contains(&v)), "{out:?}");
+        assert_eq!(&out[12..16], &[2, 2, 4, 4]);
     }
 
     #[test]
@@ -2925,24 +4171,60 @@ mod tests {
         // Skip run covering the whole 4x4 frame (one block). 0x84 <= byte_b <= 0x87.
         // skip = (0x84 - 0x84) * 256 + 1 = 1 block.
         let data = [0x01u8, 0x84];
-        let out = decompress_msvideo(&data, 4, 4, 1).expect("MSVideo 8-bit skip");
+        let out = decompress_msvideo(&data, 4, 4, 8, None).expect("MSVideo 8-bit skip");
         assert_eq!(out, vec![0u8; 16]);
     }
 
     #[test]
     fn msvideo_16bit_decodes_solid_rgb555() {
-        // 1-color 16-bit block: byte_b >= 0x80 (here 0xFF) => solid fill.
-        // color = 0x7FFF & flags. Use pure white: R=G=B=31 => 0x7FFF.
+        // 1-color 16-bit block: byte_b >= 0x80 (here 0xFF) => solid fill. Use pure white: R=G=B=31 => 0x7FFF.
         let data = [0xff, 0xff];
-        let out = decompress_msvideo(&data, 4, 4, 2).expect("MSVideo 16-bit solid");
+        let out = decompress_msvideo(&data, 4, 4, 16, None).expect("MSVideo 16-bit solid");
         assert_eq!(out.len(), 16 * 3);
         // RGB555 0x7FFF expands to (255,255,255).
         assert!(out.iter().all(|&b| b == 255));
     }
 
     #[test]
+    fn msvideo_skip_copies_previous_frame() {
+        // 8x4: block 0 is skipped (copied from the previous frame), block 1 is
+        // a solid fill. Without a previous frame the skipped block stays 0.
+        let data = [0x01u8, 0x84, 7, 0x80];
+        let prev: Vec<u8> = (0..32).collect();
+        let out = decompress_msvideo(&data, 8, 4, 8, Some(&prev)).unwrap();
+        for row in 0..4 {
+            assert_eq!(&out[row * 8..row * 8 + 4], &prev[row * 8..row * 8 + 4]);
+            assert_eq!(&out[row * 8 + 4..row * 8 + 8], &[7u8; 4]);
+        }
+        let out = decompress_msvideo(&data, 8, 4, 8, None).unwrap();
+        assert_eq!(&out[0..4], &[0u8; 4]);
+
+        // 16-bit: previous planar R,G,B frame survives a skip exactly.
+        let prev16: Vec<u8> = (0..48u32).map(|i| {
+            let v = (i * 5 % 32) as u8;
+            (v << 3) | (v >> 2)
+        }).collect();
+        let out = decompress_msvideo(&[0x01, 0x84], 4, 4, 16, Some(&prev16)).unwrap();
+        assert_eq!(out, prev16);
+    }
+
+    #[test]
+    fn msvideo_16bit_output_is_planar_rgb() {
+        // Solid red (RGB555 0x7C00) then solid blue (0x001F), 8x4.
+        let data = [0x00, 0xfc, 0x1f, 0x80];
+        let out = decompress_msvideo(&data, 8, 4, 16, None).unwrap();
+        assert_eq!(out.len(), 3 * 32);
+        let (r, g, b) = (&out[..32], &out[32..64], &out[64..]);
+        for row in 0..4 {
+            assert_eq!(&r[row * 8..row * 8 + 8], &[255, 255, 255, 255, 0, 0, 0, 0]);
+            assert!(g[row * 8..row * 8 + 8].iter().all(|&v| v == 0));
+            assert_eq!(&b[row * 8..row * 8 + 8], &[0, 0, 0, 0, 255, 255, 255, 255]);
+        }
+    }
+
+    #[test]
     fn msvideo_rejects_unsupported_depth() {
-        let err = decompress_msvideo(&[0, 0], 4, 4, 3).expect_err("unsupported depth must fail");
+        let err = decompress_msvideo(&[0, 0], 4, 4, 24, None).expect_err("unsupported depth must fail");
         assert!(matches!(err, BioFormatsError::UnsupportedFormat(_)));
     }
 
@@ -3287,11 +4569,11 @@ mod tests {
     }
 
     /// Build a single-strip Cinepak frame with the given chunk bodies.
-    fn cinepak_frame(width: u16, height: u16, chunks: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    fn cinepak_frame(width: u16, height: u16, chunks: &[(u8, Vec<u8>)]) -> Vec<u8> {
         let mut strip_body = Vec::new();
         for (id, body) in chunks {
-            strip_body.extend_from_slice(&be16(*id));
-            strip_body.extend_from_slice(&be16((body.len() + 4) as u16));
+            strip_body.push(*id);
+            strip_body.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes()[1..]);
             strip_body.extend_from_slice(body);
         }
         let strip_size = strip_body.len() + 12;
@@ -3312,12 +4594,30 @@ mod tests {
         frame
     }
 
+    /// FFmpeg's encoder writes every strip with top = 0 and bottom = strip
+    /// height, meaning "starts where the previous strip ended". Treating
+    /// that as absolute drew every strip over the first one (FFmpeg-encoded
+    /// AVI frames differed in most samples; now bit-exact with FFmpeg).
+    #[test]
+    fn cinepak_relative_strips_stack_vertically() {
+        let one = cinepak_frame(4, 4, &[(0x26, vec![10, 20, 30, 40]), (0x32, vec![0])]);
+        let two = cinepak_frame(4, 4, &[(0x26, vec![50, 60, 70, 80]), (0x32, vec![0])]);
+        let mut frame = one[..10].to_vec();
+        frame[6..8].copy_from_slice(&be16(8)); // frame height
+        frame[8..10].copy_from_slice(&be16(2)); // two strips
+        frame.extend_from_slice(&one[10..]);
+        frame.extend_from_slice(&two[10..]);
+        let out = decompress_cinepak(&frame, 4, 8, 8, &[]).expect("decode");
+        let column: Vec<u8> = (0..8).map(|y| out[y * 4]).collect();
+        assert_eq!(column, [10, 10, 30, 30, 50, 50, 70, 70]);
+    }
+
     #[test]
     fn cinepak_v1_grayscale_block_upscales_quadrants() {
         // One 4x4 grayscale block from V1 codebook entry 0 (Y = 10,20,30,40).
         let v1 = vec![10u8, 20, 30, 40]; // grayscale entry (4 bytes)
         let vectors = vec![0u8]; // one block, index 0
-        let frame = cinepak_frame(4, 4, &[(0x2100, v1), (0x3200, vectors)]);
+        let frame = cinepak_frame(4, 4, &[(0x26, v1), (0x32, vectors)]);
 
         let out = decompress_cinepak(&frame, 4, 4, 8, &[]).expect("decode");
         assert_eq!(out.len(), 16);
@@ -3342,12 +4642,12 @@ mod tests {
             let y = (i + 1) * 30;
             v4.extend_from_slice(&[y, y, y, y, 0, 0]); // 6-byte color entry
         }
-        // intra vectors chunk (0x3000): selector flag word + one MB using V4.
+        // intra vectors chunk (0x30): selector flag word + one MB using V4.
         // flag word: first bit (MSB) = 1 -> V4 for the single macroblock.
         let mut vectors = Vec::new();
         vectors.extend_from_slice(&[0x80, 0x00, 0x00, 0x00]); // 32-bit flags, top bit set
         vectors.extend_from_slice(&[0, 1, 2, 3]); // four V4 indices
-        let frame = cinepak_frame(4, 4, &[(0x2000, v4), (0x3000, vectors)]);
+        let frame = cinepak_frame(4, 4, &[(0x20, v4), (0x30, vectors)]);
 
         let out = decompress_cinepak(&frame, 4, 4, 24, &[]).expect("decode");
         assert_eq!(out.len(), 4 * 4 * 3);
@@ -3369,11 +4669,11 @@ mod tests {
     fn cinepak_inter_frame_copies_previous_when_uncoded() {
         // Build a previous frame (solid 50 grayscale 4x4).
         let prev = vec![50u8; 16];
-        // Inter strip with a 0x3100 chunk whose single MB is flagged uncoded.
+        // Inter strip with a 0x31 chunk whose single MB is flagged uncoded.
         // flags: top-level coded bit = 0 for the one MB -> copy from prev.
         let mut vectors = Vec::new();
         vectors.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]); // all flags 0
-        let mut frame = cinepak_frame(4, 4, &[(0x3100, vectors)]);
+        let mut frame = cinepak_frame(4, 4, &[(0x31, vectors)]);
         // mark the strip as inter-coded (0x1100)
         frame[10] = 0x11;
 
@@ -3474,6 +4774,48 @@ mod tests {
     }
 
     #[test]
+    fn jpeg2000_subsampled_window_uses_reference_grid_coordinates() {
+        let luma = openjp2::ImageComponent::new(5, 2, 8, false, (0..10).collect()).unwrap();
+        let mut chroma = openjp2::ImageComponent::new(3, 1, 8, false, vec![10, 20, 30]).unwrap();
+        chroma.dx = 2;
+        chroma.dy = 2;
+        let image =
+            openjp2::Image::new(5, 2, openjp2::ColorSpace::Unknown, vec![luma, chroma]).unwrap();
+        let window = pack_jpeg2000_window(&image, true, 1, 1, 4, 1).unwrap();
+        assert_eq!(window, [6, 10, 7, 20, 8, 20, 9, 30]);
+        assert!(pack_jpeg2000_window(&image, true, 2, 1, 4, 1).is_err());
+    }
+
+    /// Java J2KReadState.readSubsampledRaster converts 3-band codestreams
+    /// with subsampled chroma (Aperio TIFF compression 33003) to RGB.
+    #[test]
+    fn jpeg2000_subsampled_chroma_is_converted_ycbcr_to_rgb_like_jai() {
+        let luma = openjp2::ImageComponent::new(4, 1, 8, false, vec![100, 100, 200, 10]).unwrap();
+        let mut cb = openjp2::ImageComponent::new(2, 1, 8, false, vec![128, 200]).unwrap();
+        let mut cr = openjp2::ImageComponent::new(2, 1, 8, false, vec![128, 60]).unwrap();
+        cb.dx = 2;
+        cr.dx = 2;
+        let image =
+            openjp2::Image::new(4, 1, openjp2::ColorSpace::Unknown, vec![luma, cb, cr]).unwrap();
+        let out = pack_jpeg2000_window(&image, true, 0, 0, 4, 1).unwrap();
+        // Neutral chroma: R = Y, B = (int)(Y - 0.886), G = (int)(Y - 0.1228785).
+        // Pixel 2: Y=200, Cb=72, Cr=-68 -> R=95, G=(int)(200-24.77736+48.56152-0.1228785)=223,
+        // B=(int)(200+127.584-0.886)=326 -> 255. Pixel 3: Y=10 -> R=(int)(-94.856)=-94 -> 0,
+        // G=(int)(10-24.77736+48.56152-0.1228785)=33, B=(int)(136.698)=136.
+        assert_eq!(out, [100, 99, 99, 100, 99, 99, 95, 223, 255, 0, 33, 136]);
+
+        // Full-size components (e.g. 33005 RGB / MCT codestreams) are untouched.
+        let comps = (0..3)
+            .map(|_| openjp2::ImageComponent::new(2, 1, 8, false, vec![10, 20]).unwrap())
+            .collect();
+        let rgb = openjp2::Image::new(2, 1, openjp2::ColorSpace::Unknown, comps).unwrap();
+        assert_eq!(
+            pack_jpeg2000_window(&rgb, true, 0, 0, 2, 1).unwrap(),
+            [10, 10, 10, 20, 20, 20]
+        );
+    }
+
+    #[test]
     fn jpeg2000_region_decode_matches_full_decode_crop_gray8() {
         let width = 16u32;
         let height = 12u32;
@@ -3484,7 +4826,8 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read JP2 back");
         let full = decompress_jpeg2000(&bytes).expect("decode full JP2");
         let region =
-            decompress_jpeg2000_region_with_endianness(&bytes, true, 3, 2, 7, 5).expect("region");
+            decompress_jpeg2000_region_with_endianness(&bytes, true, 3, 2, 7, 5, 0)
+                .expect("region");
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(
@@ -3510,7 +4853,8 @@ mod tests {
         let bytes = std::fs::read(&path).expect("read JP2 back");
         let full = decompress_jpeg2000(&bytes).expect("decode full JP2");
         let region =
-            decompress_jpeg2000_region_with_endianness(&bytes, true, 1, 1, 6, 4).expect("region");
+            decompress_jpeg2000_region_with_endianness(&bytes, true, 1, 1, 6, 4, 0)
+                .expect("region");
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(
@@ -3518,6 +4862,146 @@ mod tests {
             crop_interleaved(&full, width, 3, 1, 1, 1, 6, 4),
             "RGB region decode must match full decode plus crop"
         );
+    }
+
+    /// Region + reduce must equal the reduced full decode cropped, for odd
+    /// sizes, nonzero origins, tiles, 9/7 and 5/3 wavelets, 8/12/16-bit
+    /// signed and unsigned samples, 1/3 components, sub-sampled chroma (the
+    /// unaligned fallback and JAI YCbCr conversion) and both byte orders.
+    #[test]
+    fn jpeg2000_region_reduce_matches_reduced_full_decode_crop() {
+        let mut seed = 0x2545_f491_u32;
+        let mut next = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed % n.max(1)
+        };
+        let mut checked = 0usize;
+        for &(width, height) in &[(65u32, 67u32), (48, 40)] {
+            for &(ox, oy) in &[(0u32, 0u32), (3, 5)] {
+                for &(prec, signed, comps, sub, irreversible, tiled) in &[
+                    (8u8, false, 1usize, 1u32, false, false),
+                    (8, false, 3, 1, true, true),
+                    (12, false, 1, 1, false, true),
+                    (16, false, 1, 1, true, false),
+                    (16, true, 1, 1, false, false),
+                    (8, true, 3, 1, false, false),
+                    (16, false, 3, 1, false, true),
+                    (8, false, 3, 2, false, false),
+                    (8, false, 3, 2, true, true),
+                ] {
+                    let max = 1i64 << prec;
+                    let components = (0..comps)
+                        .map(|c| {
+                            let dx = if c == 0 { 1 } else { sub };
+                            let cw = (ox + width).div_ceil(dx) - ox.div_ceil(dx);
+                            let ch = (oy + height).div_ceil(dx) - oy.div_ceil(dx);
+                            let data = (0..cw * ch)
+                                .map(|i| {
+                                    let v = (i64::from(i) * 37 + i64::from(i / cw) * 11
+                                        + c as i64 * 1000)
+                                        % max;
+                                    (if signed { v - max / 2 } else { v }) as i32
+                                })
+                                .collect();
+                            openjp2::ImageComponent::new(cw, ch, prec, signed, data)
+                                .unwrap()
+                                .with_subsampling(dx, dx)
+                        })
+                        .collect();
+                    let image =
+                        openjp2::Image::new(width, height, openjp2::ColorSpace::Unknown, components)
+                            .unwrap()
+                            .with_origin(ox, oy);
+                    let mut encoder =
+                        openjp2::Encoder::new().resolutions(4).irreversible(irreversible);
+                    // The encoder rejects tiled sub-sampled images with a
+                    // shifted origin ("Size mismatch between tile data and
+                    // image component data"); decode-side coverage is
+                    // unaffected.
+                    if tiled && !(sub > 1 && (ox, oy) != (0, 0)) {
+                        encoder = encoder.tile_size(16, 16);
+                    }
+                    let bytes = encoder.encode(&image).expect("encode");
+                    for reduce in 0..4u32 {
+                        let scale = 1u32 << reduce;
+                        let (rx0, ry0) = (ox.div_ceil(scale), oy.div_ceil(scale));
+                        let rw = (ox + width).div_ceil(scale) - rx0;
+                        let rh = (oy + height).div_ceil(scale) - ry0;
+                        for little_endian in [true, false] {
+                            let full = decompress_jpeg2000_with_endianness_and_reduce(
+                                &bytes,
+                                little_endian,
+                                reduce,
+                            )
+                            .expect("reduced full decode");
+                            let channels = if comps == 3 { 3 } else { 1 };
+                            let bps = full.len() / (rw * rh) as usize / channels;
+                            let mut windows = vec![
+                                (0, 0, rw, rh),
+                                (0, 0, 1, 1),
+                                (rw - 1, rh - 1, 1, 1),
+                                (rw - 1, 0, 1, rh),
+                                (0, rh - 1, rw, 1),
+                            ];
+                            for _ in 0..12 {
+                                let x = next(rw);
+                                let y = next(rh);
+                                windows.push((x, y, 1 + next(rw - x), 1 + next(rh - y)));
+                            }
+                            for (x, y, w, h) in windows {
+                                let region = decompress_jpeg2000_region_with_endianness(
+                                    &bytes,
+                                    little_endian,
+                                    rx0 + x,
+                                    ry0 + y,
+                                    w,
+                                    h,
+                                    reduce,
+                                )
+                                .expect("region decode");
+                                assert_eq!(
+                                    region,
+                                    crop_interleaved(&full, rw, channels, bps, x, y, w, h),
+                                    "{width}x{height} origin ({ox},{oy}) prec {prec} signed {signed} \
+                                     comps {comps} sub {sub} irrev {irreversible} tiled {tiled} \
+                                     reduce {reduce} le {little_endian} window ({x},{y},{w},{h})"
+                                );
+                                checked += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked > 2000);
+    }
+
+    /// OpenJPEG's partial 9/7 inverse wavelet (C 2.5.2 and openjp2 alike)
+    /// decodes sample (491, 208) of this irreversible codestream as 108
+    /// where the whole-image decode gives 109. Irreversible codestreams
+    /// therefore take the full decode + window path.
+    #[test]
+    fn jpeg2000_irreversible_region_matches_full_decode() {
+        let (w, h) = (679u32, 300u32);
+        let data = (0..w * h)
+            .map(|i| {
+                let (x, y) = (i % w, i / w);
+                (((x * 7 + y * 3) ^ (x * y / 13)) % 256) as i32
+            })
+            .collect();
+        let component = openjp2::ImageComponent::new(w, h, 8, false, data).unwrap();
+        let image =
+            openjp2::Image::new(w, h, openjp2::ColorSpace::Unknown, vec![component]).unwrap();
+        let bytes = openjp2::Encoder::new().irreversible(true).encode(&image).unwrap();
+        let full = decompress_jpeg2000_with_endianness_and_reduce(&bytes, true, 0).unwrap();
+        for (x, y, rw, rh) in [(491, 208, 1, 1), (365, 196, 127, 72)] {
+            assert_eq!(
+                decompress_jpeg2000_region_with_endianness(&bytes, true, x, y, rw, rh, 0).unwrap(),
+                crop_interleaved(&full, w, 1, 1, x, y, rw, rh)
+            );
+        }
     }
 
     #[test]
@@ -3583,5 +5067,117 @@ mod tests {
             JpegxrPixelLayout::Other { bits_per_pixel: 12 }.row_bytes(3),
             Some(5)
         );
+    }
+
+
+    // ── BP regressions ──────────────────────────────────────────────────────
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn lossless_jpeg_point_transform_restarts_and_separate_scans() {
+        // 5x4 12-bit RGB, predictor 4, Pt = 2, DRI = one row, one scan per
+        // component; checked against libjpeg-turbo 3.1. jpeg-decoder failed
+        // ("not all components have data") and mispredicted Pt/restarts.
+        let data = hex(
+            "ffd8ffc400240000000000110000000000000000000000000102030405060708090a0b0c0d0e0f10\
+             ffc300110c0004000503011100021100031100ffdd00040005ffda000801010004000253fe7c67c6\
+             7c67c9ffd04159f19f19f21f1fffd13d83e33e43e33e3fffd24e10f914311f19f1ff00ffda000801\
+             020004000253fe994a6549952929ffd04e11494a6549952928ffd14c25494a654994a655ffd24472\
+             654a4a132a4cabffda00080103000400024ffce70e70e70e6fffd04699ce1ce1cd9ce7ffd13a639c\
+             39b39c39cfffd249e8e6d5ce9ce1ce7fffd9",
+        );
+        let expected: Vec<u16> = vec![
+            0, 0, 4092, 396, 1188, 3696, 792, 2380, 3300, 1188, 3572, 2904, 1588, 668, 2504, 1200,
+            3600, 2892, 1596, 696, 2496, 1992, 1888, 2100, 2392, 3080, 1700, 2788, 172, 1304, 2400,
+            3108, 1692, 2796, 204, 1296, 3196, 1396, 896, 3592, 2584, 500, 3988, 3776, 104, 3600,
+            2616, 492, 4000, 3808, 92, 300, 900, 3792, 696, 2092, 3396, 1092, 3284, 3000,
+        ];
+        let out = decompress_jpeg(&data).expect("lossless JPEG decodes");
+        let samples: Vec<u16> = out
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        assert_eq!(samples, expected);
+    }
+
+    #[test]
+    fn lossless_jpeg_rejects_frame_larger_than_data() {
+        // 65535x65535 SOF3 in a few dozen bytes must not allocate 8 GiB.
+        let mut data = hex("ffd8ffc400140000010000000000000000000000000000000000ffc3000b10ffffffff01011100");
+        data.extend_from_slice(&hex("ffda0008010100000100000000ffd9"));
+        assert!(decompress_jpeg(&data).is_err());
+    }
+
+    #[test]
+    fn lzw_without_end_code_returns_decoded_samples() {
+        let plain: Vec<u8> = (0..3000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let mut encoded = weezl::encode::Encoder::with_tiff_size_switch(weezl::BitOrder::Msb, 8)
+            .encode(&plain)
+            .unwrap();
+        // Drop the end-of-information code (Java ome-codecs returns the data).
+        let full = decompress_lzw(&encoded).unwrap();
+        assert_eq!(full, plain);
+        encoded.truncate(encoded.len() - 2);
+        let out = decompress_lzw(&encoded).expect("missing EOI must not fail");
+        assert!(out.len() >= plain.len() - 8 && plain.starts_with(&out));
+    }
+
+    #[test]
+    fn lzw_old_style_lsb_stream_decodes() {
+        let plain: Vec<u8> = (0..2000u32).map(|i| (i * 13 % 97) as u8).collect();
+        let encoded = weezl::encode::Encoder::new(weezl::BitOrder::Lsb, 8)
+            .encode(&plain)
+            .unwrap();
+        assert_eq!(&encoded[..1], &[0]);
+        assert_eq!(decompress_lzw(&encoded).unwrap(), plain);
+    }
+
+    #[test]
+    fn lzo1x_m1_matches_after_trailing_literals() {
+        // liblzo2 lzo1x_999_compress output; the old decoder treated a token
+        // below 16 after a match's trailing literals as a literal run.
+        let data = hex(
+            "176162636162642a170078797a090071ac01073031323334353637383932250071200603006162\
+             780800110000",
+        );
+        let expected = b"abcabdabcabdabcabdxyzxyqabcabd012345678901234567890123456789\
+qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqabxab";
+        assert_eq!(decompress_lzo(&data).unwrap(), expected.to_vec());
+    }
+
+    #[test]
+    fn msvideo_eight_color_set_bit_selects_first_color_and_zero_word_is_a_block() {
+        // 8-bit, 4x8 (two block rows). First (bottom) block: flags 0x0000 is a
+        // 2-color block (colors 1,2), not end of stream. Second (top) block:
+        // 8-color, flags 0xffff -> first color of each quadrant pair.
+        let data = [
+            0x00, 0x00, 1, 2, // bottom block: all bits clear -> color b = 2
+            0xff, 0xff, 10, 11, 20, 21, 30, 31, 40, 41, // byte_b >= 0x90: 8-color
+        ];
+        let out = decompress_msvideo(&data, 4, 8, 8, None).unwrap();
+        // Bottom block rows 4..8 all 2.
+        assert!(out[16..].iter().all(|&v| v == 2));
+        // Top block: bottom-left quad (rows 2-3, cols 0-1) = 10, bottom-right 20,
+        // top-left 30, top-right 40.
+        assert_eq!(out[3 * 4], 10);
+        assert_eq!(out[3 * 4 + 3], 20);
+        assert_eq!(out[0], 30);
+        assert_eq!(out[3], 40);
+    }
+
+    #[test]
+    fn qtrle_repeat_code_minus_128_repeats_128_pixels() {
+        // Opcode -128 negated as i8 overflowed (debug panic, release garbage).
+        let mut data = vec![0, 0, 0, 0, 0, 0, 1, 0x80, 9, 8, 7, 0xff];
+        let len = data.len() as u32;
+        data[..4].copy_from_slice(&len.to_be_bytes());
+        let out = decompress_qtrle(&data, 128, 1, 24).unwrap();
+        assert_eq!(out, [9, 8, 7].repeat(128));
     }
 }

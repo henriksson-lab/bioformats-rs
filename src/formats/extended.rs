@@ -106,6 +106,19 @@ macro_rules! tiff_wrapper {
                 self.inner.open_thumb_bytes(p)
             }
 
+            fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+                self.inner.tile_grid(plane)
+            }
+
+            fn open_compressed_bytes(
+                &mut self,
+                plane: u32,
+                col: u32,
+                row: u32,
+            ) -> Result<Option<Vec<u8>>> {
+                self.inner.open_compressed_bytes(plane, col, row)
+            }
+
             fn compressed_level_info(
                 &self,
                 plane_index: u32,
@@ -927,10 +940,10 @@ impl VectraReader {
             } else {
                 1
             };
-            meta.series_metadata.insert(
-                "image_name".to_string(),
-                MetadataValue::String(qptiff_image_name(core_index, pyramid_depth, ifd_count)),
-            );
+            let image_name =
+                qptiff_image_name(core_index, pyramid_depth, core_size, ifd_count, ifd);
+            meta.series_metadata
+                .insert("image_name".to_string(), MetadataValue::String(image_name));
             // VectraReader.initMetadataStore: ifd.getX/YResolution() into
             // FormatTools.getPhysicalSizeX/Y(value), i.e. micrometres.
             let x = ifd.get_x_resolution();
@@ -960,8 +973,20 @@ impl VectraReader {
                     }
                 }
             }
-            for (channel, &channel_ifd) in plane_ifds.iter().enumerate() {
-                if let Some(name) = self.inner.ifd(channel_ifd).and_then(qptiff_channel_name) {
+            // Channel names come from the full-resolution IFDs 0..sizeC
+            // (getIFDComment(c)) and are stored only for the first
+            // omeImageCount images (pyramidDepth when flattened, else 1).
+            let ome_image_count = if self.flattened_resolutions {
+                pyramid_depth
+            } else {
+                1
+            };
+            let effective_size_c = if is_rgb { 1 } else { size_c.max(1) };
+            for channel in 0..effective_size_c {
+                if core_index >= ome_image_count {
+                    break;
+                }
+                if let Some(name) = self.inner.ifd(channel).and_then(qptiff_channel_name) {
                     meta.series_metadata.insert(
                         format!("channel.{channel}.name"),
                         MetadataValue::String(name),
@@ -977,7 +1002,15 @@ impl VectraReader {
             flattened.push(s);
             flattened_plane_ifds.push(plane_ifds);
         }
-        if !flattened.is_empty() {
+        if !flattened.is_empty() && self.flattened_resolutions {
+            // Java's flattened view: series i is core index i, each with
+            // resolutionCount 1 and its own metadata/name/physical size.
+            for s in &mut flattened {
+                s.metadata.resolution_count = 1;
+            }
+            self.inner.replace_series(flattened);
+            self.plane_ifds = flattened_plane_ifds;
+        } else if !flattened.is_empty() {
             let mut nested = Vec::new();
             let mut nested_plane_ifds = Vec::new();
             let mut pyramid = flattened[0].clone();
@@ -1053,9 +1086,70 @@ fn qptiff_xml_text(xml: &str, tag: &str) -> Option<String> {
 
 #[cfg(feature = "gpl")]
 fn qptiff_channel_name(ifd: &crate::tiff::ifd::Ifd) -> Option<String> {
-    ifd.get(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
-        .and_then(|value| value.as_str())
-        .and_then(|xml| qptiff_xml_text(xml, "Biomarker").or_else(|| qptiff_xml_text(xml, "Name")))
+    use quick_xml::events::Event;
+    // VectraReader.initMetadataStore walks only the direct children of the
+    // description root (root.getChildNodes()); a <Name> nested inside
+    // <ScanProfile> is not a channel name. The last "Name"/"Biomarker"
+    // child wins, and Biomarker is preferred when non-empty.
+    let xml = ifd
+        .get(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
+        .and_then(|value| value.as_str())?
+        .trim()
+        .replace("utf-16", "utf-8");
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let mut depth = 0usize;
+    let mut current: Option<(bool, String)> = None;
+    let mut stored_channel_name: Option<String> = None;
+    let mut biomarker: Option<String> = None;
+    loop {
+        match reader.read_event().ok()? {
+            Event::Start(e) => {
+                depth += 1;
+                if depth == 2 {
+                    current = match e.local_name().as_ref() {
+                        b"Name" => Some((false, String::new())),
+                        b"Biomarker" => Some((true, String::new())),
+                        _ => None,
+                    };
+                }
+            }
+            Event::Empty(e) if depth == 1 => match e.local_name().as_ref() {
+                b"Name" => stored_channel_name = Some(String::new()),
+                b"Biomarker" => biomarker = Some(String::new()),
+                _ => {}
+            },
+            Event::End(_) => {
+                if depth == 2 {
+                    match current.take() {
+                        Some((true, value)) => biomarker = Some(value),
+                        Some((false, value)) => stored_channel_name = Some(value),
+                        None => {}
+                    }
+                }
+                depth = depth.saturating_sub(1);
+            }
+            Event::Text(e) => {
+                if let Some((_, value)) = &mut current {
+                    value.push_str(&e.decode().ok()?);
+                }
+            }
+            Event::CData(e) => {
+                if let Some((_, value)) = &mut current {
+                    value.push_str(&e.decode().ok()?);
+                }
+            }
+            Event::GeneralRef(e) => {
+                if let Some((_, value)) = &mut current {
+                    value.push_str(&crate::common::xml::decode_xml_ref(&e)?);
+                }
+            }
+            Event::Eof => break,
+            _ => {}
+        }
+    }
+    biomarker
+        .filter(|value| !value.is_empty())
+        .or(stored_channel_name.filter(|value| !value.is_empty()))
 }
 
 #[cfg(feature = "gpl")]
@@ -1097,7 +1191,10 @@ mod qptiff_tests {
     fn write_qptiff_two_channel_pyramid(path: &Path) {
         let mut software = b"PerkinElmer-QPI".to_vec();
         software.push(0);
-        let descriptions: Vec<Vec<u8>> = ["<Biomarker>C0</Biomarker>", "<Biomarker>C1</Biomarker>"]
+        let descriptions: Vec<Vec<u8>> = [
+            "<Root><Biomarker>C0</Biomarker></Root>",
+            "<Root><Biomarker>C1</Biomarker></Root>",
+        ]
             .into_iter()
             .map(|s| {
                 let mut v = s.as_bytes().to_vec();
@@ -1223,7 +1320,9 @@ mod qptiff_tests {
         let mut entries = HashMap::new();
         entries.insert(
             tag::IMAGE_DESCRIPTION,
-            IfdValue::Ascii("<Name>Opal 520</Name><Biomarker>CD3</Biomarker>".to_string()),
+            IfdValue::Ascii(
+                "<Root><Name>Opal 520</Name><Biomarker>CD3</Biomarker></Root>".to_string(),
+            ),
         );
         let ifd = Ifd { entries };
 
@@ -1235,11 +1334,30 @@ mod qptiff_tests {
         let mut entries = HashMap::new();
         entries.insert(
             tag::IMAGE_DESCRIPTION,
-            IfdValue::Ascii("<Name>Opal 520</Name>".to_string()),
+            IfdValue::Ascii("<Root><Name>Opal 520</Name></Root>".to_string()),
         );
         let ifd = Ifd { entries };
 
         assert_eq!(qptiff_channel_name(&ifd).as_deref(), Some("Opal 520"));
+    }
+
+    /// Java reads only the root's direct children: the brightfield <Name>
+    /// nested in <ScanProfile> is not a channel name (HandE QPTIFF: null).
+    #[test]
+    fn qptiff_channel_name_ignores_nested_scan_profile_name_like_java() {
+        let mut entries = HashMap::new();
+        entries.insert(
+            tag::IMAGE_DESCRIPTION,
+            IfdValue::Ascii(
+                "<?xml version=\"1.0\" encoding=\"utf-16\"?>\n<PerkinElmer-QPI-ImageDescription>\
+                 <ImageType>FullResolution</ImageType><ScanProfile><root><Name>BF</Name>\
+                 </root></ScanProfile></PerkinElmer-QPI-ImageDescription>"
+                    .to_string(),
+            ),
+        );
+        let ifd = Ifd { entries };
+
+        assert_eq!(qptiff_channel_name(&ifd), None);
     }
 
     #[test]
@@ -1265,6 +1383,48 @@ mod qptiff_tests {
 
         reader.set_series(1).unwrap();
         assert_eq!(reader.resolution_count(), 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![30]);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Java flattened view: series i is core index i. Pyramid levels are
+    /// "resolution #n" (channel names from the full-resolution IFDs), the
+    /// thumbnail follows them; metadata must not shift onto pyramid levels.
+    #[test]
+    fn qptiff_flattened_series_metadata_follows_core_index_like_java() {
+        let path = temp_path("flattened", "qptiff");
+        write_qptiff_two_channel_pyramid(&path);
+
+        let mut reader = VectraReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 3);
+        let ome = reader.ome_metadata().unwrap();
+        let names: Vec<_> = ome.images.iter().map(|i| i.name.clone()).collect();
+        assert_eq!(
+            names,
+            [
+                Some("resolution #1".to_string()),
+                Some("resolution #2".to_string()),
+                Some("thumbnail".to_string())
+            ]
+        );
+        let channel0: Vec<_> = ome
+            .images
+            .iter()
+            .map(|i| i.channels.first().and_then(|c| c.name.clone()))
+            .collect();
+        assert_eq!(
+            channel0,
+            [Some("C0".to_string()), Some("C0".to_string()), None]
+        );
+        assert_eq!(ome.images[1].channels[1].name.as_deref(), Some("C1"));
+
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.resolution_count(), 1);
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_c), (1, 2));
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![50]);
+        reader.set_series(2).unwrap();
         assert_eq!(reader.open_bytes(0).unwrap(), vec![30]);
 
         let _ = std::fs::remove_file(path);
@@ -1324,12 +1484,29 @@ fn qptiff_plane_ifds(
 }
 
 #[cfg(feature = "gpl")]
-fn qptiff_image_name(core_index: usize, pyramid_depth: usize, ifd_count: usize) -> String {
+/// VectraReader.getImageName(coreIndex); `ifd` is ifds.get(getIFDIndex(coreIndex, 0)).
+fn qptiff_image_name(
+    core_index: usize,
+    pyramid_depth: usize,
+    flattened_size: usize,
+    ifd_count: usize,
+    ifd: &crate::tiff::ifd::Ifd,
+) -> String {
     if core_index < pyramid_depth {
-        format!("resolution #{}", core_index + 1)
-    } else if core_index == pyramid_depth {
-        "thumbnail".to_string()
-    } else if core_index + 1 == ifd_count {
+        return format!("resolution #{}", core_index + 1);
+    }
+    if core_index == pyramid_depth {
+        return "thumbnail".to_string();
+    }
+    // getImageType: getElementsByTagName("ImageType"), i.e. at any depth.
+    if let Some(name) = ifd
+        .get(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
+        .and_then(|value| value.as_str())
+        .and_then(|xml| qptiff_xml_text(xml, "ImageType"))
+    {
+        return name;
+    }
+    if flattened_size == ifd_count - 1 {
         "label".to_string()
     } else {
         "macro".to_string()
@@ -1835,6 +2012,8 @@ impl FormatReader for VectraReader {
         self.inner.close()?;
         self.inner
             .set_flattened_resolutions(self.flattened_resolutions)?;
+        // VectraReader(): noSubresolutions = true.
+        self.inner.set_no_subresolutions(true);
         self.inner.set_id(path)?;
         let software = self
             .inner
@@ -1895,7 +2074,22 @@ impl FormatReader for VectraReader {
     }
 
     fn open_thumb_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
-        if self.inner.series() == 0
+        // VectraReader.openThumbBytes: getCoreIndex() < pyramidDepth - 1
+        // reads the smallest pyramid level instead. In the flattened view
+        // the core index is the series index.
+        if self.flattened_resolutions
+            && self.pyramid_depth > 1
+            && self.inner.series() < self.pyramid_depth - 1
+        {
+            let original_series = self.inner.series();
+            self.inner.set_series(self.pyramid_depth - 1)?;
+            let result = self.inner.open_thumb_bytes(p);
+            self.inner.set_series(original_series)?;
+            self.refresh_metadata();
+            return result;
+        }
+        if !self.flattened_resolutions
+            && self.inner.series() == 0
             && self.pyramid_depth > 1
             && self.inner.resolution() < self.pyramid_depth - 1
         {
@@ -1910,6 +2104,12 @@ impl FormatReader for VectraReader {
         self.inner.open_thumb_bytes(p)
     }
 
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.inner.tile_grid(plane)
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        self.inner.open_compressed_bytes(plane, col, row)
+    }
     fn compressed_level_info(
         &self,
         plane_index: u32,
@@ -12564,7 +12764,7 @@ mod yokogawa_tests {
 /// bounded to safe scalar XML attributes for instruments, detectors, ROI, stage
 /// and acquisition fields. RGB channel order is recorded from explicit
 /// `ChannelDescription BytesInc` offsets when the simple Leica XML layout is
-/// unambiguous; pixel bytes are still returned in stored order.
+/// unambiguous. BGR pixels are converted to RGB on read.
 #[cfg(feature = "gpl")]
 const LOF_MAGIC_BYTE: u32 = 0x70;
 #[cfg(feature = "gpl")]
@@ -12730,19 +12930,18 @@ impl<'a> ByteCursor<'a> {
 
 #[cfg(feature = "gpl")]
 pub struct LofReader {
-    path: Option<PathBuf>,
+    file: Option<File>,
     meta: Option<ImageMetadata>,
     ome: Option<OmeImage>,
     /// File offset of the first pixel byte (Java `offsets.get(0)`).
     data_offset: u64,
-    /// End of pixel data (Java `endPointer`; defaults to the file length).
+    /// End of the declared memory block, excluding the XML trailer.
     end_pointer: u64,
     /// Number of tiles (Java `metaTemp.tileCount[0]`); also the series count.
     tile_count: u32,
     /// Bytes-per-tile increment (Java `metaTemp.tileBytesInc[0]`).
     tile_bytes_inc: u64,
-    /// Whether `checkForLofLayout` found a non-empty memory block offset.
-    pixel_memory_present: bool,
+    row_stride: u64,
     current_series: usize,
 }
 
@@ -12750,14 +12949,14 @@ pub struct LofReader {
 impl LofReader {
     pub fn new() -> Self {
         LofReader {
-            path: None,
+            file: None,
             meta: None,
             ome: None,
             data_offset: 0,
             end_pointer: 0,
             tile_count: 1,
             tile_bytes_inc: 0,
-            pixel_memory_present: false,
+            row_stride: 0,
             current_series: 0,
         }
     }
@@ -12790,25 +12989,20 @@ impl LofReader {
 
     /// Java `seekStartOfPlane`: maps a plane index to an absolute file offset,
     /// taking the tile dimension into account.
-    fn seek_start_of_plane(&self, no: u32, plane_size: u64) -> u64 {
-        let number_of_tiles = self.tile_count.max(1) as u64;
-        if number_of_tiles > 1 && plane_size > 0 {
-            let bytes_inc_per_tile = self.tile_bytes_inc;
-            let frames_per_tile = bytes_inc_per_tile / plane_size;
-            if frames_per_tile == 0 {
-                return self.data_offset + no as u64 * plane_size;
-            }
-            let no_outside_tiles = no as u64 / frames_per_tile;
-            let no_inside_tiles = no as u64 % frames_per_tile;
-            // Single tile group, so the tile within the group is the series.
-            let tile = self.current_series as u64;
-            self.data_offset
-                + no_outside_tiles * bytes_inc_per_tile * number_of_tiles
-                + tile * bytes_inc_per_tile
-                + no_inside_tiles * plane_size
+    fn seek_start_of_plane(&self, no: u32, plane_size: u64) -> Result<u64> {
+        let tile_stride = self.tile_bytes_inc;
+        let frames_per_tile = tile_stride / plane_size;
+        let offset = if self.tile_count > 1 && frames_per_tile != 0 {
+            let group = u64::from(no) / frames_per_tile;
+            let within = u64::from(no) % frames_per_tile;
+            let tile =
+                u128::from(group) * u128::from(self.tile_count) + self.current_series as u128;
+            tile * u128::from(tile_stride) + u128::from(within) * u128::from(plane_size)
         } else {
-            self.data_offset + no as u64 * plane_size
-        }
+            u128::from(no) * u128::from(plane_size)
+        };
+        u64::try_from(u128::from(self.data_offset) + offset)
+            .map_err(|_| BioFormatsError::Format("LOF plane offset overflow".into()))
     }
 }
 
@@ -12835,9 +13029,12 @@ impl FormatReader for LofReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let file_len = bytes.len() as u64;
-        let mut c = ByteCursor::new(&bytes, true);
+        let mut file = File::open(path)?;
+        let file_len = file.metadata()?.len();
+        // Fixed signature, UTF-16LE type name, two versions and memory length.
+        let mut header = [0; 13 + 2 * LOF_TYPE_NAME.len() + 5 + 5 + 9];
+        file.read_exact(&mut header)?;
+        let mut c = ByteCursor::new(&header, true);
 
         // ---- Part 1: header (Java LOFReader.checkForLofLayout) ----
         if c.read_i32("LOF header magic")? as u32 != LOF_MAGIC_BYTE {
@@ -12885,17 +13082,16 @@ impl FormatReader for LofReader {
             ));
         }
         let data_offset = c.pos() as u64;
-        let pixel_memory_present = memory_size > 0;
-
-        // ---- Part 2: memory block (raw pixel data) ----
-        c.skip(memory_size as usize);
-        if c.pos() >= c.len() {
-            return Err(BioFormatsError::Format(
-                "Not a valid Leica LOF file (xml section not found)".into(),
-            ));
+        // Skip the pixel data without loading it into memory. The XML
+        // header occupies 13 bytes, followed by its UTF-16LE code units.
+        let end_pointer = data_offset + memory_size as u64;
+        if end_pointer + 13 > file_len {
+            return Err(BioFormatsError::Format("LOF XML header missing".into()));
         }
-
-        // ---- Part 3: XML ----
+        let mut xml_header = [0; 13];
+        file.seek(SeekFrom::Start(end_pointer))?;
+        file.read_exact(&mut xml_header)?;
+        let mut c = ByteCursor::new(&xml_header, true);
         if c.read_i32("LOF xml magic")? as u32 != LOF_MAGIC_BYTE {
             return Err(BioFormatsError::Format(
                 "Not a valid Leica LOF file (error at xml section)".into(),
@@ -12908,32 +13104,39 @@ impl FormatReader for LofReader {
             ));
         }
         let xml_length = c.read_i32("LOF xml length")?;
-        let lof_xml = c.read_utf16(xml_length, "LOF xml content")?;
+        let xml_bytes = usize::try_from(xml_length)
+            .ok()
+            .and_then(|n| n.checked_mul(2))
+            .filter(|&n| n as u64 <= file_len - end_pointer - 13)
+            .ok_or_else(|| BioFormatsError::Format("Invalid LOF XML length".into()))?;
+        let mut xml = vec![0; xml_bytes];
+        file.read_exact(&mut xml)?;
+        let lof_xml = ByteCursor::new(&xml, true).read_utf16(xml_length, "LOF xml content")?;
 
         // Translate the Leica <ImageDescription> into core metadata.
         let info = lof_translate_metadata(&lof_xml)?;
 
-        self.path = Some(path.to_path_buf());
+        self.file = Some(file);
         self.meta = Some(info.meta);
         self.ome = Some(info.ome);
         self.data_offset = data_offset;
-        self.end_pointer = file_len;
+        self.end_pointer = end_pointer;
         self.tile_count = info.tile_count.max(1);
         self.tile_bytes_inc = info.tile_bytes_inc;
-        self.pixel_memory_present = pixel_memory_present;
+        self.row_stride = info.row_stride;
         self.current_series = 0;
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.file = None;
         self.meta = None;
         self.ome = None;
         self.data_offset = 0;
         self.end_pointer = 0;
         self.tile_count = 1;
         self.tile_bytes_inc = 0;
-        self.pixel_memory_present = false;
+        self.row_stride = 0;
         self.current_series = 0;
         Ok(())
     }
@@ -12969,76 +13172,8 @@ impl FormatReader for LofReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self
-            .meta
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?
-            .clone();
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-
-        let bytes = meta.pixel_type.bytes_per_sample();
-        let rgb_channel_count = if meta.is_rgb {
-            meta.size_c.max(1) as usize
-        } else {
-            1
-        };
-        let bpp = bytes * rgb_channel_count;
-        let plane_size = (meta.size_x as u64) * (meta.size_y as u64) * bpp as u64;
-        let plane_bytes = plane_size as usize;
-
-        // Java only records an offset when memorySize > 0. Without one,
-        // openBytes treats the file as truncated and returns fill-color planes.
-        if !self.pixel_memory_present {
-            return Ok(vec![0u8; plane_bytes]);
-        }
-
-        // Java row-padding (bytesToSkip) calculation.
-        let mut bytes_to_skip: i64 = self.end_pointer as i64
-            - self.data_offset as i64
-            - plane_size as i64 * meta.image_count as i64;
-        if plane_size == 0 || bytes_to_skip % plane_size as i64 != 0 {
-            bytes_to_skip = 0;
-        }
-        if meta.size_y > 0 {
-            bytes_to_skip /= meta.size_y as i64;
-        } else {
-            bytes_to_skip = 0;
-        }
-        if meta.size_x % 4 == 0 {
-            bytes_to_skip = 0;
-        }
-        let bytes_to_skip = bytes_to_skip.max(0) as u64;
-
-        let start = self.seek_start_of_plane(plane_index, plane_size)
-            + bytes_to_skip * meta.size_y as u64 * plane_index as u64;
-
-        // Truncated file: imitate LAS AF and return a blank (fill-0) plane.
-        if start.saturating_add(plane_size) > self.end_pointer {
-            return Ok(vec![0u8; plane_bytes]);
-        }
-
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(start))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        if bytes_to_skip == 0 {
-            f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        } else {
-            let row_bytes = meta.size_x as usize * bpp;
-            for row in 0..meta.size_y as usize {
-                f.read_exact(&mut buf[row * row_bytes..(row + 1) * row_bytes])
-                    .map_err(BioFormatsError::Io)?;
-                f.seek(SeekFrom::Current(bytes_to_skip as i64))
-                    .map_err(BioFormatsError::Io)?;
-            }
-        }
-        if meta.is_rgb && rgb_channel_count == 3 && lof_meta_inverse_rgb(&meta) {
-            lof_bgr_to_rgb(&mut buf, bytes);
-        }
-        Ok(buf)
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -13049,14 +13184,46 @@ impl FormatReader for LofReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let spp = if meta.is_rgb {
-            meta.size_c.max(1) as usize
-        } else {
-            1
-        };
-        crop_full_plane("Leica LOF", &full, meta, spp, x, y, w, h)
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        crate::common::region::validate_region("Leica LOF", meta.size_x, meta.size_y, x, y, w, h)?;
+        let bytes = meta.pixel_type.bytes_per_sample();
+        let channels = if meta.is_rgb { meta.size_c.max(1) } else { 1 };
+        let bpp = bytes as u64 * u64::from(channels);
+        let overflow = || BioFormatsError::Format("LOF pixel layout overflow".into());
+        let packed = u64::from(meta.size_x)
+            .checked_mul(bpp)
+            .ok_or_else(overflow)?;
+        // Use the Y dimension increment. The XML length is unrelated to row padding.
+        let stride = self.row_stride.max(packed);
+        let plane_size = stride
+            .checked_mul(u64::from(meta.size_y))
+            .ok_or_else(overflow)?;
+        let start = self.seek_start_of_plane(plane_index, plane_size)?;
+        let row_bytes = usize::try_from(u64::from(w) * bpp).map_err(|_| overflow())?;
+        let mut out = vec![0; row_bytes.checked_mul(h as usize).ok_or_else(overflow)?];
+        // Unavailable planes are blank. Never substitute XML bytes for missing pixels.
+        if start
+            .checked_add(plane_size - (stride - packed))
+            .ok_or_else(overflow)?
+            > self.end_pointer
+        {
+            return Ok(out);
+        }
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        crate::common::io::read_raw_rows(
+            file,
+            start + u64::from(y) * stride + u64::from(x) * bpp,
+            stride,
+            row_bytes,
+            &mut out,
+        )?;
+        if channels == 3 && lof_meta_inverse_rgb(meta) {
+            lof_bgr_to_rgb(&mut out, bytes);
+        }
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -13100,6 +13267,7 @@ impl FormatReader for LofReader {
 /// Core metadata derived from a LOF `<ImageDescription>`.
 #[cfg(feature = "gpl")]
 struct LofImageInfo {
+    row_stride: u64,
     meta: ImageMetadata,
     ome: OmeImage,
     tile_count: u32,
@@ -13191,6 +13359,7 @@ fn lof_translate_metadata(xml: &str) -> Result<LofImageInfo> {
         ));
     }
 
+    let mut row_stride = 0;
     let mut tile_count: u32 = 1;
     let mut tile_bytes_inc: u64 = 0;
     let mut extras: u64 = 1;
@@ -13231,6 +13400,7 @@ fn lof_translate_metadata(xml: &str) -> Result<LofImageInfo> {
                     }
                 } else {
                     size_y = len;
+                    row_stride = n_bytes;
                     physical_size_y = phys;
                 }
             }
@@ -13282,7 +13452,10 @@ fn lof_translate_metadata(xml: &str) -> Result<LofImageInfo> {
     let size_y = size_y.max(1);
 
     let rgb_channel_count = if is_rgb { size_c } else { 1 };
-    let image_count = size_z * size_t * (size_c / rgb_channel_count.max(1)).max(1);
+    let image_count = size_z
+        .checked_mul(size_t)
+        .and_then(|n| n.checked_mul((size_c / rgb_channel_count.max(1)).max(1)))
+        .ok_or_else(|| BioFormatsError::Format("LOF plane count overflow".into()))?;
 
     let mut series_metadata = HashMap::new();
     for (channel_index, channel_node) in channel_nodes.iter().enumerate() {
@@ -13333,6 +13506,7 @@ fn lof_translate_metadata(xml: &str) -> Result<LofImageInfo> {
     };
 
     Ok(LofImageInfo {
+        row_stride,
         meta,
         ome,
         tile_count,

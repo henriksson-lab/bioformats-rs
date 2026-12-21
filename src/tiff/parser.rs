@@ -25,11 +25,17 @@ pub struct TiffParser<R: Read + Seek> {
     /// otherwise accumulate gigabytes of clamped "rest of file" values; this caps
     /// total parse allocation. Reset at the start of `read_ifds`.
     ifd_value_budget: u64,
+    // SubIFDs can share a ColorMap with the main chain or each other.
+    // Avoid keeping a discarded directory's allocation alive.
+    shared_palettes: HashMap<(u64, u64), std::sync::Weak<[u16]>>,
 }
 
 /// Total bytes allowed for out-of-line IFD value arrays while parsing one IFD
 /// chain. Real files use kilobytes-to-low-megabytes; this is a generous backstop.
 const IFD_VALUE_BUDGET: u64 = 256 << 20; // 256 MiB
+
+// Offset and SHORT count identify a palette within a single file.
+type PaletteLocations = HashMap<(u64, u64), usize>;
 
 impl<R: Read + Seek> TiffParser<R> {
     /// Parse the TIFF/BigTIFF file header.
@@ -99,13 +105,16 @@ impl<R: Read + Seek> TiffParser<R> {
             variant,
             first_ifd_offset,
             ifd_value_budget: IFD_VALUE_BUDGET,
+            shared_palettes: HashMap::new(),
         })
     }
 
     /// Read all IFDs in the main IFD chain.
     pub fn read_ifds(&mut self) -> Result<Vec<Ifd>> {
         self.ifd_value_budget = IFD_VALUE_BUDGET;
-        let mut ifds = Vec::new();
+        self.shared_palettes.clear();
+        let mut ifds: Vec<Ifd> = Vec::new();
+        let mut palettes = HashMap::new();
         let mut offset = self.first_ifd_offset;
         let mut visited_offsets = HashSet::new();
         let file_len = self.file_len()?;
@@ -123,7 +132,7 @@ impl<R: Read + Seek> TiffParser<R> {
                     offset
                 )));
             }
-            match self.read_ifd(offset) {
+            match self.read_directory(offset, Some((&mut palettes, &mut ifds)), false) {
                 Ok((ifd, next)) => {
                     ifds.push(ifd);
                     offset = next;
@@ -140,6 +149,19 @@ impl<R: Read + Seek> TiffParser<R> {
 
     /// Read one IFD at `offset`; return the IFD and the offset of the next IFD.
     pub fn read_ifd(&mut self, offset: u64) -> Result<(Ifd, u64)> {
+        self.read_directory(offset, None, false)
+    }
+
+    pub(super) fn read_sub_ifd(&mut self, offset: u64) -> Result<(Ifd, u64)> {
+        self.read_directory(offset, None, true)
+    }
+
+    fn read_directory(
+        &mut self,
+        offset: u64,
+        mut chain: Option<(&mut PaletteLocations, &mut [Ifd])>,
+        sub_ifd: bool,
+    ) -> Result<(Ifd, u64)> {
         let file_len = self.file_len()?;
         if offset >= file_len {
             return Err(BioFormatsError::Format(format!(
@@ -214,6 +236,56 @@ impl<R: Read + Seek> TiffParser<R> {
 
             if Self::ifd_type_size(type_code).is_none() {
                 continue;
+            }
+            // Keep single-use tags as Short. Promote the first copy only
+            // when a later directory references the same external palette.
+            // Charging the same bytes per plane truncates deep stacks.
+            if tag == super::ifd::tag::COLOR_MAP
+                && type_code == 3
+                && count > 4
+                && !entries.contains_key(&tag)
+            {
+                if let Some((locations, previous)) = &mut chain {
+                    let index = *locations
+                        .entry((value_or_offset, count))
+                        .or_insert(previous.len());
+                    if let Some(original) = previous
+                        .get_mut(index)
+                        .and_then(|ifd| ifd.entries.get_mut(&tag))
+                    {
+                        if let IfdValue::Short(values) = original {
+                            let shared = std::sync::Arc::from(std::mem::take(values));
+                            self.shared_palettes.insert(
+                                (value_or_offset, count),
+                                std::sync::Arc::downgrade(&shared),
+                            );
+                            *original = IfdValue::SharedShort(shared);
+                        }
+                        entries.insert(tag, original.clone());
+                        continue;
+                    }
+                } else if sub_ifd {
+                    let key = (value_or_offset, count);
+                    if let Some(shared) = self
+                        .shared_palettes
+                        .get(&key)
+                        .and_then(std::sync::Weak::upgrade)
+                    {
+                        entries.insert(tag, IfdValue::SharedShort(shared));
+                        continue;
+                    }
+                    let value =
+                        self.read_ifd_value(type_code, count, value_or_offset, &value_bytes)?;
+                    if let IfdValue::Short(values) = value {
+                        let shared = std::sync::Arc::from(values);
+                        self.shared_palettes
+                            .insert(key, std::sync::Arc::downgrade(&shared));
+                        entries.insert(tag, IfdValue::SharedShort(shared));
+                    } else {
+                        entries.insert(tag, value);
+                    }
+                    continue;
+                }
             }
             let value = self.read_ifd_value(type_code, count, value_or_offset, &value_bytes)?;
             // Java TiffParser keeps the first occurrence of a duplicate tag

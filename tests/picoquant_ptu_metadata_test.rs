@@ -217,47 +217,75 @@ fn indexed_offset_histogram_ptu() -> Vec<u8> {
 }
 
 #[test]
-fn picoquant_ptu_rejects_picoharp_marker_raster_candidates_without_hydraharp_inference() {
-    for (code, label) in [(0x0001_0203, "PicoHarp T2"), (0x0001_0303, "PicoHarp T3")] {
-        let path = tmp(label);
+fn picoquant_rejects_hydraharp_packing_for_picoharp() {
+    for code in [0x0001_0203, 0x0001_0303] {
+        let path = tmp("mismatched.ptu");
         std::fs::write(&path, picoharp_marker_raster_candidate(code)).unwrap();
-
         let mut reader = bioformats::formats::gpl::spm::PicoQuantReader::new();
         reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert!(matches!(
-            meta.series_metadata.get("ptu.tttr_record_type"),
-            Some(MetadataValue::String(value)) if value == label
-        ));
-        assert!(matches!(
-            meta.series_metadata.get("ptu.tttr_record_layout"),
-            Some(MetadataValue::String(value)) if value == "picoharp"
-        ));
-        assert!(matches!(
-            meta.series_metadata.get("ptu.tttr_marker_raster_layout"),
-            Some(MetadataValue::Bool(false))
-        ));
-        assert!(matches!(
-            meta.series_metadata.get("ptu.reconstruction_unsupported"),
-            Some(MetadataValue::String(value))
-                if value.contains(label)
-                    && value.contains("not present in the local Bio-Formats Java reader set")
-                    && value.contains("not inferred from HydraHarp-compatible bit packing")
-        ));
-
-        let err = reader.open_bytes(0).unwrap_err();
         assert!(
-            matches!(
-                err,
-                BioFormatsError::UnsupportedFormat(ref message)
-                    if message.contains(label)
-                        && message.contains("not inferred from HydraHarp-compatible bit packing")
-            ),
-            "{err:?}"
+            matches!(reader.open_bytes(0), Err(BioFormatsError::UnsupportedFormat(message)) if message.contains("PicoHarp"))
         );
-
-        let _ = std::fs::remove_file(path);
+        std::fs::remove_file(path).unwrap();
     }
+}
+
+#[test]
+fn picoharp_t3_wraps_sync_and_routes_detector_lifetime_counts() {
+    // Detector inputs 1 and 2, two lifetime bins. Markers use inputs 1 and 3.
+    // The first line spans ticks 65532..65540. Its two photons on input 1
+    // are both before the midpoint and the input 2 photon comes after it.
+    let records = [
+        0xf001_fffcu32,
+        0x1001_fffd,
+        0x1000_fffe,
+        0xf000_0000,
+        0x2800_0002,
+        0xf004_0004,
+        0xf008_0005,
+        0xf001_0006,
+        0x1fff_0009,
+        0xf004_000a,
+    ];
+    let mut out = b"PQTTTR\0\x00".to_vec();
+    out.extend_from_slice(b"1.0\0\0\0\0\0");
+    for (name, value) in [
+        ("ImgHdr_PixX", 2),
+        ("ImgHdr_PixY", 1),
+        ("ImgHdr_Frame", 4),
+        ("TTResult_NumberOfRecords", records.len() as i64),
+        ("TTResultFormat_TTTRRecType", 0x0001_0303),
+        ("ImgHdr_LineStart", 1),
+        ("ImgHdr_LineStop", 3),
+        ("ImgHdr_DetectorChannels", 2),
+        ("ImgHdr_LifetimeBins", 2),
+        ("ImgHdr_LifetimeBinWidth", 2048),
+    ] {
+        append_ptu_int_tag(&mut out, name, value);
+    }
+    append_ptu_tag(&mut out, "Header_End", -1, PTU_TAG_EMPTY8, 0);
+    out.extend(records.into_iter().flat_map(u32::to_le_bytes));
+    let path = tmp("t3-wrap.ptu");
+    std::fs::write(&path, out).unwrap();
+    let mut reader = bioformats::formats::gpl::spm::PicoQuantReader::new();
+    reader.set_id(&path).unwrap();
+    assert_eq!((reader.metadata().size_c, reader.metadata().size_t), (4, 2));
+    for plane in 0..8 {
+        let counts = match plane {
+            0 => [2u32, 0],
+            3 | 5 => [0, 1],
+            _ => [0, 0],
+        };
+        assert_eq!(
+            reader.open_bytes(plane).unwrap(),
+            counts
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            "plane {plane}"
+        );
+    }
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -345,7 +373,9 @@ fn picoquant_ptu_recognizes_non_hydraharp_tttr_record_metadata_before_marker_rec
             meta.series_metadata.get("ptu.tttr_record_layout_source"),
             Some(MetadataValue::String(value)) if value == "TTResultFormat_TTTRRecType"
         ));
-        let expected_layout_provenance = if family == "PicoHarp" {
+        let expected_layout_provenance = if code == 0x0001_0303 {
+            "PicoHarp T3 record layout"
+        } else if family == "PicoHarp" {
             "PicoHarp marker-raster pixel reconstruction is disabled"
         } else {
             "supported local HydraHarp-compatible record path"
@@ -372,14 +402,14 @@ fn picoquant_ptu_recognizes_non_hydraharp_tttr_record_metadata_before_marker_rec
         ));
         assert!(matches!(
             meta.series_metadata.get("ptu.tttr_marker_raster_layout"),
-            Some(MetadataValue::Bool(value)) if *value == (family != "PicoHarp")
+            Some(MetadataValue::Bool(value)) if *value == (code != 0x0001_0203)
         ));
         assert!(matches!(
             meta.series_metadata.get("ptu.tttr_record_type_code_hex"),
             Some(MetadataValue::String(value)) if value == &format!("0x{code:08x}")
         ));
 
-        if family == "PicoHarp" {
+        if code == 0x0001_0203 {
             assert!(matches!(
                 meta.series_metadata.get("ptu.reconstruction_unsupported"),
                 Some(MetadataValue::String(value))
@@ -397,7 +427,7 @@ fn picoquant_ptu_recognizes_non_hydraharp_tttr_record_metadata_before_marker_rec
         }
 
         let err = reader.open_bytes(0).unwrap_err();
-        let expected_message = if family == "PicoHarp" {
+        let expected_message = if code == 0x0001_0203 {
             "recognized for metadata only"
         } else {
             "missing line-start marker"
@@ -1311,4 +1341,64 @@ fn picoquant_ptu_rejects_histogram_payload_offset_past_payload() {
     );
 
     let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn hydraharp_v1_wrap_and_incomplete_scans() {
+    for (record_type, period) in [(0x0001_0204, 33_552_000u32), (0x0001_0304, 1024u32)] {
+        let start = 0x8200_0000 | (period - 4);
+        let stop = 0x8400_0000 | 6;
+        let wrap = 0xfe00_0000 | 3;
+        for (height, sin, records, expected) in [
+            (1, 0, vec![start, wrap, 0, stop], None),
+            (
+                2,
+                0,
+                vec![start, wrap, 0, stop],
+                Some("complete marker-delimited"),
+            ),
+            (
+                1,
+                0,
+                vec![start, start, wrap, 0, stop],
+                Some("repeated line-start"),
+            ),
+            (1, 1, vec![start, wrap, 0, stop], Some("sinusoidal")),
+        ] {
+            let mut out = b"PQTTTR\0\x00".to_vec();
+            out.extend_from_slice(b"1.0\0\0\0\0\0");
+            for (name, value) in [
+                ("ImgHdr_PixX", 2),
+                ("ImgHdr_PixY", height),
+                ("ImgHdr_Frame", 4),
+                ("ImgHdr_SinCorrection", sin),
+                ("TTResult_NumberOfRecords", records.len() as i64),
+                ("TTResultFormat_TTTRRecType", record_type),
+                ("ImgHdr_LineStart", 1),
+                ("ImgHdr_LineStop", 2),
+            ] {
+                append_ptu_int_tag(&mut out, name, value);
+            }
+            append_ptu_tag(&mut out, "Header_End", -1, PTU_TAG_EMPTY8, 0);
+            out.extend(records.into_iter().flat_map(u32::to_le_bytes));
+            let path = tmp("hydra_v1.ptu");
+            std::fs::write(&path, out).unwrap();
+            let mut reader = bioformats::formats::gpl::spm::PicoQuantReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.metadata().image_count, 1);
+            if let Some(reason) = expected {
+                assert!(reader
+                    .open_bytes(0)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(reason));
+            } else {
+                assert_eq!(
+                    reader.open_bytes_region(0, 0, 0, 1, 1).unwrap(),
+                    1u32.to_le_bytes()
+                );
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 }

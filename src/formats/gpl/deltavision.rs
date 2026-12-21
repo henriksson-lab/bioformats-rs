@@ -5,7 +5,7 @@
 //!
 //! Magic: int16 at offset 96 == -16224 (bytes [0xA0, 0xC0] little-endian).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -404,12 +404,14 @@ fn read_extended_headers(
 
     let mut headers = Vec::with_capacity(image_count as usize);
     let mut raw = [0u8; 56];
-    for i in 0..image_count as u64 {
-        f.seek(SeekFrom::Start(
-            HEADER_SIZE as u64 + int_bytes + i * section_bytes,
-        ))
-        .map_err(BioFormatsError::Io)?;
-        f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
+    f.seek(SeekFrom::Start(HEADER_SIZE as u64 + int_bytes))?;
+    let mut input = std::io::BufReader::new(f);
+    let gap = (section_bytes - raw.len() as u64) as i64;
+    for i in 0..image_count {
+        if i > 0 && gap > 0 {
+            input.seek_relative(gap)?;
+        }
+        input.read_exact(&mut raw)?;
         let mut values = [0.0f32; 14];
         for (j, value) in values.iter_mut().enumerate() {
             let off = j * 4;
@@ -430,8 +432,11 @@ fn stage_key(hdr: &DvExtendedHeader) -> (u32, u32) {
 }
 
 fn stage_ordering(extended_headers: &[DvExtendedHeader], series_count: u32) -> StageOrdering {
-    let mut unique_x = Vec::<u32>::new();
-    let mut unique_y = Vec::<u32>::new();
+    if series_count <= 1 {
+        return normalize_stage_ordering(StageOrdering::default(), series_count);
+    }
+    let mut unique_x = HashSet::new();
+    let mut unique_y = HashSet::new();
     let mut x_values = Vec::<f32>::new();
     let mut y_values = Vec::<f32>::new();
     let mut has_zero_x = false;
@@ -440,8 +445,7 @@ fn stage_ordering(extended_headers: &[DvExtendedHeader], series_count: u32) -> S
     for h in extended_headers {
         if h.stage_x.abs() > f32::EPSILON {
             let bits = h.stage_x.to_bits();
-            if !unique_x.contains(&bits) {
-                unique_x.push(bits);
+            if unique_x.insert(bits) && x_values.len() < 2 {
                 x_values.push(h.stage_x);
             }
         } else {
@@ -450,8 +454,7 @@ fn stage_ordering(extended_headers: &[DvExtendedHeader], series_count: u32) -> S
 
         if h.stage_y.abs() > f32::EPSILON {
             let bits = h.stage_y.to_bits();
-            if !unique_y.contains(&bits) {
-                unique_y.push(bits);
+            if unique_y.insert(bits) && y_values.len() < 2 {
                 y_values.push(h.stage_y);
             }
         } else {
@@ -577,18 +580,12 @@ fn older_position_series_count(
         time_positions.push(first_key);
     }
 
-    let mut unique = Vec::new();
-    for key in &time_positions {
-        if !unique.contains(key) {
-            unique.push(*key);
-        }
-    }
-    let n = unique.len() as u32;
+    let n = time_positions.iter().collect::<HashSet<_>>().len() as u32;
     if n <= 1 || n >= size_t || size_t % n != 0 {
         return 1;
     }
     for (i, key) in time_positions.iter().enumerate() {
-        if *key != unique[i % unique.len()] {
+        if *key != time_positions[i % n as usize] {
             return 1;
         }
     }
@@ -882,9 +879,12 @@ impl DeltavisionReader {
                 }
                 // Image properties
                 else if key == "Pixel Size" {
-                    let pixel_sizes: Vec<&str> = value.split(' ').collect();
-                    for (q, raw) in pixel_sizes.iter().enumerate() {
-                        let size = raw.trim().parse::<f64>().ok();
+                    for (q, raw) in value.split_whitespace().take(3).enumerate() {
+                        let Ok(v) = raw.parse::<f64>() else { continue };
+                        if !v.is_finite() || v <= 0.0 {
+                            continue;
+                        }
+                        let size = Some(v);
                         match q {
                             0 => log.physical_size_x = size,
                             1 => log.physical_size_y = size,
@@ -1140,15 +1140,19 @@ impl FormatReader for DeltavisionReader {
         let channels = num_waves;
 
         let panels = num_panels.max(1);
-        let logical_planes_per_z = channels.max(1) * num_times.max(1);
-        let raw_size_z = (num_z / (logical_planes_per_z * panels).max(1)).max(1);
-        let raw_image_count = raw_size_z * channels * num_times;
+        let planes_per_z = channels
+            .checked_mul(num_times)
+            .and_then(|n| n.checked_mul(panels))
+            .ok_or_else(|| {
+                BioFormatsError::InvalidData("DeltaVision plane count overflow".into())
+            })?;
+        let raw_size_z = (num_z / planes_per_z).max(1);
 
         let extended_headers = read_extended_headers(
             &mut f,
             le,
             ext_hdr_size,
-            raw_image_count * panels,
+            raw_size_z * planes_per_z,
             ints_per_section,
             floats_per_section,
         )?;
@@ -1358,39 +1362,8 @@ impl FormatReader for DeltavisionReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let bps = meta.pixel_type.bytes_per_sample();
-        let samples = self.samples_per_pixel as usize;
-        let row_bytes = meta.size_x as usize * samples * bps;
-        let plane_bytes = row_bytes * meta.size_y as usize;
-        let (z, c, t) = raster_to_zct(plane_index, meta);
-        let file_plane_index = self.file_plane_index(z, c, t, meta);
-        let offset = self.data_offset + file_plane_index * plane_bytes as u64;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut stored = vec![0u8; plane_bytes];
-        if offset < file_len {
-            let available = (file_len - offset).min(plane_bytes as u64) as usize;
-            f.read_exact(&mut stored[..available])
-                .map_err(BioFormatsError::Io)?;
-        }
-
-        let mut buf = vec![0u8; plane_bytes];
-        for y in 0..meta.size_y as usize {
-            let src = y * row_bytes;
-            let dst = (meta.size_y as usize - 1 - y) * row_bytes;
-            buf[dst..dst + row_bytes].copy_from_slice(&stored[src..src + row_bytes]);
-        }
-        Ok(buf)
+        let (w, h) = (self.metadata().size_x, self.metadata().size_y);
+        self.open_bytes_region(plane_index, 0, 0, w, h)
     }
 
     fn open_bytes_region(
@@ -1401,21 +1374,70 @@ impl FormatReader for DeltavisionReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.series.get(self.current_series).unwrap();
-        if x.checked_add(w).is_none_or(|end| end > meta.size_x)
-            || y.checked_add(h).is_none_or(|end| end > meta.size_y)
-        {
-            return Err(BioFormatsError::InvalidData("region out of bounds".into()));
+        let meta = self
+            .series
+            .get(self.current_series)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        let spp = self.samples_per_pixel as usize;
-        let bps = meta.pixel_type.bytes_per_sample();
-        let row = meta.size_x as usize * spp * bps;
-        let out_row = w as usize * spp * bps;
-        let mut out = Vec::with_capacity(h as usize * out_row);
-        for r in 0..h as usize {
-            let src = &full[(y as usize + r) * row..];
-            out.extend_from_slice(&src[x as usize * spp * bps..x as usize * spp * bps + out_row]);
+
+        crate::common::region::validate_region(
+            "DeltaVision",
+            meta.size_x,
+            meta.size_y,
+            x,
+            y,
+            w,
+            h,
+        )?;
+        let bpp = self.samples_per_pixel as u64 * meta.pixel_type.bytes_per_sample() as u64;
+        let stride = u64::from(meta.size_x) * bpp;
+        let (z, c, t) = raster_to_zct(plane_index, meta);
+        let plane = self.file_plane_index(z, c, t, meta);
+        let overflow =
+            || BioFormatsError::InvalidData("DeltaVision offset or length overflow".into());
+        // The first stored row is at the bottom of the requested rectangle.
+        let start = plane
+            .checked_mul(u64::from(meta.size_y))
+            .and_then(|n| n.checked_add(u64::from(meta.size_y - y - h)))
+            .and_then(|n| n.checked_mul(stride))
+            .and_then(|n| n.checked_add(u64::from(x) * bpp))
+            .and_then(|n| n.checked_add(self.data_offset))
+            .ok_or_else(overflow)?;
+        let row_bytes = usize::try_from(u64::from(w) * bpp).map_err(|_| overflow())?;
+        let len = row_bytes
+            .checked_mul(h as usize)
+            .filter(|n| *n <= isize::MAX as usize)
+            .ok_or_else(overflow)?;
+        let mut f = File::open(self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?)?;
+        let mut out = vec![0; len];
+        // Preserve the available prefix of a truncated row, including partial samples.
+        let available = f.metadata()?.len().saturating_sub(start);
+        let full_rows = (available / stride).min(u64::from(h));
+        let full_len = full_rows as usize * row_bytes;
+        if full_len > 0 {
+            crate::common::io::read_raw_rows(
+                &mut f,
+                start,
+                stride,
+                row_bytes,
+                &mut out[..full_len],
+            )?;
+        }
+        if full_rows < u64::from(h) {
+            let tail = (available % stride).min(row_bytes as u64) as usize;
+            if tail > 0 {
+                f.seek(SeekFrom::Start(start + full_rows * stride))?;
+                f.read_exact(&mut out[full_len..full_len + tail])?;
+            }
+        }
+        let (top, bottom) = out.split_at_mut((h as usize / 2) * row_bytes);
+        for (a, b) in top
+            .chunks_exact_mut(row_bytes)
+            .zip(bottom.rchunks_exact_mut(row_bytes))
+        {
+            a.swap_with_slice(b);
         }
         Ok(out)
     }
@@ -1452,9 +1474,9 @@ impl FormatReader for DeltavisionReader {
             }
         };
         // DeltaVision pixel_spacing is stored in µm
-        img.physical_size_x = get_f("pixel_spacing_x");
-        img.physical_size_y = get_f("pixel_spacing_y");
-        img.physical_size_z = get_f("pixel_spacing_z");
+        img.physical_size_x = get_f("pixel_spacing_x").filter(|v| v.is_finite() && *v > 0.0);
+        img.physical_size_y = get_f("pixel_spacing_y").filter(|v| v.is_finite() && *v > 0.0);
+        img.physical_size_z = get_f("pixel_spacing_z").filter(|v| v.is_finite() && *v > 0.0);
         if !self.extended_headers.is_empty() {
             let metadata_series = self.stage_metadata_series_index(self.current_series);
             let mut exposure_by_channel = vec![None; meta.size_c as usize];
@@ -1964,6 +1986,29 @@ mod tests {
             Err(BioFormatsError::PlaneOutOfRange(1))
         ));
 
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn cropped_uint16_preserves_partial_samples_and_flips_only_requested_rows() {
+        let data: Vec<u8> = (1..=15).collect();
+        let path =
+            write_synthetic_dv_with_header("crop_partial", 3, 4, 1, 6, 1, 0, 1, &[&data], |hdr| {
+                hdr[40..44].copy_from_slice(&0.25f32.to_le_bytes());
+                hdr[44..48].copy_from_slice(&f32::NAN.to_le_bytes());
+            });
+        let mut reader = DeltavisionReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 1, 2, 2).unwrap(),
+            [15, 0, 0, 0, 9, 10, 11, 12]
+        );
+        assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [0, 0]);
+        assert!(reader.open_bytes_region(0, 0, 0, 0, 1).is_err());
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].physical_size_x, Some(0.25));
+        assert_eq!(ome.images[0].physical_size_y, None);
+        assert_eq!(ome.images[0].physical_size_z, None);
         fs::remove_file(path).ok();
     }
 

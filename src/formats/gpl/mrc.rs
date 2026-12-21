@@ -4,14 +4,14 @@
 //! Header is exactly 1024 bytes.
 
 use std::fs::File;
-use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::validate_region;
 use crate::common::writer::FormatWriter;
 
 // ---- header -----------------------------------------------------------------
@@ -317,33 +317,6 @@ fn parse_header(buf: &[u8]) -> Result<MrcHeader> {
     })
 }
 
-/// Whether the pixel type is signed (used for the EMAN2 min/max correction).
-fn pixel_type_is_signed(pt: PixelType) -> bool {
-    matches!(pt, PixelType::Int8 | PixelType::Int16 | PixelType::Int32)
-}
-
-/// Apply the EMAN2 unsigned-data correction from MRCReader.java: if the stored
-/// data min/max fall outside the signed pixel-type range, promote INT16→UINT16
-/// and INT32→UINT32.
-fn correct_eman2_pixel_type(pt: PixelType, min_value: f64, max_value: f64) -> PixelType {
-    let bytes = pt.bytes_per_sample() as f64;
-    let range = 2f64.powf(bytes * 8.0) - 1.0;
-    let signed = pixel_type_is_signed(pt);
-    let pixel_type_min = if signed { -(range / 2.0) } else { 0.0 };
-    let pixel_type_max = pixel_type_min + range;
-
-    // Java: if (pixelTypeMax < maxValue || pixelTypeMin > minValue && signed)
-    if pixel_type_max < max_value || (pixel_type_min > min_value && signed) {
-        match pt {
-            PixelType::Int16 => PixelType::Uint16,
-            PixelType::Int32 => PixelType::Uint32,
-            other => other,
-        }
-    } else {
-        pt
-    }
-}
-
 fn valid_axis_permutation(mapc: i32, mapr: i32, maps: i32) -> bool {
     matches!(
         (mapc, mapr, maps),
@@ -363,13 +336,11 @@ fn pixel_type_from_mode(mode: i32, imod_stamp: u32, imod_flags: i32) -> PixelTyp
         }
         1 => PixelType::Int16,
         2 => PixelType::Float32,
-        3 => PixelType::Uint32, // complex16 → treated as uint32 here
-        4 => PixelType::Float64,
+        3 => PixelType::Int16, // real and imaginary components
+        4 => PixelType::Float32,
         6 => PixelType::Uint16,
         16 => PixelType::Uint8, // RGB uint8 (3-channel)
-        // MRCReader.java has no default case. Unknown modes leave
-        // CoreMetadata.pixelType at Java's default integer value 0, i.e. INT8.
-        _ => PixelType::Int8,
+        _ => unreachable!("checked by plausible_mode"),
     }
 }
 
@@ -381,9 +352,9 @@ fn mode_from_pixel_type(pt: PixelType, is_rgb: bool) -> i32 {
         PixelType::Uint8 | PixelType::Int8 => 0,
         PixelType::Int16 => 1,
         PixelType::Float32 => 2,
-        PixelType::Float64 => 4,
+
         PixelType::Uint16 => 6,
-        _ => 2,
+        _ => unreachable!("validated MRC writer type"),
     }
 }
 
@@ -391,18 +362,18 @@ fn mode_from_pixel_type(pt: PixelType, is_rgb: bool) -> i32 {
 
 pub struct MrcReader {
     path: Option<PathBuf>,
+    file: Option<File>,
     meta: Option<ImageMetadata>,
     data_offset: u64,
-    flip_y: bool,
 }
 
 impl MrcReader {
     pub fn new() -> Self {
         MrcReader {
             path: None,
+            file: None,
             meta: None,
             data_offset: 0,
-            flip_y: true,
         }
     }
 }
@@ -431,42 +402,47 @@ impl FormatReader for MrcReader {
         if header.len() >= 212 && &header[208..212] == b"MAP " {
             return true;
         }
-        // Older MRC / IMOD: check for reasonable NX/NY/NZ in first 12 bytes
-        if header.len() >= 12 {
-            if header.len() >= 16 {
-                let dib_header_size =
-                    u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-                let dib_planes = u16::from_le_bytes([header[12], header[13]]);
-                let dib_bpp = u16::from_le_bytes([header[14], header[15]]);
-                if matches!(dib_header_size, 40 | 108 | 124)
-                    && dib_planes == 1
-                    && matches!(dib_bpp, 1 | 4 | 8 | 16 | 24 | 32)
-                {
-                    return false;
-                }
-            }
-            let nx = i32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-            let ny = i32::from_le_bytes([header[4], header[5], header[6], header[7]]);
-            let nz = i32::from_le_bytes([header[8], header[9], header[10], header[11]]);
-            if nx > 0 && nx < 65536 && ny > 0 && ny < 65536 && nz > 0 && nz < 65536 {
-                return true;
-            }
+        // A legacy header has no MAP signature. Dimensions alone also
+        // match Leica LOF, whose UTF-16 type name falls in the mode field.
+        // Explicit MRC extensions still allow legacy vendor-specific modes.
+        if header.len() < 16 {
+            return false;
         }
-        false
+        [read_i32_le, read_i32_be].into_iter().any(|read| {
+            plausible_mode(read(header, 12))
+                && [0, 4, 8]
+                    .into_iter()
+                    .all(|off| (1..65536).contains(&read(header, off)))
+        })
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        self.close()?;
+        let mut f = File::open(path)?;
         let mut buf = vec![0u8; HEADER_SIZE as usize];
         f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
 
         let hdr = parse_header(&buf)?;
+        if !plausible_mode(hdr.mode) {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "Unsupported MRC mode {}",
+                hdr.mode
+            )));
+        }
         let mut pixel_type = pixel_type_from_mode(hdr.mode, hdr.imod_stamp, hdr.imod_flags);
-        // EMAN2 unsigned-data correction (MRCReader.java).
-        pixel_type =
-            correct_eman2_pixel_type(pixel_type, hdr.min_value as f64, hdr.max_value as f64);
-        let is_rgb = hdr.mode == 16;
-        let spp = if is_rgb { 3u32 } else { 1u32 };
+        // EMAN2 stores unsigned mode-1 data. Both signed endpoints are valid.
+        if hdr.mode == 1
+            && (hdr.min_value < f32::from(i16::MIN) || hdr.max_value > f32::from(i16::MAX))
+        {
+            pixel_type = PixelType::Uint16;
+        }
+        // Complex samples share one logical channel, just as RGB components do.
+        let is_rgb = matches!(hdr.mode, 3 | 4 | 16);
+        let spp = match hdr.mode {
+            16 => 3,
+            3 | 4 => 2,
+            _ => 1,
+        };
 
         if hdr.nx <= 0 || hdr.ny <= 0 || hdr.nz <= 0 {
             return Err(BioFormatsError::UnsupportedFormat(format!(
@@ -489,6 +465,12 @@ impl FormatReader for MrcReader {
 
         // Physical pixel size (if available)
         let mut series_metadata = std::collections::HashMap::new();
+        if spp == 2 {
+            series_metadata.insert(
+                "ComplexComponents".into(),
+                MetadataValue::String("real,imaginary".into()),
+            );
+        }
         series_metadata.insert("MapColumnAxis".into(), MetadataValue::Int(hdr.mapc as i64));
         series_metadata.insert("MapRowAxis".into(), MetadataValue::Int(hdr.mapr as i64));
         series_metadata.insert("MapSectionAxis".into(), MetadataValue::Int(hdr.maps as i64));
@@ -541,26 +523,22 @@ impl FormatReader for MrcReader {
             "Extended header type".into(),
             MetadataValue::String(hdr.ext_type.clone()),
         );
-        if hdr.mx > 0 && hdr.xlen > 0.0 {
-            let px_a = hdr.xlen / hdr.mx as f32;
-            series_metadata.insert(
-                "PhysicalSizeXAngstrom".into(),
-                MetadataValue::Float(px_a as f64),
-            );
-        }
-        if hdr.my > 0 && hdr.ylen > 0.0 {
-            let py_a = hdr.ylen / hdr.my as f32;
-            series_metadata.insert(
-                "PhysicalSizeYAngstrom".into(),
-                MetadataValue::Float(py_a as f64),
-            );
-        }
-        if hdr.mz > 0 && hdr.zlen > 0.0 && nz > 1 {
-            let pz_a = hdr.zlen / hdr.mz as f32;
-            series_metadata.insert(
-                "PhysicalSizeZAngstrom".into(),
-                MetadataValue::Float(pz_a as f64),
-            );
+        let unit = if hdr.ext_type == "AGAR" {
+            "Micrometer"
+        } else {
+            "Angstrom"
+        };
+        for (axis, length, count) in [
+            ("X", hdr.xlen, hdr.mx),
+            ("Y", hdr.ylen, hdr.my),
+            ("Z", hdr.zlen, hdr.mz),
+        ] {
+            if count > 0 && length > 0.0 && length.is_finite() {
+                series_metadata.insert(
+                    format!("PhysicalSize{axis}{unit}"),
+                    MetadataValue::Float(f64::from(length) / f64::from(count)),
+                );
+            }
         }
 
         self.meta = Some(ImageMetadata {
@@ -590,12 +568,13 @@ impl FormatReader for MrcReader {
             modulo_t: None,
         });
         self.data_offset = data_offset;
-        self.flip_y = flip_y;
+        self.file = Some(f);
         self.path = Some(path.to_path_buf());
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
+        self.file = None;
         self.path = None;
         self.meta = None;
         Ok(())
@@ -623,41 +602,7 @@ impl FormatReader for MrcReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let bps = meta.pixel_type.bytes_per_sample();
-        let spp = meta.size_c as usize;
-        let plane_bytes = meta.size_x as usize * meta.size_y as usize * spp * bps;
-        let offset = self.data_offset + plane_index as u64 * plane_bytes as u64;
-
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
-        let full_plane_available = (offset as u128 + plane_bytes as u128) <= file_len as u128;
-        if !full_plane_available {
-            return Ok(buf);
-        }
-
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-
-        if !self.flip_y {
-            return Ok(buf);
-        }
-
-        // Legacy MRC files commonly store planes with a lower-left origin.
-        let row_bytes = meta.size_x as usize * spp * bps;
-        let mut flipped = vec![0u8; plane_bytes];
-        for row in 0..meta.size_y as usize {
-            let src = &buf[row * row_bytes..(row + 1) * row_bytes];
-            let dst_row = meta.size_y as usize - 1 - row;
-            flipped[dst_row * row_bytes..(dst_row + 1) * row_bytes].copy_from_slice(src);
-        }
-        Ok(flipped)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -668,9 +613,38 @@ impl FormatReader for MrcReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("MRC", &full, meta, meta.size_c as usize, x, y, w, h)
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("MRC", meta.size_x, meta.size_y, x, y, w, h)?;
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let bpp = u64::from(meta.size_c) * meta.pixel_type.bytes_per_sample() as u64;
+        let stride = u64::from(meta.size_x) * bpp;
+        // set_id checks that a full plane fits in u64.
+        let plane_size = stride * u64::from(meta.size_y);
+        let overflow = || BioFormatsError::Format("MRC data offset or length overflows".into());
+        let offset = plane_size
+            .checked_mul(plane_index.into())
+            .and_then(|n| self.data_offset.checked_add(n))
+            .ok_or_else(overflow)?;
+        let row_bytes = usize::try_from(u64::from(w) * bpp).map_err(|_| overflow())?;
+        if offset.checked_add(plane_size).ok_or_else(overflow)? > file.metadata()?.len() {
+            return Err(BioFormatsError::InvalidData("Truncated MRC plane".into()));
+        }
+        let mut out = vec![0; row_bytes.checked_mul(h as usize).ok_or_else(overflow)?];
+        let start = offset + u64::from(meta.size_y - y - h) * stride + u64::from(x) * bpp;
+        crate::common::io::read_raw_rows(file, start, stride, row_bytes, &mut out)?;
+        // MRC uses a lower-left origin. Swap complete rows, including all
+        // three channels for RGB, without allocating a second plane.
+        let (top, bottom) = out.split_at_mut((h as usize / 2) * row_bytes);
+        for (a, b) in top
+            .chunks_exact_mut(row_bytes)
+            .zip(bottom.rchunks_exact_mut(row_bytes))
+        {
+            a.swap_with_slice(b);
+        }
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -693,12 +667,19 @@ impl FormatReader for MrcReader {
                 None
             }
         };
-        // Java stores xlen/mx directly as an OME Length with unit ANGSTROM
-        // (FormatTools.getPhysicalSizeX(xSize, UNITS.ANGSTROM)); the stored value
-        // keeps the raw Ångström number, so we must NOT rescale to µm.
-        img.physical_size_x = get_f("PhysicalSizeXAngstrom");
-        img.physical_size_y = get_f("PhysicalSizeYAngstrom");
-        img.physical_size_z = get_f("PhysicalSizeZAngstrom");
+        // AGAR records cell lengths in micrometres. Other MRC headers use Å.
+        let spacing = |axis: &str| {
+            if let Some(value) = get_f(&format!("PhysicalSize{axis}Micrometer")) {
+                (Some(value), Some("µm".into()))
+            } else if let Some(value) = get_f(&format!("PhysicalSize{axis}Angstrom")) {
+                (Some(value), Some("Å".into()))
+            } else {
+                (None, None)
+            }
+        };
+        (img.physical_size_x, img.physical_size_x_unit) = spacing("X");
+        (img.physical_size_y, img.physical_size_y_unit) = spacing("Y");
+        (img.physical_size_z, img.physical_size_z_unit) = spacing("Z");
         // Java leaves the default image name (the file name).
         if let Some(p) = self.path.as_ref() {
             img.name = p
@@ -764,6 +745,25 @@ impl FormatWriter for MrcWriter {
             return Err(BioFormatsError::UnsupportedFormat(
                 "MRC writer preserves only Z stacks and RGB samples, not non-RGB C/T axes".into(),
             ));
+        }
+        let valid = if meta.is_rgb {
+            meta.size_c == 3 && meta.is_interleaved && meta.pixel_type == PixelType::Uint8
+        } else {
+            matches!(
+                meta.pixel_type,
+                PixelType::Uint8
+                    | PixelType::Int8
+                    | PixelType::Int16
+                    | PixelType::Uint16
+                    | PixelType::Float32
+            )
+        };
+        if !valid
+            || [meta.size_x, meta.size_y, meta.image_count]
+                .iter()
+                .any(|&v| v > i32::MAX as u32)
+        {
+            return Err(BioFormatsError::UnsupportedFormat("MRC requires supported scalar samples or interleaved RGB8 and dimensions fitting signed 32-bit fields".into()));
         }
         self.meta = Some(meta.clone());
         Ok(())
@@ -838,7 +838,12 @@ impl FormatWriter for MrcWriter {
         hdr[212] = 0x44;
         hdr[213] = 0x44;
         // NVERSION = 20140
-        hdr[220..224].copy_from_slice(&20140i32.to_le_bytes());
+        hdr[108..112].copy_from_slice(&20140i32.to_le_bytes());
+        if mode == 0 {
+            hdr[152..156].copy_from_slice(&IMOD_STAMP.to_le_bytes());
+            hdr[156..160]
+                .copy_from_slice(&i32::from(meta.pixel_type == PixelType::Int8).to_le_bytes());
+        }
 
         w.write_all(&hdr).map_err(BioFormatsError::Io)?;
 
@@ -1025,6 +1030,39 @@ mod tests {
     }
 
     #[test]
+    fn mrc_preserves_signed_minimum_and_spacing_units() {
+        let path = write_mrc_fixture("spacing", 1, 2, 3, 0, 0.);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[12..16].copy_from_slice(&1i32.to_le_bytes());
+        bytes[28..32].copy_from_slice(&10i32.to_le_bytes());
+        bytes[40..44].copy_from_slice(&20f32.to_le_bytes());
+        bytes[76..80].copy_from_slice(&(-32768f32).to_le_bytes());
+        bytes[80..84].copy_from_slice(&1f32.to_le_bytes());
+        bytes.extend_from_slice(&[0, 128, 1, 0]);
+        for (ext, unit) in [(b"    ", "Å"), (b"AGAR", "µm")] {
+            bytes[104..108].copy_from_slice(ext);
+            fs::write(&path, &bytes).unwrap();
+            let mut reader = MrcReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.metadata().pixel_type, PixelType::Int16);
+            assert_eq!(
+                reader.open_bytes_region(0, 0, 0, 1, 1).unwrap(),
+                i16::MIN.to_le_bytes()
+            );
+            let ome = reader.ome_metadata().unwrap();
+            let img = &ome.images[0];
+            assert_eq!(img.physical_size_x, Some(2.0));
+            assert_eq!(img.physical_size_y, Some(1.0));
+            assert_eq!(img.physical_size_z, Some(1.0));
+            let xml = ome.to_ome_xml(reader.metadata());
+            for axis in ["X", "Y", "Z"] {
+                assert!(xml.contains(&format!(r#"PhysicalSize{axis}Unit="{unit}""#)));
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn mrc_reader_promotes_eman2_unsigned_int16() {
         // mode 1 → INT16, but stored DMAX exceeds the signed-16 range, so the
         // EMAN2 correction promotes the type to UINT16 (MRCReader.java).
@@ -1067,7 +1105,7 @@ mod tests {
     }
 
     #[test]
-    fn mrc_reader_accepts_short_declared_payload_and_zero_fills_unavailable_planes_like_java() {
+    fn mrc_reader_rejects_missing_plane_but_reads_complete_plane() {
         let path = write_mrc_fixture("short_declared_payload", 1, 2, 3, 0, 0.0);
         let mut bytes = fs::read(&path).unwrap();
         bytes.truncate(HEADER_SIZE as usize);
@@ -1079,7 +1117,7 @@ mod tests {
         reader.set_id(&path).unwrap();
         let meta = reader.metadata().clone();
         let first = reader.open_bytes(0).unwrap();
-        let second = reader.open_bytes(1).unwrap();
+        let second = reader.open_bytes(1);
         fs::remove_file(path).ok();
 
         assert_eq!(meta.size_x, 2);
@@ -1087,11 +1125,11 @@ mod tests {
         assert_eq!(meta.size_z, 2);
         assert_eq!(meta.image_count, 2);
         assert_eq!(first, vec![3, 4, 1, 2]);
-        assert_eq!(second, vec![0, 0, 0, 0]);
+        assert!(second.is_err());
     }
 
     #[test]
-    fn mrc_reader_zero_fills_partially_available_plane_like_java() {
+    fn mrc_reader_rejects_partially_available_plane() {
         let path = write_mrc_fixture("partial_plane_payload", 1, 2, 3, 0, 0.0);
         let mut bytes = fs::read(&path).unwrap();
         bytes.truncate(HEADER_SIZE as usize);
@@ -1100,10 +1138,34 @@ mod tests {
 
         let mut reader = MrcReader::new();
         reader.set_id(&path).unwrap();
-        let plane = reader.open_bytes(0).unwrap();
+        assert!(reader.open_bytes(0).is_err());
         fs::remove_file(path).ok();
+    }
 
-        assert_eq!(plane, vec![0, 0, 0, 0]);
+    #[test]
+    fn mrc_rgb_crop_flips_whole_rows_across_extended_header_and_planes() {
+        let path = write_mrc_fixture("rgb_crop", 1, 2, 3, 0, 0.);
+        let mut data = fs::read(&path).unwrap();
+        data.truncate(1024);
+        data[4..8].copy_from_slice(&3i32.to_le_bytes());
+        data[8..12].copy_from_slice(&2i32.to_le_bytes());
+        data[12..16].copy_from_slice(&16i32.to_le_bytes());
+        data[92..96].copy_from_slice(&5i32.to_le_bytes());
+        data.extend_from_slice(&[0; 5]);
+        data.extend(0u8..36);
+        fs::write(&path, data).unwrap();
+        let mut reader = MrcReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 0, 1, 3).unwrap(),
+            [33, 34, 35, 27, 28, 29, 21, 22, 23]
+        );
+        assert_eq!(
+            reader.open_bytes_region(0, 0, 1, 2, 2).unwrap(),
+            [6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5]
+        );
+        assert!(reader.open_bytes_region(1, 1, 0, 2, 1).is_err());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -1134,7 +1196,7 @@ mod tests {
     }
 
     #[test]
-    fn mrc_unknown_mode_uses_java_coremetadata_default_int8() {
+    fn mrc_rejects_unknown_mode() {
         let path = temp_mrc_path("unknown_mode_default_int8");
         let mut bytes = vec![0u8; HEADER_SIZE as usize];
         bytes[0..4].copy_from_slice(&2i32.to_le_bytes());
@@ -1151,14 +1213,66 @@ mod tests {
         fs::write(&path, &bytes).unwrap();
 
         let mut reader = MrcReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata().clone();
-        let plane = reader.open_bytes(0).unwrap();
+        assert!(reader.set_id(&path).is_err());
         fs::remove_file(path).ok();
+    }
 
-        assert_eq!(meta.pixel_type, PixelType::Int8);
-        assert_eq!(meta.bits_per_pixel, 8);
-        assert_eq!(plane, vec![1, 2]);
+    #[test]
+    fn mrc_signed_roundtrip_and_header() {
+        use crate::FormatWriter;
+        let path = temp_mrc_path("signed");
+        let mut w = MrcWriter::new();
+        let mut m = ImageMetadata {
+            size_x: 1,
+            size_y: 1,
+            pixel_type: PixelType::Int8,
+            ..Default::default()
+        };
+        w.set_metadata(&m).unwrap();
+        w.set_id(&path).unwrap();
+        w.save_bytes(0, &[255]).unwrap();
+        w.close().unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[108..112], &20140i32.to_le_bytes());
+        assert_eq!(&bytes[220..224], &[0; 4]);
+        let mut r = MrcReader::new();
+        r.set_id(&path).unwrap();
+        assert_eq!(r.metadata().pixel_type, PixelType::Int8);
+        assert_eq!(r.open_bytes(0).unwrap(), [255]);
+        for ty in [PixelType::Uint32, PixelType::Float64] {
+            m.pixel_type = ty;
+            assert!(w.set_metadata(&m).is_err());
+        }
+        fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn mrc_complex_preserves_both_components() {
+        for (mode, ty) in [(3i32, PixelType::Int16), (4, PixelType::Float32)] {
+            let path = write_mrc_fixture("complex", 1, 2, 3, 0, 0.);
+            let mut data = fs::read(&path).unwrap();
+            data.truncate(1024);
+            data[12..16].copy_from_slice(&mode.to_le_bytes());
+            let n = 2 * ty.bytes_per_sample();
+            data.extend(0..(4 * n) as u8);
+            fs::write(&path, &data).unwrap();
+            let mut r = MrcReader::new();
+            r.set_id(&path).unwrap();
+            assert_eq!(r.metadata().pixel_type, ty);
+            assert_eq!(r.metadata().size_c, 2);
+            assert!(r
+                .metadata()
+                .series_metadata
+                .contains_key("ComplexComponents"));
+            let ome = r.ome_metadata().unwrap();
+            assert_eq!(ome.images[0].channels.len(), 1);
+            assert_eq!(ome.images[0].channels[0].samples_per_pixel, 2);
+            assert_eq!(
+                r.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+                data[1024 + 3 * n..]
+            );
+            fs::remove_file(path).ok();
+        }
     }
 
     #[test]

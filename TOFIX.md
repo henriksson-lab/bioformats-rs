@@ -1,6 +1,6 @@
 # Current parity status
 
-Updated: 2026-10-26. Reference: Bio-Formats `d54bf462e3`.
+Updated 2026-12-20 against Bio-Formats `06a96f3988`. See the [9.0.0 validation scope](audit/upstream-2026-12-20.md).
 
 The identified non-video implementation gaps have been fixed. Completed work
 and its verification scope are recorded in the

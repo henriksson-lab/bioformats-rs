@@ -8,7 +8,7 @@
 //! is delegated to the auto-detecting image reader.
 
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read, Seek};
+use std::io::{ErrorKind, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,21 +24,47 @@ struct ZipEntryInfo {
     header_start: u64,
 }
 
+struct ExtractedDir(PathBuf);
+
+impl ExtractedDir {
+    fn create() -> Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "bioformats_zip_{}_{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(BioFormatsError::Io(e)),
+            }
+        }
+    }
+}
+
+impl Drop for ExtractedDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 pub struct ZipReader {
-    /// Directory holding the extracted entries; removed on close.
-    extracted_dir: Option<PathBuf>,
-    /// All files extracted from the archive (absolute paths), in archive order.
-    extracted_files: Vec<PathBuf>,
-    /// Inner auto-detecting reader operating on the primary entry.
+    // Drop the reader before removing its source files, including on Windows.
     inner: Option<ImageReader>,
+    extracted_dir: Option<ExtractedDir>,
+    flattened: bool,
+    metadata_options: Option<MetadataOptions>,
 }
 
 impl ZipReader {
     pub fn new() -> Self {
         ZipReader {
             extracted_dir: None,
-            extracted_files: Vec::new(),
             inner: None,
+            flattened: true,
+            metadata_options: None,
         }
     }
 
@@ -73,7 +99,6 @@ impl ZipReader {
         entry: &mut zip::read::ZipFile<'_, R>,
         dir: &Path,
         inner_base: &str,
-        extracted_files: &mut Vec<PathBuf>,
         extracted_by_name: &mut HashMap<String, PathBuf>,
         occupied_paths: &mut HashMap<PathBuf, String>,
         first_entry: &mut Option<String>,
@@ -94,13 +119,15 @@ impl ZipReader {
             None => return Ok(()),
         };
         let mut out_path = dir.join(&rel_path);
-        if occupied_paths
+        let mut candidate = entry_index;
+        while occupied_paths
             .get(&out_path)
             .is_some_and(|existing_name| existing_name != &name)
         {
             out_path = dir
-                .join(format!("__bioformats_zip_entry_{}", entry_index))
+                .join(format!("__bioformats_zip_entry_{candidate}"))
                 .join(&rel_path);
+            candidate += 1;
         }
         occupied_paths
             .entry(out_path.clone())
@@ -109,12 +136,9 @@ impl ZipReader {
             std::fs::create_dir_all(parent).map_err(BioFormatsError::Io)?;
         }
 
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf).map_err(BioFormatsError::Io)?;
-        std::fs::write(&out_path, &buf).map_err(BioFormatsError::Io)?;
-
-        extracted_by_name.insert(name, out_path.clone());
-        extracted_files.push(out_path);
+        let mut output = std::fs::File::create(&out_path)?;
+        std::io::copy(entry, &mut output)?;
+        extracted_by_name.insert(name, out_path);
         Ok(())
     }
 }
@@ -159,16 +183,8 @@ impl FormatReader for ZipReader {
             .unwrap_or("")
             .to_string();
 
-        // Unique temp directory for this archive.
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "bioformats_zip_{}_{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).map_err(BioFormatsError::Io)?;
-
-        let mut extracted_files: Vec<PathBuf> = Vec::new();
+        let extracted_dir = ExtractedDir::create()?;
+        let dir = &extracted_dir.0;
         let mut extracted_by_name: HashMap<String, PathBuf> = HashMap::new();
         let mut occupied_paths: HashMap<PathBuf, String> = HashMap::new();
         let mut first_entry: Option<String> = None;
@@ -180,7 +196,7 @@ impl FormatReader for ZipReader {
                 let mut entries = Vec::with_capacity(archive.len());
                 for i in 0..archive.len() {
                     let entry = archive
-                        .by_index(i)
+                        .by_index_raw(i)
                         .map_err(|e| BioFormatsError::Format(format!("ZIP entry error: {e}")))?;
                     entries.push(ZipEntryInfo {
                         index: i,
@@ -196,9 +212,8 @@ impl FormatReader for ZipReader {
                     Self::extract_entry(
                         entry_index,
                         &mut entry,
-                        &dir,
+                        dir,
                         &inner_base,
-                        &mut extracted_files,
                         &mut extracted_by_name,
                         &mut occupied_paths,
                         &mut first_entry,
@@ -230,9 +245,8 @@ impl FormatReader for ZipReader {
                     Self::extract_entry(
                         entry_index,
                         &mut entry,
-                        &dir,
+                        dir,
                         &inner_base,
-                        &mut extracted_files,
                         &mut extracted_by_name,
                         &mut occupied_paths,
                         &mut first_entry,
@@ -246,7 +260,6 @@ impl FormatReader for ZipReader {
         let primary_name = match primary_entry.or(first_entry) {
             Some(primary) => primary,
             None => {
-                let _ = std::fs::remove_dir_all(&dir);
                 return Err(BioFormatsError::UnsupportedFormat(
                     "Zip file does not contain any valid files".to_string(),
                 ));
@@ -255,45 +268,53 @@ impl FormatReader for ZipReader {
         let primary = match extracted_by_name.get(&primary_name).cloned() {
             Some(primary) => primary,
             None => {
-                let _ = std::fs::remove_dir_all(&dir);
                 return Err(BioFormatsError::UnsupportedFormat(
                     "Zip primary entry is not a recognized image".to_string(),
                 ));
             }
         };
 
-        self.extracted_dir = Some(dir);
-        self.extracted_files = extracted_files;
-
-        // Java ZipReader delegates exactly the selected entry to ImageReader.
-        // It does not fall through to later archive entries if that primary
-        // entry is not recognized.
-        match ImageReader::open(&primary) {
-            Ok(reader) => {
-                self.inner = Some(reader);
-                Ok(())
-            }
-            Err(e) => {
-                let _ = self.close();
-                Err(BioFormatsError::UnsupportedFormat(format!(
-                    "Zip primary entry is not a recognized image: {e}"
-                )))
-            }
+        // A primary entry failure must not fall through to later entries.
+        let mut reader = ImageReader::new();
+        reader.set_flattened_resolutions(self.flattened)?;
+        if let Some(options) = &self.metadata_options {
+            reader.set_metadata_options(options.clone());
         }
+        reader.set_id(&primary).map_err(|e| {
+            BioFormatsError::UnsupportedFormat(format!(
+                "Zip primary entry is not a recognized image: {e}"
+            ))
+        })?;
+        self.inner = Some(reader);
+        self.extracted_dir = Some(extracted_dir);
+        Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        if let Some(inner) = self.inner.as_mut() {
-            let _ = inner.close();
+        let result = self.inner.take().map_or(Ok(()), |mut inner| inner.close());
+        self.extracted_dir = None;
+        result
+    }
+
+    fn set_flattened_resolutions(&mut self, flattened: bool) -> Result<()> {
+        if self.inner.is_some() {
+            return Err(BioFormatsError::Format(
+                "Set the resolution layout before set_id".into(),
+            ));
         }
-        self.inner = None;
-        for f in self.extracted_files.drain(..) {
-            let _ = std::fs::remove_file(f);
-        }
-        if let Some(dir) = self.extracted_dir.take() {
-            let _ = std::fs::remove_dir_all(dir);
-        }
+        self.flattened = flattened;
         Ok(())
+    }
+
+    fn has_flattened_resolutions(&self) -> bool {
+        self.flattened
+    }
+
+    fn axis_orientations(&self) -> [Option<crate::Orientation>; 5] {
+        self.inner
+            .as_ref()
+            .map(ImageReader::axis_orientations)
+            .unwrap_or([None; 5])
     }
 
     fn series_count(&self) -> usize {
@@ -334,6 +355,23 @@ impl FormatReader for ZipReader {
         self.inner_mut()?.open_thumb_bytes(plane_index)
     }
 
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.inner()?.tile_grid(plane)
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        self.inner_mut()?.open_compressed_bytes(plane, col, row)
+    }
+    fn open_compressed_bytes_into(
+        &mut self,
+        plane: u32,
+        col: u32,
+        row: u32,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        self.inner_mut()?
+            .open_compressed_bytes_into(plane, col, row, buf)
+    }
+
     fn compressed_level_info(
         &self,
         plane_index: u32,
@@ -371,6 +409,7 @@ impl FormatReader for ZipReader {
     }
 
     fn set_metadata_options(&mut self, options: MetadataOptions) {
+        self.metadata_options = Some(options.clone());
         if let Some(inner) = self.inner.as_mut() {
             inner.set_metadata_options(options);
         }
@@ -378,5 +417,56 @@ impl FormatReader for ZipReader {
 
     fn ome_metadata(&self) -> Option<OmeMetadata> {
         self.inner.as_ref().and_then(|inner| inner.ome_metadata())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn zip_collision_fallback_preserves_the_original_entry() {
+        let fixture = ExtractedDir::create().unwrap();
+        let path = fixture.0.join("archive.zip");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, data) in [
+            ("__bioformats_zip_entry_2/sample.ome", "AQ=="),
+            ("../sample.ome", "Ag=="),
+            ("sample.ome", "Aw=="),
+        ] {
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            write!(archive, r#"<?xml version="1.0"?><OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><BinData>{data}</BinData></Pixels></Image></OME>"#).unwrap();
+        }
+        archive.finish().unwrap();
+        let mut reader = ZipReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [1]);
+    }
+
+    #[test]
+    fn zip_reader_retains_layout_and_cleans_extraction_on_drop() {
+        let fixture = ExtractedDir::create().unwrap();
+        let path = fixture.0.join("pyramid.zip");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        archive
+            .start_file(
+                "pyramid&resolutions=3.fake",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+        archive.write_all(b"fake").unwrap();
+        archive.finish().unwrap();
+        let mut reader = ZipReader::new();
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.resolution_count(), 3);
+        let dir = reader.extracted_dir.as_ref().unwrap().0.clone();
+        assert!(dir.is_dir());
+        drop(reader);
+        assert!(!dir.exists());
     }
 }

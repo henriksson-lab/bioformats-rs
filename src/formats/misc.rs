@@ -6811,20 +6811,26 @@ impl FormatReader for OpenlabReader {
 /// Decodes pixel data using the pure-Rust OpenJPEG translation.
 pub struct Jpeg2000Reader {
     path: Option<PathBuf>,
+    origin: (u32, u32),
     file_data: Option<Vec<u8>>,
     metas: Vec<ImageMetadata>,
     current_resolution: usize,
     pixel_cache: Option<(usize, Vec<u8>)>,
+    /// A main-header COD/COC selects the 9/7 wavelet: regions are cropped
+    /// from a cached whole-level decode (see open_bytes_region).
+    irreversible: bool,
 }
 
 impl Jpeg2000Reader {
     pub fn new() -> Self {
         Jpeg2000Reader {
             path: None,
+            origin: (0, 0),
             file_data: None,
             metas: Vec::new(),
             current_resolution: 0,
             pixel_cache: None,
+            irreversible: false,
         }
     }
 
@@ -6874,36 +6880,33 @@ impl FormatReader for Jpeg2000Reader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let file_data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let image = openjp2::Decoder::new(
-            openjp2::Format::detect(&file_data).unwrap_or(openjp2::Format::J2k),
-        )
-        .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}")))?
-        .decode(file_data.clone())
-        .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}")))?;
+        let format = openjp2::Format::detect(&file_data).unwrap_or(openjp2::Format::J2k);
+        let image = openjp2::Decoder::new().format(format).inspect(&file_data)
+            .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}")))?;
+        self.origin = (image.x0, image.y0);
 
         let components = &image.components;
         if components.is_empty() {
             return Err(BioFormatsError::Codec("JPEG 2000: no components".into()));
         }
 
-        let width = components[0].width;
-        let height = components[0].height;
+        let width = image.width;
+        let height = image.height;
         let n_components = components.len() as u32;
         let prec = components[0].precision;
         let signed = components[0].signed;
         let (pixel_type, bpp) = jpeg2000_pixel_type(prec, signed);
-        let is_rgb = n_components >= 3;
-        let pixels = jpeg2000_image_to_interleaved_be(&image)?;
-
+        let is_rgb = n_components > 1;
+        let (levels, series_metadata, irreversible) = jpeg2000_main_header(&file_data);
+        self.irreversible = irreversible;
+        let resolution_count = usize::from(levels.unwrap_or(0)) + 1;
+        if resolution_count > u32::BITS as usize {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "JPEG 2000 reduction exceeds the reference grid".into(),
+            ));
+        }
         self.path = Some(path.to_path_buf());
         self.file_data = Some(file_data);
-        let resolution_count = jpeg2000_resolution_levels(
-            self.file_data
-                .as_deref()
-                .ok_or(BioFormatsError::NotInitialized)?,
-        )
-        .map(|levels| levels as usize + 1)
-        .unwrap_or(1);
         let base_meta = ImageMetadata {
             size_x: width,
             size_y: height,
@@ -6920,7 +6923,7 @@ impl FormatReader for Jpeg2000Reader {
             is_little_endian: false,
             resolution_count: resolution_count as u32,
             thumbnail: false,
-            series_metadata: HashMap::new(),
+            series_metadata,
             lookup_table: None,
             modulo_z: None,
             modulo_c: None,
@@ -6929,15 +6932,17 @@ impl FormatReader for Jpeg2000Reader {
         self.metas = Vec::with_capacity(resolution_count);
         self.metas.push(base_meta);
         for level in 1..resolution_count {
-            let previous = self.metas[level - 1].clone();
-            let mut meta = previous;
-            meta.size_x = (meta.size_x / 2).max(1);
-            meta.size_y = (meta.size_y / 2).max(1);
+            // Reduce both reference-grid endpoints. An odd origin can remove
+            // the sample that rounding the span alone would add.
+            let scale = 1u32 << level;
+            let mut meta = self.metas[0].clone();
+            meta.size_x = (image.x0 + width).div_ceil(scale) - image.x0.div_ceil(scale);
+            meta.size_y = (image.y0 + height).div_ceil(scale) - image.y0.div_ceil(scale);
             meta.thumbnail = true;
             self.metas.push(meta);
         }
         self.current_resolution = 0;
-        self.pixel_cache = Some((0, pixels));
+
         Ok(())
     }
 
@@ -7003,7 +7008,6 @@ impl FormatReader for Jpeg2000Reader {
         let meta = self
             .metas
             .get(self.current_resolution)
-            .cloned()
             .ok_or(BioFormatsError::NotInitialized)?;
         if plane_index != 0 {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
@@ -7011,17 +7015,45 @@ impl FormatReader for Jpeg2000Reader {
         if x == 0 && y == 0 && w == meta.size_x && h == meta.size_y {
             return self.open_bytes(plane_index);
         }
-        if self.current_resolution == 0 {
-            if let Some(file_data) = self.file_data.as_ref() {
-                if let Ok(region) = crate::common::codec::decompress_jpeg2000_region_with_endianness(
-                    file_data, false, x, y, w, h,
-                ) {
-                    return Ok(region);
-                }
-            }
+        crate::common::region::validate_region("JPEG-2000", meta.size_x, meta.size_y, x, y, w, h)?;
+        if let Some((_, pixels)) = self
+            .pixel_cache
+            .as_ref()
+            .filter(|(l, _)| *l == self.current_resolution)
+        {
+            return crop_full_plane("JPEG-2000", pixels, meta, meta.size_c as usize, x, y, w, h);
         }
-        let full = self.open_bytes(plane_index)?;
-        crop_full_plane("JPEG-2000", &full, &meta, meta.size_c as usize, x, y, w, h)
+        if self.irreversible {
+            // OpenJPEG's partial 9/7 inverse wavelet can round samples
+            // differently from the whole-level decode, so the codec would
+            // decode the whole level per call; decode it once and crop.
+            let pixels = self.decode_pixels(self.current_resolution)?;
+            let region =
+                crop_full_plane("JPEG-2000", &pixels, meta, meta.size_c as usize, x, y, w, h)?;
+            self.pixel_cache = Some((self.current_resolution, pixels));
+            return Ok(region);
+        }
+        let data = self
+            .file_data
+            .as_deref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        // Decode only the window, at this level's wavelet reduction. The
+        // reduced image area starts at ceil(origin / 2^level) on the
+        // reduced reference grid (set_id caps the level below 32).
+        let scale = 1u64 << self.current_resolution;
+        let overflow = || BioFormatsError::Format("JPEG 2000 origin overflow".into());
+        let reduced = |origin: u32| u32::try_from(u64::from(origin).div_ceil(scale));
+        let origin_x = reduced(self.origin.0).map_err(|_| overflow())?;
+        let origin_y = reduced(self.origin.1).map_err(|_| overflow())?;
+        crate::common::codec::decompress_jpeg2000_region_with_endianness(
+            data,
+            false,
+            x.checked_add(origin_x).ok_or_else(overflow)?,
+            y.checked_add(origin_y).ok_or_else(overflow)?,
+            w,
+            h,
+            self.current_resolution as u32,
+        )
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -7057,45 +7089,6 @@ impl FormatReader for Jpeg2000Reader {
     }
 }
 
-fn jpeg2000_image_to_interleaved_be(image: &openjp2::Image) -> Result<Vec<u8>> {
-    let components = &image.components;
-    if components.is_empty() {
-        return Err(BioFormatsError::Codec("JPEG 2000: no components".into()));
-    }
-    let width = components[0].width as usize;
-    let height = components[0].height as usize;
-    let n_components = components.len();
-    let prec = components[0].precision;
-    let signed = components[0].signed;
-    let (_pixel_type, bpp) = jpeg2000_pixel_type(prec, signed);
-    let bps = (bpp / 8) as usize;
-    let mut pixels = Vec::with_capacity(width * height * n_components * bps);
-    for y in 0..height {
-        for x in 0..width {
-            for (c, component) in components.iter().enumerate() {
-                let cw = component.width as usize;
-                let ch = component.height as usize;
-                if cw == 0 || ch == 0 {
-                    return Err(BioFormatsError::Codec(format!(
-                        "JPEG 2000: component {c} has zero geometry"
-                    )));
-                }
-                let cx = x * cw / width;
-                let cy = y * ch / height;
-                let data = &component.data;
-                let idx = cy * cw + cx;
-                if idx >= data.len() {
-                    return Err(BioFormatsError::Codec(format!(
-                        "JPEG 2000: component {c} data is shorter than its geometry"
-                    )));
-                }
-                append_jpeg2000_sample(&mut pixels, data[idx], bps, signed);
-            }
-        }
-    }
-    Ok(pixels)
-}
-
 fn jpeg2000_codestream_offset(data: &[u8]) -> Option<usize> {
     if data.len() >= 2 && data[..2] == [0xff, 0x4f] {
         return Some(0);
@@ -7128,32 +7121,57 @@ fn jpeg2000_codestream_offset(data: &[u8]) -> Option<usize> {
     None
 }
 
-fn jpeg2000_resolution_levels(data: &[u8]) -> Option<u8> {
-    let mut pos = jpeg2000_codestream_offset(data)?;
-    if data.get(pos..pos + 2)? != [0xff, 0x4f] {
-        return None;
-    }
-    pos += 2;
-    while pos + 4 <= data.len() {
-        if data[pos] != 0xff {
-            return None;
-        }
-        let marker = data[pos + 1];
-        pos += 2;
+/// Parse COD and text COM segments in the main codestream header. Binary COM
+/// (Rcom=0) can contain arbitrary bytes and is not a metadata string.
+fn jpeg2000_main_header(data: &[u8]) -> (Option<u8>, HashMap<String, MetadataValue>, bool) {
+    let mut metadata = HashMap::new();
+    let mut levels = None;
+    let mut irreversible = false;
+    let mut components = 0usize;
+    let mut comment_number = 0;
+    let Some(mut input) = jpeg2000_codestream_offset(data)
+        .and_then(|offset| data.get(offset..))
+        .and_then(|bytes| bytes.strip_prefix(&[0xff, 0x4f]))
+    else {
+        return (levels, metadata, irreversible);
+    };
+    while input.len() >= 4 && input[0] == 0xff {
+        let marker = input[1];
         if matches!(marker, 0x90 | 0x93 | 0xd9) {
-            return None;
+            break;
         }
-        let len = u16::from_be_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
-        if len < 2 || pos + len > data.len() {
-            return None;
+        let len = usize::from(u16::from_be_bytes([input[2], input[3]]));
+        let Some(body) = input.get(4..2 + len) else {
+            break;
+        };
+        if marker == 0x51 && body.len() >= 36 {
+            components = usize::from(u16::from_be_bytes([body[34], body[35]]));
+        } else if marker == 0x52 {
+            levels = body.get(5).copied();
+            // SPcod transformation: 0 = 9/7 irreversible, 1 = 5/3.
+            irreversible |= body.get(9) != Some(&1);
+        } else if marker == 0x53 {
+            irreversible |= body.get(if components < 257 { 6 } else { 7 }) != Some(&1);
+        } else if marker == 0x64 && body.starts_with(&[0, 1]) {
+            // ISO 8859-1, per the text comment registration.
+            let text: String = body[2..].iter().map(|&b| char::from(b)).collect();
+            let (key, value) = match text.split_once('=') {
+                Some((key, value)) => (key.to_string(), value.to_string()),
+                None => {
+                    comment_number += 1;
+                    let key = if comment_number == 1 {
+                        "Comment".into()
+                    } else {
+                        format!("Comment {comment_number}")
+                    };
+                    (key, text)
+                }
+            };
+            metadata.insert(key, MetadataValue::String(value));
         }
-        let body = &data[pos + 2..pos + len];
-        if marker == 0x52 {
-            return body.get(5).copied();
-        }
-        pos += len;
+        input = &input[2 + len..];
     }
-    None
+    (levels, metadata, irreversible)
 }
 
 fn jpeg2000_pixel_type(precision: u8, signed: bool) -> (PixelType, u8) {
@@ -7187,16 +7205,6 @@ fn jpeg2000_pixel_type(precision: u8, signed: bool) -> (PixelType, u8) {
     }
 }
 
-fn append_jpeg2000_sample(out: &mut Vec<u8>, value: i32, bytes_per_sample: usize, signed: bool) {
-    match (bytes_per_sample, signed) {
-        (1, _) => out.push(value as u8),
-        (2, true) => out.extend_from_slice(&(value as i16).to_be_bytes()),
-        (2, false) => out.extend_from_slice(&(value as u16).to_be_bytes()),
-        (_, true) => out.extend_from_slice(&value.to_be_bytes()),
-        (_, false) => out.extend_from_slice(&(value as u32).to_be_bytes()),
-    }
-}
-
 #[cfg(test)]
 mod jpeg2000_tests {
     use super::*;
@@ -7225,12 +7233,6 @@ mod jpeg2000_tests {
         assert_eq!(jpeg2000_pixel_type(12, true), (PixelType::Int16, 16));
         assert_eq!(jpeg2000_pixel_type(17, false), (PixelType::Uint32, 32));
         assert_eq!(jpeg2000_pixel_type(17, true), (PixelType::Int32, 32));
-
-        let mut out = Vec::new();
-        append_jpeg2000_sample(&mut out, 0x1234, 2, false);
-        append_jpeg2000_sample(&mut out, -2, 2, true);
-        append_jpeg2000_sample(&mut out, 0x01020304, 4, false);
-        assert_eq!(out, vec![0x12, 0x34, 0xff, 0xfe, 0x01, 0x02, 0x03, 0x04]);
     }
 
     #[test]
@@ -7247,7 +7249,7 @@ mod jpeg2000_tests {
             0x00, 0x00, 0x00, 0x00,
         ];
         assert_eq!(jpeg2000_codestream_offset(&codestream), Some(0));
-        assert_eq!(jpeg2000_resolution_levels(&codestream), Some(3));
+        assert_eq!(jpeg2000_main_header(&codestream).0, Some(3));
 
         let mut jp2 = Vec::new();
         jp2.extend_from_slice(&12u32.to_be_bytes());
@@ -7258,8 +7260,25 @@ mod jpeg2000_tests {
         let offset = jp2.len();
         jp2.extend_from_slice(&codestream);
         assert_eq!(jpeg2000_codestream_offset(&jp2), Some(offset));
-        assert_eq!(jpeg2000_resolution_levels(&jp2), Some(3));
+        assert_eq!(jpeg2000_main_header(&jp2).0, Some(3));
     }
+    #[test]
+    fn jpeg2000_comments_preserve_latin1_and_skip_binary() {
+        let mut bytes = vec![0xff, 0x4f];
+        for (registration, text) in [
+            (0u8, &b"binary=value"[..]),
+            (1, &b"caf\xe9"[..]),
+            (1, &b"more"[..]),
+        ] {
+            bytes.extend_from_slice(&[0xff, 0x64, 0, text.len() as u8 + 4, 0, registration]);
+            bytes.extend_from_slice(text);
+        }
+        let (_, tags, _) = jpeg2000_main_header(&bytes);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags["Comment"].to_string(), "café");
+        assert_eq!(tags["Comment 2"].to_string(), "more");
+    }
+
     #[test]
     fn jpeg2000_reader_exposes_codestream_resolutions_like_java_non_flattened() {
         let path = std::env::temp_dir().join(format!(
@@ -7299,6 +7318,144 @@ mod jpeg2000_tests {
         assert_eq!(reader.open_bytes(0).unwrap().len(), 16);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Regions at every wavelet level equal the whole-level decode cropped:
+    /// 5/3 codestreams decode only the window, 9/7 ones crop a cached
+    /// whole-level decode (OpenJPEG's partial 9/7 transform can round
+    /// differently, e.g. sample (491, 208) here).
+    #[test]
+    fn jpeg2000_reader_regions_match_whole_level_crop_at_every_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let (w, h) = (679u32, 300u32);
+        let cases = [(false, (3, 5), 3usize), (true, (0, 0), 1), (true, (3, 5), 3)];
+        for (index, (irreversible, origin, comps)) in cases.into_iter().enumerate() {
+            let components = (0..comps as u32)
+                .map(|c| {
+                    let data = (0..w * h)
+                        .map(|i| {
+                            let (x, y) = (i % w, i / w);
+                            (((x * 7 + y * 3 + c * 50) ^ (x * y / 13)) % 256) as i32
+                        })
+                        .collect();
+                    openjp2::ImageComponent::new(w, h, 8, false, data).unwrap()
+                })
+                .collect();
+            let image = openjp2::Image::new(w, h, openjp2::ColorSpace::Unknown, components)
+                .unwrap()
+                .with_origin(origin.0, origin.1);
+            let bytes = openjp2::Encoder::new()
+                .format(openjp2::Format::Jp2)
+                .resolutions(4)
+                .irreversible(irreversible)
+                .encode(&image)
+                .unwrap();
+            let path = dir.path().join(format!("levels-{index}.jp2"));
+            std::fs::write(&path, &bytes).unwrap();
+            for level in 0..4 {
+                let windows = [
+                    (491 >> level, 208 >> level, 1, 1),
+                    (365 >> level, 196 >> level, 127 >> level, 72 >> level),
+                    (0, 0, 2, 3),
+                ];
+                let mut reader = Jpeg2000Reader::new();
+                reader.set_id(&path).unwrap();
+                reader.set_resolution(level).unwrap();
+                let (sx, sy) = (reader.metadata().size_x, reader.metadata().size_y);
+                let regions: Vec<_> = windows
+                    .iter()
+                    .map(|&(x, y, rw, rh)| reader.open_bytes_region(0, x, y, rw, rh).unwrap())
+                    .collect();
+                let full = reader.open_bytes(0).unwrap();
+                for (&(x, y, rw, rh), region) in windows.iter().zip(regions) {
+                    let mut expected = Vec::new();
+                    for row in y..y + rh {
+                        let start = ((row * sx + x) as usize) * comps;
+                        expected.extend_from_slice(&full[start..start + rw as usize * comps]);
+                    }
+                    assert_eq!(
+                        region,
+                        expected,
+                        "case {index} level {level} ({x},{y},{rw},{rh}) of {sx}x{sy}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg2000_odd_wavelet_level_two_components_and_comments() {
+        let path = std::env::temp_dir().join(format!("bf_jp2_odd_{}.j2k", std::process::id()));
+        let components = [17, 31]
+            .into_iter()
+            .map(|v| openjp2::ImageComponent::new(131, 97, 8, false, vec![v; 131 * 97]).unwrap())
+            .collect();
+        let image = openjp2::Image::new(131, 97, openjp2::ColorSpace::Unknown, components).unwrap();
+        let mut bytes = openjp2::Encoder::new()
+            .resolutions(4)
+            .encode(&image)
+            .unwrap();
+        let sot = bytes.windows(2).position(|w| w == [0xff, 0x90]).unwrap();
+        let comment = b"instrument=demo=1";
+        let mut segment = vec![0xff, 0x64];
+        segment.extend_from_slice(&((comment.len() + 4) as u16).to_be_bytes());
+        segment.extend_from_slice(&[0, 1]);
+        segment.extend_from_slice(comment);
+        bytes.splice(sot..sot, segment);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut reader = Jpeg2000Reader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.metadata().series_metadata["instrument"].to_string(),
+            "demo=1"
+        );
+        assert_eq!(reader.metadata().size_c, 2);
+        let ome = OmeMetadata::from_image_metadata(reader.metadata());
+        assert_eq!(ome.images[0].channels.len(), 1);
+        assert_eq!(ome.images[0].channels[0].samples_per_pixel, 2);
+        reader.set_resolution(1).unwrap();
+        assert_eq!(
+            (reader.metadata().size_x, reader.metadata().size_y),
+            (66, 49)
+        );
+        assert_eq!(reader.open_bytes(0).unwrap(), [17, 31].repeat(66 * 49));
+        // TIFF and standalone JPEG 2000 retain the same reduced grid.
+        assert_eq!(
+            crate::common::codec::decompress_jpeg2000_with_endianness_and_reduce(&bytes, false, 1)
+                .unwrap(),
+            [17, 31].repeat(66 * 49)
+        );
+        assert_eq!(reader.open_bytes_region(0, 65, 48, 1, 1).unwrap(), [17, 31]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn jpeg2000_shifted_origin_and_native_resolution() {
+        // OpenJPEG 2.5.2, opj_compress -n 3 -d 3,5 on 17 x 13 grayscale.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jpeg2000/shift.j2k");
+        let mut reader = Jpeg2000Reader::new();
+        reader.set_id(&path).unwrap();
+        assert!(reader.pixel_cache.is_none());
+        let pixels: Vec<u8> = (0..17 * 13)
+            .map(|i| ((i * 37 + i / 11) % 249) as u8)
+            .collect();
+        let expected: Vec<u8> = (6..9)
+            .flat_map(|y| pixels[y * 17 + 4..y * 17 + 9].iter().copied())
+            .collect();
+        assert_eq!(reader.open_bytes_region(0, 4, 6, 5, 3).unwrap(), expected);
+        assert!(reader.pixel_cache.is_none());
+        assert_eq!(reader.open_bytes(0).unwrap(), pixels);
+        assert_eq!(reader.open_bytes_region(0, 4, 6, 5, 3).unwrap(), expected);
+        reader.set_resolution(1).unwrap();
+        // opj_decompress -r 1. This level has a reduced origin of (2,3).
+        assert_eq!(
+            reader.open_bytes(0).unwrap(),
+            [
+                92, 187, 125, 95, 137, 95, 114, 128, 133, 66, 151, 93, 179, 118, 86, 162, 153, 112,
+                148, 117, 56, 157, 102, 132, 123, 90, 117, 137, 95, 153, 99, 175, 166, 117, 87,
+                168, 118, 154, 123, 74, 68, 159, 105, 140, 98, 125, 145, 111
+            ]
+        );
     }
 
     #[test]

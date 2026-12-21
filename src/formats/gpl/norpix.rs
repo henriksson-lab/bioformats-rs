@@ -46,15 +46,15 @@ fn positive_u32_seq_dim(value: u32, label: &str) -> Result<u32> {
 /// Read a StreamPix per-frame timestamp at `off`: u32 seconds since the Unix
 /// epoch followed by u16 milliseconds and u16 microseconds. Returns seconds as
 /// f64, or 0.0 if the timestamp lies past EOF.
-fn read_seq_timestamp(f: &mut File, off: u64, file_len: u64) -> f64 {
-    if off + 8 > file_len {
+fn read_seq_timestamp(f: &mut File, off: u64, file_len: u64, len: usize) -> f64 {
+    if off + len as u64 > file_len {
         return 0.0;
     }
     if f.seek(SeekFrom::Start(off)).is_err() {
         return 0.0;
     }
     let mut buf = [0u8; 8];
-    if f.read_exact(&mut buf).is_err() {
+    if f.read_exact(&mut buf[..len]).is_err() {
         return 0.0;
     }
     let secs = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as f64;
@@ -138,26 +138,15 @@ fn crop_planar_full_plane(
 
 // ─── Norpix StreamPix SEQ ─────────────────────────────────────────────────────
 //
-// StreamPix .seq files have a 1024-byte header with the following layout:
-//   Offset   0: Description (24 bytes), often "Norpix seq\0..."
-//   Offset  24: Version (i64)
-//   Offset  32: Header size (i32)
-//   Offset 548: Allocated frames (u32)
-//   Offset 572: True image size (u32) = width * height * bytes_per_pixel
-//   Offset 592: Description format (u32): 0=mono8, 1=mono16, 2=color24, 100=jpg
-//   Offset 596: Width (u32)
-//   Offset 600: Height (u32)
-//   Offset 604: Bit depth (u32) — bits per pixel (8 or 16)
-//   Offset 612: Compression (u32): 0=uncompressed
-//
-// Pixel data starts at offset 1024.
-// Each frame may be preceded by a 4-byte offset table if indexed,
-// but for uncompressed data frames are tightly packed.
-
+/// A StreamPix header starts with 0xFEED, a 24-byte UTF-16LE name,
+/// version, header length, and 512-byte description. Retain the old ASCII
+/// layout as a distinct variant. Image-Pro SEQ uses TIFF instead.
 pub struct NorpixReader {
+    file: Option<File>,
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     frame_size: usize,
+    data_start: u64,
     /// True when frames are JPEG-compressed (description format 100/102).
     compressed: bool,
     /// Per-frame absolute byte offsets of the image payload (excludes the
@@ -167,18 +156,22 @@ pub struct NorpixReader {
     frame_lengths: Vec<usize>,
     /// Per-frame timestamps in seconds since the Unix epoch.
     timestamps: Vec<f64>,
+    decoded_frame: Option<(u32, Vec<u8>)>,
 }
 
 impl NorpixReader {
     pub fn new() -> Self {
         NorpixReader {
+            file: None,
             path: None,
             meta: None,
             frame_size: 0,
+            data_start: 0,
             compressed: false,
             frame_offsets: Vec::new(),
             frame_lengths: Vec::new(),
             timestamps: Vec::new(),
+            decoded_frame: None,
         }
     }
 }
@@ -186,6 +179,19 @@ impl Default for NorpixReader {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn seq_utf16(bytes: &[u8]) -> String {
+    let words = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(u16::from_le_bytes)
+        .take_while(|&v| v != 0);
+    char::decode_utf16(words)
+        .map(|v| v.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
 }
 
 impl FormatReader for NorpixReader {
@@ -197,12 +203,13 @@ impl FormatReader for NorpixReader {
     }
 
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
-        if header.len() < 24 {
-            return false;
-        }
-        // Check description starts with "Norpix seq"
-        let desc = std::str::from_utf8(&header[..24]).unwrap_or("");
-        desc.starts_with("Norpix seq") || desc.starts_with("Norpix SEQ")
+        header.starts_with(&0xfeedu32.to_le_bytes())
+            || header
+                .get(..10)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"Norpix seq"))
+            || header
+                .get(..20)
+                .is_some_and(|s| seq_utf16(s).eq_ignore_ascii_case("Norpix seq"))
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
@@ -211,31 +218,73 @@ impl FormatReader for NorpixReader {
         let mut hdr = vec![0u8; 1024];
         f.read_exact(&mut hdr).map_err(BioFormatsError::Io)?;
 
-        let n_frames = positive_u32_seq_dim(r_u32_le(&hdr, 548), "frame count")?;
-        let true_image_size = r_u32_le(&hdr, 572);
-        let desc_fmt = r_u32_le(&hdr, 592);
-        let width = positive_u32_seq_dim(r_u32_le(&hdr, 596), "width")?;
-        let height = positive_u32_seq_dim(r_u32_le(&hdr, 600), "height")?;
+        if !self.is_this_type_by_bytes(&hdr) {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "Missing Norpix SEQ signature".into(),
+            ));
+        }
+        let standard = hdr.starts_with(&0xfeedu32.to_le_bytes());
+        let version = if standard {
+            i64::from(r_i32_le(&hdr, 28))
+        } else {
+            i64::from_le_bytes(hdr[24..32].try_into().unwrap())
+        };
         let header_size = r_i32_le(&hdr, 32);
-        let compression = r_u32_le(&hdr, 612);
-        // StreamPix description-format codes: 0=mono8, 1=mono16, 2=BGR24,
-        // 100=JPEG mono8, 101=mono16 (uncompressed), 102=JPEG BGR24.
-        let compressed = matches!(desc_fmt, 100 | 102);
+        let data_start = if standard && version >= 5 {
+            8192u64
+        } else {
+            1024u64
+        };
+        let field = |normal, old| r_u32_le(&hdr, if standard { normal } else { old });
+        let allocated_frames = field(572, 548);
+        let true_image_size = field(580, 572);
+        let desc_fmt = r_u32_le(&hdr, 592);
+        let width = positive_u32_seq_dim(field(548, 596), "width")?;
+        let height = positive_u32_seq_dim(field(552, 600), "height")?;
+        let compression = field(620, 612);
+        // In the FEED layout format 100 means raw monochrome. The old
+        // ASCII variant uses its description format to signal JPEG.
+        let compressed = !standard && matches!(desc_fmt, 100 | 102);
         if !compressed && compression != 0 {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "Norpix SEQ unsupported compression code {compression} for description format {desc_fmt}"
             )));
         }
 
-        let (pixel_type, bpp, channels): (PixelType, u8, u32) = match desc_fmt {
-            0 | 100 => (PixelType::Uint8, 8, 1), // mono 8-bit (raw / JPEG)
-            1 => (PixelType::Uint16, 16, 1),     // mono 16-bit
-            2 | 102 => (PixelType::Uint8, 8, 3), // color BGR24 (raw / JPEG)
-            101 => (PixelType::Uint16, 16, 1),   // mono 16-bit alt
-            _ => {
-                return Err(BioFormatsError::UnsupportedFormat(format!(
-                    "Norpix SEQ unsupported description format {desc_fmt}"
-                )))
+        let (pixel_type, bpp, channels): (PixelType, u8, u32) = if standard {
+            let storage = r_u32_le(&hdr, 556);
+            let format = r_u32_le(&hdr, 568);
+            let pt = match (format, storage) {
+                (100, 8) => PixelType::Uint8,
+                (100, 16) => PixelType::Uint16,
+                (100, 32) => PixelType::Uint32,
+                _ => {
+                    return Err(BioFormatsError::UnsupportedFormat(format!(
+                        "Norpix SEQ image format {format} with {storage} bits"
+                    )))
+                }
+            };
+            let valid = r_u32_le(&hdr, 560);
+            (
+                pt,
+                if valid > 0 && valid <= storage {
+                    valid
+                } else {
+                    storage
+                } as u8,
+                1,
+            )
+        } else {
+            match desc_fmt {
+                0 | 100 => (PixelType::Uint8, 8, 1), // mono 8-bit (raw / JPEG)
+                1 => (PixelType::Uint16, 16, 1),     // mono 16-bit
+                2 | 102 => (PixelType::Uint8, 8, 3), // color BGR24 (raw / JPEG)
+                101 => (PixelType::Uint16, 16, 1),   // mono 16-bit alt
+                _ => {
+                    return Err(BioFormatsError::UnsupportedFormat(format!(
+                        "Norpix SEQ unsupported description format {desc_fmt}"
+                    )))
+                }
             }
         };
 
@@ -259,11 +308,23 @@ impl FormatReader for NorpixReader {
         // data frames are at fixed stride; for JPEG data each frame is stored as
         // a 4-byte little-endian size followed by the JPEG codestream.
         let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
-        let mut frame_offsets = Vec::with_capacity(n_frames as usize);
-        let mut frame_lengths = Vec::with_capacity(n_frames as usize);
-        let mut timestamps = Vec::with_capacity(n_frames as usize);
+        let n_frames = if standard {
+            let bytes = file_len.saturating_sub(data_start);
+            if bytes == 0 || !bytes.is_multiple_of(frame_size as u64) {
+                return Err(BioFormatsError::Format(
+                    "Missing or incomplete StreamPix frame".into(),
+                ));
+            }
+            u32::try_from(bytes / frame_size as u64)
+                .map_err(|_| BioFormatsError::Format("StreamPix frame count exceeds u32".into()))?
+        } else {
+            positive_u32_seq_dim(allocated_frames, "frame count")?
+        };
+        let mut frame_offsets = Vec::new();
+        let mut frame_lengths = Vec::new();
+        let mut timestamps = Vec::new();
         if compressed {
-            let mut pos = 1024u64;
+            let mut pos = data_start;
             for i in 0..n_frames {
                 if pos + 4 > file_len {
                     return Err(BioFormatsError::UnsupportedFormat(format!(
@@ -289,14 +350,15 @@ impl FormatReader for NorpixReader {
                 frame_offsets.push(img_off);
                 frame_lengths.push(jpeg_size as usize);
                 // Timestamp follows the JPEG payload.
-                let ts = read_seq_timestamp(&mut f, img_off + jpeg_size, file_len);
-                timestamps.push(ts);
+                if file_len - (img_off + jpeg_size) >= 8 {
+                    timestamps.push(read_seq_timestamp(&mut f, img_off + jpeg_size, file_len, 8));
+                }
                 pos = img_off + jpeg_size;
                 // Some writers pad/align; advance past the 8-byte timestamp too.
                 pos += 8;
             }
         } else {
-            let required_len = 1024u64
+            let required_len = data_start
                 .checked_add(
                     (n_frames as u64 - 1)
                         .checked_mul(frame_size as u64)
@@ -313,12 +375,30 @@ impl FormatReader for NorpixReader {
                     "Norpix SEQ pixel payload is shorter than declared: need {required_len} bytes, found {file_len}"
                 )));
             }
-            for i in 0..n_frames as u64 {
-                let img_off = 1024 + i * frame_size as u64;
-                frame_offsets.push(img_off);
-                // Timestamp sits immediately after the raw image payload.
-                let ts = read_seq_timestamp(&mut f, img_off + plane_bytes as u64, file_len);
-                timestamps.push(ts);
+            let stamp_len = if standard && version < 5 { 6 } else { 8 };
+            let payload = if standard {
+                (r_u32_le(&hdr, 564) as usize).max(plane_bytes)
+            } else {
+                plane_bytes
+            };
+            if payload > frame_size {
+                return Err(BioFormatsError::Format(
+                    "Norpix frame stride shorter than image payload".into(),
+                ));
+            }
+            if frame_size - payload >= stamp_len {
+                for i in 0..n_frames as u64 {
+                    let img_off = data_start + i * frame_size as u64;
+                    if file_len - img_off - (payload as u64) < stamp_len as u64 {
+                        break;
+                    }
+                    timestamps.push(read_seq_timestamp(
+                        &mut f,
+                        img_off + payload as u64,
+                        file_len,
+                        stamp_len,
+                    ));
+                }
             }
         }
 
@@ -327,25 +407,28 @@ impl FormatReader for NorpixReader {
             "format".into(),
             MetadataValue::String("Norpix StreamPix SEQ".into()),
         );
-        if !printable_ascii(&hdr[..24]).is_empty() {
-            meta_map.insert(
-                "norpix.description".into(),
-                MetadataValue::String(printable_ascii(&hdr[..24])),
-            );
+        let desc = if standard {
+            if desc_fmt == 1 {
+                seq_utf16(&hdr[36..548])
+            } else {
+                printable_ascii(&hdr[36..548])
+            }
+        } else if hdr[1] == 0 {
+            seq_utf16(&hdr[..24])
+        } else {
+            printable_ascii(&hdr[..24])
+        };
+        if !desc.is_empty() {
+            meta_map.insert("norpix.description".into(), MetadataValue::String(desc));
         }
-        meta_map.insert(
-            "norpix.version".into(),
-            MetadataValue::Int(i64::from_le_bytes([
-                hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
-            ])),
-        );
+        meta_map.insert("norpix.version".into(), MetadataValue::Int(version));
         meta_map.insert(
             "norpix.header_size".into(),
             MetadataValue::Int(header_size as i64),
         );
         meta_map.insert(
             "norpix.allocated_frames".into(),
-            MetadataValue::Int(n_frames as i64),
+            MetadataValue::Int(allocated_frames as i64),
         );
         meta_map.insert(
             "norpix.true_image_size".into(),
@@ -361,15 +444,17 @@ impl FormatReader for NorpixReader {
         );
         meta_map.insert("norpix.compressed".into(), MetadataValue::Bool(compressed));
         if timestamps.iter().any(|&t| t != 0.0) {
+            use std::fmt::Write;
+            let mut list = String::new();
+            for (i, t) in timestamps.iter().enumerate() {
+                if i > 0 {
+                    list.push(',');
+                }
+                write!(list, "{t}").unwrap();
+            }
             meta_map.insert(
                 "norpix.timestamps_unix_seconds".into(),
-                MetadataValue::String(
-                    timestamps
-                        .iter()
-                        .map(|t| t.to_string())
-                        .collect::<Vec<_>>()
-                        .join(","),
-                ),
+                MetadataValue::String(list),
             );
         }
 
@@ -395,6 +480,8 @@ impl FormatReader for NorpixReader {
             modulo_c: None,
             modulo_t: None,
         });
+        self.file = Some(f);
+        self.data_start = data_start;
         self.frame_size = frame_size;
         self.compressed = compressed;
         self.frame_offsets = frame_offsets;
@@ -405,12 +492,14 @@ impl FormatReader for NorpixReader {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.file = None;
         self.path = None;
         self.meta = None;
         self.compressed = false;
         self.frame_offsets.clear();
         self.frame_lengths.clear();
         self.timestamps.clear();
+        self.decoded_frame = None;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -557,10 +646,8 @@ impl FormatReader for NorpixReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let bps = meta.pixel_type.bytes_per_sample();
-        let plane_bytes = (meta.size_x * meta.size_y * meta.size_c) as usize * bps;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-
+        let plane_bytes = meta.size_x as usize * meta.size_y as usize * meta.size_c as usize * bps;
+        let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
         if self.compressed {
             // Decode exactly the length declared by the frame's size prefix.
             let start = *self
@@ -575,6 +662,21 @@ impl FormatReader for NorpixReader {
                 .map_err(BioFormatsError::Io)?;
             let mut jpeg = vec![0u8; len];
             f.read_exact(&mut jpeg).map_err(BioFormatsError::Io)?;
+            let mut header = jpeg_decoder::Decoder::new(jpeg.as_slice());
+            header
+                .read_info()
+                .map_err(|e| BioFormatsError::Codec(e.to_string()))?;
+            let info = header
+                .info()
+                .ok_or_else(|| BioFormatsError::Codec("Norpix missing JPEG header".into()))?;
+            if u32::from(info.width) != meta.size_x
+                || u32::from(info.height) != meta.size_y
+                || info.pixel_format.pixel_bytes() != meta.size_c as usize * bps
+            {
+                return Err(BioFormatsError::InvalidData(
+                    "Norpix JPEG frame layout differs from SEQ header".into(),
+                ));
+            }
             let decoded = crate::common::codec::decompress_jpeg(&jpeg)?;
             // jpeg-decoder returns interleaved samples in the natural order; for
             // BGR24 frames StreamPix stores blue-first, but the JPEG codec yields
@@ -582,20 +684,16 @@ impl FormatReader for NorpixReader {
             return Ok(decoded);
         }
 
-        let frame = if self.frame_size > 0 {
-            self.frame_size
-        } else {
-            plane_bytes
-        };
-        let offset = self
-            .frame_offsets
-            .get(plane_index as usize)
-            .copied()
-            .unwrap_or(1024u64 + plane_index as u64 * frame as u64);
+        let offset = self.data_start + plane_index as u64 * self.frame_size as u64;
         f.seek(SeekFrom::Start(offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
         f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
+        if meta.is_rgb {
+            for pixel in buf.as_chunks_mut::<3>().0 {
+                pixel.swap(0, 2);
+            }
+        }
         Ok(buf)
     }
 
@@ -607,10 +705,42 @@ impl FormatReader for NorpixReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        crate::common::region::validate_region("Norpix SEQ", meta.size_x, meta.size_y, x, y, w, h)?;
         let spp = meta.size_c as usize;
-        crop_full_plane("Norpix SEQ", &full, meta, spp, x, y, w, h)
+        if self.compressed {
+            if let Some((_, frame)) = self
+                .decoded_frame
+                .as_ref()
+                .filter(|(p, _)| *p == plane_index)
+            {
+                return crop_full_plane("Norpix SEQ", frame, meta, spp, x, y, w, h);
+            }
+            let full = self.open_bytes(plane_index)?;
+            let out = crop_full_plane("Norpix SEQ", &full, self.metadata(), spp, x, y, w, h)?;
+            if full.len() <= 16 * 1024 * 1024 {
+                self.decoded_frame = Some((plane_index, full));
+            }
+            return Ok(out);
+        }
+        let bpp = meta.pixel_type.bytes_per_sample() * spp;
+        let width = u64::from(meta.size_x);
+        let start = self.data_start
+            + u64::from(plane_index) * self.frame_size as u64
+            + (u64::from(y) * width + u64::from(x)) * bpp as u64;
+        let row = w as usize * bpp;
+        let mut out = vec![0; row * h as usize];
+        let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        crate::common::io::read_raw_rows(f, start, width * bpp as u64, row, &mut out)?;
+        if meta.is_rgb {
+            for pixel in out.as_chunks_mut::<3>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1768,6 +1898,83 @@ mod seq_tests {
     }
 
     #[test]
+    fn norpix_jpeg_validates_geometry_and_caches_repeated_crops() {
+        let path = std::env::temp_dir().join(format!("bf-norpix-jpeg-{}.seq", std::process::id()));
+        let mut bytes = vec![0; 1024];
+        bytes[..10].copy_from_slice(b"Norpix seq");
+        for (off, v) in [(548, 2u32), (592, 100), (596, 2), (600, 1)] {
+            bytes[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        for (w, h) in [(2, 1), (1, 2)] {
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+                .encode_image(&image::GrayImage::from_raw(w, h, vec![42; 2]).unwrap())
+                .unwrap();
+            bytes.extend_from_slice(&(jpeg.len() as u32).to_le_bytes());
+            bytes.extend(jpeg);
+            if w == 2 {
+                bytes.extend_from_slice(&100u64.to_le_bytes());
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let mut r = NorpixReader::new();
+        r.set_id(&path).unwrap();
+        let full = r.open_bytes(0).unwrap();
+        assert_eq!(r.open_bytes_region(0, 0, 0, 1, 1).unwrap(), full[..1]);
+        assert!(r.decoded_frame.is_some());
+        assert_eq!(r.open_bytes_region(0, 1, 0, 1, 1).unwrap(), full[1..]);
+        assert!(r.open_bytes(1).is_err());
+        assert_eq!(r.ome_metadata().unwrap().images[0].planes[1].delta_t, None);
+        r.close().unwrap();
+        assert!(r.decoded_frame.is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn streampix_standard_header_and_padded_frames_route_by_signature() {
+        for (version, offset) in [(4u32, 1024), (5, 8192)] {
+            let path = std::env::temp_dir()
+                .join(format!("bf-streampix-{}-{version}.seq", std::process::id()));
+            let mut bytes = vec![0; offset];
+            for (at, value) in [
+                (0, 0xfeed),
+                (28, version),
+                (32, 1024),
+                (548, 2),
+                (552, 1),
+                (556, 16),
+                (560, 12),
+                (564, 4),
+                (568, 100),
+                (572, 100),
+                (580, 12),
+                (592, 1),
+            ] {
+                bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+            }
+            for (at, text) in [(4, "Norpix seq"), (36, "µ-scan")] {
+                for (i, c) in text.encode_utf16().enumerate() {
+                    bytes[at + i * 2..at + i * 2 + 2].copy_from_slice(&c.to_le_bytes());
+                }
+            }
+            bytes.extend_from_slice(&[
+                1, 2, 3, 4, 10, 0, 0, 0, 0, 0, 0, 0, 5, 6, 7, 8, 11, 0, 0, 0, 0, 0, 0, 0,
+            ]);
+            std::fs::write(&path, bytes).unwrap();
+            let mut r = crate::ImageReader::open(&path).unwrap();
+            assert_eq!(r.metadata().bits_per_pixel, 12);
+            assert_eq!(r.metadata().image_count, 2);
+            assert!(
+                matches!(r.metadata().series_metadata.get("norpix.description"), Some(MetadataValue::String(s)) if s == "µ-scan")
+            );
+            assert_eq!(r.open_bytes(1).unwrap(), [5, 6, 7, 8]);
+            assert_eq!(r.open_bytes_region(1, 1, 0, 1, 1).unwrap(), [7, 8]);
+            drop(r);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
     fn rejects_norpix_streampix_seq() {
         // A raw Norpix StreamPix header is not a TIFF at all.
         let mut hdr = vec![0u8; 1024];
@@ -1788,6 +1995,13 @@ mod seq_tests {
         let tiff = build_tiff(&image_pro_tags());
         std::fs::write(&path, &tiff).unwrap();
 
+        let mut routed = crate::ImageReader::open(&path).unwrap();
+        assert_eq!(routed.open_bytes(0).unwrap(), [0, 1, 2, 3]);
+        assert!(routed
+            .metadata()
+            .series_metadata
+            .contains_key("Image-Pro SEQ ID"));
+        drop(routed);
         let mut reader = SeqReader::new();
         reader.set_id(&path).unwrap();
         let m = reader.metadata();

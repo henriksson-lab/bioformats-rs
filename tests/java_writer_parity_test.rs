@@ -271,7 +271,9 @@ fn parse_json(s: &str) -> Option<Json> {
 // ===========================================================================
 
 fn jar_path() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("bioformats_package.jar")
+    std::env::var_os("BIOFORMATS_RS_JAVA_PARITY_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("bioformats_package.jar"))
 }
 
 fn temp_path(name: &str) -> PathBuf {

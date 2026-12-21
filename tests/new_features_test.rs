@@ -116,18 +116,21 @@ fn pcx_reader_rejects_inverted_bounds() {
 
 #[test]
 fn pcx_reader_accepts_bytes_per_line_equal_to_width() {
-    // Java's PCXReader does not reject bytesPerLine relative to width; it simply
-    // reads bytesPerLine * sizeY * nColorPlanes bytes of RLE data
-    // (PCXReader.java:105, 174). A 1x1 single-plane image with bytesPerLine=1 is
-    // therefore valid and must read successfully.
+    // A one-pixel image has identical minimum and maximum coordinates.
     let path = tmp("short_pcx_row.pcx");
-    std::fs::write(&path, minimal_pcx_bytes(0, 0, 1, 1, 1)).unwrap();
+    std::fs::write(&path, minimal_pcx_bytes(0, 0, 0, 0, 1)).unwrap();
 
     let mut reader = bioformats::formats::bsd::pcx::PcxReader::new();
     reader.set_id(&path).expect("1x1 PCX must read");
     let meta = reader.metadata();
     assert_eq!(meta.size_x, 1);
     assert_eq!(meta.size_y, 1);
+    assert_eq!(reader.open_bytes(0).unwrap(), [0x2a]);
+
+    // An undersized stride must not silently discard a column and a row.
+    std::fs::write(&path, minimal_pcx_bytes(0, 0, 1, 1, 1)).unwrap();
+    assert!(reader.set_id(&path).is_err());
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]

@@ -6,10 +6,86 @@
 
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
-use crate::common::ome_metadata::{OmeChannel, OmeMetadata};
+use crate::common::ome_metadata::OmeMetadata;
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
 use std::path::Path;
+
+// Keep the allocating and caller-buffer APIs on the same plane mapping.
+// Each wrapper rejects access when its transform would change the samples.
+macro_rules! delegate_reader_methods {
+    ($($cache:ident)?) => {
+        fn axis_orientations(&self) -> [Option<crate::Orientation>; 5] {
+            let axes = self.inner.axis_orientations();
+            if axes.iter().all(Option::is_none) { return axes; }
+            crate::common::orientation::reorder_axes(axes,self.inner.metadata().dimension_order,self.metadata().dimension_order)
+        }
+        fn suffix_necessary(&self) -> bool {
+            self.inner.suffix_necessary()
+        }
+        fn has_flattened_resolutions(&self) -> bool {
+            self.inner.has_flattened_resolutions()
+        }
+        fn set_flattened_resolutions(&mut self, value: bool) -> Result<()> {
+            $(self.$cache = None;)?
+            self.inner.set_flattened_resolutions(value)
+        }
+        fn set_metadata_options(&mut self, options: crate::MetadataOptions) {
+            $(self.$cache = None;)?
+            self.inner.set_metadata_options(options);
+        }
+        fn lookup_table(&mut self, plane: u32) -> Result<Option<LookupTable>> {
+            match self.compressed_source_plane(plane) {
+                Ok(source) => self.inner.lookup_table(source),
+                Err(BioFormatsError::UnsupportedFormat(_)) => {
+                    Ok(self.metadata().lookup_table.clone())
+                }
+                Err(err) => Err(err),
+            }
+        }
+        fn compressed_level_info(&self, plane: u32, level: u32) -> Result<crate::CompressedExtractionSupport> {
+            let source = match self.compressed_source_plane(plane) {
+                Ok(source) => source,
+                Err(BioFormatsError::UnsupportedFormat(reason)) => return Ok(crate::CompressedExtractionSupport::NotSupported { reason }),
+                Err(err) => return Err(err),
+            };
+            let mut support = self.inner.compressed_level_info(source, level)?;
+            if let crate::CompressedExtractionSupport::Supported(info) = &mut support {
+                info.plane_index = plane;
+            }
+            Ok(support)
+        }
+        fn read_compressed_tile(&mut self, plane: u32, level: u32, col: u64, row: u64,
+            modes: &[crate::CompressedTileMode]) -> Result<crate::CompressedTile> {
+            let source = self.compressed_source_plane(plane)?;
+            let mut tile = self.inner.read_compressed_tile(source, level, col, row, modes)?;
+            tile.plane_index = plane;
+            Ok(tile)
+        }
+        fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+            self.inner.tile_grid(self.compressed_source_plane(plane)?)
+        }
+        fn open_compressed_bytes(
+            &mut self,
+            plane: u32,
+            col: u32,
+            row: u32,
+        ) -> Result<Option<Vec<u8>>> {
+            let source = self.compressed_source_plane(plane)?;
+            self.inner.open_compressed_bytes(source, col, row)
+        }
+        fn open_compressed_bytes_into(
+            &mut self,
+            plane: u32,
+            col: u32,
+            row: u32,
+            buf: &mut [u8],
+        ) -> Result<Option<usize>> {
+            let source = self.compressed_source_plane(plane)?;
+            self.inner.open_compressed_bytes_into(source, col, row, buf)
+        }
+    };
+}
 
 fn rgb_channel_count(meta: &ImageMetadata) -> u32 {
     if !meta.is_rgb {
@@ -53,33 +129,51 @@ fn wrapper_ome_metadata(
             0
         };
         let target = ome.images.get_mut(image_index)?;
-        let existing_channels = target.channels.clone();
+        target.pixels = Some(meta.into());
+        let existing_channels = std::mem::take(&mut target.channels);
+        let source_spp = rgb_channel_count(inner.metadata());
         let samples_per_pixel = rgb_channel_count(meta);
         let channel_count = effective_size_c(meta);
+        let split = source_spp > 1 && samples_per_pixel == 1;
         target.channels = (0..channel_count)
-            .map(|i| OmeChannel {
-                name: existing_channels
-                    .get(i as usize)
-                    .and_then(|ch| ch.name.clone()),
-                samples_per_pixel,
-                color: existing_channels.get(i as usize).and_then(|ch| ch.color),
-                emission_wavelength: existing_channels
-                    .get(i as usize)
-                    .and_then(|ch| ch.emission_wavelength),
-                excitation_wavelength: existing_channels
-                    .get(i as usize)
-                    .and_then(|ch| ch.excitation_wavelength),
-                ..existing_channels
-                    .get(i as usize)
+            .map(|i| {
+                let source = if split { i / source_spp } else { i };
+                let mut channel = existing_channels
+                    .get(source as usize)
                     .cloned()
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                channel.samples_per_pixel = samples_per_pixel;
+                channel
             })
             .collect();
+        if split {
+            target.planes = target
+                .planes
+                .iter()
+                .flat_map(|plane| {
+                    (0..source_spp).map(move |sample| crate::OmePlane {
+                        the_c: plane
+                            .the_c
+                            .saturating_mul(source_spp)
+                            .saturating_add(sample),
+                        ..plane.clone()
+                    })
+                })
+                .collect();
+        } else if channel_count < effective_size_c(inner.metadata()) {
+            target.planes.retain(|p| p.the_c < channel_count);
+        }
     }
     Some(ome)
 }
 
 // ── ChannelSeparator ────────────────────────────────────────────────────────
+
+struct SourceRegion {
+    plane: u32,
+    bounds: [u32; 4],
+    data: Vec<u8>,
+}
 
 /// Splits interleaved RGB planes into separate per-channel planes.
 ///
@@ -90,6 +184,7 @@ fn wrapper_ome_metadata(
 ///
 /// Non-RGB readers pass through unchanged.
 pub struct ChannelSeparator {
+    last_region: Option<SourceRegion>,
     inner: Box<dyn FormatReader>,
     adjusted_meta: Option<ImageMetadata>,
 }
@@ -97,6 +192,7 @@ pub struct ChannelSeparator {
 impl ChannelSeparator {
     pub fn new(inner: Box<dyn FormatReader>) -> Self {
         ChannelSeparator {
+            last_region: None,
             inner,
             adjusted_meta: None,
         }
@@ -110,6 +206,7 @@ impl ChannelSeparator {
     }
 
     fn rebuild_meta(&mut self) {
+        self.last_region = None;
         let meta = self.inner.metadata();
         if Self::should_split(meta) {
             let mut adjusted = meta.clone();
@@ -210,7 +307,73 @@ impl ChannelSeparator {
     }
 }
 
+impl ChannelSeparator {
+    fn separated_region(&mut self, index: u32, bounds: [u32; 4], full: bool) -> Result<Vec<u8>> {
+        const LIMIT: usize = 8 * 1024 * 1024;
+        let meta = self.inner.metadata();
+        let plane = Self::source_plane_for_separated_plane(meta, index)?;
+        let nc = rgb_channel_count(meta) as usize;
+        let bps = meta.pixel_type.bytes_per_sample();
+        let channel = index as usize % nc;
+        let interleaved = meta.is_interleaved;
+        let extract = |data: &[u8]| Self::extract_channel(data, channel, nc, bps, interleaved);
+        if let Some(last) = &self.last_region {
+            if last.plane == plane && last.bounds == bounds {
+                return Ok(extract(&last.data));
+            }
+        }
+        self.last_region = None;
+        let [x, y, w, h] = bounds;
+        let row = (w as usize).saturating_mul(nc).saturating_mul(bps);
+        let strip = (LIMIT / row.max(1)).max(1) as u32;
+        if h > strip {
+            crate::common::region::validate_region(
+                "ChannelSeparator",
+                meta.size_x,
+                meta.size_y,
+                x,
+                y,
+                w,
+                h,
+            )?;
+            let mut out = Vec::new();
+            for offset in (0..h).step_by(strip as usize) {
+                let data =
+                    self.inner
+                        .open_bytes_region(plane, x, y + offset, w, strip.min(h - offset))?;
+                out.extend(extract(&data));
+            }
+            return Ok(out);
+        }
+        let data = if full {
+            self.inner.open_bytes(plane)?
+        } else {
+            self.inner.open_bytes_region(plane, x, y, w, h)?
+        };
+        let out = extract(&data);
+        if data.capacity() <= LIMIT {
+            self.last_region = Some(SourceRegion {
+                plane,
+                bounds,
+                data,
+            });
+        }
+        Ok(out)
+    }
+
+    fn compressed_source_plane(&self, plane: u32) -> Result<u32> {
+        // A stored block cannot represent a transformed channel layout.
+        if Self::should_split(self.inner.metadata()) {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "ChannelSeparator changes the source tile channels".into(),
+            ));
+        }
+        Ok(plane)
+    }
+}
+
 impl FormatReader for ChannelSeparator {
+    delegate_reader_methods!(last_region);
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         self.inner.is_this_type_by_name(path)
     }
@@ -219,12 +382,14 @@ impl FormatReader for ChannelSeparator {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        self.last_region = None;
         self.inner.set_id(path)?;
         self.rebuild_meta();
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
+        self.last_region = None;
         self.adjusted_meta = None;
         self.inner.close()
     }
@@ -250,30 +415,11 @@ impl FormatReader for ChannelSeparator {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let (is_split, nc, bps, interleaved) = {
-            let meta = self.inner.metadata();
-            (
-                Self::should_split(meta),
-                rgb_channel_count(meta),
-                meta.pixel_type.bytes_per_sample(),
-                meta.is_interleaved,
-            )
-        };
-        if is_split {
-            let real_plane =
-                Self::source_plane_for_separated_plane(self.inner.metadata(), plane_index)?;
-            let channel = (plane_index % nc) as usize;
-            let data = self.inner.open_bytes(real_plane)?;
-            Ok(Self::extract_channel(
-                &data,
-                channel,
-                nc as usize,
-                bps,
-                interleaved,
-            ))
-        } else {
-            self.inner.open_bytes(plane_index)
+        let meta = self.inner.metadata();
+        if !Self::should_split(meta) {
+            return self.inner.open_bytes(plane_index);
         }
+        self.separated_region(plane_index, [0, 0, meta.size_x, meta.size_y], true)
     }
 
     fn open_bytes_region(
@@ -284,30 +430,10 @@ impl FormatReader for ChannelSeparator {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let (is_split, nc, bps, interleaved) = {
-            let meta = self.inner.metadata();
-            (
-                Self::should_split(meta),
-                rgb_channel_count(meta),
-                meta.pixel_type.bytes_per_sample(),
-                meta.is_interleaved,
-            )
-        };
-        if is_split {
-            let real_plane =
-                Self::source_plane_for_separated_plane(self.inner.metadata(), plane_index)?;
-            let channel = (plane_index % nc) as usize;
-            let data = self.inner.open_bytes_region(real_plane, x, y, w, h)?;
-            Ok(Self::extract_channel(
-                &data,
-                channel,
-                nc as usize,
-                bps,
-                interleaved,
-            ))
-        } else {
-            self.inner.open_bytes_region(plane_index, x, y, w, h)
+        if !Self::should_split(self.inner.metadata()) {
+            return self.inner.open_bytes_region(plane_index, x, y, w, h);
         }
+        self.separated_region(plane_index, [x, y, w, h], false)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -463,7 +589,20 @@ impl ChannelMerger {
     }
 }
 
+impl ChannelMerger {
+    fn compressed_source_plane(&self, plane: u32) -> Result<u32> {
+        // A stored block cannot represent a transformed channel layout.
+        if self.adjusted_meta.is_some() {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "ChannelMerger changes the source tile channels".into(),
+            ));
+        }
+        Ok(plane)
+    }
+}
+
 impl FormatReader for ChannelMerger {
+    delegate_reader_methods!();
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         self.inner.is_this_type_by_name(path)
     }
@@ -612,11 +751,12 @@ impl DimensionSwapper {
             )));
         }
 
+        let sc = effective_size_c(meta);
         let plane_count = sz
             .checked_mul(sc)
             .and_then(|v| v.checked_mul(st))
             .ok_or_else(|| BioFormatsError::InvalidData("Z/C/T plane count overflow".into()))?;
-        if plane_index >= plane_count {
+        if plane_index >= plane_count || plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
 
@@ -718,7 +858,14 @@ fn compose_plane(z: u32, c: u32, t: u32, sz: u32, sc: u32, st: u32, order: Dimen
     }
 }
 
+impl DimensionSwapper {
+    fn compressed_source_plane(&self, plane: u32) -> Result<u32> {
+        self.remap_plane(plane)
+    }
+}
+
 impl FormatReader for DimensionSwapper {
+    delegate_reader_methods!();
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         self.inner.is_this_type_by_name(path)
     }
@@ -965,7 +1112,14 @@ fn read_sample_checked(
     Some(value)
 }
 
+impl MinMaxCalculator {
+    fn compressed_source_plane(&self, plane: u32) -> Result<u32> {
+        Ok(plane)
+    }
+}
+
 impl FormatReader for MinMaxCalculator {
+    delegate_reader_methods!();
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         self.inner.is_this_type_by_name(path)
     }
@@ -1043,6 +1197,7 @@ mod tests {
     use super::*;
 
     struct MockReader {
+        reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         meta: ImageMetadata,
         planes: Vec<Vec<u8>>,
         ome: Option<OmeMetadata>,
@@ -1054,6 +1209,7 @@ mod tests {
             Self {
                 meta,
                 planes,
+                reads: Default::default(),
                 ome: None,
                 luts: Vec::new(),
             }
@@ -1174,7 +1330,58 @@ mod tests {
             &self.meta
         }
 
+        fn open_compressed_bytes(&mut self, plane: u32, _: u32, _: u32) -> Result<Option<Vec<u8>>> {
+            self.open_bytes(plane).map(Some)
+        }
+
+        fn compressed_level_info(
+            &self,
+            plane_index: u32,
+            level: u32,
+        ) -> Result<crate::CompressedExtractionSupport> {
+            Ok(crate::CompressedExtractionSupport::Supported(
+                crate::CompressedLevelInfo {
+                    plane_index,
+                    level,
+                    width: 1,
+                    height: 1,
+                    tile_width: 1,
+                    tile_height: 1,
+                    tiles_across: 1,
+                    tiles_down: 1,
+                    codec: crate::LossyCodec::JpegXr,
+                    modes: vec![crate::CompressedTileMode::OriginalBytes],
+                    constraints: vec![],
+                },
+            ))
+        }
+        fn read_compressed_tile(
+            &mut self,
+            plane_index: u32,
+            level: u32,
+            col: u64,
+            row: u64,
+            _: &[crate::CompressedTileMode],
+        ) -> Result<crate::CompressedTile> {
+            Ok(crate::CompressedTile {
+                plane_index,
+                level,
+                col,
+                row,
+                origin_x: 0,
+                origin_y: 0,
+                width: 1,
+                height: 1,
+                nominal_tile_width: 1,
+                nominal_tile_height: 1,
+                codec: crate::LossyCodec::JpegXr,
+                mode: crate::CompressedTileMode::OriginalBytes,
+                bytes: crate::CompressedBytes::Owned(self.open_bytes(plane_index)?),
+            })
+        }
         fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
+            self.reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.planes
                 .get(plane_index as usize)
                 .cloned()
@@ -1228,6 +1435,33 @@ mod tests {
     }
 
     #[test]
+    fn dimension_swapper_rgb_uses_effective_channels_for_pixels_and_tiles() {
+        let meta = ImageMetadata {
+            is_rgb: true,
+            size_z: 2,
+            size_t: 1,
+            size_c: 3,
+            image_count: 2,
+            dimension_order: DimensionOrder::XYZCT,
+            ..Default::default()
+        };
+        let mut reader = DimensionSwapper::new(
+            Box::new(MockReader::new(meta, vec![vec![1, 2, 3], vec![4, 5, 6]])),
+            DimensionOrder::XYCZT,
+        );
+        assert_eq!(reader.open_bytes(1).unwrap(), [4, 5, 6]);
+        let mut buf = [0; 3];
+        assert_eq!(
+            reader
+                .open_compressed_bytes_into(1, 0, 0, &mut buf)
+                .unwrap(),
+            Some(3)
+        );
+        assert_eq!(buf, [4, 5, 6]);
+        assert!(reader.open_compressed_bytes(2, 0, 0).is_err());
+    }
+
+    #[test]
     fn dimension_swapper_rejects_zero_ztc_dimensions() {
         let mut meta = ImageMetadata::default();
         meta.size_z = 0;
@@ -1254,6 +1488,10 @@ mod tests {
         let inner = Box::new(MockReader::new(meta, planes));
         let mut swapper = DimensionSwapper::new(inner, DimensionOrder::XYCZT);
 
+        assert_eq!(
+            swapper.open_compressed_bytes(1, 0, 0).unwrap().unwrap(),
+            vec![2]
+        );
         let err = swapper.open_bytes(4).expect_err("plane 4 is outside 0..4");
         assert!(matches!(err, BioFormatsError::PlaneOutOfRange(4)));
     }
@@ -1274,6 +1512,10 @@ mod tests {
         let mut merger = ChannelMerger::new(inner);
         merger.rebuild_meta().expect("merge metadata");
 
+        assert!(matches!(
+            merger.open_compressed_bytes(0, 0, 0),
+            Err(BioFormatsError::UnsupportedFormat(_))
+        ));
         let z0 = merger.open_bytes(0).expect("z0");
         let z1 = merger.open_bytes(1).expect("z1");
 
@@ -1298,6 +1540,98 @@ mod tests {
             .rebuild_meta()
             .expect_err("non-divisible channel stack must fail");
         assert!(matches!(err, BioFormatsError::InvalidData(_)));
+    }
+
+    #[test]
+    fn separated_siblings_reuse_source_and_inherit_their_channel() {
+        let meta = ImageMetadata {
+            is_rgb: true,
+            is_interleaved: true,
+            size_x: 1,
+            size_y: 1,
+            size_z: 1,
+            size_t: 1,
+            size_c: 6,
+            image_count: 2,
+            ..Default::default()
+        };
+        let mut ome = OmeMetadata::from_image_metadata(&meta);
+        ome.images[0].channels[0].emission_wavelength = Some(520.);
+        ome.images[0].channels[1].emission_wavelength = Some(610.);
+        let inner = MockReader::new(meta, vec![vec![1, 2, 3], vec![4, 5, 6]]).with_ome(ome);
+        let reads = inner.reads.clone();
+        let mut r = ChannelSeparator::new(Box::new(inner));
+        r.rebuild_meta();
+        for p in 0..6 {
+            assert_eq!(r.open_bytes_region(p, 0, 0, 1, 1).unwrap(), [p as u8 + 1]);
+        }
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+        r.set_series(0).unwrap();
+        assert_eq!(r.open_bytes(5).unwrap(), [6]);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 3);
+        let ome = r.ome_metadata().unwrap();
+        let emissions: Vec<_> = ome.images[0]
+            .channels
+            .iter()
+            .map(|c| c.emission_wavelength.unwrap())
+            .collect();
+        assert_eq!(emissions, [520., 520., 520., 610., 610., 610.]);
+        assert!(matches!(
+            r.compressed_level_info(0, 0).unwrap(),
+            crate::CompressedExtractionSupport::NotSupported { .. }
+        ));
+    }
+
+    #[test]
+    fn dimension_swapper_moves_orientation_with_z() {
+        let path =
+            std::env::temp_dir().join(format!("bf-swap-axis-{}.fake.ini", std::process::id()));
+        std::fs::write(&path,"sizeX=3\nsizeY=2\ndimOrder=XYZCT\n[series_0]\nAxisOrientationType_2=anatomical\nAxisOrientationTerm_2=inferior-to-superior\n").unwrap();
+        let mut r = DimensionSwapper::new(
+            Box::new(crate::formats::bsd::fake::FakeReader::new()),
+            DimensionOrder::XYCTZ,
+        );
+        r.set_id(&path).unwrap();
+        let axes = r.axis_orientations();
+        assert_eq!(
+            axes[4].unwrap().term,
+            crate::AnatomicalOrientation::InferiorToSuperior
+        );
+        assert!(axes[2].is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn swapped_compressed_tiles_and_ome_follow_target_order() {
+        let meta = ImageMetadata {
+            size_z: 2,
+            size_c: 2,
+            size_t: 1,
+            image_count: 4,
+            dimension_order: DimensionOrder::XYZCT,
+            ..Default::default()
+        };
+        let ome = OmeMetadata::from_image_metadata(&meta);
+        let inner = MockReader::new(meta, vec![vec![0], vec![1], vec![2], vec![3]]).with_ome(ome);
+        let mut r = DimensionSwapper::new(Box::new(inner), DimensionOrder::XYCZT);
+        r.rebuild_meta();
+        assert_eq!(
+            r.ome_metadata().unwrap().images[0]
+                .pixels
+                .as_ref()
+                .unwrap()
+                .dimension_order,
+            DimensionOrder::XYCZT
+        );
+        let crate::CompressedExtractionSupport::Supported(info) =
+            r.compressed_level_info(1, 0).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(info.plane_index, 1);
+        let tile = r.read_compressed_tile(1, 0, 0, 0, &[]).unwrap();
+        assert_eq!(tile.plane_index, 1);
+        assert_eq!(tile.bytes, crate::CompressedBytes::Owned(vec![2]));
     }
 
     #[test]
@@ -1342,6 +1676,10 @@ mod tests {
 
         separator.rebuild_meta();
 
+        assert!(matches!(
+            separator.open_compressed_bytes(0, 0, 0),
+            Err(BioFormatsError::UnsupportedFormat(_))
+        ));
         assert_eq!(separator.metadata().size_c, 6);
         assert_eq!(separator.metadata().image_count, 6);
         assert_eq!(separator.open_bytes(0).unwrap(), vec![10]);
@@ -1603,6 +1941,10 @@ mod tests {
         assert!(filler.metadata().is_rgb);
         assert!(!filler.metadata().is_indexed);
         assert!(filler.metadata().lookup_table.is_none());
+        assert!(matches!(
+            filler.open_compressed_bytes(0, 0, 0),
+            Err(BioFormatsError::UnsupportedFormat(_))
+        ));
         assert_eq!(filler.open_bytes(0).unwrap(), vec![10, 20, 30, 40, 50, 60]);
     }
 
@@ -1819,7 +2161,20 @@ fn write_lut_sample(dst: &mut [u8], value: u16, bps: usize, little_endian: bool)
     }
 }
 
+impl ChannelFiller {
+    fn compressed_source_plane(&self, plane: u32) -> Result<u32> {
+        // A stored block cannot represent a transformed channel layout.
+        if self.lut_channels.is_some() || self.fill_to.is_some() {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "ChannelFiller changes the source tile channels".into(),
+            ));
+        }
+        Ok(plane)
+    }
+}
+
 impl FormatReader for ChannelFiller {
+    delegate_reader_methods!();
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         self.inner.is_this_type_by_name(path)
     }

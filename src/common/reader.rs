@@ -52,6 +52,44 @@ pub trait FormatReader: Send + Sync {
     ) -> Result<Vec<u8>>;
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>>;
 
+    /// Java ICompressedTileReader for the currently selected resolution.
+    fn tile_grid(&self, _plane: u32) -> Result<crate::TileGrid> {
+        Err(BioFormatsError::UnsupportedFormat(
+            "Reader does not support pre-compressed tile access".into(),
+        ))
+    }
+    fn tile_bounding_box(&self, plane: u32, col: u32, row: u32) -> Result<crate::TileBounds> {
+        self.tile_grid(plane)?.bounding_box(col, row)
+    }
+    /// An absent source tile is None. A reader without this capability returns UnsupportedFormat.
+    fn open_compressed_bytes(
+        &mut self,
+        _plane: u32,
+        _col: u32,
+        _row: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        Err(BioFormatsError::UnsupportedFormat(
+            "Reader does not support pre-compressed tile access".into(),
+        ))
+    }
+    /// Return the number of bytes written. Missing tiles leave the buffer unchanged.
+    fn open_compressed_bytes_into(
+        &mut self,
+        plane: u32,
+        col: u32,
+        row: u32,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        let Some(bytes) = self.open_compressed_bytes(plane, col, row)? else {
+            return Ok(None);
+        };
+        let out = buf
+            .get_mut(..bytes.len())
+            .ok_or_else(|| BioFormatsError::Format("Compressed tile buffer is too small".into()))?;
+        out.copy_from_slice(&bytes);
+        Ok(Some(bytes.len()))
+    }
+
     /// Report whether a logical plane/resolution level can expose source
     /// lossy-compressed blocks without pixel-domain decode/recompress.
     ///

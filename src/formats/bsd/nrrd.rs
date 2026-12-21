@@ -2,7 +2,7 @@
 //!
 //! Specification: http://teem.sourceforge.net/nrrd/format.html
 //! Supports inline (`.nrrd`) and detached (`.nhdr` + data file) formats.
-//! Encoding: raw, gzip. (bzip2 omitted to avoid C deps.)
+//! Encoding: raw, gzip, bzip2 and ASCII.
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -14,7 +14,7 @@ use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::path::confined_join;
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::{crop_full_plane, validate_region};
 use crate::common::writer::FormatWriter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,11 +22,6 @@ enum Encoding {
     Raw,
     Gzip,
     Ascii,
-    /// bzip2-compressed payload. The Java NRRDReader does *not* support this
-    /// encoding (it only handles "raw" and "gzip" and otherwise throws
-    /// UnsupportedCompressionException); we recognise the keyword so we can
-    /// emit a precise error. Decoding it would require a `bzip2` decoder crate,
-    /// which is not a direct dependency of this crate.
     Bzip2,
     /// Any other encoding keyword the file declares. Java throws
     /// UnsupportedCompressionException for these.
@@ -59,11 +54,6 @@ struct NrrdAxes {
     size_z: u32,
     size_c: u32,
     size_t: u32,
-    axis_x: Option<usize>,
-    axis_y: Option<usize>,
-    axis_z: Option<usize>,
-    axis_c: Option<usize>,
-    axis_t: Option<usize>,
 }
 
 fn resolve_nrrd_data_path(parent: &Path, value: &str, java_detached_file: bool) -> Result<PathBuf> {
@@ -82,44 +72,55 @@ fn resolve_nrrd_data_path(parent: &Path, value: &str, java_detached_file: bool) 
     })
 }
 
-impl NrrdAxes {
-    fn image_count(&self) -> u32 {
-        self.size_z.max(1) * self.size_t.max(1)
+fn nrrd_pixel_type(t: &str) -> Result<PixelType> {
+    // Preserve signed samples written by NrrdWriter and negative ASCII values.
+    match t.to_ascii_lowercase().as_str() {
+        "signed char" | "char" | "int8" | "int8_t" => Ok(PixelType::Int8),
+        "uchar" | "unsigned char" | "uint8" | "uint8_t" => Ok(PixelType::Uint8),
+        "short" | "short int" | "signed short" | "signed short int" | "int16" | "int16_t" => {
+            Ok(PixelType::Int16)
+        }
+        "ushort" | "unsigned short" | "unsigned short int" | "uint16" | "uint16_t" => {
+            Ok(PixelType::Uint16)
+        }
+        "int" | "signed int" | "int32" | "int32_t" => Ok(PixelType::Int32),
+        "uint" | "unsigned int" | "uint32" | "uint32_t" => Ok(PixelType::Uint32),
+        "float" => Ok(PixelType::Float32),
+        "double" => Ok(PixelType::Float64),
+        _ => Err(BioFormatsError::Format(format!(
+            "Unsupported data type: {t}"
+        ))),
     }
 }
 
-fn nrrd_pixel_type(t: &str) -> Result<PixelType> {
-    // Mirror NRRDReader.java: any type containing "char" or "8" maps to UINT8,
-    // any containing "short" or "16" maps to UINT16, the int/uint family maps
-    // to UINT32. NRRD/MetaImage treats these as unsigned regardless of the
-    // declared signedness (e.g. "int8"/"signed char" → UINT8, "short" → UINT16,
-    // "int32" → UINT32).
-    let v = t.to_ascii_lowercase();
-    if v.contains("char") || v.contains('8') {
-        Ok(PixelType::Uint8)
-    } else if v.contains("short") || v.contains("16") {
-        Ok(PixelType::Uint16)
-    } else if matches!(
-        v.as_str(),
-        "int"
-            | "signed int"
-            | "int32"
-            | "int32_t"
-            | "uint"
-            | "unsigned int"
-            | "uint32"
-            | "uint32_t"
-    ) {
-        Ok(PixelType::Uint32)
-    } else if v == "float" {
-        Ok(PixelType::Float32)
-    } else if v == "double" {
-        Ok(PixelType::Float64)
-    } else {
-        Err(BioFormatsError::Format(format!(
-            "Unsupported data type: {t}"
-        )))
+// Detached datasets may be opened from either pixels.raw.nhdr or pixels.nhdr.
+// Verify the reference to avoid claiming unrelated files with the same stem.
+fn detached_header(path: &Path) -> Option<(PathBuf, NrrdHeader)> {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("nhdr") || ext.eq_ignore_ascii_case("nrrd"))
+    {
+        return None;
     }
+    let mut appended = path.as_os_str().to_os_string();
+    appended.push(".nhdr");
+    for candidate in [PathBuf::from(appended), path.with_extension("nhdr")] {
+        if candidate == path || !candidate.is_file() {
+            continue;
+        }
+        if let Ok(header) = parse_nrrd_header(&candidate) {
+            if header
+                .data_file
+                .iter()
+                .chain(&header.data_files)
+                .any(|p| p == path)
+            {
+                return Some((candidate, header));
+            }
+        }
+    }
+    None
 }
 
 fn parse_nrrd_header(path: &Path) -> Result<NrrdHeader> {
@@ -207,9 +208,23 @@ fn parse_nrrd_header(path: &Path) -> Result<NrrdHeader> {
                         .collect();
                 }
                 "space directions" | "spacedirections" => {
-                    pixel_sizes = val.split_ascii_whitespace().map(str::to_string).collect();
-                    space_directions = val
-                        .split_ascii_whitespace()
+                    // Spaces after commas belong to the same direction vector.
+                    let mut in_vector = false;
+                    pixel_sizes = val
+                        .split(|ch: char| {
+                            if ch == '(' {
+                                in_vector = true;
+                            }
+                            if ch == ')' {
+                                in_vector = false;
+                            }
+                            !in_vector && ch.is_ascii_whitespace()
+                        })
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                    space_directions = pixel_sizes
+                        .iter()
                         .map(|s| !s.eq_ignore_ascii_case("none"))
                         .collect();
                 }
@@ -226,12 +241,6 @@ fn parse_nrrd_header(path: &Path) -> Result<NrrdHeader> {
                     little_endian = val.eq_ignore_ascii_case("little");
                 }
                 "encoding" => {
-                    // Java NRRDReader only recognises "raw" and "gzip"; every
-                    // other encoding throws UnsupportedCompressionException at
-                    // openBytes time. We additionally accept "ascii"/"text"
-                    // (a faithful-to-spec extension already implemented here)
-                    // and classify "bzip2"/"bz2" so we can report the missing
-                    // decoder precisely.
                     encoding = match val.to_ascii_lowercase().as_str() {
                         "raw" => Encoding::Raw,
                         "gzip" | "gz" => Encoding::Gzip,
@@ -283,77 +292,42 @@ fn parse_nrrd_header(path: &Path) -> Result<NrrdHeader> {
     })
 }
 
-/// Derive the X/Y/Z/C/T axis sizes from the NRRD header.
-///
-/// Mirrors `NRRDReader.java` (initFile, lines ~308-328) exactly. Java applies a
-/// single positional rule per axis index `i` (where `numDimensions` is the
-/// declared `dimension:` field, falling back to the number of `sizes`):
-///
-/// ```text
-/// if numDimensions >= 3 && i == 0 && size > 1 && size <= 16 -> sizeC = size
-/// else if i == 0 || (sizeC > 1 && i == 1) -> sizeX = size
-/// else if i == 1 || (sizeC > 1 && i == 2) -> sizeY = size
-/// else if i == 2 || (sizeC > 1 && i == 3) -> sizeZ = size
-/// else if i == 3 || (sizeC > 1 && i == 4) -> sizeT = size
-/// ```
-///
-/// The dimension order is always `XYCZT` (NRRDReader.java line 277). There is no
-/// `kinds`/`space directions` based axis detection in Java, so this function
-/// does not use those fields for axis assignment.
-fn derive_axes(hdr: &NrrdHeader) -> NrrdAxes {
-    // Java uses `numDimensions` (the declared `dimension:` value); when absent
-    // or inconsistent, fall back to the number of parsed sizes.
-    let num_dimensions = if hdr.dimension > 0 && hdr.dimension <= hdr.sizes.len() {
-        hdr.dimension
-    } else {
-        hdr.sizes.len()
-    };
-
-    let mut size_x = 1u32;
-    let mut size_y = 1u32;
-    let mut size_z = 1u32;
-    let mut size_c = 1u32;
-    let mut size_t = 1u32;
-
-    let mut axis_x = None;
-    let mut axis_y = None;
-    let mut axis_z = None;
-    let mut axis_c = None;
-    let mut axis_t = None;
-
-    for i in 0..num_dimensions {
-        let size = hdr.sizes[i];
-
-        if num_dimensions >= 3 && i == 0 && size > 1 && size <= 16 {
-            size_c = size;
-            axis_c = Some(i);
-        } else if i == 0 || (size_c > 1 && i == 1) {
-            size_x = size;
-            axis_x = Some(i);
-        } else if i == 1 || (size_c > 1 && i == 2) {
-            size_y = size;
-            axis_y = Some(i);
-        } else if i == 2 || (size_c > 1 && i == 3) {
-            size_z = size;
-            axis_z = Some(i);
-        } else if i == 3 || (size_c > 1 && i == 4) {
-            size_t = size;
-            axis_t = Some(i);
-        }
+/// Explicit domain axes disambiguate small scalar stacks. For unlabeled
+/// data retain Bio-Formats' leading 2..=16 component heuristic.
+fn leading_components(hdr: &NrrdHeader) -> bool {
+    if hdr.sizes.len() < 3 {
+        return false;
     }
+    match hdr.kinds.first().map(String::as_str) {
+        Some("domain" | "space" | "time") => false,
+        Some(
+            "rgb-color" | "rgba-color" | "vector" | "list" | "color" | "complex" | "scalar"
+            | "3-color" | "4-color" | "3-vector" | "2-vector" | "4-vector",
+        ) => true,
+        _ if hdr.space_directions.len() == hdr.sizes.len() => !hdr.space_directions[0],
+        _ => (2..=16).contains(&hdr.sizes[0]),
+    }
+}
 
-    NrrdAxes {
-        size_x,
-        size_y,
-        size_z,
-        size_c,
+fn derive_axes(hdr: &NrrdHeader) -> Result<NrrdAxes> {
+    let first = usize::from(leading_components(hdr));
+    let size = |axis| hdr.sizes.get(axis).copied().unwrap_or(1);
+    let time_first = hdr.kinds.get(first + 2).is_some_and(|k| k == "time");
+    let time_start = first + if time_first { 2 } else { 3 };
+    // Keep trailing dimensions addressable in their physical order.
+    let size_t = hdr
+        .sizes
+        .iter()
+        .skip(time_start)
+        .try_fold(1u32, |n, &v| n.checked_mul(v))
+        .ok_or_else(|| BioFormatsError::InvalidData("NRRD: frame count overflow".into()))?;
+    Ok(NrrdAxes {
+        size_x: size(first),
+        size_y: size(first + 1),
+        size_z: if time_first { 1 } else { size(first + 2) },
+        size_c: if first == 1 { size(0) } else { 1 },
         size_t,
-        axis_x,
-        axis_y,
-        axis_z,
-        axis_c,
-        axis_t,
-    }
+    })
 }
 
 fn total_sample_count(sizes: &[u32]) -> Result<usize> {
@@ -363,74 +337,89 @@ fn total_sample_count(sizes: &[u32]) -> Result<usize> {
     })
 }
 
-fn parse_nrrd_pixel_size(value: &str, index: usize) -> Option<f64> {
+fn parse_nrrd_pixel_size(value: &str) -> Option<f64> {
     let size = value.trim();
-    if size.starts_with('(') && size.ends_with(')') {
-        let vector = &size[1..size.len() - 1];
-        return vector
+    let spacing = if size.starts_with('(') && size.ends_with(')') {
+        size[1..size.len() - 1]
             .split(',')
-            .nth(index)
-            .and_then(|v| v.trim().parse::<f64>().ok());
-    }
-    size.parse::<f64>().ok()
+            .try_fold(0f64, |norm, component| {
+                Some(norm.hypot(component.trim().parse::<f64>().ok()?))
+            })?
+    } else {
+        size.parse::<f64>().ok()?.abs()
+    };
+    (spacing.is_finite() && spacing > 0.0).then_some(spacing)
 }
 
-fn data_start_offset(
-    path: &Path,
-    base_offset: u64,
-    hdr: &NrrdHeader,
-    has_external_data: bool,
-) -> Result<u64> {
-    if hdr.byte_skip < 0 {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "NRRD byte skip -1 is not supported".into(),
-        ));
+fn data_start_offset(path: &Path, base: u64, hdr: &NrrdHeader) -> Result<u64> {
+    let bad_skip = || BioFormatsError::InvalidData("NRRD: invalid byte skip".into());
+    if hdr.byte_skip == -1 && hdr.encoding == Encoding::Raw {
+        // Each data file ends with an equal share of the raw array.
+        let files = hdr.data_files.len().max(1);
+        let samples = total_sample_count(&hdr.sizes)?;
+        if !samples.is_multiple_of(files) {
+            return Err(bad_skip());
+        }
+        let bytes = (samples / files)
+            .checked_mul(hdr.pixel_type.bytes_per_sample())
+            .ok_or_else(bad_skip)?;
+        return std::fs::metadata(path)?
+            .len()
+            .checked_sub(bytes as u64)
+            .filter(|&start| start >= base)
+            .ok_or_else(bad_skip);
     }
-
-    // Per NRRDReader.java (raw encoding):
-    //   - external data file: offset = byteSkip (absolute), and "line skip" is
-    //     NOT applied — the reader simply seeks to `offset + no * planeSize`.
-    //   - inline data: offset = post-header file pointer; byte skip is
-    //     overwritten/ignored.
-    // "byte skip" is therefore an absolute offset, never additive to the
-    // header end, and "line skip" is not honoured for raw data.
-    if has_external_data {
-        return Ok(hdr.byte_skip as u64);
-    }
-
-    let mut offset = base_offset;
-
-    // Java NRRDReader never applies `line skip` for raw/gzip payloads. Keep it
-    // only for the Rust-only ASCII extension, where skipping text rows is
-    // useful and cannot change Java-supported behavior.
-    if hdr.line_skip > 0 && matches!(hdr.encoding, Encoding::Ascii) {
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut seen = 0usize;
-        let mut byte = [0u8; 1];
-        while seen < hdr.line_skip {
-            if f.read(&mut byte).map_err(BioFormatsError::Io)? == 0 {
+    let skip = u64::try_from(hdr.byte_skip).map_err(|_| bad_skip())?;
+    let mut offset = base;
+    if hdr.line_skip > 0 {
+        let mut file = BufReader::new(File::open(path)?);
+        file.seek(SeekFrom::Start(base))?;
+        for _ in 0..hdr.line_skip {
+            let bytes = file.skip_until(b'\n')?;
+            if bytes == 0 {
                 return Err(BioFormatsError::InvalidData(
                     "NRRD line skip exceeds data length".into(),
                 ));
             }
-            offset += 1;
-            if byte[0] == b'\n' {
-                seen += 1;
-            }
+            offset += bytes as u64;
         }
     }
-
-    Ok(offset)
+    // Line skips precede decompression. Byte skips apply to decoded bytes.
+    if matches!(hdr.encoding, Encoding::Gzip | Encoding::Bzip2) {
+        Ok(offset)
+    } else {
+        offset.checked_add(skip).ok_or_else(bad_skip)
+    }
 }
 
 // ---- reader -----------------------------------------------------------------
+
+struct CompressedStream {
+    path: PathBuf,
+    position: u64,
+    decoder: Box<dyn Read + Send + Sync>,
+}
+
+fn decoder(file: File, hdr: &NrrdHeader) -> Result<Box<dyn Read + Send + Sync>> {
+    let mut reader: Box<dyn Read + Send + Sync> = match hdr.encoding {
+        Encoding::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
+        Encoding::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
+        _ => unreachable!(),
+    };
+    let skip = hdr.byte_skip as u64;
+    if skip > 0 && std::io::copy(&mut reader.by_ref().take(skip), &mut std::io::sink())? != skip {
+        return Err(BioFormatsError::InvalidData(
+            "NRRD byte skip exceeds decoded stream".into(),
+        ));
+    }
+    Ok(reader)
+}
 
 pub struct NrrdReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     header: Option<NrrdHeader>,
+    stream: Option<CompressedStream>,
 }
 
 impl NrrdReader {
@@ -439,172 +428,164 @@ impl NrrdReader {
             path: None,
             meta: None,
             header: None,
+            stream: None,
         }
     }
 
-    fn read_plane_data(&self, plane_index: u32) -> Result<Vec<u8>> {
+    fn read_region(&mut self, plane_index: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let hdr = self
             .header
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?;
-        let ics_path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-
-        let bps = meta.pixel_type.bytes_per_sample();
-        let plane_bytes = (meta.size_x as usize)
+        let header_path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("NRRD", meta.size_x, meta.size_y, x, y, w, h)?;
+        // Both XYZT and CXYZT store each plane contiguously, with C fastest.
+        let bpp = meta.pixel_type.bytes_per_sample() * meta.size_c as usize;
+        let stride = (meta.size_x as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| BioFormatsError::InvalidData("NRRD: row size overflow".into()))?;
+        let plane_bytes = stride
             .checked_mul(meta.size_y as usize)
-            .and_then(|px| px.checked_mul(meta.size_c as usize))
-            .and_then(|samples| samples.checked_mul(bps))
             .ok_or_else(|| BioFormatsError::InvalidData("NRRD: plane size overflow".into()))?;
-        let plane_offset = (plane_index as usize)
+        let one_per_plane = hdr.data_files.len() == meta.image_count as usize;
+        let (path, plane) = if one_per_plane {
+            (&hdr.data_files[plane_index as usize], 0)
+        } else {
+            (
+                hdr.data_file.as_ref().unwrap_or(header_path),
+                plane_index as usize,
+            )
+        };
+        let external = one_per_plane || hdr.data_file.is_some();
+        let base = if external { 0 } else { hdr.data_offset };
+        let plane_start = plane
             .checked_mul(plane_bytes)
             .ok_or_else(|| BioFormatsError::InvalidData("NRRD: plane offset overflow".into()))?;
-        let axes = derive_axes(hdr);
-
-        if hdr.data_files.len() == meta.image_count as usize {
-            let data_path = &hdr.data_files[plane_index as usize];
-            // Detached LIST files are external data sources.
-            let raw = self.read_nrrd_payload(data_path, 0, hdr, plane_bytes, true)?;
-            let buf = raw[..plane_bytes.min(raw.len())].to_vec();
-            if buf.len() != plane_bytes {
-                return Err(BioFormatsError::InvalidData(
-                    "NRRD: detached LIST plane is shorter than expected".into(),
-                ));
-            }
-            // Java's openBytes returns the raw on-disk bytes without swapping;
-            // the byte order is reported via is_little_endian instead.
-            return Ok(buf);
-        }
-
-        let data_sources: Vec<(PathBuf, u64)> = if hdr.data_files.is_empty() {
-            vec![(
-                hdr.data_file.clone().unwrap_or_else(|| ics_path.clone()),
-                if hdr.data_file.is_some() {
-                    0
-                } else {
-                    hdr.data_offset
-                },
-            )]
-        } else {
-            hdr.data_files.iter().map(|p| (p.clone(), 0)).collect()
-        };
-
-        let expected_bytes = total_sample_count(&hdr.sizes)?
-            .checked_mul(bps)
-            .ok_or_else(|| BioFormatsError::InvalidData("NRRD: byte count overflow".into()))?;
-        // External data exists when the pixels live in a separate file
-        // (.nhdr "data file" / detached LIST); inline NRRD data does not.
-        let has_external_data = hdr.data_file.is_some() || !hdr.data_files.is_empty();
-        let mut all = Vec::with_capacity(expected_bytes);
-        for (data_path, base_offset) in &data_sources {
-            let remaining = expected_bytes.saturating_sub(all.len());
-            if remaining == 0 {
-                break;
-            }
-            let mut chunk =
-                self.read_nrrd_payload(data_path, *base_offset, hdr, remaining, has_external_data)?;
-            all.append(&mut chunk);
-        }
-        if all.len() < expected_bytes {
-            return Err(BioFormatsError::InvalidData(
-                "NRRD: data is shorter than expected".into(),
-            ));
-        }
-
-        let can_slice = axes.axis_x == Some(0)
-            && (axes.axis_y == Some(1) || axes.axis_y.is_none())
-            && axes.axis_c.is_none()
-            && axes.axis_t.is_none_or(|a| a > axes.axis_z.unwrap_or(1))
-            && axes.axis_z.is_none_or(|a| a >= 2);
-        if can_slice {
-            let start = plane_offset;
-            let end = start.checked_add(plane_bytes).ok_or_else(|| {
-                BioFormatsError::InvalidData("NRRD: plane offset overflow".into())
+        // Text samples have variable lengths. A LIST with arbitrary file
+        // boundaries likewise requires joining payloads before selecting rows.
+        if hdr.encoding == Encoding::Ascii || (!one_per_plane && !hdr.data_files.is_empty()) {
+            let bytes = if !one_per_plane && !hdr.data_files.is_empty() {
+                let total = total_sample_count(&hdr.sizes)?
+                    .checked_mul(meta.pixel_type.bytes_per_sample())
+                    .ok_or_else(|| {
+                        BioFormatsError::InvalidData("NRRD: byte count overflow".into())
+                    })?;
+                let mut all = Vec::new();
+                for source in &hdr.data_files {
+                    if all.len() == total {
+                        break;
+                    }
+                    all.append(&mut self.read_nrrd_payload(source, 0, hdr, total - all.len())?);
+                }
+                all
+            } else {
+                let end = plane_start
+                    .checked_add(plane_bytes)
+                    .ok_or_else(|| BioFormatsError::InvalidData("NRRD: offset overflow".into()))?;
+                self.read_nrrd_payload(path, base, hdr, end)?
+            };
+            let full = bytes.get(plane_start..).ok_or_else(|| {
+                BioFormatsError::InvalidData("NRRD: data is shorter than expected".into())
             })?;
-            if end > all.len() {
-                return Err(BioFormatsError::InvalidData(
-                    "NRRD: plane out of range".into(),
-                ));
-            }
-            let buf = all[start..end].to_vec();
-            // Raw on-disk byte order is preserved; see is_little_endian.
-            return Ok(buf);
+            return crop_full_plane("NRRD", full, meta, meta.size_c as usize, x, y, w, h);
         }
-
-        let mut strides = vec![1usize; hdr.sizes.len()];
-        for axis in 1..hdr.sizes.len() {
-            strides[axis] = strides[axis - 1]
-                .checked_mul(hdr.sizes[axis - 1] as usize)
-                .ok_or_else(|| BioFormatsError::InvalidData("NRRD: stride overflow".into()))?;
-        }
-
-        let z = plane_index % axes.size_z.max(1);
-        let t = plane_index / axes.size_z.max(1);
-        let mut buf = vec![0u8; plane_bytes];
-        for y in 0..axes.size_y {
-            for x in 0..axes.size_x {
-                for c in 0..axes.size_c {
-                    let mut coords = vec![0u32; hdr.sizes.len()];
-                    if let Some(axis) = axes.axis_x {
-                        coords[axis] = x;
-                    }
-                    if let Some(axis) = axes.axis_y {
-                        coords[axis] = y;
-                    }
-                    if let Some(axis) = axes.axis_z {
-                        coords[axis] = z;
-                    }
-                    if let Some(axis) = axes.axis_c {
-                        coords[axis] = c;
-                    }
-                    if let Some(axis) = axes.axis_t {
-                        coords[axis] = t;
-                    }
-                    let sample_index = coords
-                        .iter()
-                        .zip(strides.iter())
-                        .try_fold(0usize, |acc, (coord, stride)| {
-                            (*coord as usize)
-                                .checked_mul(*stride)
-                                .and_then(|v| acc.checked_add(v))
-                        })
+        let start = data_start_offset(path, base, hdr)?;
+        let offset = plane_start
+            .checked_add(y as usize * stride + x as usize * bpp)
+            .ok_or_else(|| BioFormatsError::InvalidData("NRRD: region offset overflow".into()))?
+            as u64;
+        let width = w as usize * bpp;
+        let len = width * h as usize;
+        let row_bytes = if width == stride { len } else { width };
+        let expected = if one_per_plane {
+            plane_bytes
+        } else {
+            plane_bytes * meta.image_count as usize
+        };
+        let mut out = Vec::new();
+        match hdr.encoding {
+            Encoding::Raw => {
+                let mut file = File::open(path)?;
+                if file.metadata()?.len().saturating_sub(start) < expected as u64 {
+                    return Err(BioFormatsError::InvalidData(
+                        "NRRD: data is shorter than expected".into(),
+                    ));
+                }
+                out.try_reserve_exact(len)
+                    .map_err(|_| BioFormatsError::InvalidData("NRRD: region too large".into()))?;
+                out.resize(len, 0);
+                for (i, row) in out.chunks_exact_mut(row_bytes).enumerate() {
+                    let pos = start
+                        .checked_add(offset)
+                        .and_then(|v| v.checked_add((i * stride) as u64))
                         .ok_or_else(|| {
-                            BioFormatsError::InvalidData("NRRD: sample offset overflow".into())
+                            BioFormatsError::InvalidData("NRRD: raw offset overflow".into())
                         })?;
-                    let src = sample_index.checked_mul(bps).ok_or_else(|| {
-                        BioFormatsError::InvalidData("NRRD: byte offset overflow".into())
-                    })?;
-                    let src_end = src.checked_add(bps).ok_or_else(|| {
-                        BioFormatsError::InvalidData("NRRD: byte offset overflow".into())
-                    })?;
-                    if src_end > all.len() {
-                        return Err(BioFormatsError::InvalidData(
-                            "NRRD: plane out of range".into(),
-                        ));
-                    }
-                    let dst = (y as usize)
-                        .checked_mul(axes.size_x as usize)
-                        .and_then(|row| row.checked_add(x as usize))
-                        .and_then(|px| px.checked_mul(axes.size_c as usize))
-                        .and_then(|base| base.checked_add(c as usize))
-                        .and_then(|sample| sample.checked_mul(bps))
-                        .ok_or_else(|| {
-                            BioFormatsError::InvalidData("NRRD: output offset overflow".into())
-                        })?;
-                    let dst_end = dst.checked_add(bps).ok_or_else(|| {
-                        BioFormatsError::InvalidData("NRRD: output offset overflow".into())
-                    })?;
-                    if dst_end > buf.len() {
-                        return Err(BioFormatsError::InvalidData(
-                            "NRRD: output plane offset is out of range".into(),
-                        ));
-                    }
-                    buf[dst..dst_end].copy_from_slice(&all[src..src_end]);
+                    file.seek(SeekFrom::Start(pos))?;
+                    file.read_exact(row)?;
                 }
             }
+            Encoding::Gzip | Encoding::Bzip2 => {
+                // Track the actual decompressed byte offset so partial rows,
+                // skipped planes and backwards reads all start at the right byte.
+                let mut stream = match self.stream.take() {
+                    Some(stream) if stream.path == *path && stream.position <= offset => stream,
+                    _ => {
+                        let mut file = File::open(path)?;
+                        file.seek(SeekFrom::Start(start))?;
+                        CompressedStream {
+                            path: path.clone(),
+                            position: 0,
+                            decoder: decoder(file, hdr)?,
+                        }
+                    }
+                };
+                // Grow only as data arrives, even for an implausibly large header.
+                for i in 0..len / row_bytes {
+                    let pos = offset.checked_add((i * stride) as u64).ok_or_else(|| {
+                        BioFormatsError::InvalidData("NRRD: compressed offset overflow".into())
+                    })?;
+                    let skip = pos - stream.position;
+                    if skip > 0
+                        && std::io::copy(
+                            &mut stream.decoder.by_ref().take(skip),
+                            &mut std::io::sink(),
+                        )? != skip
+                    {
+                        return Err(BioFormatsError::InvalidData(
+                            "NRRD: compressed payload is shorter than expected".into(),
+                        ));
+                    }
+                    let n = stream
+                        .decoder
+                        .by_ref()
+                        .take(row_bytes as u64)
+                        .read_to_end(&mut out)?;
+                    if n != row_bytes {
+                        return Err(BioFormatsError::InvalidData(
+                            "NRRD: compressed payload is shorter than expected".into(),
+                        ));
+                    }
+                    stream.position = pos + n as u64;
+                }
+                // Let the decoder validate the final member checksum.
+                if stream.position == expected as u64 {
+                    let _ = stream.decoder.read(&mut [0u8; 1])?;
+                } else {
+                    self.stream = Some(stream);
+                }
+            }
+            _ => {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "NRRD: unsupported encoding".into(),
+                ))
+            }
         }
-        // Raw on-disk byte order is preserved; see is_little_endian.
-        Ok(buf)
+        Ok(out)
     }
 
     fn read_nrrd_payload(
@@ -613,28 +594,24 @@ impl NrrdReader {
         base_offset: u64,
         hdr: &NrrdHeader,
         max_bytes: usize,
-        has_external_data: bool,
     ) -> Result<Vec<u8>> {
         let mut f = File::open(data_path).map_err(BioFormatsError::Io)?;
-        let data_start = data_start_offset(data_path, base_offset, hdr, has_external_data)?;
+        let data_start = data_start_offset(data_path, base_offset, hdr)?;
 
         let data = match hdr.encoding {
-            Encoding::Raw => {
-                f.seek(SeekFrom::Start(data_start))
-                    .map_err(BioFormatsError::Io)?;
-                let mut buf = Vec::new();
-                f.read_to_end(&mut buf).map_err(BioFormatsError::Io)?;
-                buf.truncate(max_bytes);
-                buf
-            }
-            Encoding::Gzip => {
-                f.seek(SeekFrom::Start(data_start))
-                    .map_err(BioFormatsError::Io)?;
-                let mut dec = flate2::read::GzDecoder::new(f);
-                let mut all = Vec::new();
-                dec.read_to_end(&mut all).map_err(BioFormatsError::Io)?;
-                all.truncate(max_bytes);
-                all
+            Encoding::Raw | Encoding::Gzip | Encoding::Bzip2 => {
+                f.seek(SeekFrom::Start(data_start))?;
+                let mut reader: Box<dyn Read> = if hdr.encoding == Encoding::Raw {
+                    Box::new(f)
+                } else {
+                    decoder(f, hdr)?
+                };
+                let mut bytes = Vec::new();
+                reader
+                    .by_ref()
+                    .take(max_bytes as u64)
+                    .read_to_end(&mut bytes)?;
+                bytes
             }
             Encoding::Ascii => {
                 // Parse whitespace-separated numbers
@@ -654,69 +631,37 @@ impl NrrdReader {
                     .ok_or(BioFormatsError::NotInitialized)?
                     .pixel_type;
                 let samples = max_bytes / bps.max(1);
-                let mut buf = Vec::with_capacity(max_bytes);
-                let mut tokens = text.split_ascii_whitespace();
-                for i in 0..samples {
-                    let token = tokens.next().ok_or_else(|| {
-                        BioFormatsError::InvalidData(
-                            "NRRD: ASCII data is shorter than expected".into(),
-                        )
-                    })?;
-                    let dst = i * bps;
-                    match pixel_type {
-                        PixelType::Uint8 | PixelType::Int8 => {
-                            let v = token.parse::<u8>().map_err(|_| {
+                let mut buf = Vec::new();
+                for token in text.split_ascii_whitespace().take(samples) {
+                    macro_rules! parse {
+                        ($ty:ty) => {{
+                            let v = token.parse::<$ty>().map_err(|_| {
                                 BioFormatsError::InvalidData("NRRD: malformed ASCII sample".into())
                             })?;
-                            buf.push(v);
-                        }
-                        PixelType::Uint16 | PixelType::Int16 => {
-                            let v = token.parse::<u16>().map_err(|_| {
-                                BioFormatsError::InvalidData("NRRD: malformed ASCII sample".into())
-                            })?;
-                            buf.extend_from_slice(&v.to_le_bytes());
-                        }
-                        PixelType::Uint32 | PixelType::Int32 => {
-                            let v = token.parse::<u32>().map_err(|_| {
-                                BioFormatsError::InvalidData("NRRD: malformed ASCII sample".into())
-                            })?;
-                            buf.extend_from_slice(&v.to_le_bytes());
-                        }
-                        PixelType::Float32 => {
-                            let v = token.parse::<f32>().map_err(|_| {
-                                BioFormatsError::InvalidData("NRRD: malformed ASCII sample".into())
-                            })?;
-                            buf.extend_from_slice(&v.to_le_bytes());
-                        }
-                        PixelType::Float64 => {
-                            let v = token.parse::<f64>().map_err(|_| {
-                                BioFormatsError::InvalidData("NRRD: malformed ASCII sample".into())
-                            })?;
-                            buf.extend_from_slice(&v.to_le_bytes());
-                        }
-                        PixelType::Bit => {
-                            let v = token.parse::<u8>().map_err(|_| {
-                                BioFormatsError::InvalidData("NRRD: malformed ASCII sample".into())
-                            })?;
-                            buf.push(v);
-                        }
+                            buf.extend_from_slice(&if hdr.endian {
+                                v.to_le_bytes()
+                            } else {
+                                v.to_be_bytes()
+                            });
+                        }};
                     }
-                    debug_assert_eq!(buf.len(), dst + bps);
+                    match pixel_type {
+                        PixelType::Uint8 | PixelType::Bit => parse!(u8),
+                        PixelType::Uint16 => parse!(u16),
+                        PixelType::Uint32 => parse!(u32),
+                        PixelType::Int8 => parse!(i8),
+                        PixelType::Int16 => parse!(i16),
+                        PixelType::Int32 => parse!(i32),
+                        PixelType::Float32 => parse!(f32),
+                        PixelType::Float64 => parse!(f64),
+                    }
                 }
-                if buf.len() != max_bytes {
+                if buf.len() != max_bytes && hdr.data_files.len() <= 1 {
                     return Err(BioFormatsError::InvalidData(
                         "NRRD: ASCII data is shorter than expected".into(),
                     ));
                 }
                 buf
-            }
-            Encoding::Bzip2 => {
-                // The Java NRRDReader throws UnsupportedCompressionException for
-                // any encoding other than "raw"/"gzip"; bzip2 decoding would
-                // need a `bzip2` decoder crate that is not a direct dependency.
-                return Err(BioFormatsError::UnsupportedFormat(
-                    "NRRD bzip2 encoding is not supported (requires a bzip2 decoder crate)".into(),
-                ));
             }
             Encoding::Unsupported => {
                 return Err(BioFormatsError::UnsupportedFormat(
@@ -803,7 +748,79 @@ mod sidecar_path_tests {
     }
 
     #[test]
-    fn gzip_region_nonzero_y_rejects_like_java() {
+    fn interleaved_region_reads_cross_planes_and_rewind() {
+        let data: Vec<u8> = (0..36).collect();
+        let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+        gzip.write_all(&data).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+        bz.write_all(&data).unwrap();
+        for (encoding, payload) in [
+            ("raw", data.clone()),
+            ("gz", gzip.finish().unwrap()),
+            ("bz2", bz.finish().unwrap()),
+        ] {
+            let path = tmp_path(encoding);
+            let mut bytes = format!("NRRD0004\ntype: uint8\ndimension: 4\nsizes: 3 2 2 3\nencoding: {encoding}\nspace directions: none (0, -2, 0) (3, 0, 0) (0,0,4)\nspace units: \"mm\" \"mm\" \"mm\"\n\n").into_bytes();
+            bytes.extend(payload);
+            std::fs::write(&path, bytes).unwrap();
+            let mut reader = NrrdReader::new();
+            reader.set_id(&path).unwrap();
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(ome.images[0].physical_size_x, Some(2.0));
+            assert_eq!(ome.images[0].physical_size_y, Some(3.0));
+            assert_eq!(ome.images[0].physical_size_z_unit.as_deref(), Some("mm"));
+            assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [3, 4, 5]);
+            assert_eq!(
+                reader.open_bytes_region(2, 0, 0, 1, 2).unwrap(),
+                [24, 25, 26, 30, 31, 32]
+            );
+            assert_eq!(reader.open_bytes(1).unwrap(), data[12..24]);
+            assert_eq!(reader.open_bytes(2).unwrap(), data[24..]);
+            assert!(reader.open_bytes_region(0, 1, 0, 2, 1).is_err());
+            reader.close().unwrap();
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn inline_prefix_and_end_relative_raw_offsets() {
+        for (encoding, skip) in [("raw", 2), ("raw", -1), ("gzip", 2)] {
+            let path = tmp_path("prefix");
+            let mut bytes=format!("NRRD0004\ntype: uint8\ndimension: 2\nsizes: 2 2\nencoding: {encoding}\nline skip: 1\nbyte skip: {skip}\n\nignored\n").into_bytes();
+            let payload = [200, 201, 1, 2, 3, 4];
+            if encoding == "gzip" {
+                let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
+                gzip.write_all(&payload).unwrap();
+                bytes.extend(gzip.finish().unwrap());
+            } else {
+                bytes.extend(payload);
+            }
+            std::fs::write(&path, bytes).unwrap();
+            let mut reader = NrrdReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.open_bytes_region(0, 0, 1, 2, 1).unwrap(), [3, 4]);
+            assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4]);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn detached_ascii_samples_preserve_sign_and_declared_order() {
+        let raw = tmp_path("signed").with_extension("raw");
+        let path = raw.with_extension("nhdr");
+        std::fs::write(&raw, "-2 4660").unwrap();
+        std::fs::write(&path, format!("NRRD0004\ntype: int16\ndimension: 2\nsizes: 2 1\nencoding: ascii\nendian: big\ndata file: {}\n",raw.file_name().unwrap().to_string_lossy())).unwrap();
+        let mut reader = NrrdReader::new();
+        assert!(reader.is_this_type_by_name(&raw));
+        reader.set_id(&raw).unwrap();
+        assert_eq!(reader.metadata().pixel_type, PixelType::Int16);
+        assert_eq!(reader.open_bytes(0).unwrap(), [255, 254, 18, 52]);
+        std::fs::remove_file(&raw).unwrap();
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn gzip_region_nonzero_y_uses_relative_rows() {
         let path = tmp_path("gzip_region_nonzero_y");
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(&[1, 2, 3, 4, 5, 6]).unwrap();
@@ -816,13 +833,9 @@ mod sidecar_path_tests {
         let mut reader = NrrdReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.open_bytes_region(0, 1, 0, 2, 1).unwrap(), vec![2, 3]);
-        let err = reader.open_bytes_region(0, 0, 1, 2, 1).expect_err(
-            "Java NRRD gzip path cannot place non-zero-Y region rows in a region-sized buffer",
-        );
+        assert_eq!(reader.open_bytes_region(0, 0, 1, 2, 1).unwrap(), [4, 5]);
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
         std::fs::remove_file(&path).ok();
-        assert!(
-            matches!(err, BioFormatsError::InvalidData(message) if message.contains("non-zero Y"))
-        );
     }
 }
 
@@ -838,16 +851,36 @@ impl FormatReader for NrrdReader {
             .and_then(|e| e.to_str())
             .map(|e| matches!(e.to_ascii_lowercase().as_str(), "nrrd" | "nhdr"))
             .unwrap_or(false)
+            || detached_header(path).is_some()
     }
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
         header.starts_with(b"NRRD")
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let hdr = parse_nrrd_header(path)?;
+        self.close()?;
+        let (path, hdr) = if let Some(pair) = detached_header(path) {
+            pair
+        } else {
+            (path.to_path_buf(), parse_nrrd_header(path)?)
+        };
 
-        let axes = derive_axes(&hdr);
-        let image_count = axes.image_count();
+        let axes = derive_axes(&hdr)?;
+        let image_count = axes
+            .size_z
+            .checked_mul(axes.size_t)
+            .ok_or_else(|| BioFormatsError::InvalidData("NRRD: image count overflow".into()))?;
+        if hdr.sizes.is_empty()
+            || hdr.sizes.contains(&0)
+            || (hdr.dimension != 0 && hdr.dimension != hdr.sizes.len())
+        {
+            return Err(BioFormatsError::Format(
+                "NRRD: invalid dimensions or sizes".into(),
+            ));
+        }
+        total_sample_count(&hdr.sizes)?
+            .checked_mul(hdr.pixel_type.bytes_per_sample())
+            .ok_or_else(|| BioFormatsError::InvalidData("NRRD: byte count overflow".into()))?;
 
         let mut series_metadata: HashMap<String, MetadataValue> = hdr
             .extra
@@ -888,26 +921,26 @@ impl FormatReader for NrrdReader {
                 MetadataValue::String(hdr.pixel_size_units.join(" ")),
             );
         }
-        if let Some(v) = hdr
-            .pixel_sizes
-            .first()
-            .and_then(|s| parse_nrrd_pixel_size(s, 0))
+        let first =
+            usize::from(leading_components(&hdr) && hdr.pixel_sizes.len() == hdr.sizes.len());
+        for (i, key) in ["physical_size_x", "physical_size_y", "physical_size_z"]
+            .iter()
+            .enumerate()
         {
-            series_metadata.insert("physical_size_x".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = hdr
-            .pixel_sizes
-            .get(1)
-            .and_then(|s| parse_nrrd_pixel_size(s, 1))
-        {
-            series_metadata.insert("physical_size_y".into(), MetadataValue::Float(v));
-        }
-        if let Some(v) = hdr
-            .pixel_sizes
-            .get(2)
-            .and_then(|s| parse_nrrd_pixel_size(s, 2))
-        {
-            series_metadata.insert("physical_size_z".into(), MetadataValue::Float(v));
+            if hdr
+                .kinds
+                .get(usize::from(leading_components(&hdr)) + i)
+                .is_some_and(|k| k == "time")
+            {
+                continue;
+            }
+            if let Some(v) = hdr
+                .pixel_sizes
+                .get(first + i)
+                .and_then(|s| parse_nrrd_pixel_size(s))
+            {
+                series_metadata.insert((*key).into(), MetadataValue::Float(v));
+            }
         }
         if hdr.byte_skip != 0 {
             series_metadata.insert("nrrd_byte_skip".into(), MetadataValue::Int(hdr.byte_skip));
@@ -951,7 +984,7 @@ impl FormatReader for NrrdReader {
             modulo_t: None,
         });
         self.header = Some(hdr);
-        self.path = Some(path.to_path_buf());
+        self.path = Some(path);
         Ok(())
     }
 
@@ -959,6 +992,7 @@ impl FormatReader for NrrdReader {
         self.path = None;
         self.meta = None;
         self.header = None;
+        self.stream = None;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -981,11 +1015,8 @@ impl FormatReader for NrrdReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let count = self.meta.as_ref().map(|m| m.image_count).unwrap_or(0);
-        if plane_index >= count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        self.read_plane_data(plane_index)
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        self.read_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -996,19 +1027,7 @@ impl FormatReader for NrrdReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        if self
-            .header
-            .as_ref()
-            .is_some_and(|hdr| matches!(hdr.encoding, Encoding::Gzip))
-            && y > 0
-        {
-            return Err(BioFormatsError::InvalidData(
-                "NRRD gzip region reads with non-zero Y match Java by rejecting the request".into(),
-            ));
-        }
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("NRRD", &full, meta, meta.size_c as usize, x, y, w, h)
+        self.read_region(plane_index, x, y, w, h)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1043,6 +1062,10 @@ impl FormatReader for NrrdReader {
             img.physical_size_x = get_f("physical_size_x");
             img.physical_size_y = get_f("physical_size_y");
             img.physical_size_z = get_f("physical_size_z");
+            let units = &self.header.as_ref()?.pixel_size_units;
+            img.physical_size_x_unit = units.first().cloned();
+            img.physical_size_y_unit = units.get(1).cloned();
+            img.physical_size_z_unit = units.get(2).cloned();
         }
         Some(ome)
     }
@@ -1085,18 +1108,6 @@ fn nrrd_type_str(pt: PixelType) -> &'static str {
     }
 }
 
-fn bytes_as_little_endian(meta: &ImageMetadata, data: &[u8]) -> Vec<u8> {
-    let bps = meta.pixel_type.bytes_per_sample();
-    if meta.is_little_endian || bps <= 1 {
-        return data.to_vec();
-    }
-    let mut out = data.to_vec();
-    for chunk in out.chunks_exact_mut(bps) {
-        chunk.reverse();
-    }
-    out
-}
-
 impl FormatWriter for NrrdWriter {
     fn is_this_type(&self, path: &Path) -> bool {
         path.extension()
@@ -1108,12 +1119,6 @@ impl FormatWriter for NrrdWriter {
         if meta.size_c.max(1) > 1 && !meta.is_rgb {
             return Err(BioFormatsError::UnsupportedFormat(
                 "NRRD writer cannot safely preserve non-RGB C planes with the current plane API"
-                    .into(),
-            ));
-        }
-        if !meta.is_rgb && meta.size_t.max(1) > 1 && (2..=16).contains(&meta.size_x) {
-            return Err(BioFormatsError::UnsupportedFormat(
-                "NRRD writer cannot safely preserve T when the leading X axis would be read as C"
                     .into(),
             ));
         }
@@ -1142,7 +1147,13 @@ impl FormatWriter for NrrdWriter {
             plane_index,
             data.len(),
         )?;
-        self.planes.push(bytes_as_little_endian(meta, data));
+        let mut plane = crate::common::writer::to_interleaved_samples(meta, data)?;
+        if !meta.is_little_endian && meta.pixel_type.bytes_per_sample() > 1 {
+            for word in plane.chunks_exact_mut(meta.pixel_type.bytes_per_sample()) {
+                word.reverse();
+            }
+        }
+        self.planes.push(plane);
         Ok(())
     }
     fn close(&mut self) -> Result<()> {
@@ -1160,53 +1171,56 @@ impl FormatWriter for NrrdWriter {
 
         writeln!(w, "NRRD0004").map_err(BioFormatsError::Io)?;
         writeln!(w, "type: {}", nrrd_type_str(meta.pixel_type)).map_err(BioFormatsError::Io)?;
+        let mut sizes = Vec::new();
+        let mut kinds = Vec::new();
         if meta.is_rgb {
-            let mut sizes = vec![meta.size_c.max(1), meta.size_x, meta.size_y];
-            if size_z > 1 || size_t > 1 {
-                sizes.push(size_z);
-            }
-            if size_t > 1 {
-                sizes.push(size_t);
-            }
-            writeln!(w, "dimension: {}", sizes.len()).map_err(BioFormatsError::Io)?;
-            writeln!(
-                w,
-                "sizes: {}",
-                sizes
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-            .map_err(BioFormatsError::Io)?;
-        } else {
-            let mut sizes = vec![meta.size_x, meta.size_y];
-            if size_z > 1 || size_t > 1 {
-                sizes.push(size_z);
-            }
-            if size_t > 1 {
-                sizes.push(size_t);
-            }
-            writeln!(w, "dimension: {}", sizes.len()).map_err(BioFormatsError::Io)?;
-            writeln!(
-                w,
-                "sizes: {}",
-                sizes
-                    .iter()
-                    .map(u32::to_string)
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-            .map_err(BioFormatsError::Io)?;
+            sizes.push(meta.size_c);
+            kinds.push(if meta.size_c == 3 {
+                "RGB-color"
+            } else {
+                "RGBA-color"
+            });
         }
+        sizes.extend([meta.size_x, meta.size_y]);
+        kinds.extend(["domain", "domain"]);
+        if size_z > 1 || size_t > 1 {
+            sizes.push(size_z);
+            kinds.push("domain");
+        }
+        if size_t > 1 {
+            sizes.push(size_t);
+            kinds.push("time");
+        }
+        writeln!(w, "dimension: {}", sizes.len())?;
+        writeln!(
+            w,
+            "sizes: {}",
+            sizes
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        )?;
+        writeln!(w, "kinds: {}", kinds.join(" "))?;
         if bps > 1 {
             writeln!(w, "endian: little").map_err(BioFormatsError::Io)?;
         }
         writeln!(w, "encoding: raw").map_err(BioFormatsError::Io)?;
         writeln!(w).map_err(BioFormatsError::Io)?; // blank line → inline data
 
-        for plane in &self.planes {
-            w.write_all(plane).map_err(BioFormatsError::Io)?;
+        let t_fast = matches!(
+            meta.dimension_order,
+            DimensionOrder::XYTCZ | DimensionOrder::XYTZC | DimensionOrder::XYCTZ
+        );
+        for t in 0..size_t {
+            for z in 0..size_z {
+                let index = if t_fast {
+                    z * size_t + t
+                } else {
+                    t * size_z + z
+                };
+                w.write_all(&self.planes[index as usize])?;
+            }
         }
         w.flush().map_err(BioFormatsError::Io)?;
         self.planes.clear();
@@ -1306,5 +1320,56 @@ mod tests {
             );
             let _ = std::fs::remove_file(path);
         }
+    }
+
+    #[test]
+    fn small_scalar_time_fast_stack_and_planar_rgb_round_trip() {
+        let path = temp_path("axes");
+        let mut writer = NrrdWriter::new();
+        let mut reader = NrrdReader::new();
+        let mut meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_c: 1,
+            size_z: 2,
+            size_t: 2,
+            image_count: 4,
+            pixel_type: PixelType::Uint8,
+            dimension_order: DimensionOrder::XYTCZ,
+            ..Default::default()
+        };
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        for i in 0..4 {
+            writer.save_bytes(i, &[i as u8; 2]).unwrap();
+        }
+        writer.close().unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_c, 1);
+        assert_eq!(reader.metadata().size_z, 2);
+        assert_eq!(reader.metadata().size_t, 2);
+        assert_eq!(reader.open_bytes(1).unwrap(), [2, 2]);
+        assert_eq!(reader.open_bytes(2).unwrap(), [1, 1]);
+        reader.close().unwrap();
+        meta.is_rgb = true;
+        meta.is_interleaved = false;
+        meta.size_c = 3;
+        meta.size_z = 1;
+        meta.size_t = 1;
+        meta.image_count = 1;
+        meta.pixel_type = PixelType::Uint16;
+        meta.is_little_endian = false;
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        writer
+            .save_bytes(0, &[0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6])
+            .unwrap();
+        writer.close().unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes(0).unwrap(),
+            [1, 0, 3, 0, 5, 0, 2, 0, 4, 0, 6, 0]
+        );
+        let _ = std::fs::remove_file(path);
     }
 }

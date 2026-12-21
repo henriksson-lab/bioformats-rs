@@ -116,14 +116,21 @@ impl SvsReader {
             return;
         }
 
-        // Parse |key=value pairs. Java appends repeated Dye values to
+        // SVSReader.initStandardMetadata: split lines on '\n' and tokens on
+        // '|'; tokens without '=' are the "Comment", others are series
+        // metadata under the trimmed key. Java appends repeated Dye values to
         // dyeNames, so keep those separately from the one-value metadata map.
         let mut vendor_meta = std::collections::HashMap::new();
         let mut dye_names = Vec::new();
-        for part in desc.split('|').skip(1) {
-            if let Some((key, val)) = part.split_once('=') {
-                let key = key.trim().to_string();
-                let val = val.trim().to_string();
+        let mut comment = None;
+        for line in desc.split('\n') {
+            for t in line.split('|') {
+                let Some(eq) = t.find('=') else {
+                    comment = Some(t.trim().to_string());
+                    continue;
+                };
+                let key = t[..eq].trim().to_string();
+                let val = t[eq + 1..].trim().to_string();
                 if key == "Dye" {
                     dye_names.push(val.clone());
                 }
@@ -149,11 +156,18 @@ impl SvsReader {
 
         let series = self.inner.series_list_mut();
         if let Some(s) = series.first_mut() {
-            // Store vendor metadata
+            // Store vendor metadata under Java's keys; the `aperio.` names
+            // are kept as aliases for existing callers.
+            if let Some(comment) = comment {
+                s.metadata
+                    .series_metadata
+                    .insert("Comment".into(), MetadataValue::String(comment));
+            }
             for (k, v) in vendor_meta {
                 s.metadata
                     .series_metadata
-                    .insert(format!("aperio.{}", k), v);
+                    .insert(format!("aperio.{}", k), v.clone());
+                s.metadata.series_metadata.insert(k, v);
             }
             for (i, name) in dye_names.iter().enumerate() {
                 s.metadata.series_metadata.insert(
@@ -350,6 +364,7 @@ impl FormatReader for PyramidTiffReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
+        self.inner.set_no_subresolutions(true);
         self.inner.set_id(path)?;
         self.init_standard_metadata()?;
         self.set_series(0)
@@ -455,6 +470,12 @@ impl FormatReader for PyramidTiffReader {
             }
         }
         crate::common::thumbnail::open_thumb_bytes(self, plane_index, dimensions)
+    }
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.inner.tile_grid(plane)
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        self.inner.open_compressed_bytes(plane, col, row)
     }
     fn compressed_level_info(
         &self,
@@ -584,6 +605,7 @@ impl FormatReader for SvsReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
+        self.inner.set_no_subresolutions(true);
         self.inner.set_id(path)?;
         // Aperio SVS stores its pyramid as the main IFD chain (differently
         // sized IFDs). TiffReader splits these into separate series by default;
@@ -637,6 +659,12 @@ impl FormatReader for SvsReader {
     }
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         self.inner.open_thumb_bytes(plane_index)
+    }
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.inner.tile_grid(plane)
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        self.inner.open_compressed_bytes(plane, col, row)
     }
     fn compressed_level_info(
         &self,
@@ -754,6 +782,10 @@ impl FormatReader for SvsReader {
                     .unwrap_or_else(|_| self.inner.series_list()[logical_series].metadata.clone());
                 owned_meta.resolution_count = 1;
                 let m = &owned_meta;
+                // SVSReader scales the parent MPP for `pos[1] > 0`, but with
+                // Java's default flattened resolutions every level has
+                // pos[1] == 0, so Java leaves reduced levels without a size.
+                // Keep the intended scaled value.
                 let (px, py) = if i == 0 {
                     (mpp, mpp)
                 } else if resolution > 0 {
@@ -1288,6 +1320,79 @@ mod pyramid_tiff_tests {
     }
 
     #[test]
+    fn svs_strip_thumbnail_in_ifd1_is_removed_after_size_reorder() {
+        // Standard Aperio layout: full (tiled), thumbnail (strips), reduced
+        // (tiled), label. Java sorts resolutions by size (core.reorder())
+        // and then drops the stripped smallest one.
+        let ifds = [
+            (8u32, 8u32, "Aperio Image|MPP=0.25", vec![0x11u8; 64], true),
+            (2, 2, "Aperio Image", vec![0x22; 4], false),
+            (4, 4, "Aperio Image", vec![0x33; 16], true),
+            (1, 1, "label image", vec![0x44], false),
+        ];
+        let ifd_size = 2 + 10 * 12 + 4;
+        let mut desc_off = 8 + (ifd_size * ifds.len()) as u32;
+        let mut px_off = desc_off + ifds.iter().map(|i| i.2.len() as u32 + 1).sum::<u32>();
+        let mut d: Vec<u8> = Vec::new();
+        d.extend_from_slice(b"II");
+        push_u16(&mut d, 42);
+        push_u32(&mut d, 8);
+        for (i, (w, h, desc, pixels, tiled)) in ifds.iter().enumerate() {
+            let next = if i + 1 < ifds.len() { 8 + ((i + 1) * ifd_size) as u32 } else { 0 };
+            push_u16(&mut d, 10);
+            push_long(&mut d, tag::IMAGE_WIDTH, *w);
+            push_long(&mut d, tag::IMAGE_LENGTH, *h);
+            push_short(&mut d, tag::BITS_PER_SAMPLE, 8);
+            push_short(&mut d, tag::COMPRESSION, 1);
+            push_short(&mut d, tag::PHOTOMETRIC_INTERPRETATION, 1);
+            push_ascii_at_offset(&mut d, tag::IMAGE_DESCRIPTION, desc, desc_off);
+            if *tiled {
+                push_long(&mut d, tag::TILE_WIDTH, *w);
+                push_long(&mut d, tag::TILE_LENGTH, *h);
+                push_long(&mut d, tag::TILE_OFFSETS, px_off);
+                push_long(&mut d, tag::TILE_BYTE_COUNTS, pixels.len() as u32);
+            } else {
+                push_long(&mut d, tag::STRIP_OFFSETS, px_off);
+                push_short(&mut d, tag::SAMPLES_PER_PIXEL, 1);
+                push_long(&mut d, tag::ROWS_PER_STRIP, *h);
+                push_long(&mut d, tag::STRIP_BYTE_COUNTS, pixels.len() as u32);
+            }
+            push_u32(&mut d, next);
+            desc_off += desc.len() as u32 + 1;
+            px_off += pixels.len() as u32;
+        }
+        for (_, _, desc, _, _) in &ifds {
+            d.extend_from_slice(desc.as_bytes());
+            d.push(0);
+        }
+        for (_, _, _, pixels, _) in &ifds {
+            d.extend_from_slice(pixels);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("aperio_thumb.svs");
+        std::fs::write(&path, &d).unwrap();
+
+        let mut reader = SvsReader::new();
+        reader.set_id(&path).unwrap();
+        let sizes: Vec<(u32, u32)> = (0..reader.series_count())
+            .map(|s| {
+                reader.set_series(s).unwrap();
+                (reader.metadata().size_x, reader.metadata().size_y)
+            })
+            .collect();
+        assert_eq!(sizes, vec![(8, 8), (4, 4), (1, 1)]);
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![0x33; 16]);
+
+        let mut nested = SvsReader::new();
+        nested.set_flattened_resolutions(false).unwrap();
+        nested.set_id(&path).unwrap();
+        assert_eq!(nested.resolution_count(), 2);
+        nested.set_resolution(1).unwrap();
+        assert_eq!((nested.metadata().size_x, nested.metadata().size_y), (4, 4));
+    }
+
+    #[test]
     fn svs_pyramid_exposes_flattened_resolution_series_like_java_default() {
         let svs = build_svs_pyramid_tiff();
         let path = std::env::temp_dir().join(format!("aperio_pyramid_{}.svs", std::process::id()));
@@ -1351,6 +1456,28 @@ mod pyramid_tiff_tests {
     }
 
     #[test]
+    fn svs_description_keys_match_java_series_metadata() {
+        let svs = build_svs_rgb_tiff();
+        let path = std::env::temp_dir().join(format!("aperio_keys_{}.svs", std::process::id()));
+        std::fs::write(&path, &svs).unwrap();
+
+        let mut reader = SvsReader::new();
+        reader.set_id(&path).unwrap();
+        let md = &reader.metadata().series_metadata;
+        let get = |k: &str| match md.get(k) {
+            Some(crate::common::metadata::MetadataValue::String(v)) => Some(v.as_str()),
+            _ => None,
+        };
+        assert_eq!(get("MPP"), Some("0.25"));
+        assert_eq!(get("AppMag"), Some("20"));
+        assert_eq!(get("Comment"), Some("Aperio Image"));
+        assert_eq!(get("aperio.MPP"), Some("0.25"));
+
+        reader.close().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn svs_ome_names_match_java_flattened_default_series_names() {
         let svs = build_svs_with_label_macro_tiff();
         let path =
@@ -1402,5 +1529,62 @@ mod pyramid_tiff_tests {
 
         reader.close().unwrap();
         let _ = std::fs::remove_file(&path);
+    }
+
+    // Java SVSReader sets noSubresolutions: a one-directory JPEG 2000 slide
+    // has a single resolution, not levels decoded from the codestream.
+    #[test]
+    fn single_jpeg2000_svs_has_no_synthetic_levels() {
+        let size = 64u32;
+        let data = (0..size * size).map(|i| (i % 251) as i32).collect();
+        let component = openjp2::ImageComponent::new(size, size, 8, false, data).unwrap();
+        let image =
+            openjp2::Image::new(size, size, openjp2::ColorSpace::Unknown, vec![component]).unwrap();
+        let codestream = openjp2::Encoder::new().resolutions(4).encode(&image).unwrap();
+        let desc = b"Aperio Image Library v1|AppMag = 20\0";
+        let mut d = Vec::new();
+        d.extend_from_slice(b"II");
+        d.extend_from_slice(&42u16.to_le_bytes());
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let entries = 10u32;
+        let ifd_end = 8 + 2 + entries * 12 + 4;
+        let desc_off = ifd_end;
+        let px_off = desc_off + desc.len() as u32;
+        d.extend_from_slice(&(entries as u16).to_le_bytes());
+        let mut entry = |tag: u16, kind: u16, count: u32, value: u32| {
+            d.extend_from_slice(&tag.to_le_bytes());
+            d.extend_from_slice(&kind.to_le_bytes());
+            d.extend_from_slice(&count.to_le_bytes());
+            d.extend_from_slice(&value.to_le_bytes());
+        };
+        entry(tag::IMAGE_WIDTH, 4, 1, size);
+        entry(tag::IMAGE_LENGTH, 4, 1, size);
+        entry(tag::BITS_PER_SAMPLE, 3, 1, 8);
+        entry(tag::COMPRESSION, 3, 1, 33003);
+        entry(tag::PHOTOMETRIC_INTERPRETATION, 3, 1, 1);
+        entry(tag::IMAGE_DESCRIPTION, 2, desc.len() as u32, desc_off);
+        entry(tag::STRIP_OFFSETS, 4, 1, px_off);
+        entry(tag::SAMPLES_PER_PIXEL, 3, 1, 1);
+        entry(tag::ROWS_PER_STRIP, 4, 1, size);
+        entry(tag::STRIP_BYTE_COUNTS, 4, 1, codestream.len() as u32);
+        d.extend_from_slice(&0u32.to_le_bytes());
+        d.extend_from_slice(desc);
+        d.extend_from_slice(&codestream);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("single.svs");
+        std::fs::write(&path, &d).unwrap();
+        let mut reader = SvsReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.resolution_count(), 1);
+        assert_eq!(reader.open_bytes(0).unwrap().len(), (size * size) as usize);
+
+        let path = dir.path().join("single.tif");
+        std::fs::write(&path, &d).unwrap();
+        let mut reader = PyramidTiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.resolution_count(), 1);
     }
 }

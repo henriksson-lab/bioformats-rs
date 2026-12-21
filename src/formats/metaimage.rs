@@ -13,7 +13,7 @@ use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::path::confined_join;
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::validate_region;
 use crate::common::writer::FormatWriter;
 
 fn meta_pixel_type(s: &str) -> Result<PixelType> {
@@ -73,8 +73,9 @@ enum DataLayout {
     Local,
     /// A single detached file (one path, all planes packed sequentially).
     Single(String),
-    /// `LIST` or a printf pattern: one file per slice.
+    /// `LIST`: one file per slice.
     PerSlice(Vec<String>),
+    Numbered(NumberedSlices),
 }
 
 struct MhdHeader {
@@ -137,14 +138,15 @@ fn parse_mhd(path: &Path) -> Result<MhdHeader> {
                 "ELEMENTNUMBEROFCHANNELS" => {
                     channels = parse_meta_scalar(val, "ElementNumberOfChannels")?;
                 }
-                "ELEMENTBYTEORDERMSB" => little_endian = !val.eq_ignore_ascii_case("true"),
-                "BINARYDATA" if val.eq_ignore_ascii_case("false") => {
+                "ELEMENTBYTEORDERMSB" | "BINARYDATABYTEORDERMSB" => {
+                    little_endian = !(val.eq_ignore_ascii_case("true") || val == "1");
+                }
+                "BINARYDATA" if val.eq_ignore_ascii_case("false") || val == "0" => {
                     return Err(BioFormatsError::UnsupportedFormat(
                         "MetaImage: ASCII BinaryData=False is not supported".into(),
                     ));
                 }
-                "BINARYDATABYTEORDERMSB" => little_endian = !val.eq_ignore_ascii_case("true"),
-                "COMPRESSEDDATA" => compressed = val.eq_ignore_ascii_case("true"),
+                "COMPRESSEDDATA" => compressed = val.eq_ignore_ascii_case("true") || val == "1",
                 "HEADERSIZE" => {
                     header_size = Some(parse_meta_scalar::<i64>(val, "HeaderSize")?);
                 }
@@ -158,6 +160,9 @@ fn parse_mhd(path: &Path) -> Result<MhdHeader> {
                     if upper == "LOCAL" {
                         data_offset = reader.stream_position().map_err(BioFormatsError::Io)?;
                         layout = Some(DataLayout::Local);
+                        // LOCAL terminates the header. Even a newline or '='
+                        // immediately following this line is a sample byte.
+                        break;
                     } else if upper == "LIST" || upper.starts_with("LIST ") {
                         // Remaining non-empty lines each name one slice file.
                         let mut files = Vec::new();
@@ -173,7 +178,8 @@ fn parse_mhd(path: &Path) -> Result<MhdHeader> {
                             }
                         }
                         layout = Some(DataLayout::PerSlice(files));
-                    } else if val.contains('%') {
+                    } else if val.contains('%') && !(val.starts_with("./") && val.ends_with(".raw"))
+                    {
                         // printf pattern, optionally followed by start stop step.
                         let parts: Vec<&str> = val.split_ascii_whitespace().collect();
                         let pattern = parts[0];
@@ -185,8 +191,9 @@ fn parse_mhd(path: &Path) -> Result<MhdHeader> {
                             ),
                             _ => (1, 1, 1),
                         };
-                        let files = expand_printf_pattern(pattern, start, stop, step)?;
-                        layout = Some(DataLayout::PerSlice(files));
+                        layout = Some(DataLayout::Numbered(NumberedSlices::new(
+                            pattern, start, stop, step,
+                        )?));
                     } else {
                         layout = Some(DataLayout::Single(val.to_string()));
                     }
@@ -234,50 +241,126 @@ fn parse_mhd(path: &Path) -> Result<MhdHeader> {
     })
 }
 
-/// Expand a MetaIO printf-style `ElementDataFile` pattern (e.g. `slice%03d.raw`)
-/// into one filename per slice for the inclusive range `start..=stop` stepping
-/// by `step`. Only the integer `%[0][width]d` conversion is supported.
-fn expand_printf_pattern(pattern: &str, start: i64, stop: i64, step: i64) -> Result<Vec<String>> {
-    if step == 0 {
-        return Err(BioFormatsError::Format(
-            "MetaImage: ElementDataFile printf step must be non-zero".into(),
-        ));
-    }
-    // Locate the single %d-style conversion.
-    let pct = pattern.find('%').ok_or_else(|| {
-        BioFormatsError::Format("MetaImage: ElementDataFile pattern has no '%' conversion".into())
-    })?;
-    let d = pattern[pct..].find('d').ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "MetaImage: unsupported ElementDataFile conversion in {pattern:?} (only %d)"
-        ))
-    })?;
-    let spec = &pattern[pct + 1..pct + d]; // e.g. "03" or ""
-    let zero_pad = spec.starts_with('0');
-    let width: usize = spec.trim_start_matches('0').parse().unwrap_or(0);
-    let prefix = &pattern[..pct];
-    let suffix = &pattern[pct + d + 1..];
+/// Parse the conversion once and resolve only the requested slice.
+#[derive(Clone)]
+struct NumberedSlices {
+    prefix: String,
+    suffix: String,
+    width: usize,
+    zero_pad: bool,
+    start: i64,
+    stop: i64,
+    step: i64,
+}
 
-    let mut files = Vec::new();
-    let mut i = start;
-    while (step > 0 && i <= stop) || (step < 0 && i >= stop) {
-        let num = if zero_pad {
+impl NumberedSlices {
+    fn new(pattern: &str, start: i64, stop: i64, step: i64) -> Result<Self> {
+        if step == 0 {
+            return Err(BioFormatsError::Format(
+                "MetaImage: ElementDataFile printf step must be non-zero".into(),
+            ));
+        }
+        // Locate the single %d-style conversion.
+        let pct = pattern.find('%').ok_or_else(|| {
+            BioFormatsError::Format(
+                "MetaImage: ElementDataFile pattern has no '%' conversion".into(),
+            )
+        })?;
+        let d = pattern[pct..].find('d').ok_or_else(|| {
+            BioFormatsError::UnsupportedFormat(format!(
+                "MetaImage: unsupported ElementDataFile conversion in {pattern:?} (only %d)"
+            ))
+        })?;
+        let spec = &pattern[pct + 1..pct + d]; // e.g. "03" or ""
+        let zero_pad = spec.starts_with('0');
+        let invalid =
+            || BioFormatsError::Format(format!("MetaImage: invalid slice pattern {pattern}"));
+        let width = if spec.is_empty() {
+            0
+        } else {
+            spec.parse::<usize>().map_err(|_| invalid())?
+        };
+        let suffix = &pattern[pct + d + 1..];
+        if width > 4096 || !spec.bytes().all(|b| b.is_ascii_digit()) || suffix.contains('%') {
+            return Err(invalid());
+        }
+        Ok(Self {
+            prefix: pattern[..pct].into(),
+            suffix: suffix.into(),
+            width,
+            zero_pad,
+            start,
+            stop,
+            step,
+        })
+    }
+    fn path(&self, plane: u32) -> Result<String> {
+        let i = i128::from(self.start) + i128::from(self.step) * i128::from(plane);
+        if (self.step > 0 && i > i128::from(self.stop))
+            || (self.step < 0 && i < i128::from(self.stop))
+        {
+            return Err(BioFormatsError::InvalidData(format!(
+                "MetaImage: no numbered file for plane {plane}"
+            )));
+        }
+        let width = self.width;
+        let num = if self.zero_pad {
             format!("{i:0width$}")
         } else {
             format!("{i:width$}")
         };
-        files.push(format!("{prefix}{num}{suffix}"));
-        i += step;
+        Ok(format!("{}{}{}", self.prefix, num, self.suffix))
     }
-    Ok(files)
+}
+
+struct ForwardStream {
+    path: PathBuf,
+    decoder: flate2::read::ZlibDecoder<std::io::Take<File>>,
 }
 
 // ---- reader -----------------------------------------------------------------
+
+// A sequential zlib stream cannot seek backwards. Keep one decoded plane
+// for nearby crops, or only the requested rectangle if the plane is large.
+const META_CACHE_BYTES: usize = 8 * 1024 * 1024;
+struct DecodedRegion {
+    plane: u32,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    bytes: Vec<u8>,
+}
+impl DecodedRegion {
+    fn crop(&self, plane: u32, x: u32, y: u32, w: u32, h: u32) -> Option<Vec<u8>> {
+        if self.plane != plane
+            || x < self.x
+            || y < self.y
+            || x + w > self.x + self.w
+            || y + h > self.y + self.h
+        {
+            return None;
+        }
+        let stride = self.bytes.len() / self.h as usize;
+        let bpp = stride / self.w as usize;
+        let first = (y - self.y) as usize * stride + (x - self.x) as usize * bpp;
+        let row_bytes = w as usize * bpp;
+        let mut out = Vec::with_capacity(row_bytes * h as usize);
+        for row in 0..h as usize {
+            let from = first + stride * row;
+            out.extend_from_slice(&self.bytes[from..from + row_bytes]);
+        }
+        Some(out)
+    }
+}
 
 pub struct MetaImageReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     header: Option<MhdHeader>,
+    decoded: Option<DecodedRegion>,
+    stream: Option<ForwardStream>,
+    raw: Option<(PathBuf, File, u64)>,
 }
 
 impl MetaImageReader {
@@ -286,10 +369,13 @@ impl MetaImageReader {
             path: None,
             meta: None,
             header: None,
+            decoded: None,
+            stream: None,
+            raw: None,
         }
     }
 
-    fn read_data(&self, plane_index: u32) -> Result<Vec<u8>> {
+    fn read_data(&mut self, plane_index: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let hdr = self
             .header
@@ -297,6 +383,17 @@ impl MetaImageReader {
             .ok_or(BioFormatsError::NotInitialized)?;
         let mhd_path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
 
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("MetaImage", meta.size_x, meta.size_y, x, y, w, h)?;
+        if let Some(bytes) = self
+            .decoded
+            .as_ref()
+            .and_then(|region| region.crop(plane_index, x, y, w, h))
+        {
+            return Ok(bytes);
+        }
         let bps = meta.pixel_type.bytes_per_sample();
         let plane_bytes = (meta.size_x as usize)
             .checked_mul(meta.size_y as usize)
@@ -333,6 +430,7 @@ impl MetaImageReader {
                     plane_index,
                 )
             }
+            Some(DataLayout::Numbered(series)) => (resolve(&series.path(plane_index)?)?, 0, 1, 0),
             Some(DataLayout::PerSlice(files)) => {
                 let f = files.get(plane_index as usize).ok_or_else(|| {
                     BioFormatsError::InvalidData(format!(
@@ -343,71 +441,133 @@ impl MetaImageReader {
             }
         };
 
-        // HeaderSize: bytes to skip in the data file before the pixels. -1 means
-        // auto (skip = fileLen - dataLen for the bytes this file should hold).
-        let header_skip: u64 = match hdr.header_size {
-            None | Some(0) => 0,
-            Some(n) if n > 0 => n as u64,
-            Some(_) => {
-                // Auto: file length minus the data this file is meant to contain.
-                let file_len = std::fs::metadata(&data_path)
-                    .map_err(BioFormatsError::Io)?
-                    .len();
-                let data_len = (planes_in_file as u64)
-                    .checked_mul(plane_bytes as u64)
-                    .ok_or_else(|| {
-                        BioFormatsError::InvalidData("MetaImage: data size overflow".into())
-                    })?;
-                file_len.saturating_sub(data_len)
-            }
-        };
-
-        let plane_offset = (plane_in_file as u64)
+        let invalid =
+            || BioFormatsError::InvalidData("MetaImage: invalid payload position or size".into());
+        let data_len = u64::from(planes_in_file)
             .checked_mul(plane_bytes as u64)
-            .ok_or_else(|| {
-                BioFormatsError::InvalidData("MetaImage: plane offset overflow".into())
-            })?;
-
-        let mut f = File::open(&data_path).map_err(BioFormatsError::Io)?;
-
-        let buf = if hdr.compressed {
-            f.seek(SeekFrom::Start(base_offset + header_skip))
-                .map_err(BioFormatsError::Io)?;
-            let mut dec = flate2::read::ZlibDecoder::new(f);
-            let mut all = Vec::new();
-            dec.read_to_end(&mut all).map_err(BioFormatsError::Io)?;
-            let start = usize::try_from(plane_offset).map_err(|_| {
-                BioFormatsError::InvalidData("MetaImage: plane offset overflow".into())
-            })?;
-            let end = start.checked_add(plane_bytes).ok_or_else(|| {
-                BioFormatsError::InvalidData("MetaImage: plane range overflow".into())
-            })?;
-            if end > all.len() {
-                return Err(BioFormatsError::InvalidData(
-                    "MetaImage: plane out of range".into(),
-                ));
+            .ok_or_else(invalid)?;
+        let open_payload = || -> Result<(File, u64, u64)> {
+            let f = File::open(&data_path)?;
+            let file_len = f.metadata()?.len();
+            let stored_size = if hdr.compressed {
+                hdr.extra
+                    .get("COMPRESSEDDATASIZE")
+                    .map(|v| parse_meta_scalar::<u64>(v, "CompressedDataSize"))
+                    .transpose()?
+            } else {
+                Some(data_len)
+            };
+            // HeaderSize is an absolute offset. In particular, auto-detection
+            // already includes the LOCAL header in the computed skip.
+            let start = match hdr.header_size {
+                None | Some(0) => base_offset,
+                Some(-1) => match stored_size {
+                    Some(size) => file_len.checked_sub(size).ok_or_else(invalid)?,
+                    None if base_offset != 0 => base_offset,
+                    None => {
+                        return Err(BioFormatsError::UnsupportedFormat(
+                                "MetaImage: detached compressed data with HeaderSize=-1 needs CompressedDataSize".into()
+                            ));
+                    }
+                },
+                Some(n) => u64::try_from(n).map_err(|_| invalid())?,
+            };
+            if start < base_offset
+                || start > file_len
+                || stored_size.is_some_and(|len| len > file_len - start)
+            {
+                return Err(invalid());
             }
-            all[start..end].to_vec()
-        } else {
-            let offset = base_offset
-                .checked_add(header_skip)
-                .and_then(|o| o.checked_add(plane_offset))
-                .ok_or_else(|| {
-                    BioFormatsError::InvalidData("MetaImage: plane offset overflow".into())
-                })?;
-            f.seek(SeekFrom::Start(offset))
-                .map_err(BioFormatsError::Io)?;
-            let mut buf = vec![0u8; plane_bytes];
-            f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-            buf
+            Ok((f, start, stored_size.unwrap_or(file_len - start)))
         };
-
+        let request = (x, y, w, h);
+        let (x, y, w, h) = if hdr.compressed && plane_bytes <= META_CACHE_BYTES {
+            (0, 0, meta.size_x, meta.size_y)
+        } else {
+            request
+        };
+        let pixel_bytes = bps * meta.size_c as usize;
+        let stride = meta.size_x as usize * pixel_bytes;
+        let row_bytes = w as usize * pixel_bytes;
+        let first = u64::from(plane_in_file) * plane_bytes as u64
+            + (y as usize * stride + x as usize * pixel_bytes) as u64;
+        let mut buf;
+        if hdr.compressed {
+            // Taking ownership ensures a failed read cannot leave a stale cursor.
+            let mut stream = match self
+                .stream
+                .take()
+                .filter(|s| s.path == data_path && s.decoder.total_out() <= first)
+            {
+                Some(stream) => stream,
+                None => {
+                    let (mut f, start, length) = open_payload()?;
+                    f.seek(SeekFrom::Start(start))?;
+                    ForwardStream {
+                        path: data_path,
+                        decoder: flate2::read::ZlibDecoder::new(f.take(length)),
+                    }
+                }
+            };
+            buf = vec![0; row_bytes * h as usize];
+            let chunk = if w == meta.size_x {
+                buf.len()
+            } else {
+                row_bytes
+            };
+            let dec = &mut stream.decoder;
+            let mut skip = first - dec.total_out();
+            for dst in buf.chunks_exact_mut(chunk) {
+                if skip > 0
+                    && std::io::copy(&mut Read::by_ref(dec).take(skip), &mut std::io::sink())?
+                        != skip
+                {
+                    return Err(invalid());
+                }
+                dec.read_exact(dst)?;
+                skip = (stride - row_bytes) as u64;
+            }
+            self.stream = Some(stream);
+        } else {
+            if !self
+                .raw
+                .as_ref()
+                .is_some_and(|(path, _, _)| path == &data_path)
+            {
+                let (f, start, _) = open_payload()?;
+                self.raw = Some((data_path, f, start));
+            }
+            let (_, f, start) = self.raw.as_mut().ok_or_else(invalid)?;
+            buf = vec![0; row_bytes * h as usize];
+            crate::common::io::read_raw_rows(
+                f,
+                *start + first,
+                stride as u64,
+                row_bytes,
+                &mut buf,
+            )?;
+        }
         // Byte-swap if big-endian
-        let mut buf = buf;
         if !hdr.little_endian && bps > 1 {
             for chunk in buf.chunks_exact_mut(bps) {
                 chunk.reverse();
             }
+        }
+        if hdr.compressed && buf.len() <= META_CACHE_BYTES {
+            let region = DecodedRegion {
+                plane: plane_index,
+                x,
+                y,
+                w,
+                h,
+                bytes: buf,
+            };
+            let (rx, ry, rw, rh) = request;
+            let out = region
+                .crop(plane_index, rx, ry, rw, rh)
+                .ok_or_else(invalid)?;
+            self.decoded = Some(region);
+            return Ok(out);
         }
         Ok(buf)
     }
@@ -433,6 +593,7 @@ impl FormatReader for MetaImageReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        self.close()?;
         let hdr = parse_mhd(path)?;
 
         let (size_x, size_y, size_z) = match hdr.sizes.as_slice() {
@@ -462,7 +623,8 @@ impl FormatReader for MetaImageReader {
             is_rgb: hdr.channels > 1,
             is_interleaved: hdr.channels > 1,
             is_indexed: false,
-            is_little_endian: hdr.little_endian,
+            // read_data normalizes all multi-byte samples.
+            is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
             series_metadata,
@@ -480,6 +642,9 @@ impl FormatReader for MetaImageReader {
         self.path = None;
         self.meta = None;
         self.header = None;
+        self.decoded = None;
+        self.stream = None;
+        self.raw = None;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -502,11 +667,8 @@ impl FormatReader for MetaImageReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let count = self.meta.as_ref().map(|m| m.image_count).unwrap_or(0);
-        if plane_index >= count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        self.read_data(plane_index)
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        self.read_data(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -517,18 +679,7 @@ impl FormatReader for MetaImageReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane(
-            "MetaImage",
-            &full,
-            meta,
-            meta.size_c.max(1) as usize,
-            x,
-            y,
-            w,
-            h,
-        )
+        self.read_data(plane_index, x, y, w, h)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -622,7 +773,38 @@ impl FormatWriter for MetaImageWriter {
         let is_mhd = ext.eq_ignore_ascii_case("mhd");
 
         let nz = self.planes.len();
-        let f = File::create(&path).map_err(BioFormatsError::Io)?;
+        // Open both targets before truncating either one. A blocked companion
+        // must not erase the existing header.
+        let open = |p: &Path| {
+            File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(p)
+        };
+        let mut detached = None;
+        let f = open(&path)?;
+        if is_mhd {
+            let raw = path.with_extension("raw");
+            let name = raw
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| !n.contains(['\r', '\n']))
+                .ok_or_else(|| {
+                    BioFormatsError::Format("Invalid MetaImage companion filename".into())
+                })?;
+            // Distinguish literal names from LIST and numbered-slice syntax.
+            let prefix = if name.contains('%')
+                || name.to_ascii_uppercase().starts_with("LIST ")
+                || name.starts_with(' ')
+            {
+                "./"
+            } else {
+                ""
+            };
+            detached = Some((format!("{prefix}{name}"), open(&raw)?));
+        }
+        f.set_len(0)?;
         let mut w = BufWriter::new(f);
 
         writeln!(w, "ObjectType = Image").map_err(BioFormatsError::Io)?;
@@ -640,14 +822,10 @@ impl FormatWriter for MetaImageWriter {
         writeln!(w, "BinaryDataByteOrderMSB = False").map_err(BioFormatsError::Io)?;
         writeln!(w, "CompressedData = False").map_err(BioFormatsError::Io)?;
 
-        if is_mhd {
-            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-            writeln!(w, "ElementDataFile = {}.raw", stem).map_err(BioFormatsError::Io)?;
-            w.flush().map_err(BioFormatsError::Io)?;
-            drop(w);
-            // Write raw data file
-            let raw_path = path.with_extension("raw");
-            let rf = File::create(&raw_path).map_err(BioFormatsError::Io)?;
+        if let Some((name, rf)) = detached {
+            writeln!(w, "ElementDataFile = {name}")?;
+            w.flush()?;
+            rf.set_len(0)?;
             let mut rw = BufWriter::new(rf);
             for plane in &self.planes {
                 rw.write_all(plane).map_err(BioFormatsError::Io)?;
@@ -665,5 +843,176 @@ impl FormatWriter for MetaImageWriter {
     }
     fn can_do_stacks(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn metaimage_literal_companions_and_open_failure() {
+        let dir = std::env::temp_dir().join(format!("bf_literals_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_z: 2,
+            image_count: 2,
+            ..Default::default()
+        };
+        let write = |p: &Path| -> Result<()> {
+            let mut writer = MetaImageWriter::new();
+            writer.set_metadata(&meta)?;
+            writer.set_id(p)?;
+            writer.save_bytes(0, b"AB")?;
+            writer.save_bytes(1, b"CD")?;
+            writer.close()
+        };
+        std::fs::write(dir.join("scan1.raw"), b"WRONG").unwrap();
+        for name in ["scan%d.mhd", "dose50%.mhd", "LIST scan.mhd"] {
+            let path = dir.join(name);
+            write(&path).unwrap();
+            let mut reader = MetaImageReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.open_bytes(0).unwrap(), b"AB");
+            assert_eq!(reader.open_bytes(1).unwrap(), b"CD");
+        }
+        let path = dir.join("blocked.mhd");
+        std::fs::write(&path, b"existing").unwrap();
+        std::fs::create_dir_all(path.with_extension("raw")).unwrap();
+        assert!(write(&path).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"existing");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn metaimage_compressed_size_bounds_decoder() {
+        let path = std::env::temp_dir().join(format!("bf_limit_{}.mha", std::process::id()));
+        let mut file=b"NDims=2\nDimSize=2 1\nCompressedData=True\nCompressedDataSize=1\nElementDataFile=LOCAL\n".to_vec();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(b"AB").unwrap();
+        file.extend(z.finish().unwrap());
+        std::fs::write(&path, file).unwrap();
+        let mut reader = MetaImageReader::new();
+        reader.set_id(&path).unwrap();
+        assert!(reader.open_bytes(0).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn metaimage_lazy_inclusive_numbered_slices() {
+        for (limit, step) in [(i64::MAX, 1), (i64::MIN, -1)] {
+            let series = NumberedSlices::new("x%d.raw", limit - step, limit, step).unwrap();
+            assert_eq!(series.path(1).unwrap(), format!("x{limit}.raw"));
+            assert!(series.path(2).is_err());
+        }
+        let series = NumberedSlices::new("x%03d.raw", 0, i64::MAX, 1).unwrap();
+        assert_eq!(series.path(3).unwrap(), "x003.raw");
+    }
+    #[test]
+    fn metaimage_sequential_and_backward_zlib_planes() {
+        let path = std::env::temp_dir().join(format!("bf_stream_{}.mha", std::process::id()));
+        let mut reader = MetaImageReader::new();
+        let mut file =
+            b"NDims=3\nDimSize=2 1 4\nCompressedData=True\nElementDataFile=LOCAL\n".to_vec();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(b"ABCDEFGH").unwrap();
+        file.extend(z.finish().unwrap());
+        std::fs::write(&path, file).unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), b"AB");
+        // A forward read must continue on the existing descriptor.
+        #[cfg(unix)]
+        std::fs::rename(&path, path.with_extension("moved")).unwrap();
+        assert_eq!(reader.open_bytes(1).unwrap(), b"CD");
+        assert_eq!(reader.open_bytes(3).unwrap(), b"GH");
+        #[cfg(unix)]
+        std::fs::rename(path.with_extension("moved"), &path).unwrap();
+        assert_eq!(reader.open_bytes(1).unwrap(), b"CD");
+        assert_eq!(reader.stream.as_ref().unwrap().decoder.total_out(), 4);
+        reader.close().unwrap();
+        assert!(reader.stream.is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn metaimage_detached_auto_header_interleaved_crop() {
+        let path = std::env::temp_dir().join(format!("bf_meta_{}.mhd", std::process::id()));
+        let raw = path.with_extension("raw");
+        let mut reader = MetaImageReader::new();
+        let data = (0..24u8).collect::<Vec<_>>();
+        std::fs::write(&raw, [b"extra".as_slice(), &data].concat()).unwrap();
+        for skip in [-1, 5] {
+            std::fs::write(&path,format!(
+                "NDims=3\nDimSize=2 2 2\nElementNumberOfChannels=3\nHeaderSize={skip}\nElementDataFile={}\n",
+                raw.file_name().unwrap().to_string_lossy())).unwrap();
+            reader.set_id(&path).unwrap();
+            assert_eq!(
+                reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
+                [15, 16, 17, 21, 22, 23]
+            );
+        }
+        std::fs::remove_file(raw).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn metaimage_zlib_reuses_bounded_normalized_plane_and_clears_on_reopen() {
+        let path = std::env::temp_dir().join(format!("bf_cached_{}.mha", std::process::id()));
+        let mut reader = MetaImageReader::new();
+        let mut file = b"NDims=2\nDimSize=3 2\nCompressedData=True\nElementByteOrderMSB=True\nElementType=MET_USHORT\nElementDataFile=LOCAL\n".to_vec();
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6]).unwrap();
+        file.extend(z.finish().unwrap());
+        std::fs::write(&path, file).unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes_region(0, 0, 0, 1, 1).unwrap(), [1, 0]);
+        assert_eq!(reader.decoded.as_ref().unwrap().bytes.len(), 12);
+        std::fs::write(
+            &path,
+            b"NDims=2\nDimSize=3 2\nElementDataFile=LOCAL\nABCDEF",
+        )
+        .unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
+            [2, 0, 3, 0, 5, 0, 6, 0]
+        );
+        reader.set_id(&path).unwrap();
+        assert!(reader.decoded.is_none());
+        assert_eq!(reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(), b"BCEF");
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn metaimage_local_binary_boundaries_and_region_endian() {
+        let path = std::env::temp_dir().join(format!("bf_local_{}.mha", std::process::id()));
+        let mut reader = MetaImageReader::new();
+        for compressed in [false, true] {
+            let pixels = [0xff, 0x0a, 0x3d, 13, 0, 1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6];
+            let encoded = if compressed {
+                let mut z =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                z.write_all(&pixels).unwrap();
+                z.finish().unwrap()
+            } else {
+                pixels.to_vec()
+            };
+            let mut file = format!("NDims = 3\nDimSize = 2 2 2\nElementType = MET_USHORT\nElementByteOrderMSB = True\nCompressedData = {compressed}\nCompressedDataSize = {}\nHeaderSize = -1\nElementDataFile = LOCAL\r\n",encoded.len()).into_bytes();
+            file.extend(encoded);
+            std::fs::write(&path, file).unwrap();
+            reader.set_id(&path).unwrap();
+            assert!(reader.metadata().is_little_endian);
+            assert_eq!(reader.open_bytes(0).unwrap(), [10, 255, 13, 61, 1, 0, 2, 0]);
+            assert_eq!(
+                reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
+                [4, 0, 6, 0]
+            );
+        }
+        std::fs::write(
+            &path,
+            b"NDims=2\nDimSize=8 1\nElementDataFile=LOCAL\nNDims=9\n",
+        )
+        .unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), b"NDims=9\n");
+        std::fs::remove_file(path).unwrap();
     }
 }

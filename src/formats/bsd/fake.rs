@@ -120,16 +120,9 @@ fn parse_color(value: &str) -> i32 {
     }
 }
 
-/// Validate a physical-size token, mirroring Java's `parsePhysicalSize`.
-///
-/// Java parses a length (value + optional unit) and rejects non-positive
-/// values.  The Rust metadata model has no physical-size field, so the
-/// caller only needs the numeric value for validation and storage as
-/// original metadata.  Returns `Err` on an entirely unparseable value
-/// (Java throws a `RuntimeException`), `Ok(None)` for a non-positive value
-/// (Java warns and returns null), `Ok(Some(v))` otherwise.
+/// Positive physical sizes are stored in micrometres before pyramid scaling.
 fn parse_physical_size(s: &str) -> Result<Option<f64>> {
-    match parse_length_value(s) {
+    match parse_length_value(s, 1.0) {
         None => Err(BioFormatsError::InvalidData(format!(
             "Invalid physical size: {}",
             s
@@ -142,7 +135,7 @@ fn parse_physical_size(s: &str) -> Result<Option<f64>> {
 /// Validate a wavelength token, mirroring Java's `parseWavelength`.
 /// Same contract as [`parse_physical_size`].
 fn parse_wavelength(s: &str) -> Result<Option<f64>> {
-    match parse_length_value(s) {
+    match parse_length_value(s, 1000.0) {
         None => Err(BioFormatsError::InvalidData(format!(
             "Invalid wavelength: {}",
             s
@@ -152,20 +145,21 @@ fn parse_wavelength(s: &str) -> Result<Option<f64>> {
     }
 }
 
-/// Extract the numeric magnitude from a length token such as `1.5` or
-/// `1.5mm`, mirroring `FormatTools.parseLength` insofar as the Rust model
-/// needs it (the unit is ignored — we only validate/store the value).
-fn parse_length_value(s: &str) -> Option<f64> {
-    let s = s.trim();
-    if let Ok(v) = s.parse::<f64>() {
-        return Some(v);
+/// Unitless tokens are already in the target unit (µm for sizes, nm for wavelengths).
+fn parse_length_value(s: &str, units_per_micron: f64) -> Option<f64> {
+    let token = s.trim();
+    let number = token.trim_end_matches(char::is_alphabetic);
+    let value = number.trim_end().parse::<f64>().ok()?;
+    let unit = &token[number.len()..];
+    if unit.is_empty() || value <= 0.0 {
+        return Some(value);
     }
-    // Strip a trailing unit suffix and retry.
-    let split = s
-        .find(|c: char| c.is_alphabetic() || c == '%' || c == ' ')
-        .unwrap_or(s.len());
-    let (num, _unit) = s.split_at(split);
-    num.trim().parse::<f64>().ok()
+    let unit = match unit {
+        "um" | "μm" => "µm",
+        other => other,
+    };
+    let (microns, _) = crate::common::ome_metadata::get_physical_size(value, Some(unit))?;
+    Some(microns * units_per_micron)
 }
 
 /// Parsed-but-unrepresentable parameters, recorded as original metadata.
@@ -177,6 +171,9 @@ fn parse_length_value(s: &str) -> Option<f64> {
 /// here so they end up in `series_metadata` rather than being silently
 /// dropped.
 struct FakeParams {
+    tile_rows: i32,
+    tile_columns: i32,
+    codec: String,
     orientation_tokens: HashMap<usize, HashMap<String, String>>,
     name: Option<String>,
 
@@ -281,6 +278,9 @@ impl FakeParams {
             with_instrument: false,
             series_count: 1,
             resolution_count: 1,
+            tile_rows: 1,
+            tile_columns: 1,
+            codec: String::new(),
             resolution_scale: DEFAULT_RESOLUTION_SCALE,
             lut_length: 3,
             scale_factor: 1.0,
@@ -416,6 +416,9 @@ fn parse_tokens(tokens: &[&str]) -> Result<FakeParams> {
             "color" => p.default_color = Some(parse_color(value)),
             "sleepOpenBytes" => p.sleep_open_bytes = int_value,
             "sleepInitFile" => p.sleep_init_file = int_value,
+            "tileRows" => p.tile_rows = int_value,
+            "tileColumns" => p.tile_columns = int_value,
+            "codec" => p.codec = value.to_string(),
             "labelPlanes" => p.label_planes = bool_value,
             _ => {
                 // 'color' and 'color_x' can be used together, but 'color_x'
@@ -690,6 +693,7 @@ fn fake_plane_region(
     series_index: usize,
     plane_index: u32,
     value_to_index: &[Vec<u16>],
+    for_encoder: bool,
     x: u32,
     y: u32,
     w: u32,
@@ -751,7 +755,7 @@ fn fake_plane_region(
                     pixel = (scale * pixel as f64) as i64;
                 }
 
-                let sample_index = if meta.is_interleaved {
+                let sample_index = if for_encoder || meta.is_interleaved {
                     (w as usize * rgb as usize * row as usize)
                         + (rgb as usize * col as usize)
                         + c_offset as usize
@@ -763,7 +767,7 @@ fn fake_plane_region(
                 let off = sample_index * bps;
                 pack_fake_pixel(
                     meta.pixel_type,
-                    meta.is_little_endian,
+                    for_encoder || meta.is_little_endian,
                     pixel,
                     &mut buf[off..off + bps],
                 );
@@ -1065,6 +1069,14 @@ fn build_original_metadata(p: &FakeParams, dim_order_str: &str) -> HashMap<Strin
             "scaleFactor".to_string(),
             MetadataValue::Float(p.scale_factor),
         );
+    }
+    if p.tile_columns != 1 || p.tile_rows != 1 || !p.codec.is_empty() {
+        m.insert("tileRows".into(), MetadataValue::Int(p.tile_rows.into()));
+        m.insert(
+            "tileColumns".into(),
+            MetadataValue::Int(p.tile_columns.into()),
+        );
+        m.insert("codec".into(), MetadataValue::String(p.codec.clone()));
     }
     if p.resolution_scale != DEFAULT_RESOLUTION_SCALE {
         m.insert(
@@ -1933,6 +1945,104 @@ impl FormatReader for FakeReader {
         }
     }
 
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        if self.path.is_none() {
+            return Err(BioFormatsError::NotInitialized);
+        }
+        let m = self.metadata();
+        if plane >= m.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane));
+        }
+        let count = |key: &str| match m.series_metadata.get(key) {
+            Some(MetadataValue::Int(n)) => u32::try_from(*n).unwrap_or(0),
+            _ => 1,
+        };
+        let columns = count("tileColumns");
+        let rows = count("tileRows");
+        if columns == 0 || rows == 0 || columns > m.size_x || rows > m.size_y {
+            return Err(BioFormatsError::Format(
+                "Invalid FakeReader tile grid".into(),
+            ));
+        }
+        let codec = match m.series_metadata.get("codec") {
+            Some(MetadataValue::String(s)) if s.eq_ignore_ascii_case("jpeg") => {
+                crate::TileCodec::Jpeg
+            }
+            Some(MetadataValue::String(s)) if s.eq_ignore_ascii_case("jpeg2000") => {
+                crate::TileCodec::Jpeg2000
+            }
+            _ => crate::TileCodec::Passthrough,
+        };
+        Ok(crate::TileGrid {
+            // Java divides both axes down and loses the trailing pixels.
+            last_size: Some((
+                m.size_x / columns + m.size_x % columns,
+                m.size_y / rows + m.size_y % rows,
+            )),
+            columns,
+            rows,
+            first: crate::TileBounds {
+                x: 0,
+                y: 0,
+                width: m.size_x / columns,
+                height: m.size_y / rows,
+            },
+            codec,
+        })
+    }
+
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        let grid = self.tile_grid(plane)?;
+        let b = grid.bounding_box(col, row)?;
+        let m = self.metadata();
+        // Generate the codec's little-endian interleaved layout directly.
+        let pixels = fake_plane_region(
+            m,
+            self.series(),
+            plane,
+            &self.value_to_index,
+            grid.codec != crate::TileCodec::Passthrough,
+            b.x as u32,
+            b.y as u32,
+            b.width,
+            b.height,
+        )?;
+        if grid.codec == crate::TileCodec::Passthrough {
+            return Ok(Some(pixels));
+        }
+        let channels = rgb_channel_count(m);
+        let bps = m.pixel_type.bytes_per_sample();
+        if grid.codec == crate::TileCodec::Jpeg2000 {
+            let signed = matches!(
+                m.pixel_type,
+                PixelType::Int8 | PixelType::Int16 | PixelType::Int32
+            );
+            return crate::common::codec::encode_jpeg2000(
+                &pixels,
+                b.width,
+                b.height,
+                channels,
+                bps as u32 * 8,
+                signed,
+            )
+            .map(Some);
+        }
+        let color = match (channels, bps) {
+            (1, 1) => image::ExtendedColorType::L8,
+            (3, 1) => image::ExtendedColorType::Rgb8,
+            _ => {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "JPEG requires 8-bit gray or RGB".into(),
+                ))
+            }
+        };
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+            .encode(&pixels, b.width, b.height, color)
+            .map_err(|e| BioFormatsError::Codec(e.to_string()))?;
+        Ok(Some(bytes))
+    }
+
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         if self.series.get(self.current_series).is_none() {
             return Err(BioFormatsError::NotInitialized);
@@ -1943,6 +2053,7 @@ impl FormatReader for FakeReader {
             self.series(),
             plane_index,
             &self.value_to_index,
+            false,
             0,
             0,
             meta.size_x,
@@ -1967,6 +2078,7 @@ impl FormatReader for FakeReader {
             self.series(),
             plane_index,
             &self.value_to_index,
+            false,
             x,
             y,
             w,
@@ -2051,9 +2163,12 @@ impl FormatReader for FakeReader {
                 let mut image = fake_ome_image(&meta, image_index);
                 if self.flattened_resolutions {
                     let scale = (resolution_scale(base) as f64).powi(resolution as i32);
-                    image.physical_size_x = image.physical_size_x.map(|v| v * scale);
-                    image.physical_size_y = image.physical_size_y.map(|v| v * scale);
-                    image.physical_size_z = image.physical_size_z.map(|v| v * scale);
+                    image.physical_size_x =
+                        crate::common::metadata::scaled_physical_size(image.physical_size_x, scale);
+                    image.physical_size_y =
+                        crate::common::metadata::scaled_physical_size(image.physical_size_y, scale);
+                    image.physical_size_z =
+                        crate::common::metadata::scaled_physical_size(image.physical_size_z, scale);
                 }
                 ome.images.push(image);
                 let _ = ome.add_original_metadata_annotations(&meta, image_index);
@@ -2081,6 +2196,86 @@ mod tests {
 
     fn meta_for(name: &str) -> Vec<ImageMetadata> {
         init_file(Path::new(name)).unwrap()
+    }
+
+    #[test]
+    fn fake_grid_preserves_remainders() {
+        let mut reader = FakeReader::new();
+        reader
+            .set_id(Path::new(
+                "tiles&sizeX=17&sizeY=11&tileRows=3&tileColumns=4.fake",
+            ))
+            .unwrap();
+        let bounds = reader.tile_bounding_box(0, 3, 2).unwrap();
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (12, 6, 5, 5)
+        );
+        assert_eq!(
+            reader.open_compressed_bytes(0, 3, 2).unwrap().unwrap(),
+            reader.open_bytes_region(0, 12, 6, 5, 5).unwrap()
+        );
+    }
+
+    #[test]
+    fn fake_jpeg2000_encodes_planar_big_endian_rgb() {
+        let mut reader = FakeReader::new();
+        reader.set_id(Path::new("tiles&sizeX=64&sizeY=64&sizeC=3&rgb=3&pixelType=uint16&little=false&interleaved=false&codec=jpeg2000.fake")).unwrap();
+        assert!(!reader.metadata().is_little_endian && !reader.metadata().is_interleaved);
+        let pixels = reader.open_bytes(0).unwrap();
+        let encoded = reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap();
+        let decoded =
+            crate::common::codec::decompress_jpeg2000_with_endianness(&encoded, false).unwrap();
+        for (i, sample) in decoded.as_chunks::<2>().0.iter().enumerate() {
+            let j = ((i % 3) * 64 * 64 + i / 3) * 2;
+            assert_eq!(sample, &pixels[j..j + 2]);
+        }
+        assert_eq!(decoded.len(), pixels.len());
+    }
+
+    #[test]
+    fn fake_precompressed_grid_and_codecs() {
+        for codec in ["null", "jpeg", "jpeg2000"] {
+            let name =
+                format!("tiles&sizeX=128&sizeY=128&tileRows=2&tileColumns=2&codec={codec}.fake");
+            let mut reader = FakeReader::new();
+            reader.set_id(Path::new(&name)).unwrap();
+            let b = reader.tile_bounding_box(0, 1, 1).unwrap();
+            assert_eq!((b.x, b.y, b.width, b.height), (64, 64, 64, 64));
+            let ordinary = reader.open_bytes_region(0, 64, 64, 64, 64).unwrap();
+            let encoded = reader.open_compressed_bytes(0, 1, 1).unwrap().unwrap();
+            let decoded = match codec {
+                "jpeg" => crate::common::codec::decompress_jpeg(&encoded).unwrap(),
+                "jpeg2000" => crate::common::codec::decompress_jpeg2000(&encoded).unwrap(),
+                _ => encoded,
+            };
+            assert_eq!(decoded.len(), ordinary.len());
+            if codec != "jpeg" {
+                assert_eq!(decoded, ordinary);
+            }
+            assert!(reader.open_compressed_bytes(0, 2, 0).is_err());
+            let mut tiny = [1u8];
+            assert!(reader
+                .open_compressed_bytes_into(0, 0, 0, &mut tiny)
+                .is_err());
+            assert_eq!(tiny, [1]);
+        }
+    }
+
+    #[test]
+    fn fake_pyramid_converts_units_before_scaling() {
+        let mut reader = FakeReader::new();
+        reader
+            .set_id(Path::new(
+                "img&physicalSizeX=500nm&physicalSizeY=1e-3mm&resolutions=2.fake",
+            ))
+            .unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].physical_size_x, Some(0.5));
+        assert_eq!(ome.images[1].physical_size_x, Some(1.0));
+        assert_eq!(ome.images[0].physical_size_y, Some(1.0));
+        assert_eq!(ome.images[1].physical_size_y, Some(2.0));
+        assert_eq!(parse_wavelength("0.5µm").unwrap(), Some(500.0));
     }
 
     #[test]

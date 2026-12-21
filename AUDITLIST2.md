@@ -5,6 +5,16 @@ repeat fixed issues as unfinished work.
 
 ## Current records
 
+- [Parallel follow-up review](audit/translation-followup-2026-12-20.md), [fixes and verification](audit/translation-fixes-2026-12-20.md) and [upstream issue drafts](audit/issues/README.md).
+
+- [Reader fixes and JPEG 2000 decoder verification](audit/reader-fixes-2026-12-20.md).
+
+- [Second reader audit covering file layouts, detection and region reads](audit/reader-layout-review-2026-12-20.md).
+
+- [9.0.0 behavior and performance audit](audit/translation-review-9.0.0.md) and [PR #15 reassessment](audit/pr-15-reassessment.md).
+
+- [Bio-Formats 9.0.0 translation and validation](audit/upstream-2026-12-20.md).
+
 - [Non-video gap closure scope and evidence](audit/non-video-gap-closure-2026-10-26.md).
 
 - [October upstream translation update](audit/upstream-2026-10-26.md).

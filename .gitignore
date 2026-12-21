@@ -19,3 +19,6 @@ testdata/
 parity/target/
 .claude/
 zarrreader/
+
+# Local Cargo overrides for sibling development checkouts
+/.cargo/config.toml

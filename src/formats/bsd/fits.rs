@@ -9,10 +9,10 @@ use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{BioFormatsError, Result};
+use crate::common::io::read_scalar_region;
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
 use crate::common::writer::FormatWriter;
 
 const BLOCK: usize = 2880;
@@ -21,7 +21,19 @@ const RECORD: usize = 80;
 fn read_keyword(record: &[u8]) -> (&str, Option<&str>) {
     let key = std::str::from_utf8(&record[..8]).unwrap_or("").trim_end();
     if record.len() > 9 && record[8] == b'=' {
-        let val = std::str::from_utf8(&record[10..]).unwrap_or("").trim();
+        let raw = std::str::from_utf8(&record[9..]).unwrap_or("");
+        // A slash starts a comment only outside quoted FITS strings.
+        let mut quoted = false;
+        let val = raw
+            .split(|c| {
+                if c == '\'' {
+                    quoted = !quoted;
+                }
+                c == '/' && !quoted
+            })
+            .next()
+            .unwrap_or("")
+            .trim();
         (key, Some(val))
     } else {
         (key, None)
@@ -39,7 +51,10 @@ fn pixel_type_from_bitpix(bitpix: i64) -> Result<PixelType> {
         16 | -16 => Ok(PixelType::Int16),
         32 => Ok(PixelType::Int32),
         -32 => Ok(PixelType::Float32),
-        64 | -64 => Ok(PixelType::Float64),
+        -64 => Ok(PixelType::Float64),
+        64 => Err(BioFormatsError::UnsupportedFormat(
+            "FITS signed 64-bit integer samples cannot be represented".into(),
+        )),
         _ => Err(BioFormatsError::Format(format!(
             "Unsupported byte depth: {}",
             bitpix.unsigned_abs() / 8
@@ -55,97 +70,93 @@ struct FitsHdu {
     series_metadata: HashMap<String, MetadataValue>,
 }
 
-fn read_hdu(f: &mut File) -> Result<Option<FitsHdu>> {
-    let mut bitpix: i64 = 8;
-    let mut dims: Vec<u32> = Vec::new();
-    let mut series_metadata: HashMap<String, MetadataValue> = HashMap::new();
-    let mut found_image_end = false;
-    let mut block = vec![0u8; BLOCK];
-
+fn read_hdu(f: &mut File) -> Result<FitsHdu> {
+    let bad = |key: &str| BioFormatsError::Format(format!("FITS: invalid {key}"));
+    let mut series_metadata = HashMap::new();
+    let mut primary = true;
     loop {
-        let n = f.read(&mut block).map_err(BioFormatsError::Io)?;
-        if n == 0 {
-            if series_metadata.is_empty() && dims.is_empty() {
-                return Ok(None);
-            }
-            break;
-        }
-
-        for rec_start in (0..n).step_by(RECORD) {
-            let rec = &block[rec_start..(rec_start + RECORD).min(n)];
-            if rec.is_empty() {
-                continue;
-            }
-            let (key, val) = read_keyword(rec);
-            match key {
-                "END" => {
-                    // FitsReader.java keeps scanning if the first header has
-                    // no populated image dimensions; the next END after NAXIS1
-                    // marks the image header whose pixels will be read.
-                    if dims.first().copied().unwrap_or(0) > 0 {
-                        found_image_end = true;
-                        break;
+        let mut bitpix = None;
+        let mut dims = Vec::new();
+        let mut image = primary;
+        let mut pcount = 0u64;
+        let mut gcount = 1u64;
+        let mut block = [0; BLOCK];
+        'header: loop {
+            f.read_exact(&mut block)?;
+            for rec in block.as_chunks::<RECORD>().0 {
+                let (key, val) = read_keyword(rec);
+                let integer = || val.and_then(parse_int_value).ok_or_else(|| bad(key));
+                match key {
+                    "END" => break 'header,
+                    "XTENSION" => {
+                        image = val.is_some_and(|v| v.trim_matches('\'').trim() == "IMAGE")
                     }
-                }
-                "BITPIX" => {
-                    if let Some(v) = val.and_then(parse_int_value) {
-                        bitpix = v;
-                    }
-                }
-                "NAXIS" => {
-                    if let Some(v) = val.and_then(parse_int_value) {
-                        if v == 0 {
-                            dims.clear();
+                    "BITPIX" => bitpix = Some(integer()?),
+                    "NAXIS" => {
+                        let count = integer()?;
+                        if !(0..=999).contains(&count) {
+                            return Err(bad(key));
                         }
+                        dims = vec![None; count as usize];
                     }
-                }
-                k if k.starts_with("NAXIS") => {
-                    if let Some(v) = val.and_then(parse_int_value) {
-                        let axis: usize = k[5..].parse().map_err(|_| {
-                            BioFormatsError::Format(format!("FITS: invalid NAXIS keyword {k:?}"))
-                        })?;
-                        if axis > 0 {
-                            if dims.len() < axis {
-                                dims.resize(axis, 1);
-                            }
-                            dims[axis - 1] = v as u32;
-                        }
+                    k if k.starts_with("NAXIS") => {
+                        let axis = k[5..]
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| i.checked_sub(1))
+                            .and_then(|i| dims.get_mut(i))
+                            .ok_or_else(|| bad(&format!("NAXIS keyword {k:?}")))?;
+                        *axis = Some(u32::try_from(integer()?).map_err(|_| bad(key))?);
                     }
-                }
-                "BZERO" | "BSCALE" => {
-                    // Recorded as metadata only; Java does not rescale samples.
-                    if let Some(v) = val {
-                        series_metadata
-                            .insert(key.to_string(), MetadataValue::String(v.to_string()));
+                    "PCOUNT" => pcount = u64::try_from(integer()?).map_err(|_| bad(key))?,
+                    "GCOUNT" => gcount = u64::try_from(integer()?).map_err(|_| bad(key))?,
+                    "GROUPS" if val == Some("T") => {
+                        return Err(BioFormatsError::UnsupportedFormat(
+                            "FITS random groups".into(),
+                        ))
                     }
+                    _ => {}
                 }
-                "XTENSION" => {
-                    if let Some(v) = val {
-                        series_metadata
-                            .insert(key.to_string(), MetadataValue::String(v.to_string()));
-                    }
+                if let Some(value) = val {
+                    series_metadata
+                        .insert(key.to_string(), MetadataValue::String(value.to_string()));
                 }
-                k if !k.is_empty() => {
-                    if let Some(v) = val {
-                        series_metadata.insert(k.to_string(), MetadataValue::String(v.to_string()));
-                    }
-                }
-                _ => {}
             }
         }
-
-        if found_image_end {
-            break;
+        let bitpix = bitpix.ok_or_else(|| bad("BITPIX"))?;
+        let dims = dims
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| bad("NAXIS dimensions"))?;
+        let data_offset = f.stream_position()?;
+        if image && !dims.is_empty() && !dims.contains(&0) {
+            return Ok(FitsHdu {
+                bitpix,
+                dims,
+                data_offset,
+                series_metadata,
+            });
         }
+        // Skip the complete padded data unit, including a binary table's heap.
+        let count = dims
+            .iter()
+            .try_fold(u64::from(!dims.is_empty()), |n, &v| n.checked_mul(v.into()));
+        let block_bytes = BLOCK as u64;
+        let next = count
+            .and_then(|n| n.checked_add(pcount))
+            .and_then(|n| n.checked_mul(gcount))
+            .and_then(|n| n.checked_mul(bitpix.unsigned_abs() / 8))
+            .and_then(|n| n.div_ceil(block_bytes).checked_mul(block_bytes))
+            .and_then(|n| data_offset.checked_add(n))
+            .ok_or_else(|| bad("HDU size"))?;
+        if next >= f.metadata()?.len() {
+            return Err(BioFormatsError::Format(
+                "FITS file contains no image HDU".into(),
+            ));
+        }
+        f.seek(SeekFrom::Start(next))?;
+        primary = false;
     }
-
-    let data_offset = f.stream_position().map_err(BioFormatsError::Io)?;
-    Ok(Some(FitsHdu {
-        bitpix,
-        dims,
-        data_offset,
-        series_metadata,
-    }))
 }
 
 fn bitpix_from_pixel_type(pt: PixelType) -> i64 {
@@ -164,13 +175,16 @@ fn fits_series_from_hdu(hdu: FitsHdu) -> Result<FitsSeries> {
     // Java FitsReader keeps the raw on-disk pixel type (no BZERO/BSCALE
     // rescaling) and treats the data as big-endian.
     let pixel_type = pixel_type_from_bitpix(hdu.bitpix)?;
-    let (size_x, size_y, size_z) = match hdu.dims.as_slice() {
-        [x] => (*x, 1, 1),
-        [x, y] => (*x, *y, 1),
-        [x, y, z, ..] => (*x, *y, *z),
-        [] => (1, 1, 1),
-    };
-
+    let size_x = hdu.dims[0];
+    let size_y = hdu.dims.get(1).copied().unwrap_or(1);
+    // Higher FITS axes have no prescribed channel/time interpretation.
+    // Preserve their physical order as a stack and retain NAXISn in metadata.
+    let size_z = hdu
+        .dims
+        .iter()
+        .skip(2)
+        .try_fold(1u32, |n, &v| n.checked_mul(v))
+        .ok_or_else(|| BioFormatsError::Format("FITS plane count overflow".into()))?;
     Ok(FitsSeries {
         metadata: ImageMetadata {
             size_x,
@@ -195,13 +209,13 @@ fn fits_series_from_hdu(hdu: FitsHdu) -> Result<FitsSeries> {
             modulo_t: None,
         },
         data_offset: hdu.data_offset,
-        raw_bitpix: hdu.bitpix,
     })
 }
 
 // ---- reader -----------------------------------------------------------------
 
 pub struct FitsReader {
+    file: Option<File>,
     path: Option<PathBuf>,
     series: Vec<FitsSeries>,
     current_series: usize,
@@ -211,12 +225,12 @@ pub struct FitsReader {
 struct FitsSeries {
     metadata: ImageMetadata,
     data_offset: u64,
-    raw_bitpix: i64,
 }
 
 impl FitsReader {
     pub fn new() -> Self {
         FitsReader {
+            file: None,
             path: None,
             series: Vec::new(),
             current_series: 0,
@@ -243,56 +257,36 @@ impl FormatReader for FitsReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        self.close()?;
+        let mut f = File::open(path)?;
         let mut first_record = [0u8; RECORD];
-        f.read_exact(&mut first_record)
-            .map_err(BioFormatsError::Io)?;
-        if !first_record.starts_with(b"SIMPLE") {
+        f.read_exact(&mut first_record)?;
+        if read_keyword(&first_record).0 != "SIMPLE" {
             return Err(BioFormatsError::Format("Unsupported FITS file.".into()));
         }
-        f.seek(SeekFrom::Start(0)).map_err(BioFormatsError::Io)?;
-        let mut series = Vec::new();
-
-        // Java FitsReader reads only the primary HDU (the standard header that
-        // populates the image dimensions). Image extensions are ignored.
-        if let Some(hdu) = read_hdu(&mut f)? {
-            if hdu.dims.is_empty() {
-                return Err(BioFormatsError::Format(
-                    "FITS primary HDU contains no image".into(),
-                ));
-            }
-            let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
-            let mut s = fits_series_from_hdu(hdu)?;
-            // Correct for truncated files: Java FitsReader clamps sizeZ to
-            // (fileLen - pixelOffset) / planeSize when the declared stack would
-            // run past the end of the file.
-            let meta = &mut s.metadata;
-            let raw_bps = (s.raw_bitpix.unsigned_abs() as u64 / 8).max(1);
-            let plane_size = (meta.size_x as u64) * (meta.size_y as u64) * raw_bps;
-            if plane_size > 0 {
-                let avail = file_len.saturating_sub(s.data_offset);
-                let declared = plane_size.saturating_mul(meta.size_z as u64);
-                if declared > avail {
-                    let clamped = (avail / plane_size) as u32;
-                    meta.size_z = clamped;
-                    meta.image_count = clamped;
-                }
-            }
-            series.push(s);
-        }
-
-        if series.is_empty() {
+        f.rewind()?;
+        let mut series = fits_series_from_hdu(read_hdu(&mut f)?)?;
+        let meta = &mut series.metadata;
+        let plane_size = (u64::from(meta.size_x) * u64::from(meta.size_y))
+            .checked_mul(meta.pixel_type.bytes_per_sample() as u64)
+            .ok_or_else(|| BioFormatsError::Format("FITS plane size overflow".into()))?;
+        let available = (f.metadata()?.len() - series.data_offset) / plane_size;
+        if available == 0 {
             return Err(BioFormatsError::Format(
-                "FITS file contains no image HDU".into(),
+                "FITS contains no complete plane".into(),
             ));
         }
-        self.series = series;
+        meta.size_z = available.min(u64::from(meta.size_z)) as u32;
+        meta.image_count = meta.size_z;
+        self.series.push(series);
+        self.file = Some(f);
         self.current_series = 0;
         self.path = Some(path.to_path_buf());
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
+        self.file = None;
         self.path = None;
         self.series.clear();
         self.current_series = 0;
@@ -320,29 +314,8 @@ impl FormatReader for FitsReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let series = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let meta = &series.metadata;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let raw_bps = (series.raw_bitpix.unsigned_abs() as usize / 8).max(1);
-        let samples = meta.size_x as usize * meta.size_y as usize;
-        let raw_plane_bytes = samples * raw_bps;
-        let offset = series.data_offset + plane_index as u64 * raw_plane_bytes as u64;
-
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; raw_plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-
-        // Java FitsReader returns the raw big-endian samples unchanged: no
-        // BZERO/BSCALE rescaling and no byte-swap.
-        Ok(buf)
+        let meta = self.metadata();
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -353,13 +326,19 @@ impl FormatReader for FitsReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = &self
+        let series = self
             .series
             .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?
-            .metadata;
-        crop_full_plane("FITS", &full, meta, 1, x, y, w, h)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        read_scalar_region(
+            f,
+            "FITS",
+            series.data_offset,
+            &series.metadata,
+            plane_index,
+            (x, y, w, h),
+        )
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -585,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn fits_image_extensions_are_exposed_as_series() {
+    fn fits_primary_stack_preserves_raw_big_endian_samples() {
         let path = temp_fits_path("extension_series");
         // Java FitsReader reads ONLY the primary HDU. A 16-bit, big-endian,
         // 2-plane primary image must be exposed as a single series whose raw
@@ -778,5 +757,65 @@ mod tests {
         assert!(reader.is_this_type_by_name(Path::new("sample.fits")));
         assert!(reader.is_this_type_by_name(Path::new("sample.fts")));
         assert!(!reader.is_this_type_by_name(Path::new("sample.fit")));
+    }
+
+    #[test]
+    fn fits_skips_table_heap_and_crops_higher_axes() {
+        let path = temp_fits_path("table");
+        let mut bytes = header(vec![
+            fits_record("SIMPLE", "T"),
+            fits_record("BITPIX", "8"),
+            fits_record("NAXIS", "0"),
+        ]);
+        bytes.extend(header(vec![
+            fits_record("XTENSION", "'BINTABLE'"),
+            fits_record("BITPIX", "8"),
+            fits_record("NAXIS", "2"),
+            fits_record("NAXIS1", "32"),
+            fits_record("NAXIS2", "90"),
+            fits_record("PCOUNT", "1"),
+        ]));
+        bytes.extend(padded_block(vec![77; BLOCK + 1]));
+        bytes.extend(image_extension_hdu(
+            8,
+            &[2, 2, 1, 2],
+            &[("OBJECT", "'A/B' / comment")],
+            &[32, 2, 3, 4, 5, 6, 7, 8],
+        ));
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = FitsReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 2);
+        assert!(
+            matches!(reader.metadata().series_metadata.get("OBJECT"),Some(MetadataValue::String(v)) if v=="'A/B'")
+        );
+        assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), [6, 8]);
+        assert_eq!(reader.open_bytes(0).unwrap(), [32, 2, 3, 4]);
+        assert!(reader.open_bytes_region(0, 2, 0, 1, 1).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn fits_rejects_integer64_and_incomplete_headers_without_stale_pixels() {
+        let path = temp_fits_path("incomplete");
+        let mut reader = FitsReader::new();
+        for bits in [8, 64, -64] {
+            let mut bytes = header(vec![
+                fits_record("SIMPLE", "T"),
+                fits_record("BITPIX", &bits.to_string()),
+                fits_record("NAXIS", "1"),
+                fits_record("NAXIS1", "1"),
+            ]);
+            bytes.extend([0; 8]);
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(reader.set_id(&path).is_ok(), bits != 64);
+            assert_eq!(reader.open_bytes(0).is_ok(), bits != 64);
+        }
+        let mut bytes = vec![b' '; BLOCK + 3];
+        bytes[..RECORD].copy_from_slice(&fits_record("SIMPLE", "T"));
+        std::fs::write(&path, bytes).unwrap();
+        assert!(reader.set_id(&path).is_err());
+        assert!(reader.open_bytes(0).is_err());
+        let _ = std::fs::remove_file(path);
     }
 }

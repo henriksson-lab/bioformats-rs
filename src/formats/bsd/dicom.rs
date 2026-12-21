@@ -11,7 +11,7 @@
 //!
 //! Does NOT support Deflated Explicit VR Little Endian transfer syntax.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -31,7 +31,19 @@ use crate::common::region::crop_full_plane;
 fn vr_has_long_length(vr: &[u8; 2]) -> bool {
     matches!(
         vr,
-        b"OB" | b"OD" | b"OF" | b"OL" | b"OW" | b"SQ" | b"UC" | b"UN" | b"UR" | b"UT"
+        b"OB"
+            | b"OD"
+            | b"OF"
+            | b"OL"
+            | b"OV"
+            | b"OW"
+            | b"SQ"
+            | b"SV"
+            | b"UC"
+            | b"UN"
+            | b"UR"
+            | b"UT"
+            | b"UV"
     )
 }
 
@@ -69,6 +81,7 @@ struct DicomAttrs {
     samples_per_pixel: u16,
     bits_allocated: u16,
     bits_stored: u16,
+    high_bit: u16,
     pixel_representation: u16, // 0=unsigned, 1=signed
     number_of_frames: u32,
     photometric_interpretation: String,
@@ -100,7 +113,11 @@ struct DicomAttrs {
     wsi: bool,
     total_pixel_matrix_columns: u32,
     total_pixel_matrix_rows: u32,
-    tile_positions: Vec<(u32, u32)>,
+    tile_positions: Vec<FramePosition>,
+    focal_planes: u32,
+    optical_paths: u32,
+    optical_ids: Vec<String>,
+    slide: SlideIndex,
     /// (0028,0030) Pixel Spacing column value, in mm (DicomReader.pixelSizeX).
     pixel_size_x: Option<f64>,
     /// (0028,0030) Pixel Spacing row value, in mm (DicomReader.pixelSizeY).
@@ -115,6 +132,12 @@ struct DicomAttrs {
     position_z: Vec<Option<f64>>,
     /// (0048,0107) Optical Path Description values (DicomReader.channelNames).
     channel_names: Vec<String>,
+    /// (0020,9161) Concatenation UID and (0020,9228) Concatenation Frame
+    /// Offset Number (DicomReader.frameOffsetNumber).
+    concatenation_uid: Option<String>,
+    concatenation_offset: u32,
+    /// Native Pixel Data encoded with VR OW.
+    pixel_data_ow: bool,
     extra: HashMap<String, String>,
 }
 
@@ -160,16 +183,13 @@ fn read_u16_value(v: &[u8], little_endian: bool) -> u16 {
     }
 }
 
-fn read_i16_value(v: &[u8], little_endian: bool) -> i16 {
-    read_u16_value(v, little_endian) as i16
-}
-
 fn parse_lut_descriptor(value: &[u8], little_endian: bool) -> Option<(usize, i32, u16)> {
     if value.len() < 6 {
         return None;
     }
     let entries = read_u16_value(&value[0..2], little_endian);
-    let first_mapped = read_i16_value(&value[2..4], little_endian) as i32;
+    // US for unsigned pixel data, SS for signed; make_channel picks the sign.
+    let first_mapped = read_u16_value(&value[2..4], little_endian) as i32;
     let bits_per_entry = read_u16_value(&value[4..6], little_endian);
     Some((
         if entries == 0 {
@@ -187,11 +207,12 @@ fn parse_lut_data(
     entries: usize,
     bits_per_entry: u16,
     little_endian: bool,
+    segmented: bool,
 ) -> Vec<u16> {
-    if bits_per_entry <= 8 && value.len() == entries {
+    if !segmented && bits_per_entry <= 8 && value.len() == entries {
         return value.iter().map(|&v| u16::from(v)).collect();
     }
-    value
+    let words: Vec<u16> = value
         .as_chunks::<2>()
         .0
         .iter()
@@ -202,79 +223,176 @@ fn parse_lut_data(
                 u16::from_be_bytes([chunk[0], chunk[1]])
             }
         })
+        .collect();
+    if !segmented {
+        return words;
+    }
+    // Java stores segmented data unexpanded. Expand the discrete, linear
+    // and indirect segments of PS3.3 C.7.9.2 so the table maps indices.
+    let mut lut: Vec<u16> = Vec::with_capacity(entries);
+    // Each pending entry is (word position, segments left); indirect
+    // segments push a bounded replay of earlier segments.
+    let mut stack = vec![(0usize, usize::MAX)];
+    while let Some((at, left)) = stack.pop() {
+        if left == 0 || at + 1 >= words.len() || lut.len() >= entries {
+            continue;
+        }
+        let (opcode, length) = (words[at], words[at + 1] as usize);
+        let next = match opcode {
+            0 => {
+                let end = (at + 2 + length).min(words.len());
+                lut.extend_from_slice(&words[at + 2..end]);
+                end
+            }
+            1 if at + 2 < words.len() => {
+                let y0 = f64::from(lut.last().copied().unwrap_or(0));
+                let y1 = f64::from(words[at + 2]);
+                let step = (y1 - y0) / length.max(1) as f64;
+                lut.extend((1..=length).map(|i| (y0 + i as f64 * step).round() as u16));
+                at + 3
+            }
+            2 if at + 3 < words.len() && stack.len() < 2 => {
+                let target = usize::from(words[at + 2]) | usize::from(words[at + 3]) << 16;
+                stack.push((at + 4, left.saturating_sub(1)));
+                stack.push((target, length));
+                continue;
+            }
+            _ => break,
+        };
+        stack.push((next, left.saturating_sub(1)));
+    }
+    lut.truncate(entries);
+    lut
+}
+
+const DICOM_TAGS: &[((u16, u16), &str, &str)] = &[
+    ((0x0002, 0x0010), "TransferSyntaxUID", "UI"),
+    ((0x0008, 0x0008), "ImageType", "CS"),
+    ((0x0008, 0x0016), "SOPClassUID", "UI"),
+    ((0x0008, 0x0018), "SOPInstanceUID", "UI"),
+    ((0x0008, 0x0020), "StudyDate", "DA"),
+    ((0x0008, 0x0021), "SeriesDate", "DA"),
+    ((0x0008, 0x0022), "AcquisitionDate", "DA"),
+    ((0x0008, 0x0023), "ContentDate", "DA"),
+    ((0x0008, 0x002A), "AcquisitionDateTime", "DT"),
+    ((0x0008, 0x0030), "StudyTime", "TM"),
+    ((0x0008, 0x0031), "SeriesTime", "TM"),
+    ((0x0008, 0x0032), "AcquisitionTime", "TM"),
+    ((0x0008, 0x0033), "ContentTime", "TM"),
+    ((0x0008, 0x0050), "AccessionNumber", "SH"),
+    ((0x0008, 0x0060), "Modality", "CS"),
+    ((0x0008, 0x0070), "Manufacturer", "LO"),
+    ((0x0008, 0x0080), "InstitutionName", "LO"),
+    ((0x0008, 0x1030), "StudyDescription", "LO"),
+    ((0x0008, 0x103E), "SeriesDescription", "LO"),
+    ((0x0010, 0x0010), "PatientName", "PN"),
+    ((0x0010, 0x0020), "PatientID", "LO"),
+    ((0x0010, 0x0030), "PatientBirthDate", "DA"),
+    ((0x0010, 0x0040), "PatientSex", "CS"),
+    ((0x0018, 0x0050), "SliceThickness", "DS"),
+    ((0x0018, 0x0088), "SpacingBetweenSlices", "DS"),
+    ((0x0018, 0x5100), "PatientPosition", "CS"),
+    ((0x0020, 0x000D), "StudyInstanceUID", "UI"),
+    ((0x0020, 0x000E), "SeriesInstanceUID", "UI"),
+    ((0x0020, 0x0010), "StudyID", "SH"),
+    ((0x0020, 0x0011), "SeriesNumber", "IS"),
+    ((0x0020, 0x0013), "InstanceNumber", "IS"),
+    ((0x0020, 0x0032), "ImagePositionPatient", "DS"),
+    ((0x0010, 0x2210), "AnatomicalOrientationType", "CS"),
+    ((0x0020, 0x0037), "ImageOrientationPatient", "DS"),
+    ((0x0028, 0x0002), "SamplesPerPixel", "US"),
+    ((0x0028, 0x0004), "PhotometricInterpretation", "CS"),
+    ((0x0028, 0x0006), "PlanarConfiguration", "US"),
+    ((0x0028, 0x0008), "NumberOfFrames", "IS"),
+    ((0x0028, 0x0010), "Rows", "US"),
+    ((0x0028, 0x0011), "Columns", "US"),
+    ((0x0028, 0x0030), "PixelSpacing", "DS"),
+    ((0x0028, 0x0100), "BitsAllocated", "US"),
+    ((0x0028, 0x0101), "BitsStored", "US"),
+    ((0x0028, 0x0102), "HighBit", "US"),
+    ((0x0028, 0x0103), "PixelRepresentation", "US"),
+    ((0x0028, 0x1050), "WindowCenter", "DS"),
+    ((0x0028, 0x1051), "WindowWidth", "DS"),
+    (
+        (0x0028, 0x1101),
+        "RedPaletteColorLookupTableDescriptor",
+        "US",
+    ),
+    (
+        (0x0028, 0x1102),
+        "GreenPaletteColorLookupTableDescriptor",
+        "US",
+    ),
+    (
+        (0x0028, 0x1103),
+        "BluePaletteColorLookupTableDescriptor",
+        "US",
+    ),
+    ((0x0028, 0x1201), "RedPaletteColorLookupTableData", "OW"),
+    ((0x0028, 0x1202), "GreenPaletteColorLookupTableData", "OW"),
+    ((0x0028, 0x1203), "BluePaletteColorLookupTableData", "OW"),
+    ((0x0040, 0x0554), "SpecimenUID", "UI"),
+    ((0x0048, 0x0105), "OpticalPathSequence", "SQ"),
+    ((0x0048, 0x0106), "OpticalPathIdentifier", "SH"),
+    ((0x0048, 0x0107), "OpticalPathDescription", "ST"),
+    ((0x0040, 0x0551), "SpecimenID", "LO"),
+    ((0x0040, 0x0560), "SpecimenDescriptionSequence", "SQ"),
+    ((0x0048, 0x0006), "TotalPixelMatrixColumns", "UL"),
+    ((0x0048, 0x0007), "TotalPixelMatrixRows", "UL"),
+    ((0x0048, 0x021A), "PlanePositionSlideSequence", "SQ"),
+    (
+        (0x0048, 0x021E),
+        "ColumnPositionInTotalImagePixelMatrix",
+        "SL",
+    ),
+    ((0x0048, 0x021F), "RowPositionInTotalImagePixelMatrix", "SL"),
+    ((0x0004, 0x1220), "DirectoryRecordSequence", "SQ"),
+    ((0x0004, 0x1500), "ReferencedFileID", "CS"),
+    ((0x0018, 0x0015), "BodyPartExamined", "CS"),
+    ((0x0018, 0xa001), "ContributingEquipmentSequence", "SQ"),
+    ((0x0018, 0xa002), "ContributionDateTime", "DT"),
+];
+// dicom-dictionary.txt is the formats-bsd resource from Bio-Formats 9.0.0.
+// Keep existing compact Rust keys as aliases for backwards compatibility.
+type TagNumber = (u16, u16);
+#[derive(Default)]
+struct DicomDictionary {
+    by_number: HashMap<TagNumber, (&'static str, &'static str)>,
+    by_name: HashMap<String, TagNumber>,
+    // DicomAttribute.getDescription: the resource name, without Rust aliases.
+    description: HashMap<TagNumber, &'static str>,
+}
+
+fn normalized_tag_name(name: &str) -> String {
+    name.chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
         .collect()
 }
 
+static DICOM_DICTIONARY: std::sync::LazyLock<DicomDictionary> = std::sync::LazyLock::new(|| {
+    let mut dict = DicomDictionary::default();
+    for line in include_str!("dicom-dictionary.txt").lines() {
+        let (number, description) = line.split_once(',').expect("DICOM dictionary tag");
+        let code = u32::from_str_radix(number, 16).expect("DICOM dictionary tag number");
+        let key = ((code >> 16) as u16, code as u16);
+        let (name, vr) = description.rsplit_once(',').unwrap_or((description, ""));
+        let name = name.trim().trim_matches('"');
+        dict.by_name.insert(normalized_tag_name(name), key);
+        dict.description.insert(key, name);
+        if !vr.is_empty() {
+            dict.by_number.insert(key, (name, vr.trim()));
+        }
+    }
+    for &(key, name, vr) in DICOM_TAGS {
+        dict.by_name.insert(normalized_tag_name(name), key);
+        dict.by_number.insert(key, (name, vr));
+    }
+    dict
+});
+
 fn dicom_tag_info(group: u16, element: u16) -> Option<(&'static str, &'static str)> {
-    Some(match (group, element) {
-        (0x0002, 0x0010) => ("TransferSyntaxUID", "UI"),
-        (0x0008, 0x0008) => ("ImageType", "CS"),
-        (0x0008, 0x0016) => ("SOPClassUID", "UI"),
-        (0x0008, 0x0018) => ("SOPInstanceUID", "UI"),
-        (0x0008, 0x0020) => ("StudyDate", "DA"),
-        (0x0008, 0x0021) => ("SeriesDate", "DA"),
-        (0x0008, 0x0022) => ("AcquisitionDate", "DA"),
-        (0x0008, 0x0023) => ("ContentDate", "DA"),
-        (0x0008, 0x002A) => ("AcquisitionDateTime", "DT"),
-        (0x0008, 0x0030) => ("StudyTime", "TM"),
-        (0x0008, 0x0031) => ("SeriesTime", "TM"),
-        (0x0008, 0x0032) => ("AcquisitionTime", "TM"),
-        (0x0008, 0x0033) => ("ContentTime", "TM"),
-        (0x0008, 0x0050) => ("AccessionNumber", "SH"),
-        (0x0008, 0x0060) => ("Modality", "CS"),
-        (0x0008, 0x0070) => ("Manufacturer", "LO"),
-        (0x0008, 0x0080) => ("InstitutionName", "LO"),
-        (0x0008, 0x1030) => ("StudyDescription", "LO"),
-        (0x0008, 0x103E) => ("SeriesDescription", "LO"),
-        (0x0010, 0x0010) => ("PatientName", "PN"),
-        (0x0010, 0x0020) => ("PatientID", "LO"),
-        (0x0010, 0x0030) => ("PatientBirthDate", "DA"),
-        (0x0010, 0x0040) => ("PatientSex", "CS"),
-        (0x0018, 0x0050) => ("SliceThickness", "DS"),
-        (0x0018, 0x0088) => ("SpacingBetweenSlices", "DS"),
-        (0x0018, 0x5100) => ("PatientPosition", "CS"),
-        (0x0020, 0x000D) => ("StudyInstanceUID", "UI"),
-        (0x0020, 0x000E) => ("SeriesInstanceUID", "UI"),
-        (0x0020, 0x0010) => ("StudyID", "SH"),
-        (0x0020, 0x0011) => ("SeriesNumber", "IS"),
-        (0x0020, 0x0013) => ("InstanceNumber", "IS"),
-        (0x0020, 0x0032) => ("ImagePositionPatient", "DS"),
-        (0x0010, 0x2210) => ("AnatomicalOrientationType", "CS"),
-        (0x0020, 0x0037) => ("ImageOrientationPatient", "DS"),
-        (0x0028, 0x0002) => ("SamplesPerPixel", "US"),
-        (0x0028, 0x0004) => ("PhotometricInterpretation", "CS"),
-        (0x0028, 0x0006) => ("PlanarConfiguration", "US"),
-        (0x0028, 0x0008) => ("NumberOfFrames", "IS"),
-        (0x0028, 0x0010) => ("Rows", "US"),
-        (0x0028, 0x0011) => ("Columns", "US"),
-        (0x0028, 0x0030) => ("PixelSpacing", "DS"),
-        (0x0028, 0x0100) => ("BitsAllocated", "US"),
-        (0x0028, 0x0101) => ("BitsStored", "US"),
-        (0x0028, 0x0102) => ("HighBit", "US"),
-        (0x0028, 0x0103) => ("PixelRepresentation", "US"),
-        (0x0028, 0x1050) => ("WindowCenter", "DS"),
-        (0x0028, 0x1051) => ("WindowWidth", "DS"),
-        (0x0028, 0x1101) => ("RedPaletteColorLookupTableDescriptor", "US"),
-        (0x0028, 0x1102) => ("GreenPaletteColorLookupTableDescriptor", "US"),
-        (0x0028, 0x1103) => ("BluePaletteColorLookupTableDescriptor", "US"),
-        (0x0028, 0x1201) => ("RedPaletteColorLookupTableData", "OW"),
-        (0x0028, 0x1202) => ("GreenPaletteColorLookupTableData", "OW"),
-        (0x0028, 0x1203) => ("BluePaletteColorLookupTableData", "OW"),
-        (0x0040, 0x0554) => ("SpecimenUID", "UI"),
-        (0x0048, 0x0105) => ("OpticalPathSequence", "SQ"),
-        (0x0048, 0x0106) => ("OpticalPathIdentifier", "SH"),
-        (0x0048, 0x0107) => ("OpticalPathDescription", "ST"),
-        (0x0040, 0x0551) => ("SpecimenID", "LO"),
-        (0x0040, 0x0560) => ("SpecimenDescriptionSequence", "SQ"),
-        (0x0048, 0x0006) => ("TotalPixelMatrixColumns", "UL"),
-        (0x0048, 0x0007) => ("TotalPixelMatrixRows", "UL"),
-        (0x0048, 0x021A) => ("PlanePositionSlideSequence", "SQ"),
-        (0x0048, 0x021E) => ("ColumnPositionInTotalImagePixelMatrix", "SL"),
-        (0x0048, 0x021F) => ("RowPositionInTotalImagePixelMatrix", "SL"),
-        (0x0004, 0x1220) => ("DirectoryRecordSequence", "SQ"),
-        (0x0004, 0x1500) => ("ReferencedFileID", "CS"),
-        _ => return None,
-    })
+    DICOM_DICTIONARY.by_number.get(&(group, element)).copied()
 }
 
 fn decode_numeric_values<T, F>(
@@ -315,6 +433,34 @@ fn decode_dicom_metadata_value(
     match effective_vr {
         b"AE" | b"AS" | b"CS" | b"DA" | b"DS" | b"DT" | b"IS" | b"LO" | b"LT" | b"PN" | b"SH"
         | b"ST" | b"TM" | b"UC" | b"UI" | b"UR" | b"UT" => Some(ascii_trim(value)),
+        b"AT" => decode_numeric_values(value, 4, little_endian, |chunk, le| {
+            let word = if le {
+                u16::from_le_bytes
+            } else {
+                u16::from_be_bytes
+            };
+            format!(
+                "({:04X},{:04X})",
+                word([chunk[0], chunk[1]]),
+                word([chunk[2], chunk[3]])
+            )
+        }),
+        b"SV" => decode_numeric_values(value, 8, little_endian, |chunk, le| {
+            let bytes = chunk.try_into().unwrap();
+            if le {
+                i64::from_le_bytes(bytes)
+            } else {
+                i64::from_be_bytes(bytes)
+            }
+        }),
+        b"UV" => decode_numeric_values(value, 8, little_endian, |chunk, le| {
+            let bytes = chunk.try_into().unwrap();
+            if le {
+                u64::from_le_bytes(bytes)
+            } else {
+                u64::from_be_bytes(bytes)
+            }
+        }),
         b"US" => decode_numeric_values(value, 2, little_endian, |chunk, le| {
             if le {
                 u16::from_le_bytes([chunk[0], chunk[1]])
@@ -376,6 +522,14 @@ fn store_dicom_metadata(
     else {
         return;
     };
+    // DicomReader.addInfo: formatTag(tag) + " " + description, value trimmed.
+    if group != 0x7fe0 {
+        let mut java_key = format!("{group:04x},{element:04x}");
+        if let Some(description) = DICOM_DICTIONARY.description.get(&(group, element)) {
+            java_key = format!("{java_key} {description}");
+        }
+        attrs.extra.insert(java_key, decoded.trim().to_string());
+    }
     let key = format!("({:04X},{:04X})", group, element);
     attrs.extra.insert(key, decoded.clone());
     if let Some((name, _)) = dicom_tag_info(group, element) {
@@ -422,10 +576,10 @@ fn dicom_content_timestamp(date: Option<&str>, time: Option<&str>) -> Option<Str
     if date.len() < 8 || time.len() < 6 {
         return None;
     }
-    let (y, mo, d) = (&date[0..4], &date[4..6], &date[6..8]);
-    if !date[0..8].bytes().all(|b| b.is_ascii_digit()) {
+    if !date.as_bytes()[..8].iter().all(u8::is_ascii_digit) {
         return None;
     }
+    let (y, mo, d) = (&date[0..4], &date[4..6], &date[6..8]);
     let time_digits: String = time.chars().take_while(|c| c.is_ascii_digit()).collect();
     if time_digits.len() < 6 {
         return None;
@@ -440,6 +594,9 @@ fn dicom_content_timestamp(date: Option<&str>, time: Option<&str>) -> Option<Str
 /// Sequence (0048,0105) blob, mirroring DicomReader's child lookup. Items are
 /// delimited by (FFFE,E000)/(FFFE,E00D); the implicit/explicit VR convention of
 /// the enclosing dataset is honoured.
+/// Collect matching values below a sequence value. Returns the number of
+/// bytes consumed, ending after the delimiter of an undefined-length item or
+/// sequence so that the caller can continue with the next sibling.
 fn collect_nested_strings(
     blob: &[u8],
     explicit_vr: bool,
@@ -447,9 +604,9 @@ fn collect_nested_strings(
     target: (u16, u16),
     out: &mut Vec<String>,
     depth: usize,
-) {
+) -> usize {
     if depth > 16 {
-        return;
+        return blob.len();
     }
     let mut cur = std::io::Cursor::new(blob);
     loop {
@@ -460,32 +617,34 @@ fn collect_nested_strings(
             let Ok(length) = read_u32(&mut cur, little_endian) else {
                 break;
             };
-            if length == 0xFFFF_FFFF {
+            let start = cur.position() as usize;
+            let end = if length == 0xFFFF_FFFF {
+                start
+                    + collect_nested_strings(
+                        &blob[start..],
+                        explicit_vr,
+                        little_endian,
+                        target,
+                        out,
+                        depth + 1,
+                    )
+            } else {
+                let Some(end) = start.checked_add(length as usize) else {
+                    break;
+                };
+                if end > blob.len() {
+                    break;
+                }
                 collect_nested_strings(
-                    &blob[cur.position() as usize..],
+                    &blob[start..end],
                     explicit_vr,
                     little_endian,
                     target,
                     out,
                     depth + 1,
                 );
-                break;
-            }
-            let start = cur.position() as usize;
-            let Some(end) = start.checked_add(length as usize) else {
-                break;
+                end
             };
-            if end > blob.len() {
-                break;
-            }
-            collect_nested_strings(
-                &blob[start..end],
-                explicit_vr,
-                little_endian,
-                target,
-                out,
-                depth + 1,
-            );
             cur.set_position(end as u64);
             continue;
         }
@@ -497,10 +656,20 @@ fn collect_nested_strings(
         else {
             break;
         };
-        if length == 0xFFFF_FFFF {
-            break;
-        }
         let start = cur.position() as usize;
+        if length == 0xFFFF_FFFF {
+            // Undefined-length sequence: items followed by a delimiter.
+            let used = collect_nested_strings(
+                &blob[start..],
+                explicit_vr,
+                little_endian,
+                target,
+                out,
+                depth + 1,
+            );
+            cur.set_position((start + used) as u64);
+            continue;
+        }
         let Some(end) = start.checked_add(length as usize) else {
             break;
         };
@@ -514,7 +683,13 @@ fn collect_nested_strings(
                     .unwrap_or_else(|| ascii_trim(v)),
             );
         }
-        if vr == *b"SQ" {
+        // Implicit VR sequences are recognized by their first item tag.
+        let item = if little_endian {
+            [0xFE, 0xFF, 0x00, 0xE0]
+        } else {
+            [0xFF, 0xFE, 0xE0, 0x00]
+        };
+        if vr == *b"SQ" || (!explicit_vr && blob[start..end].starts_with(&item)) {
             collect_nested_strings(
                 &blob[start..end],
                 explicit_vr,
@@ -526,6 +701,7 @@ fn collect_nested_strings(
         }
         cur.set_position(end as u64);
     }
+    (cur.position() as usize).min(blob.len())
 }
 
 fn find_nested_string(
@@ -539,185 +715,238 @@ fn find_nested_string(
     values.into_iter().next()
 }
 
-fn collect_nested_i32s(
-    blob: &[u8],
-    explicit_vr: bool,
-    little_endian: bool,
-    target: (u16, u16),
-    out: &mut Vec<i32>,
-    depth: usize,
-) {
-    if depth > 16 {
-        return;
-    }
-    let mut cur = std::io::Cursor::new(blob);
-    loop {
-        let Ok((group, element)) = read_tag(&mut cur, little_endian) else {
-            break;
+#[derive(Default)]
+struct FramePosition {
+    col: Option<u32>,
+    row: Option<u32>,
+    z: Option<f64>,
+    path: Option<String>,
+}
+
+#[derive(Default)]
+struct SlideIndex {
+    // (logical plane, Y) -> sorted (X, source frame)
+    rows: BTreeMap<(u32, u32), Vec<(u32, u32)>>,
+    channels: u32,
+    depth: u32,
+}
+
+/// Read item and sequence delimiters at their own nesting level. Each
+/// top-level item reserves one source frame even if it has no position.
+struct FrameParser {
+    explicit: bool,
+    little: bool,
+    frames: Vec<FramePosition>,
+}
+
+impl FrameParser {
+    fn walk(
+        &mut self,
+        r: &mut (impl Read + Seek),
+        length: u64,
+        limit: u64,
+        depth: u32,
+        sequence: bool,
+    ) -> Result<()> {
+        let invalid = || BioFormatsError::InvalidData("Invalid DICOM functional group".into());
+        if depth > 64 {
+            return Err(invalid());
+        }
+        let indefinite = length == u32::MAX as u64;
+        let end = if indefinite {
+            limit
+        } else {
+            r.stream_position()?
+                .checked_add(length)
+                .filter(|&v| v <= limit)
+                .ok_or_else(invalid)?
         };
-        if (group, element) == (0xFFFE, 0xE000) {
-            let Ok(length) = read_u32(&mut cur, little_endian) else {
-                break;
-            };
-            if length == 0xFFFF_FFFF {
-                collect_nested_i32s(
-                    &blob[cur.position() as usize..],
-                    explicit_vr,
-                    little_endian,
-                    target,
-                    out,
-                    depth + 1,
-                );
-                break;
+        loop {
+            let at = r.stream_position()?;
+            if at == end && !indefinite {
+                return Ok(());
             }
-            let start = cur.position() as usize;
-            let Some(end) = start.checked_add(length as usize) else {
-                break;
-            };
-            if end > blob.len() {
-                break;
+            if end.saturating_sub(at) < 8 {
+                return Err(invalid());
             }
-            collect_nested_i32s(
-                &blob[start..end],
-                explicit_vr,
-                little_endian,
-                target,
-                out,
-                depth + 1,
-            );
-            cur.set_position(end as u64);
-            continue;
-        }
-        if (group, element) == (0xFFFE, 0xE00D) || (group, element) == (0xFFFE, 0xE0DD) {
-            let _ = read_u32(&mut cur, little_endian);
-            break;
-        }
-        let Ok((vr, length)) = read_element_length_after_tag(&mut cur, explicit_vr, little_endian)
-        else {
-            break;
-        };
-        if length == 0xFFFF_FFFF {
-            break;
-        }
-        let start = cur.position() as usize;
-        let Some(end) = start.checked_add(length as usize) else {
-            break;
-        };
-        if end > blob.len() {
-            break;
-        }
-        if (group, element) == target {
-            let v = &blob[start..end];
-            if let Some(value) = match &vr {
-                b"US" => Some(read_u16_value(v, little_endian) as i32),
-                b"SS" => Some(read_i16_value(v, little_endian) as i32),
-                b"UL" => {
-                    if v.len() >= 4 {
-                        Some(if little_endian {
-                            u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as i32
-                        } else {
-                            u32::from_be_bytes([v[0], v[1], v[2], v[3]]) as i32
-                        })
+            let tag = read_tag(r, self.little)?;
+            if tag.0 == 0xfffe {
+                let len = u64::from(read_u32(r, self.little)?);
+                if tag.1 == 0xe000 && sequence {
+                    if depth == 0 {
+                        self.frames.push(FramePosition::default());
+                    }
+                    self.walk(r, len, end, depth + 1, false)?;
+                    continue;
+                }
+                if indefinite && len == 0 && tag.1 == if sequence { 0xe0dd } else { 0xe00d } {
+                    return Ok(());
+                }
+                return Err(invalid());
+            }
+            if sequence {
+                return Err(invalid());
+            }
+            let (vr, len) = read_element_length_after_tag(r, self.explicit, self.little)?;
+            if &vr == b"SQ" || len == u32::MAX as u64 || matches!(tag, (0x0048, 0x021a | 0x0207)) {
+                self.walk(r, len, end, depth + 1, true)?;
+                continue;
+            }
+            let next = r
+                .stream_position()?
+                .checked_add(len)
+                .filter(|&n| n <= end)
+                .ok_or_else(invalid)?;
+            let frame = self.frames.last_mut().ok_or_else(invalid)?;
+            match tag {
+                (0x0048, 0x021e | 0x021f) => {
+                    let value = match len {
+                        4 => read_u32(r, self.little)? as i32,
+                        2 => {
+                            (if self.little {
+                                read_u16_le(r)?
+                            } else {
+                                read_u16_be(r)?
+                            }) as i32
+                        }
+                        _ => return Err(invalid()),
+                    };
+                    let pos = (value > 0).then_some(value as u32);
+                    if tag.1 == 0x021e {
+                        frame.col = pos;
                     } else {
-                        None
+                        frame.row = pos;
                     }
                 }
-                b"SL" | b"??" => {
-                    if v.len() >= 4 {
-                        Some(if little_endian {
-                            i32::from_le_bytes([v[0], v[1], v[2], v[3]])
-                        } else {
-                            i32::from_be_bytes([v[0], v[1], v[2], v[3]])
-                        })
+                (0x0040, 0x074a) | (0x0048, 0x0106) if len <= 256 => {
+                    let mut buf = [0; 256];
+                    r.read_exact(&mut buf[..len as usize])?;
+                    let value = ascii_trim(&buf[..len as usize]);
+                    if tag.0 == 0x0040 {
+                        frame.z = Some(
+                            value
+                                .parse::<f64>()
+                                .ok()
+                                .filter(|v| v.is_finite())
+                                .ok_or_else(invalid)?,
+                        );
                     } else {
-                        None
+                        frame.path = Some(value);
                     }
                 }
-                _ => ascii_trim(v).trim().parse::<i32>().ok(),
-            } {
-                out.push(value);
+                _ => {
+                    r.seek(SeekFrom::Start(next))?;
+                }
             }
         }
-        if vr == *b"SQ" {
-            collect_nested_i32s(
-                &blob[start..end],
-                explicit_vr,
-                little_endian,
-                target,
-                out,
-                depth + 1,
-            );
-        }
-        cur.set_position(end as u64);
     }
 }
 
-fn parse_per_frame_tile_positions(
-    blob: &[u8],
-    explicit_vr: bool,
-    little_endian: bool,
-) -> Vec<(u32, u32)> {
-    let mut out = Vec::new();
-    let mut cur = std::io::Cursor::new(blob);
-    loop {
-        let Ok((group, element)) = read_tag(&mut cur, little_endian) else {
-            break;
-        };
-        if (group, element) != (0xFFFE, 0xE000) {
-            let Ok((_vr, length)) =
-                read_element_length_after_tag(&mut cur, explicit_vr, little_endian)
-            else {
-                break;
-            };
-            if length == 0xFFFF_FFFF {
-                break;
-            }
-            let next = cur.position().saturating_add(length);
-            cur.set_position(next);
-            continue;
-        }
-        let Ok(length) = read_u32(&mut cur, little_endian) else {
-            break;
-        };
-        if length == 0xFFFF_FFFF {
-            break;
-        }
-        let start = cur.position() as usize;
-        let Some(end) = start.checked_add(length as usize) else {
-            break;
-        };
-        if end > blob.len() {
-            break;
-        }
-        let item = &blob[start..end];
-        let mut cols = Vec::new();
-        let mut rows = Vec::new();
-        collect_nested_i32s(
-            item,
-            explicit_vr,
-            little_endian,
-            (0x0048, 0x021E),
-            &mut cols,
-            0,
-        );
-        collect_nested_i32s(
-            item,
-            explicit_vr,
-            little_endian,
-            (0x0048, 0x021F),
-            &mut rows,
-            0,
-        );
-        let col = cols.first().copied();
-        let row = rows.first().copied();
-        if let (Some(col), Some(row)) = (col, row) {
-            if col > 0 && row > 0 {
-                out.push((col as u32, row as u32));
-            }
-        }
-        cur.set_position(end as u64);
+fn prepare_slide(a: &mut DicomAttrs) -> Result<()> {
+    if !is_slide_matrix(a)
+        && !(a.total_pixel_matrix_columns > 0
+            && a.total_pixel_matrix_rows > 0
+            && a.tile_positions
+                .iter()
+                .any(|f| f.z.is_some() || f.path.is_some()))
+    {
+        return Ok(());
     }
-    out
+    let unsupported = || {
+        BioFormatsError::UnsupportedFormat(
+            "DICOM slide has inconsistent or unsupported focal planes or optical paths".into(),
+        )
+    };
+    if a.columns == 0 || a.rows == 0 {
+        return Err(unsupported());
+    }
+    let mut slide = SlideIndex::default();
+    let mut zs: Vec<_> = a.tile_positions.iter().filter_map(|f| f.z).collect();
+    zs.sort_by(f64::total_cmp);
+    zs.dedup();
+    let mut paths = std::mem::take(&mut a.optical_ids);
+    if paths.is_empty() {
+        paths = a
+            .tile_positions
+            .iter()
+            .filter_map(|f| f.path.clone())
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+    }
+    slide.depth = a.focal_planes.max(zs.len() as u32).max(1);
+    slide.channels = a.optical_paths.max(paths.len() as u32).max(1);
+    let count = slide
+        .depth
+        .checked_mul(slide.channels)
+        .ok_or_else(unsupported)?;
+    if (slide.channels > 1 && a.samples_per_pixel > 1)
+        || (slide.channels > 1 && !paths.is_empty() && paths.len() != slide.channels as usize)
+        || (slide.depth > 1 && !zs.is_empty() && zs.len() != slide.depth as usize)
+        || (a.focal_planes > 0 && slide.depth != a.focal_planes)
+        || (a.optical_paths > 0 && slide.channels != a.optical_paths)
+    {
+        return Err(unsupported());
+    }
+    if a.tile_positions
+        .iter()
+        .any(|f| f.col.is_some() || f.row.is_some())
+    {
+        if a.tile_positions.len() > a.number_of_frames as usize {
+            return Err(unsupported());
+        }
+        for (frame, pos) in a.tile_positions.iter().enumerate() {
+            let (Some(x), Some(y)) = (pos.col, pos.row) else {
+                continue;
+            };
+            let z = match pos.z {
+                Some(v) => zs
+                    .binary_search_by(|n| n.partial_cmp(&v).unwrap())
+                    .map_err(|_| unsupported())? as u32,
+                None if slide.depth == 1 => 0,
+                None => return Err(unsupported()),
+            };
+            let c = match &pos.path {
+                Some(id) => paths.iter().position(|v| v == id).ok_or_else(unsupported)? as u32,
+                None if slide.channels == 1 => 0,
+                None => return Err(unsupported()),
+            };
+            slide
+                .rows
+                .entry((z * slide.channels + c, y - 1))
+                .or_default()
+                .push((x - 1, frame as u32));
+        }
+        for row in slide.rows.values_mut() {
+            row.sort_unstable();
+            if row.windows(2).any(|p| p[0].0 == p[1].0) {
+                return Err(unsupported());
+            }
+        }
+        if slide.rows.is_empty() {
+            return Err(unsupported());
+        }
+    } else {
+        let tiles = u64::from(a.total_pixel_matrix_columns.div_ceil(a.columns.into()))
+            * u64::from(a.total_pixel_matrix_rows.div_ceil(a.rows.into()));
+        // A concatenation part holds frames from its offset onwards.
+        let frames = u64::from(a.concatenation_offset) + u64::from(a.number_of_frames);
+        if (frames > tiles && count == 1)
+            || (count > 1
+                && if a.concatenation_uid.is_some() {
+                    frames > tiles * u64::from(count)
+                } else {
+                    tiles.checked_mul(count.into()) != Some(a.number_of_frames.into())
+                })
+        {
+            return Err(unsupported());
+        }
+    }
+    // The slide coordinate system is distinct from Image Position (Patient).
+    // Only the latter populates patient-space plane metadata.
+    a.slide = slide;
+    a.tile_positions = Vec::new();
+    Ok(())
 }
 
 fn read_tag(r: &mut impl Read, little_endian: bool) -> std::io::Result<(u16, u16)> {
@@ -750,6 +979,19 @@ fn read_element_length_after_tag(
     if explicit_vr {
         let mut vr = [0u8; 2];
         r.read_exact(&mut vr)?;
+        // DicomTag.getLength: bytes that are not a VR start an implicit
+        // 32-bit length, e.g. inside an undefined-length UN (PS3.5 6.2.2).
+        if !is_valid_vr(&vr) {
+            let mut high = [0u8; 2];
+            r.read_exact(&mut high)?;
+            let bytes = [vr[0], vr[1], high[0], high[1]];
+            let length = if little_endian {
+                u32::from_le_bytes(bytes)
+            } else {
+                u32::from_be_bytes(bytes)
+            };
+            return Ok((*b"??", length as u64));
+        }
         let length = if vr_has_long_length(&vr) {
             let mut reserved = [0u8; 2];
             r.read_exact(&mut reserved)?;
@@ -770,9 +1012,10 @@ fn skip_value(
     length: u64,
     explicit_vr: bool,
     little_endian: bool,
+    depth: u32,
 ) -> Result<()> {
     if length == 0xFFFF_FFFF {
-        skip_undefined_length_sequence(r, little_endian, explicit_vr)
+        skip_undefined_length_sequence(r, little_endian, explicit_vr, depth + 1)
     } else {
         r.seek(SeekFrom::Current(length as i64))
             .map_err(BioFormatsError::Io)?;
@@ -784,7 +1027,15 @@ fn skip_undefined_length_item(
     r: &mut (impl Read + Seek),
     little_endian: bool,
     explicit_vr: bool,
+    depth: u32,
 ) -> Result<()> {
+    // Each nesting level costs only eight bytes of input; bound the
+    // recursion like FrameParser so corrupt files cannot exhaust the stack.
+    if depth > 64 {
+        return Err(BioFormatsError::InvalidData(
+            "DICOM sequence nesting too deep".into(),
+        ));
+    }
     loop {
         let (group, element) = match read_tag(r, little_endian) {
             Ok(tag) => tag,
@@ -800,7 +1051,7 @@ fn skip_undefined_length_item(
             (0xFFFE, 0xE000) => {
                 let length = read_u32(r, little_endian).map_err(BioFormatsError::Io)? as u64;
                 if length == 0xFFFF_FFFF {
-                    skip_undefined_length_item(r, little_endian, explicit_vr)?;
+                    skip_undefined_length_item(r, little_endian, explicit_vr, depth + 1)?;
                 } else {
                     r.seek(SeekFrom::Current(length as i64))
                         .map_err(BioFormatsError::Io)?;
@@ -809,7 +1060,7 @@ fn skip_undefined_length_item(
             _ => {
                 let (_vr, length) = read_element_length_after_tag(r, explicit_vr, little_endian)
                     .map_err(BioFormatsError::Io)?;
-                skip_value(r, length, explicit_vr, little_endian)?;
+                skip_value(r, length, explicit_vr, little_endian, depth)?;
             }
         }
     }
@@ -819,7 +1070,13 @@ fn skip_undefined_length_sequence(
     r: &mut (impl Read + Seek),
     little_endian: bool,
     explicit_vr: bool,
+    depth: u32,
 ) -> Result<()> {
+    if depth > 64 {
+        return Err(BioFormatsError::InvalidData(
+            "DICOM sequence nesting too deep".into(),
+        ));
+    }
     loop {
         let (group, element) = match read_tag(r, little_endian) {
             Ok(tag) => tag,
@@ -835,7 +1092,7 @@ fn skip_undefined_length_sequence(
             (0xFFFE, 0xE000) => {
                 let length = read_u32(r, little_endian).map_err(BioFormatsError::Io)? as u64;
                 if length == 0xFFFF_FFFF {
-                    skip_undefined_length_item(r, little_endian, explicit_vr)?;
+                    skip_undefined_length_item(r, little_endian, explicit_vr, depth + 1)?;
                 } else {
                     r.seek(SeekFrom::Current(length as i64))
                         .map_err(BioFormatsError::Io)?;
@@ -848,75 +1105,92 @@ fn skip_undefined_length_sequence(
             _ => {
                 let (_vr, length) = read_element_length_after_tag(r, explicit_vr, little_endian)
                     .map_err(BioFormatsError::Io)?;
-                skip_value(r, length, explicit_vr, little_endian)?;
+                skip_value(r, length, explicit_vr, little_endian, depth)?;
             }
         }
     }
 }
 
-fn parse_basic_offset_table(value: &[u8]) -> Vec<u32> {
-    value
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
-        .collect()
+// A compressed frame consists only of item values. Using the offset of
+// the next frame or EOF would include item headers and trailing elements.
+fn read_fragment_values<'a>(
+    file: &mut File,
+    fragments: &[PixelFragment],
+    destination: impl FnOnce(usize) -> Result<&'a mut [u8]>,
+) -> Result<usize> {
+    let end = file.metadata()?.len();
+    let mut total = 0usize;
+    for fragment in fragments {
+        if fragment.offset > end || fragment.length > end - fragment.offset {
+            return Err(BioFormatsError::Format("Truncated DICOM frame".into()));
+        }
+        total = usize::try_from(fragment.length)
+            .ok()
+            .and_then(|length| total.checked_add(length))
+            .ok_or_else(|| BioFormatsError::Format("DICOM frame size overflow".into()))?;
+    }
+    if total > 0 {
+        let mut remaining = destination(total)?;
+        for fragment in fragments {
+            let (part, rest) = remaining.split_at_mut(fragment.length as usize);
+            file.seek(SeekFrom::Start(fragment.offset))?;
+            file.read_exact(part)?;
+            remaining = rest;
+        }
+    }
+    Ok(total)
 }
 
 fn frames_from_fragments(
     fragments: &[(u64, PixelFragment)],
-    offsets: &[u32],
+    offsets: &[u64],
     number_of_frames: u32,
-) -> Vec<EncapsulatedFrame> {
-    if fragments.is_empty() {
-        return Vec::new();
+) -> Result<Vec<EncapsulatedFrame>> {
+    let count = number_of_frames.max(1) as usize;
+    let invalid = || {
+        BioFormatsError::InvalidData("DICOM frame offsets do not match fragment boundaries".into())
+    };
+    if count > fragments.len()
+        || !offsets.is_empty()
+            && (offsets.len() != count
+                || offsets[0] != 0
+                || offsets.windows(2).any(|p| p[0] >= p[1]))
+    {
+        return Err(invalid());
     }
-    if offsets.len() > 1 {
-        let first_item = fragments[0].0;
-        let mut frames = Vec::with_capacity(offsets.len());
-        for (index, start) in offsets.iter().enumerate() {
-            let end = offsets.get(index + 1).copied().map(u64::from);
-            let start = u64::from(*start);
-            let frame_fragments = fragments
-                .iter()
-                .filter_map(|(item_start, fragment)| {
-                    let rel = item_start.saturating_sub(first_item);
-                    if rel >= start && end.is_none_or(|end| rel < end) {
-                        Some(fragment.clone())
-                    } else {
-                        None
-                    }
-                })
-                .collect::<Vec<_>>();
-            frames.push(EncapsulatedFrame {
-                fragments: frame_fragments,
-            });
+    if offsets.is_empty() && count != 1 && fragments.len() != count {
+        return Err(invalid());
+    }
+    let first = fragments[0].0;
+    let mut frames = Vec::with_capacity(count);
+    for (start, fragment) in fragments {
+        let boundary = if offsets.is_empty() {
+            frames.is_empty() || count == fragments.len()
+        } else {
+            offsets.get(frames.len()) == Some(&(start - first))
+        };
+        if boundary {
+            frames.push(EncapsulatedFrame::default());
         }
-        return frames;
+        frames
+            .last_mut()
+            .ok_or_else(invalid)?
+            .fragments
+            .push(fragment.clone());
     }
-
-    if number_of_frames as usize == fragments.len() {
-        return fragments
-            .iter()
-            .map(|(_, fragment)| EncapsulatedFrame {
-                fragments: vec![fragment.clone()],
-            })
-            .collect();
+    if frames.len() != count {
+        return Err(invalid());
     }
-
-    vec![EncapsulatedFrame {
-        fragments: fragments
-            .iter()
-            .map(|(_, fragment)| fragment.clone())
-            .collect(),
-    }]
+    Ok(frames)
 }
 
 fn parse_encapsulated_pixel_data(
     r: &mut (impl Read + Seek),
     number_of_frames: u32,
+    syntax: EncapsulatedSyntax,
+    mut offsets: Vec<u64>,
+    file_len: u64,
 ) -> Result<Vec<EncapsulatedFrame>> {
-    let mut basic_offsets = Vec::new();
     let mut fragments = Vec::new();
     let mut saw_basic_offset_table = false;
 
@@ -933,10 +1207,22 @@ fn parse_encapsulated_pixel_data(
             (0xFFFE, 0xE0DD) => break,
             (0xFFFE, 0xE000) => {
                 let value_offset = r.stream_position().map_err(BioFormatsError::Io)?;
+                if length > file_len.saturating_sub(value_offset) {
+                    return Err(BioFormatsError::InvalidData(
+                        "Truncated DICOM fragment".into(),
+                    ));
+                }
                 if !saw_basic_offset_table {
-                    let mut value = vec![0u8; length as usize];
-                    r.read_exact(&mut value).map_err(BioFormatsError::Io)?;
-                    basic_offsets = parse_basic_offset_table(&value);
+                    if length > 0 {
+                        if !offsets.is_empty() || length != 4 * u64::from(number_of_frames.max(1)) {
+                            return Err(BioFormatsError::InvalidData(
+                                "Invalid DICOM basic offset table".into(),
+                            ));
+                        }
+                        for _ in 0..length / 4 {
+                            offsets.push(u64::from(read_u32_le(r)?));
+                        }
+                    }
                     saw_basic_offset_table = true;
                 } else {
                     fragments.push((
@@ -954,11 +1240,35 @@ fn parse_encapsulated_pixel_data(
         }
     }
 
-    Ok(frames_from_fragments(
-        &fragments,
-        &basic_offsets,
-        number_of_frames,
-    ))
+    // With no offset table, one fragment per frame is unambiguous. For
+    // fragmented JPEG/J2K, check EOI/EOC at item boundaries, allowing the
+    // one byte of DICOM padding. Never concatenate distinct images.
+    if offsets.is_empty()
+        && number_of_frames > 1
+        && fragments.len() > number_of_frames as usize
+        && matches!(
+            syntax,
+            EncapsulatedSyntax::Jpeg | EncapsulatedSyntax::Jpeg2000
+        )
+    {
+        let mut start = true;
+        for (item, f) in &fragments {
+            if start {
+                offsets.push(item - fragments[0].0);
+            }
+            let n = f.length.min(3);
+            r.seek(SeekFrom::Start(f.offset + f.length - n))?;
+            let mut tail = [0; 3];
+            r.read_exact(&mut tail[..n as usize])?;
+            start = tail[..n as usize].ends_with(&[0xff, 0xd9]) || tail == [0xff, 0xd9, 0];
+        }
+        if !start {
+            return Err(BioFormatsError::InvalidData(
+                "Ambiguous DICOM fragment boundaries".into(),
+            ));
+        }
+    }
+    frames_from_fragments(&fragments, &offsets, number_of_frames)
 }
 
 fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
@@ -980,13 +1290,10 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
     // Raw datasets may legally start at the first data element instead.
     let mut preamble = [0u8; 132];
     let n = r.read(&mut preamble).map_err(BioFormatsError::Io)?;
-    let dataset_start;
     if n >= 132 && &preamble[128..132] == b"DICM" {
         r.seek(SeekFrom::Start(132)).map_err(BioFormatsError::Io)?;
-        dataset_start = 132;
     } else {
         r.seek(SeekFrom::Start(0)).map_err(BioFormatsError::Io)?;
-        dataset_start = 0;
     }
 
     // ── Phase 1: Parse meta file information (group 0002) ───────────────────
@@ -1027,6 +1334,8 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
         let mut value = vec![0u8; length as usize];
         r.read_exact(&mut value).map_err(BioFormatsError::Io)?;
 
+        // DicomReader.addInfo also records the file meta elements.
+        store_dicom_metadata(&mut attrs, &vr, group, element, &value);
         if group == 0x0002 && element == 0x0010 {
             // Transfer Syntax UID
             attrs.transfer_syntax = ascii_trim(&value);
@@ -1040,6 +1349,12 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
             attrs.explicit_vr = false;
             attrs.little_endian = true;
         }
+        "1.2.840.10008.1.2.1.99" => {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "DICOM Deflated Explicit VR Little Endian dataset compression is unsupported"
+                    .into(),
+            ))
+        }
         "1.2.840.10008.1.2.2" => {
             // Explicit VR Big Endian (deprecated)
             attrs.explicit_vr = true;
@@ -1052,6 +1367,10 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
         }
     }
 
+    // DicomTag.getLength infers implicit VR whenever the two bytes after a
+    // tag are not a known VR, even if the transfer syntax says explicit.
+    let first_element = r.stream_position().map_err(BioFormatsError::Io)?;
+    let mut extended_offsets = Vec::new();
     let mut palette_descriptors: [Option<(usize, i32, u16)>; 3] = [None, None, None];
     let mut palette_data: [Option<Vec<u16>>; 3] = [None, None, None];
 
@@ -1073,26 +1392,15 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
         let (vr, length) = if attrs.explicit_vr {
             let mut vr = [0u8; 2];
             r.read_exact(&mut vr).map_err(BioFormatsError::Io)?;
-            if !is_valid_vr(&vr) && attrs.transfer_syntax.is_empty() && pos == dataset_start {
+            if !is_valid_vr(&vr) && pos == first_element {
                 attrs.explicit_vr = false;
                 attrs.little_endian = true;
                 r.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
                 continue;
             }
-            let length = if vr_has_long_length(&vr) {
-                let mut reserved = [0u8; 2];
-                r.read_exact(&mut reserved).map_err(BioFormatsError::Io)?;
-                if attrs.little_endian {
-                    read_u32_le(&mut r).map_err(BioFormatsError::Io)? as u64
-                } else {
-                    read_u32_be(&mut r).map_err(BioFormatsError::Io)? as u64
-                }
-            } else if attrs.little_endian {
-                read_u16_le(&mut r).map_err(BioFormatsError::Io)? as u64
-            } else {
-                read_u16_be(&mut r).map_err(BioFormatsError::Io)? as u64
-            };
-            (vr, length)
+            r.seek_relative(-2).map_err(BioFormatsError::Io)?;
+            read_element_length_after_tag(&mut r, true, attrs.little_endian)
+                .map_err(BioFormatsError::Io)?
         } else {
             // Implicit VR: just 4-byte length
             let length = if attrs.little_endian {
@@ -1103,41 +1411,93 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
             (*b"??", length)
         };
 
-        // Undefined length (0xFFFFFFFF) — only safe to handle for pixel data
-        if length == 0xFFFFFFFF {
+        if (group, element) == (0x5200, 0x9230) && attrs.wsi {
+            let mut parser = FrameParser {
+                explicit: attrs.explicit_vr,
+                little: attrs.little_endian,
+                frames: Vec::new(),
+            };
+            parser.walk(&mut r, length, file_len, 0, true)?;
+            attrs.tile_positions = parser.frames;
+            continue;
+        }
+        let value = if length == 0xFFFFFFFF {
             if group == 0x7FE0 && element == 0x0010 {
                 // Encapsulated pixel data: Basic Offset Table followed by fragments.
                 attrs.pixel_data_offset = r.stream_position().map_err(BioFormatsError::Io)?;
                 attrs.pixel_data_length = 0;
                 attrs.encapsulated = true;
-                attrs.encapsulated_frames =
-                    parse_encapsulated_pixel_data(&mut r, attrs.number_of_frames)?;
+                attrs.encapsulated_frames = parse_encapsulated_pixel_data(
+                    &mut r,
+                    attrs.number_of_frames,
+                    classify_transfer_syntax(&attrs.transfer_syntax),
+                    extended_offsets,
+                    file_len,
+                )?;
                 break;
-            } else {
-                skip_undefined_length_sequence(&mut r, attrs.little_endian, attrs.explicit_vr)?;
+            }
+            // Other undefined-length sequences can be skipped at item
+            // boundaries. Java reads nested values regardless of length
+            // encoding, so keep the sequences whose children are used below.
+            let start = r.stream_position().map_err(BioFormatsError::Io)?;
+            skip_undefined_length_sequence(&mut r, attrs.little_endian, attrs.explicit_vr, 0)?;
+            if !matches!(
+                (group, element),
+                (0x0048, 0x0105) | (0x0040, 0x0560) | (0x5200, 0x9229)
+            ) {
                 continue;
             }
-        }
+            let end = r.stream_position().map_err(BioFormatsError::Io)?;
+            // Skipped item lengths are not checked; never size the value
+            // from a position past the end of the file.
+            if end > file_len {
+                return Err(BioFormatsError::InvalidData(
+                    "DICOM sequence length exceeds file size".into(),
+                ));
+            }
+            r.seek(SeekFrom::Start(start))
+                .map_err(BioFormatsError::Io)?;
+            let mut value = vec![0u8; (end - start) as usize];
+            r.read_exact(&mut value).map_err(BioFormatsError::Io)?;
+            value
+        } else {
+            if (group, element) == (0x7fe0, 1) {
+                if length != 8 * u64::from(attrs.number_of_frames.max(1))
+                    || length > file_len.saturating_sub(r.stream_position()?)
+                {
+                    return Err(BioFormatsError::InvalidData(
+                        "Invalid DICOM extended offset table".into(),
+                    ));
+                }
+                for _ in 0..length / 8 {
+                    let mut offset = [0; 8];
+                    r.read_exact(&mut offset)?;
+                    extended_offsets.push(u64::from_le_bytes(offset));
+                }
+                continue;
+            }
+            // Pixel data: record offset and length, stop parsing
+            if group == 0x7FE0 && element == 0x0010 {
+                attrs.pixel_data_offset = r.stream_position().map_err(BioFormatsError::Io)?;
+                attrs.pixel_data_length = length;
+                attrs.pixel_data_ow = &vr == b"OW";
+                break;
+            }
 
-        // Pixel data: record offset and length, stop parsing
-        if group == 0x7FE0 && element == 0x0010 {
-            attrs.pixel_data_offset = r.stream_position().map_err(BioFormatsError::Io)?;
-            attrs.pixel_data_length = length;
-            break;
-        }
-
-        // Read value bytes for other elements
-        let value_start = r.stream_position().map_err(BioFormatsError::Io)?;
-        // Guard against an implausible length (corrupt element): the value
-        // cannot extend past the end of the file. This prevents a huge
-        // `vec![0u8; length]` allocation on malformed input.
-        if length > file_len.saturating_sub(value_start) {
-            return Err(BioFormatsError::InvalidData(
-                "DICOM element length exceeds file size".into(),
-            ));
-        }
-        let mut value = vec![0u8; length as usize];
-        r.read_exact(&mut value).map_err(BioFormatsError::Io)?;
+            // Read value bytes for other elements
+            let value_start = r.stream_position().map_err(BioFormatsError::Io)?;
+            // Guard against an implausible length (corrupt element): the value
+            // cannot extend past the end of the file. This prevents a huge
+            // `vec![0u8; length]` allocation on malformed input.
+            if length > file_len.saturating_sub(value_start) {
+                return Err(BioFormatsError::InvalidData(
+                    "DICOM element length exceeds file size".into(),
+                ));
+            }
+            let mut value = vec![0u8; length as usize];
+            r.read_exact(&mut value).map_err(BioFormatsError::Io)?;
+            value
+        };
         store_dicom_metadata(&mut attrs, &vr, group, element, &value);
 
         // Decode key imaging tags
@@ -1188,6 +1548,7 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
             }
             (0x0028, 0x0100) => attrs.bits_allocated = read_u16(&value),
             (0x0028, 0x0101) => attrs.bits_stored = read_u16(&value),
+            (0x0028, 0x0102) => attrs.high_bit = read_u16(&value),
             (0x0028, 0x0103) => attrs.pixel_representation = read_u16(&value),
             (0x0028, 0x1050) => {
                 // Window Center (DS). DicomReader.centerPixelValue: -1 when empty.
@@ -1220,15 +1581,33 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
             }
             (0x0028, 0x1201) => {
                 let (entries, _, bits) = palette_descriptors[0].unwrap_or((value.len() / 2, 0, 16));
-                palette_data[0] = Some(parse_lut_data(&value, entries, bits, attrs.little_endian));
+                palette_data[0] = Some(parse_lut_data(
+                    &value,
+                    entries,
+                    bits,
+                    attrs.little_endian,
+                    false,
+                ));
             }
             (0x0028, 0x1202) => {
                 let (entries, _, bits) = palette_descriptors[1].unwrap_or((value.len() / 2, 0, 16));
-                palette_data[1] = Some(parse_lut_data(&value, entries, bits, attrs.little_endian));
+                palette_data[1] = Some(parse_lut_data(
+                    &value,
+                    entries,
+                    bits,
+                    attrs.little_endian,
+                    false,
+                ));
             }
             (0x0028, 0x1203) => {
                 let (entries, _, bits) = palette_descriptors[2].unwrap_or((value.len() / 2, 0, 16));
-                palette_data[2] = Some(parse_lut_data(&value, entries, bits, attrs.little_endian));
+                palette_data[2] = Some(parse_lut_data(
+                    &value,
+                    entries,
+                    bits,
+                    attrs.little_endian,
+                    false,
+                ));
             }
             (0x0008, 0x0008) => {
                 // Image Type (CS): keep only the first occurrence (DicomReader.imageType).
@@ -1283,6 +1662,14 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
                     0,
                 );
                 attrs.channel_names.extend(descriptions);
+                collect_nested_strings(
+                    &value,
+                    attrs.explicit_vr,
+                    attrs.little_endian,
+                    (0x0048, 0x0106),
+                    &mut attrs.optical_ids,
+                    0,
+                );
             }
             (0x0040, 0x0551) => attrs.specimen = Some(ascii_trim(&value)), // Specimen ID
             (0x0040, 0x0560) => {
@@ -1306,13 +1693,38 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
                     attrs.wsi = true;
                 }
             }
-            (0x5200, 0x9230) => {
-                attrs.tile_positions =
-                    parse_per_frame_tile_positions(&value, attrs.explicit_vr, attrs.little_endian);
+            (0x5200, 0x9229) => {
+                // SHARED_FUNCTIONAL_GROUPS_SEQUENCE: PixelMeasuresSequence
+                // carries the Pixel Spacing of enhanced and slide images.
+                if let Some(spacing) = find_nested_string(
+                    &value,
+                    attrs.explicit_vr,
+                    attrs.little_endian,
+                    (0x0028, 0x0030),
+                ) {
+                    let (x, y) = parse_pixel_spacing(&spacing);
+                    attrs.pixel_size_x = x;
+                    attrs.pixel_size_y = y;
+                }
             }
+            (0x0020, 0x9161) => attrs.concatenation_uid = Some(ascii_trim(&value)),
+            (0x0020, 0x9228) => attrs.concatenation_offset = read_u32_val(&value),
+            (0x0028, 0x1221..=0x1223) => {
+                let index = usize::from(element - 0x1221);
+                let (entries, _, bits) = palette_descriptors[index].unwrap_or((65_536, 0, 16));
+                palette_data[index] = Some(parse_lut_data(
+                    &value,
+                    entries,
+                    bits,
+                    attrs.little_endian,
+                    true,
+                ));
+            }
+            (0x0048, 0x0303) => attrs.focal_planes = read_u32_val(&value),
+            (0x0048, 0x0302) => attrs.optical_paths = read_u32_val(&value),
             _ => {}
         }
-        let _ = (pos, value_start);
+        let _ = pos;
     }
 
     if attrs.number_of_frames == 0 {
@@ -1325,8 +1737,18 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
         attrs.samples_per_pixel = 1;
     }
     let make_channel = |index: usize| -> Option<LutChannel> {
-        let (_entries, _first_mapped, _bits_per_entry) = palette_descriptors[index]?;
-        let data = palette_data[index].clone()?;
+        let (_entries, first_mapped, _bits_per_entry) = palette_descriptors[index]?;
+        let first_mapped = if attrs.pixel_representation == 1 {
+            first_mapped as u16 as i16 as i32
+        } else {
+            first_mapped
+        };
+        let mut data = palette_data[index].clone()?;
+        // Values below the first mapped value use the first entry.
+        if first_mapped > 0 && !data.is_empty() {
+            let first = data[0];
+            data.splice(0..0, std::iter::repeat_n(first, first_mapped as usize));
+        }
         Some(LutChannel { data })
     };
     attrs.palette = PaletteLut {
@@ -1335,22 +1757,48 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
         blue: make_channel(2),
     };
 
+    prepare_slide(&mut attrs)?;
     Ok(attrs)
 }
 
 // ── Multi-series companion-file grouping (DicomReader.makeFileList / ──────────
 //    scanDirectory / addFileToList) ────────────────────────────────────────────
 //
-// The Java DicomReader, when file grouping is enabled (the default), scans the
-// directory of the selected file and groups together every DICOM file that
-// belongs to the same study/series. Each resulting group is exposed as a
-// separate series. Files are grouped by Series Number (0020,0011); a candidate
-// is admitted to the group only when it shares the original file's
-// Acquisition Date (0008,0022), its Series Number matches, the leading
-// components of the SOP Instance UID (0008,0018) match (all but the trailing
-// two), the specimen matches, and the Acquisition Time (0008,0032) is within
-// 150 s. Files whose pixel dimensions differ from the original land in a
-// separate (incremented) series, mirroring Java's resolution split.
+// Keep Java's date, time and specimen rules. Prefer study and series UIDs
+// over SOP prefixes and keep incompatible pixel layouts in distinct series.
+
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+struct DicomLayout {
+    width: u32,
+    height: u32,
+    samples: u16,
+    paths: u32,
+    allocated: u16,
+    stored: u16,
+    representation: u16,
+    interleaved: bool,
+    little_endian: bool,
+    photometric: String,
+}
+
+struct FilePlanes {
+    count: u32,
+    positions: [Vec<Option<f64>>; 3],
+    /// Concatenation UID, frame offset and local frame count.
+    concatenation: Option<(String, u32, u32)>,
+}
+impl From<DicomAttrs> for FilePlanes {
+    fn from(a: DicomAttrs) -> Self {
+        Self {
+            count: logical_plane_count(&a),
+            concatenation: a
+                .concatenation_uid
+                .clone()
+                .map(|uid| (uid, a.concatenation_offset, a.number_of_frames)),
+            positions: [a.position_x, a.position_y, a.position_z],
+        }
+    }
+}
 
 /// Grouping key extracted from a parsed DICOM file, mirroring the fields read
 /// by `DicomReader.addFileToList`.
@@ -1364,8 +1812,13 @@ struct DicomGroupKey {
     instance_uid: Option<String>,
     specimen: Option<String>,
     is_wsi: bool,
-    rows: u16,
-    columns: u16,
+    study_uid: Option<String>,
+    series_uid: Option<String>,
+    concatenation_offset: u32,
+    /// DicomFileInfo.compareTo sorts by the first zOffset: SliceLocation for
+    /// a single-frame file, otherwise zero.
+    z_offset: f64,
+    layout: DicomLayout,
 }
 
 fn first_value(s: &str) -> String {
@@ -1403,8 +1856,35 @@ fn group_key_from_attrs(a: &DicomAttrs) -> DicomGroupKey {
         instance_uid,
         specimen,
         is_wsi,
-        rows: a.rows,
-        columns: a.columns,
+        study_uid: get("StudyInstanceUID").filter(|s| !s.is_empty()),
+        series_uid: get("SeriesInstanceUID").filter(|s| !s.is_empty()),
+        concatenation_offset: a.concatenation_offset,
+        z_offset: get("(0020,1041)")
+            .filter(|_| a.number_of_frames == 1)
+            .and_then(|s| s.parse::<f64>().ok())
+            .unwrap_or(0.0),
+        layout: DicomLayout {
+            width: if is_slide_matrix(a) {
+                a.total_pixel_matrix_columns
+            } else {
+                u32::from(a.columns)
+            },
+            height: if is_slide_matrix(a) {
+                a.total_pixel_matrix_rows
+            } else {
+                u32::from(a.rows)
+            },
+            samples: a.samples_per_pixel,
+            paths: a.slide.channels.max(1),
+            allocated: java_effective_bits_allocated(a.bits_allocated),
+            stored: a.bits_stored,
+            representation: a.pixel_representation,
+            interleaved: a.samples_per_pixel > 1
+                && a.planar_configuration_present
+                && a.planar_configuration == 0,
+            little_endian: a.little_endian,
+            photometric: a.photometric_interpretation.trim().into(),
+        },
     }
 }
 
@@ -1463,24 +1943,25 @@ fn instance_uid_prefix_matches(original: &Option<String>, candidate: &Option<Str
 /// so which series index it lands in. Returns `None` when the file should not be
 /// grouped. Mirrors the admission test in DicomReader.addFileToList.
 fn grouped_series(original: &DicomGroupKey, candidate: &DicomGroupKey) -> Option<i32> {
-    // Must have date/time/instance, same series number, and matching UID prefix.
+    // The series UID, when present in both files, supersedes the SOP prefix heuristic.
     if candidate.date.is_none() || candidate.time.is_none() || candidate.instance.is_none() {
         return None;
     }
     if candidate.series != original.series {
         return None;
     }
-    if !instance_uid_prefix_matches(&original.instance_uid, &candidate.instance_uid) {
+    if matches!((&original.study_uid,&candidate.study_uid),(Some(a),Some(b)) if a!=b) {
+        return None;
+    }
+    let same_series = match (&original.series_uid, &candidate.series_uid) {
+        (Some(a), Some(b)) => a == b,
+        _ => instance_uid_prefix_matches(&original.instance_uid, &candidate.instance_uid),
+    };
+    if !same_series {
         return None;
     }
     if candidate.specimen != original.specimen {
         return None;
-    }
-
-    let mut file_series = candidate.series;
-    // Differing dimensions → separate (resolution) series.
-    if candidate.columns != original.columns || candidate.rows != original.rows {
-        file_series += 1;
     }
 
     let stamp = timestamp_microseconds(candidate.time.as_deref());
@@ -1492,69 +1973,43 @@ fn grouped_series(original: &DicomGroupKey, candidate: &DicomGroupKey) -> Option
         && original.study_time == candidate.study_time;
 
     if candidate.date == original.date && (time_difference < 150_000_000 || same_wsi_study_time) {
-        Some(file_series)
+        Some(candidate.series)
     } else {
         None
     }
 }
 
-/// Scan the directory of `path` and build the series→files grouping, following
-/// DicomReader.makeFileList. The selected file always anchors its own series
-/// (keyed by its Series Number). Returns a map series-number → ordered file
-/// list, where each file is placed at its (InstanceNumber - 1) position.
+/// Order files by SliceLocation, then instance number, without placeholders.
+/// The selected layout anchors series zero. Each other layout has its own series.
 fn build_dicom_file_list(
-    path: &Path,
+    abs: PathBuf,
     original: &DicomGroupKey,
-) -> std::collections::BTreeMap<i32, Vec<PathBuf>> {
-    use std::collections::BTreeMap;
-
-    let mut file_list: BTreeMap<i32, Vec<Option<PathBuf>>> = BTreeMap::new();
-
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-
-    // Gather the candidate files first so we know an upper bound on how many
-    // planes a series can possibly hold. InstanceNumber (0020,0013) is used to
-    // position a file within its series, but some legacy/ACR-NEMA files store a
-    // bogus or date-derived value (e.g. "01160501010100" → ~1.16e12). A naive
-    // `while position > len { push(None) }` pre-fill would then push trillions
-    // of placeholders and hang. The real number of planes can never exceed the
-    // number of DICOM files in the directory, so we cap placeholder pre-fill at
-    // that count; out-of-range positions simply append (placeholders are
-    // flattened away at the end anyway).
-    let dir_files: Vec<PathBuf> = path
-        .parent()
-        .and_then(|dir| std::fs::read_dir(dir).ok())
-        .map(|entries| {
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_file())
-                .collect();
-            files.sort();
-            files
-        })
-        .unwrap_or_default();
-    // +1 so the originally-selected file always has room for its own slot even
-    // when it is the only file in its series.
-    let max_position = dir_files.len().saturating_add(1);
-
-    // Seed the original file at its instance position within its own series.
-    let instance_number = (original.instance.unwrap_or(1).max(1) - 1) as usize;
-    let series_files = file_list.entry(original.series).or_default();
-    if instance_number == 0 {
-        series_files.push(Some(abs.clone()));
-    } else {
-        let target = instance_number.min(max_position);
-        while target > series_files.len() {
-            series_files.push(None);
-        }
-        series_files.push(Some(abs.clone()));
+    file_planes: &mut HashMap<PathBuf, FilePlanes>,
+) -> Vec<Vec<PathBuf>> {
+    // Admission requires an acquisition date equal to the selected file's.
+    if original.date.is_none() {
+        return vec![vec![abs]];
     }
-
-    {
-        let reader = DicomReader::new();
-        for file in dir_files {
+    // Concatenation parts share an instance number and follow frame offsets.
+    let mut groups = BTreeMap::<(bool, DicomLayout), Vec<(f64, i64, u32, PathBuf)>>::new();
+    groups
+        .entry((false, original.layout.clone()))
+        .or_default()
+        .push((
+            original.z_offset,
+            original.instance.unwrap_or(1),
+            original.concatenation_offset,
+            abs.clone(),
+        ));
+    let reader = DicomReader::new();
+    if let Some(entries) = abs.parent().and_then(|dir| std::fs::read_dir(dir).ok()) {
+        for entry in entries.flatten() {
+            let file = entry.path();
+            if !file.is_file() {
+                continue;
+            }
             let file_abs = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
-            if file_abs == abs {
+            if file_planes.contains_key(&file_abs) {
                 continue;
             }
             // Must look like DICOM.
@@ -1570,45 +2025,32 @@ fn build_dicom_file_list(
                 Err(_) => continue,
             };
             let candidate = group_key_from_attrs(&attrs);
-            let Some(series) = grouped_series(original, &candidate) else {
+            if grouped_series(original, &candidate).is_none() {
                 continue;
-            };
-
-            // Clamp the target position: a bogus InstanceNumber must not drive
-            // an unbounded placeholder pre-fill (see `max_position` above).
-            let position =
-                ((candidate.instance.unwrap_or(1).max(1) - 1).max(0) as usize).min(max_position);
-            let bucket = file_list.entry(series).or_default();
-            if position < bucket.len() {
-                let mut pos = position;
-                while pos < bucket.len() && bucket[pos].is_some() {
-                    pos += 1;
-                }
-                if pos < bucket.len() {
-                    bucket[pos] = Some(file_abs.clone());
-                } else if !bucket
-                    .iter()
-                    .any(|f| f.as_deref() == Some(file_abs.as_path()))
-                {
-                    bucket.push(Some(file_abs.clone()));
-                }
-            } else if !bucket
-                .iter()
-                .any(|f| f.as_deref() == Some(file_abs.as_path()))
-            {
-                while position > bucket.len() {
-                    bucket.push(None);
-                }
-                bucket.push(Some(file_abs.clone()));
             }
+            file_planes.insert(file_abs.clone(), attrs.into());
+            groups
+                .entry((candidate.layout != original.layout, candidate.layout))
+                .or_default()
+                .push((
+                    candidate.z_offset,
+                    candidate.instance.unwrap_or(1),
+                    candidate.concatenation_offset,
+                    file_abs,
+                ));
         }
     }
-
-    // Drop the null placeholders (DicomReader.makeFileList removes them).
-    file_list
-        .into_iter()
-        .map(|(series, files)| (series, files.into_iter().flatten().collect::<Vec<_>>()))
-        .filter(|(_, files)| !files.is_empty())
+    // Java keeps non-WSI layouts under one series key, so initFile sorts
+    // them by DicomFileInfo.compareTo: zOffset first, after instance order.
+    groups
+        .into_values()
+        .map(|mut files| {
+            files.sort_unstable_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| (a.1, a.2, &a.3).cmp(&(b.1, b.2, &b.3)))
+            });
+            files.into_iter().map(|(_, _, _, path)| path).collect()
+        })
         .collect()
 }
 
@@ -1621,49 +2063,105 @@ fn read_dicom_probe_header(path: &Path) -> Option<Vec<u8>> {
     Some(buf)
 }
 
-fn dicomdir_first_referenced_file(path: &Path) -> Option<PathBuf> {
-    let mut f = File::open(path).ok()?;
-    let mut data = Vec::new();
-    f.read_to_end(&mut data).ok()?;
-    let tag = [0x04, 0x00, 0x00, 0x15];
-    let pos = data.windows(4).position(|w| w == tag)?;
-    let value_start;
-    let length;
-    let vr = data.get(pos + 4..pos + 6)?;
-    if vr.iter().all(|b| b.is_ascii_uppercase()) {
-        if data.len() < pos + 8 {
-            return None;
-        }
-        if vr_has_long_length(&[vr[0], vr[1]]) {
-            if data.len() < pos + 12 {
-                return None;
-            }
-            length =
-                u32::from_le_bytes([data[pos + 8], data[pos + 9], data[pos + 10], data[pos + 11]])
-                    as usize;
-            value_start = pos + 12;
-        } else {
-            length = u16::from_le_bytes([data[pos + 6], data[pos + 7]]) as usize;
-            value_start = pos + 8;
-        }
+/// DicomReader.initFile on a DICOMDIR: the ReferencedFileID (0004,1500) of
+/// each IMAGE record (handleReferencedFile), keyed by the SeriesNumber of the
+/// preceding SERIES record. Items and sequences are walked in file order, as
+/// Java visits the record sequence's children. Unlike Java, untyped references
+/// are used when the directory has no IMAGE records.
+fn dicomdir_referenced_files(path: &Path) -> Result<BTreeMap<i32, Vec<PathBuf>>> {
+    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut r = BufReader::new(f);
+    let mut preamble = [0u8; 132];
+    let n = r.read(&mut preamble).map_err(BioFormatsError::Io)?;
+    let first = if n >= 132 && &preamble[128..132] == b"DICM" {
+        132
     } else {
-        if data.len() < pos + 8 {
-            return None;
+        0
+    };
+    r.seek(SeekFrom::Start(first))
+        .map_err(BioFormatsError::Io)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new(""));
+    let mut current_type = String::new();
+    let mut series = 0i32;
+    let mut files = BTreeMap::<i32, Vec<PathBuf>>::new();
+    let mut untyped = Vec::new();
+    loop {
+        let Ok((group, element)) = read_tag(&mut r, true) else {
+            break;
+        };
+        if group == 0xFFFE {
+            // Item and delimiter headers: continue inside the item.
+            if read_u32_le(&mut r).is_err() {
+                break;
+            }
+            continue;
         }
-        length = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
-            as usize;
-        value_start = pos + 8;
+        let Ok((vr, length)) = read_element_length_after_tag(&mut r, true, true) else {
+            break;
+        };
+        if length == 0xFFFF_FFFF || &vr == b"SQ" {
+            // Walk the sequence's items in place.
+            continue;
+        }
+        let start = r.stream_position().map_err(BioFormatsError::Io)?;
+        if length > file_len.saturating_sub(start) {
+            break;
+        }
+        if !matches!(
+            (group, element),
+            (0x0004, 0x1430) | (0x0020, 0x0011) | (0x0004, 0x1500)
+        ) {
+            r.seek_relative(length as i64)
+                .map_err(BioFormatsError::Io)?;
+            continue;
+        }
+        let mut value = vec![0u8; length as usize];
+        r.read_exact(&mut value).map_err(BioFormatsError::Io)?;
+        let value = ascii_trim(&value);
+        match element {
+            // DIRECTORY_RECORD_TYPE
+            0x1430 => current_type = value.trim().to_string(),
+            // SERIES_NUMBER
+            0x0011 => series = value.trim().parse::<f64>().map(|v| v as i32).unwrap_or(0),
+            // REFERENCED_FILE_ID
+            _ => {
+                let mut out = parent.to_path_buf();
+                for part in value.split(['\\', '/']).filter(|s| !s.is_empty()) {
+                    out.push(part.trim());
+                }
+                if current_type == "IMAGE" {
+                    files.entry(series).or_default().push(out);
+                } else if current_type.is_empty() {
+                    untyped.push(out);
+                }
+                current_type.clear();
+            }
+        }
     }
-    let value = data.get(value_start..value_start.checked_add(length)?)?;
-    let rel = ascii_trim(value);
-    if rel.is_empty() {
-        return None;
+    if files.is_empty() && !untyped.is_empty() {
+        files.insert(0, untyped);
     }
-    let mut out = path.parent().unwrap_or_else(|| Path::new("")).to_path_buf();
-    for part in rel.split('\\').filter(|s| !s.is_empty()) {
-        out.push(part);
+    Ok(files)
+}
+
+fn is_slide_matrix(a: &DicomAttrs) -> bool {
+    a.total_pixel_matrix_columns > 0
+        && a.total_pixel_matrix_rows > 0
+        && (a.total_pixel_matrix_columns != u32::from(a.columns)
+            || a.total_pixel_matrix_rows != u32::from(a.rows)
+            || a.focal_planes > 1
+            || a.optical_paths > 1
+            || a.slide.depth > 1
+            || a.slide.channels > 1)
+}
+
+fn logical_plane_count(a: &DicomAttrs) -> u32 {
+    if is_slide_matrix(a) {
+        a.slide.depth.max(1) * a.slide.channels.max(1)
+    } else {
+        a.number_of_frames
     }
-    Some(out)
 }
 
 fn build_metadata(a: &DicomAttrs) -> Result<ImageMetadata> {
@@ -1718,11 +2216,8 @@ fn build_metadata(a: &DicomAttrs) -> Result<ImageMetadata> {
     let bits_per_pixel = bits_allocated.clamp(1, 32) as u8;
 
     let is_rgb = !is_palette_color && samples_per_pixel > 1;
-    let tiled_wsi = a.total_pixel_matrix_columns > 0
-        && a.total_pixel_matrix_rows > 0
-        && (a.total_pixel_matrix_columns != u32::from(a.columns)
-            || a.total_pixel_matrix_rows != u32::from(a.rows));
-    let image_count = if tiled_wsi { 1 } else { a.number_of_frames };
+    let tiled_wsi = is_slide_matrix(a);
+    let image_count = logical_plane_count(a);
     let size_c = if is_palette_color {
         1
     } else {
@@ -1740,8 +2235,8 @@ fn build_metadata(a: &DicomAttrs) -> Result<ImageMetadata> {
         } else {
             a.rows as u32
         },
-        size_z: image_count,
-        size_c,
+        size_z: image_count / a.slide.channels.max(1),
+        size_c: size_c.max(a.slide.channels),
         size_t: 1,
         pixel_type,
         bits_per_pixel: bits_per_pixel.into(),
@@ -1866,6 +2361,40 @@ fn java_effective_bits_allocated(bits_allocated: u16) -> u16 {
     }
 }
 
+fn binary_frame_bits(width: u32, height: u32, samples: u16) -> Result<u64> {
+    (u64::from(width) * u64::from(height))
+        .checked_mul(u64::from(samples))
+        .ok_or_else(|| BioFormatsError::Format("DICOM binary frame size overflow".into()))
+}
+
+/// Return a frame starting in bit zero, excluding bits belonging to its neighbors.
+fn read_binary_frame(file: &mut File, base: u64, index: u32, bits: u64) -> Result<Vec<u8>> {
+    let overflow = || BioFormatsError::Format("DICOM binary frame offset overflow".into());
+    let first = bits.checked_mul(u64::from(index)).ok_or_else(overflow)?;
+    let skip = first % 8;
+    let offset = base.checked_add(first / 8).ok_or_else(overflow)?;
+    let size = bits.checked_add(skip).ok_or_else(overflow)?.div_ceil(8);
+    if offset.checked_add(size).ok_or_else(overflow)? > file.metadata()?.len() {
+        return Err(BioFormatsError::InvalidData(
+            "Truncated DICOM binary frame".into(),
+        ));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let mut bytes = vec![0; usize::try_from(size).map_err(|_| overflow())?];
+    file.read_exact(&mut bytes)?;
+    if skip != 0 {
+        for i in 0..bytes.len() {
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            bytes[i] = (bytes[i] >> skip) | (next << (8 - skip));
+        }
+        bytes.truncate(bits.div_ceil(8) as usize);
+    }
+    if let Some(last) = bytes.last_mut() {
+        *last &= u8::MAX >> ((8 - bits % 8) % 8);
+    }
+    Ok(bytes)
+}
+
 fn validate_pixel_data_length(
     width: u32,
     height: u32,
@@ -1875,19 +2404,21 @@ fn validate_pixel_data_length(
     bits_allocated: u16,
 ) -> Result<()> {
     let plane_bytes = source_pixel_bytes_for_dims(width, height, samples, bits_allocated)?;
-    let expected = (plane_bytes as u64)
-        .checked_mul(image_count as u64)
-        .ok_or_else(|| BioFormatsError::Format("DICOM: pixel byte count overflow".into()))?;
-    let allowed_padding = u64::from(expected % 2 == 1);
+    // PS3.5 §8.1.1 concatenates native one-bit frames without padding
+    // individual frames. Only the entire Pixel Data value has even length.
+    let expected = if bits_allocated == 1 {
+        let bits = binary_frame_bits(width, height, samples)?;
+        bits.checked_mul(u64::from(image_count))
+            .map(|n| n.div_ceil(8))
+    } else {
+        (plane_bytes as u64).checked_mul(u64::from(image_count))
+    }
+    .ok_or_else(|| BioFormatsError::Format("DICOM: pixel byte count overflow".into()))?;
+    // Java reads frames from the start of Pixel Data and ignores any
+    // trailing bytes, which some writers append as padding.
     if pixel_data_length < expected {
         return Err(BioFormatsError::Format(format!(
             "DICOM: pixel data is shorter than expected ({pixel_data_length} < {expected})"
-        )));
-    }
-    if pixel_data_length > expected + allowed_padding {
-        return Err(BioFormatsError::Format(format!(
-            "DICOM: pixel data length does not match frame stride ({pixel_data_length} > {})",
-            expected + allowed_padding
         )));
     }
     Ok(())
@@ -1918,71 +2449,77 @@ fn unpack_bit_samples(src: &[u8], samples: usize, bits: u16) -> Vec<u16> {
 }
 
 fn normalize_native_pixels(
-    src: &[u8],
+    mut src: Vec<u8>,
     meta: &ImageMetadata,
     samples: u16,
     bits_allocated: u16,
     bits_stored: u16,
+    high_bit: u16,
     pixel_representation: u16,
     palette: &PaletteLut,
 ) -> Vec<u8> {
     let bits_allocated = java_effective_bits_allocated(bits_allocated);
     let sample_count = meta.size_x as usize * meta.size_y as usize * samples as usize;
-    let stored_bits = bits_stored.max(1).min(bits_allocated.max(1));
-    let mask = if stored_bits >= 16 {
-        u16::MAX
+    let stored_bits = if bits_stored == 0 {
+        bits_allocated.max(1)
     } else {
-        (1u16 << stored_bits) - 1
+        bits_stored.min(bits_allocated.max(1))
     };
-    // Bit-packed source (BitsAllocated not a whole number of bytes, e.g. 12-bit
-    // MR data packed two pixels per three bytes). Java's DicomReader does NOT
-    // bit-unpack these: it rounds BitsAllocated up to the next byte boundary,
-    // sizes the output buffer at bytes-per-sample, and reads the raw packed
-    // bytes straight into it via readPlane — leaving any trailing bytes zero.
-    // We must reproduce that byte-for-byte (the unpacked interpretation would
-    // diverge from the Java reference CRC). Palette data never uses a
-    // non-byte-aligned BitsAllocated, so this short-circuits before LUT mapping.
-    if (bits_allocated < 8 || bits_allocated % 8 != 0)
-        && palette.red.is_none()
-        && palette.green.is_none()
-        && palette.blue.is_none()
-    {
-        let out_len = sample_count * meta.pixel_type.bytes_per_sample();
-        let mut out = vec![0u8; out_len];
-        let copy = src.len().min(out_len);
-        out[..copy].copy_from_slice(&src[..copy]);
-        return out;
-    }
-    let values: Vec<u16> = if bits_allocated < 8 || bits_allocated % 8 != 0 {
-        unpack_bit_samples(src, sample_count, bits_allocated.max(1))
-    } else if bits_allocated <= 8 {
-        src.iter()
-            .take(sample_count)
-            .map(|&v| u16::from(v) & mask)
-            .collect()
-    } else {
-        src.as_chunks::<2>()
-            .0
-            .iter()
-            .take(sample_count)
-            .map(|chunk| {
+    if matches!(bits_allocated, 8 | 16 | 32) {
+        let width = (bits_allocated / 8) as usize;
+        src.truncate(sample_count * width);
+        // Keep the source allocation and the declared byte order. Most frames
+        // store full-width samples and can be returned without any conversion.
+        if stored_bits < bits_allocated {
+            // HighBit locates the stored bits within the allocated word.
+            // Legacy files may store 12 bits in bits 4..15 instead of 0..11.
+            let high_bit = if high_bit + 1 >= stored_bits && high_bit < bits_allocated {
+                high_bit
+            } else {
+                stored_bits - 1
+            };
+            let shift = 32 - stored_bits;
+            let align = 31 - high_bit;
+            for word in src.chunks_exact_mut(width) {
+                let mut bytes = [0; 4];
+                let range = if meta.is_little_endian {
+                    0..width
+                } else {
+                    4 - width..4
+                };
+                bytes[range.clone()].copy_from_slice(word);
                 let raw = if meta.is_little_endian {
-                    u16::from_le_bytes([chunk[0], chunk[1]])
+                    u32::from_le_bytes(bytes)
                 } else {
-                    u16::from_be_bytes([chunk[0], chunk[1]])
-                } & mask;
-                if pixel_representation == 1
-                    && stored_bits < 16
-                    && (raw & (1u16 << (stored_bits - 1))) != 0
-                {
-                    raw | !mask
+                    u32::from_be_bytes(bytes)
+                };
+                let value = if pixel_representation == 1 {
+                    (((raw << align) as i32) >> shift) as u32
                 } else {
-                    raw
-                }
-            })
-            .collect()
-    };
-
+                    (raw << align) >> shift
+                };
+                bytes = if meta.is_little_endian {
+                    value.to_le_bytes()
+                } else {
+                    value.to_be_bytes()
+                };
+                word.copy_from_slice(&bytes[range]);
+            }
+        }
+        return src;
+    }
+    if bits_allocated == 1 {
+        return (0..sample_count)
+            .map(|i| (src[i / 8] >> (i % 8)) & 1)
+            .collect();
+    }
+    // Preserve legacy byte interpretation for nonstandard widths such
+    // as BitsAllocated=12. Standard 12-in-16 data uses the word path above.
+    if palette.red.is_none() && palette.green.is_none() && palette.blue.is_none() {
+        src.resize(sample_count * meta.pixel_type.bytes_per_sample(), 0);
+        return src;
+    }
+    let values = unpack_bit_samples(&src, sample_count, bits_allocated.max(1));
     if meta.pixel_type.bytes_per_sample() == 1 {
         values.into_iter().map(|v| v as u8).collect()
     } else {
@@ -2025,7 +2562,11 @@ fn invert_monochrome1(
         1 => {
             // Java: buf[i] = (byte) (255 - buf[i]).
             for b in buf {
-                *b = 255u8.wrapping_sub(*b);
+                *b = if meta.bits_per_pixel == 1 {
+                    *b ^ 1
+                } else {
+                    255u8.wrapping_sub(*b)
+                };
             }
         }
         2 => {
@@ -2140,11 +2681,8 @@ fn crop_planar_full_plane(
     Ok(out)
 }
 
-/// Transfer-syntax classification mirroring DicomReader.java:
-///   isJP2K   = uid.startsWith("1.2.840.10008.1.2.4.9")
-///   isJPEG   = !isJP2K && uid.startsWith("1.2.840.10008.1.2.4")
-///   isRLE    = uid.startsWith("1.2.840.10008.1.2.5")
-///   isDeflate= uid.startsWith("1.2.8.10008.1.2.1.99")
+/// Match complete transfer syntax UIDs. JPEG-LS, video and JPEG 2000
+/// share the JPEG UID prefix but require distinct decoders.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EncapsulatedSyntax {
     Jpeg2000,
@@ -2156,16 +2694,12 @@ enum EncapsulatedSyntax {
 
 fn classify_transfer_syntax(uid: &str) -> EncapsulatedSyntax {
     let uid = uid.trim_end_matches('\0').trim();
-    if uid.starts_with("1.2.840.10008.1.2.4.9") {
-        EncapsulatedSyntax::Jpeg2000
-    } else if uid.starts_with("1.2.840.10008.1.2.4") {
-        EncapsulatedSyntax::Jpeg
-    } else if uid.starts_with("1.2.840.10008.1.2.5") {
-        EncapsulatedSyntax::Rle
-    } else if uid.starts_with("1.2.8.10008.1.2.1.99") {
-        EncapsulatedSyntax::Deflate
-    } else {
-        EncapsulatedSyntax::Unknown
+    match uid.strip_prefix("1.2.840.10008.1.2.") {
+        Some("4.90" | "4.91") => EncapsulatedSyntax::Jpeg2000,
+        Some("4.50" | "4.51" | "4.57" | "4.70") => EncapsulatedSyntax::Jpeg,
+        Some("5") => EncapsulatedSyntax::Rle,
+        Some("1.99") => EncapsulatedSyntax::Deflate,
+        _ => EncapsulatedSyntax::Unknown,
     }
 }
 
@@ -2234,7 +2768,24 @@ fn decode_dicom_rle(
                 "DICOM RLE: invalid segment offset table".into(),
             ));
         }
-        let seg = crate::common::codec::decompress_packbits(&data[start..end])?;
+        // Like Java's PackbitsCodec with maxBytes, stop once the plane is
+        // complete. PS3.5 G.3 pads odd-length segments with a zero byte.
+        let input = &data[start..end];
+        let mut seg = Vec::with_capacity(plane);
+        let mut i = 0;
+        while seg.len() < plane && i < input.len() {
+            let header = input[i] as i8;
+            i += 1;
+            if header >= 0 {
+                let count = (header as usize + 1).min(input.len() - i);
+                seg.extend_from_slice(&input[i..i + count]);
+                i += count;
+            } else if header != -128 && i < input.len() {
+                seg.resize(seg.len() + (1 - header as isize) as usize, input[i]);
+                i += 1;
+            }
+        }
+        seg.truncate(plane);
         if seg.len() != plane {
             return Err(BioFormatsError::InvalidData(format!(
                 "DICOM RLE: segment {s} decoded to {} bytes, expected {plane}",
@@ -2319,9 +2870,10 @@ pub struct DicomReader {
     source_tile_width: u32,
     source_tile_height: u32,
     source_frame_count: u32,
-    tile_positions: Vec<(u32, u32)>,
+    slide: SlideIndex,
     bits_allocated: u16,
     bits_stored: u16,
+    high_bit: u16,
     pixel_representation: u16,
     max_pixel_range: i32,
     center_pixel_value: i32,
@@ -2336,15 +2888,22 @@ pub struct DicomReader {
     pixel_size_y: Option<f64>,
     /// (0018,0088) Spacing Between Slices, in mm (DicomReader.pixelSizeZ).
     pixel_size_z: Option<f64>,
-    /// Per-plane positions from (0020,0032) (DicomReader.positionX/Y/Z).
-    position_x: Vec<Option<f64>>,
-    position_y: Vec<Option<f64>>,
-    position_z: Vec<Option<f64>>,
     /// (0048,0107) Optical Path Description channel names (DicomReader.channelNames).
     channel_names: Vec<String>,
     /// Per-series ordered file lists, in series order. When grouping finds only
     /// the selected file (or grouping is disabled) this holds a single entry.
     series_files: Vec<Vec<PathBuf>>,
+    file_planes: HashMap<PathBuf, FilePlanes>,
+    // Exclusive end plane of each file in the active series.
+    plane_ends: Vec<u32>,
+    // Slide concatenation parts as (first frame, frame count, file). Frames
+    // are addressed globally, like Java's DicomTile.file per tile.
+    parts: Vec<(u32, u32, PathBuf)>,
+    // PS3.5 A.3: Explicit VR Big Endian swaps 8-bit OW samples within each
+    // 16-bit word. Java returns the stored byte order.
+    ow_swapped: bool,
+    // The most recently used companion retains its parsed frame index.
+    companion: std::sync::Mutex<Option<Box<DicomReader>>>,
     /// Currently selected series index into `series_files`.
     current_series: usize,
 }
@@ -2366,9 +2925,10 @@ impl DicomReader {
             source_tile_width: 0,
             source_tile_height: 0,
             source_frame_count: 1,
-            tile_positions: Vec::new(),
+            slide: Default::default(),
             bits_allocated: 8,
             bits_stored: 8,
+            high_bit: 7,
             pixel_representation: 0,
             max_pixel_range: 0,
             center_pixel_value: 0,
@@ -2379,11 +2939,13 @@ impl DicomReader {
             pixel_size_x: None,
             pixel_size_y: None,
             pixel_size_z: None,
-            position_x: Vec::new(),
-            position_y: Vec::new(),
-            position_z: Vec::new(),
             channel_names: Vec::new(),
             series_files: Vec::new(),
+            file_planes: HashMap::new(),
+            plane_ends: Vec::new(),
+            parts: Vec::new(),
+            ow_swapped: false,
+            companion: Default::default(),
             current_series: 0,
         }
     }
@@ -2393,7 +2955,7 @@ impl DicomReader {
     /// Load the representative (first) file of `series_index` and populate the
     /// per-series reader state. Mirrors how Java re-derives core metadata per
     /// series from `fileList.get(keys[i]).get(0)`.
-    fn load_series(&mut self, series_index: usize) -> Result<()> {
+    fn load_series(&mut self, series_index: usize, parsed: Option<DicomAttrs>) -> Result<()> {
         let files = self
             .series_files
             .get(series_index)
@@ -2403,7 +2965,10 @@ impl DicomReader {
             .ok_or(BioFormatsError::SeriesOutOfRange(series_index))?
             .clone();
 
-        let attrs = parse_dicom(&rep)?;
+        let attrs = match parsed {
+            Some(attrs) => attrs,
+            None => parse_dicom(&rep)?,
+        };
         let mut meta = build_metadata(&attrs)?;
 
         if !attrs.encapsulated {
@@ -2417,14 +2982,102 @@ impl DicomReader {
             )?;
         }
 
-        // When a series spans multiple files, each file contributes its planes
-        // along Z (DicomReader multiplies sizeZ by the file count).
-        let file_count = files.len() as u32;
-        if file_count > 1 {
-            meta.size_z = meta.size_z.saturating_mul(file_count).max(1);
-            meta.image_count = meta.image_count.saturating_mul(file_count).max(1);
+        let mut ends = Vec::new();
+        let mut parts = Vec::new();
+        let mut frame_count = attrs.number_of_frames;
+        let concatenated = is_slide_matrix(&attrs)
+            && attrs.concatenation_uid.is_some()
+            && files.iter().all(|file| {
+                self.file_planes
+                    .get(file)
+                    .and_then(|info| info.concatenation.as_ref())
+                    .map(|c| &c.0)
+                    == attrs.concatenation_uid.as_ref()
+            });
+        let mut slide = attrs.slide;
+        if concatenated {
+            // Java offsets each part's tiles by its frame offset and merges
+            // them into one image instead of adding Z sections.
+            for file in files {
+                let Some((_, first, count)) = self
+                    .file_planes
+                    .get(file)
+                    .and_then(|info| info.concatenation.clone())
+                else {
+                    return Err(BioFormatsError::Format(
+                        "DICOM missing concatenation frame offset".into(),
+                    ));
+                };
+                parts.push((first, count, file.clone()));
+            }
+            parts.sort_unstable();
+            frame_count = 0;
+            for &(first, count, _) in &parts {
+                if first < frame_count {
+                    return Err(BioFormatsError::InvalidData(
+                        "DICOM concatenation parts overlap".into(),
+                    ));
+                }
+                frame_count = first.checked_add(count).ok_or_else(|| {
+                    BioFormatsError::Format("DICOM concatenation frame count overflows".into())
+                })?;
+            }
+            if !slide.rows.is_empty() {
+                // Positioned frames are numbered within each part.
+                if slide.depth > 1 || slide.channels > 1 {
+                    return Err(BioFormatsError::UnsupportedFormat(
+                        "DICOM sparse concatenation with several focal planes or optical paths"
+                            .into(),
+                    ));
+                }
+                let mut rows = BTreeMap::<(u32, u32), Vec<(u32, u32)>>::new();
+                for (first, _, file) in &parts {
+                    let part_rows = if *file == rep {
+                        std::mem::take(&mut slide.rows)
+                    } else {
+                        let part = parse_dicom(file)?;
+                        if part.slide.depth > 1 || part.slide.channels > 1 {
+                            return Err(BioFormatsError::UnsupportedFormat(
+                                "DICOM sparse concatenation with several focal planes or optical paths"
+                                    .into(),
+                            ));
+                        }
+                        part.slide.rows
+                    };
+                    for (key, row) in part_rows {
+                        rows.entry(key)
+                            .or_default()
+                            .extend(row.into_iter().map(|(x, frame)| (x, frame + first)));
+                    }
+                }
+                for row in rows.values_mut() {
+                    row.sort_unstable();
+                    if row.windows(2).any(|p| p[0].0 == p[1].0) {
+                        return Err(BioFormatsError::UnsupportedFormat(
+                            "DICOM concatenation repeats a tile position".into(),
+                        ));
+                    }
+                }
+                slide.rows = rows;
+            }
+        } else if files.len() > 1 {
+            let mut end = 0u32;
+            for file in files {
+                let info = self.file_planes.get(file).ok_or_else(|| {
+                    BioFormatsError::Format("DICOM missing companion plane count".into())
+                })?;
+                end = end.checked_add(info.count).ok_or_else(|| {
+                    BioFormatsError::Format("DICOM series plane count overflows".into())
+                })?;
+                ends.push(end);
+            }
+            meta.size_z = end / slide.channels.max(1);
+            meta.image_count = end;
         }
-
+        self.plane_ends = ends;
+        self.parts = parts;
+        self.ow_swapped = !attrs.little_endian && attrs.bits_allocated == 8 && attrs.pixel_data_ow;
+        self.companion = Default::default();
         self.meta = Some(meta);
         self.pixel_data_offset = attrs.pixel_data_offset;
         self.pixel_data_length = attrs.pixel_data_length;
@@ -2437,10 +3090,10 @@ impl DicomReader {
         self.source_samples_per_pixel = attrs.samples_per_pixel;
         self.source_tile_width = attrs.columns as u32;
         self.source_tile_height = attrs.rows as u32;
-        self.source_frame_count = attrs.number_of_frames;
-        self.tile_positions = attrs.tile_positions;
+        self.source_frame_count = frame_count;
         self.bits_allocated = attrs.bits_allocated;
         self.bits_stored = attrs.bits_stored;
+        self.high_bit = attrs.high_bit;
         self.pixel_representation = attrs.pixel_representation;
         self.max_pixel_range = attrs.max_pixel_range;
         self.center_pixel_value = attrs.center_pixel_value;
@@ -2451,106 +3104,233 @@ impl DicomReader {
         self.pixel_size_x = attrs.pixel_size_x;
         self.pixel_size_y = attrs.pixel_size_y;
         self.pixel_size_z = attrs.pixel_size_z;
-        self.position_x = attrs.position_x;
-        self.position_y = attrs.position_y;
-        self.position_z = attrs.position_z;
         self.channel_names = attrs.channel_names;
+        self.slide = slide;
         self.path = Some(rep);
         self.current_series = series_index;
         Ok(())
     }
 
-    /// Read a single plane from an arbitrary companion file in the current
-    /// series. Builds a throwaway single-file reader for `file` (so the full
-    /// native/encapsulated pixel pipeline is reused unchanged) and reads the
-    /// local plane index within it.
-    fn open_plane_from_file(&self, file: &Path, local_plane: u32) -> Result<Vec<u8>> {
-        let attrs = parse_dicom(file)?;
-        let meta = build_metadata(&attrs)?;
-        if !attrs.encapsulated {
-            validate_pixel_data_length(
-                attrs.columns as u32,
-                attrs.rows as u32,
-                attrs.pixel_data_length,
-                attrs.number_of_frames,
-                attrs.samples_per_pixel,
-                attrs.bits_allocated,
-            )?;
-        }
-        let mut sub = DicomReader::new();
-        sub.meta = Some(meta);
-        sub.pixel_data_offset = attrs.pixel_data_offset;
-        sub.pixel_data_length = attrs.pixel_data_length;
-        sub.encapsulated_frames = attrs.encapsulated_frames;
-        sub.is_little_endian = attrs.little_endian;
-        sub.encapsulated = attrs.encapsulated;
-        sub.transfer_syntax = attrs.transfer_syntax;
-        sub.photometric_interpretation = attrs.photometric_interpretation;
-        sub.planar_configuration = attrs.planar_configuration;
-        sub.source_samples_per_pixel = attrs.samples_per_pixel;
-        sub.source_tile_width = attrs.columns as u32;
-        sub.source_tile_height = attrs.rows as u32;
-        sub.source_frame_count = attrs.number_of_frames;
-        sub.tile_positions = attrs.tile_positions;
-        sub.bits_allocated = attrs.bits_allocated;
-        sub.bits_stored = attrs.bits_stored;
-        sub.pixel_representation = attrs.pixel_representation;
-        sub.max_pixel_range = attrs.max_pixel_range;
-        sub.center_pixel_value = attrs.center_pixel_value;
-        sub.palette = attrs.palette;
-        sub.path = Some(file.to_path_buf());
-        sub.series_files = vec![vec![file.to_path_buf()]];
-        sub.current_series = 0;
-        sub.open_bytes(local_plane)
-    }
-
-    /// Map a plane index within the current series to the file holding it and
-    /// the plane index within that file. For multi-file series each file
-    /// contributes `planes_per_file` consecutive planes along Z.
-    fn locate_plane(&self, plane_index: u32) -> Result<(PathBuf, u32)> {
-        let files = self
+    /// Reuse the same per-file pipeline for pixels, grid queries and compressed data.
+    /// Companion readers bypass directory scanning to avoid grouping recursively.
+    fn with_companion<T>(
+        &self,
+        plane: u32,
+        op: impl FnOnce(&mut DicomReader, u32) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let Some(files) = self
             .series_files
             .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        if files.len() <= 1 {
-            let path = files
-                .first()
-                .or(self.path.as_ref())
-                .cloned()
-                .ok_or(BioFormatsError::NotInitialized)?;
-            return Ok((path, plane_index));
-        }
+            .filter(|files| files.len() > 1 && self.parts.is_empty())
+        else {
+            return Ok(None);
+        };
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let planes_per_file = (meta.image_count / files.len() as u32).max(1);
-        let file_idx = (plane_index / planes_per_file).min(files.len() as u32 - 1) as usize;
-        let local = plane_index % planes_per_file;
-        Ok((files[file_idx].clone(), local))
+        if plane >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane));
+        }
+        let index = self.plane_ends.partition_point(|&end| end <= plane);
+        let path = &files[index];
+        let first = if index == 0 {
+            0
+        } else {
+            self.plane_ends[index - 1]
+        };
+        self.with_file(path, |reader| op(reader, plane - first))
+            .map(Some)
+    }
+
+    /// Run `op` on the cached single-file reader for `path`.
+    fn with_file<T>(
+        &self,
+        path: &PathBuf,
+        op: impl FnOnce(&mut DicomReader) -> Result<T>,
+    ) -> Result<T> {
+        let mut slot = self
+            .companion
+            .lock()
+            .map_err(|_| BioFormatsError::Format("DICOM companion cache poisoned".into()))?;
+        if slot.as_ref().and_then(|sub| sub.path.as_ref()) != Some(path) {
+            let mut reader = DicomReader::new();
+            reader.series_files = vec![vec![path.clone()]];
+            reader.load_series(0, None)?;
+            *slot = Some(Box::new(reader));
+        }
+        let reader = slot.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        op(reader)
     }
 
     fn is_tiled_wsi(&self) -> bool {
         let Some(meta) = self.meta.as_ref() else {
             return false;
         };
-        self.source_frame_count > 1
-            && self.source_tile_width > 0
+        self.source_tile_width > 0
             && self.source_tile_height > 0
-            && (self.source_tile_width != meta.size_x || self.source_tile_height != meta.size_y)
+            && (self.source_tile_width != meta.size_x
+                || self.source_tile_height != meta.size_y
+                || self.slide.depth > 1
+                || self.slide.channels > 1)
     }
 
-    fn tile_position(&self, frame: u32, meta: &ImageMetadata) -> (u32, u32) {
-        if let Some(&(col, row)) = self.tile_positions.get(frame as usize) {
-            return (col.saturating_sub(1), row.saturating_sub(1));
+    /// Dense TILED_FULL data uses tiles, then focal planes, then optical
+    /// paths. Logical planes exposed as XYCZT vary C before Z.
+    fn dense_plane_base(&self, plane: u32, across: u64, down: u64) -> u64 {
+        let c = self.slide.channels.max(1);
+        u64::from((plane % c) * self.slide.depth.max(1) + plane / c) * across * down
+    }
+
+    fn intersecting_tiles(
+        &self,
+        meta: &ImageMetadata,
+        plane: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> impl Iterator<Item = (u32, u32, u32)> {
+        let (tw, th) = (self.source_tile_width, self.source_tile_height);
+        let mut positioned = Vec::new();
+        for (&(_, ty), row) in self
+            .slide
+            .rows
+            .range((plane, y.saturating_sub(th - 1))..(plane, y + h))
+        {
+            let from = row.partition_point(|&(tx, _)| tx < x.saturating_sub(tw - 1));
+            for &(tx, frame) in row[from..].iter().take_while(|&&(tx, _)| tx < x + w) {
+                positioned.push((frame, tx, ty));
+            }
         }
-        let tiles_per_row = meta.size_x.div_ceil(self.source_tile_width.max(1)).max(1);
-        (
-            (frame % tiles_per_row) * self.source_tile_width,
-            (frame / tiles_per_row) * self.source_tile_height,
-        )
+        positioned.sort_unstable();
+        let across = u64::from(meta.size_x.div_ceil(tw));
+        let base = self.dense_plane_base(plane, across, meta.size_y.div_ceil(th).into());
+        let end = u64::from(self.source_frame_count);
+        let rows_end = if self.slide.rows.is_empty() {
+            (y + h).div_ceil(th)
+        } else {
+            0
+        };
+        let regular = (y / th..rows_end).flat_map(move |row| {
+            let start = base + u64::from(row) * across;
+            let first = start + u64::from(x / tw);
+            let stop = (start + u64::from((x + w).div_ceil(tw))).min(end);
+            (first..stop).map(move |frame| (frame as u32, (frame - start) as u32 * tw, row * th))
+        });
+        positioned.into_iter().chain(regular)
+    }
+
+    /// Native byte-aligned data can be cropped directly, including planar RGB.
+    /// Packed data passes through here only for full-frame reads.
+    fn read_native_region(
+        &self,
+        plane_index: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        crate::common::region::validate_region("DICOM", meta.size_x, meta.size_y, x, y, w, h)?;
+        let samples = self.source_samples_per_pixel;
+        let source = if self.bits_allocated == 1 {
+            read_binary_frame(
+                &mut File::open(path)?,
+                self.pixel_data_offset,
+                plane_index,
+                binary_frame_bits(w, h, samples)?,
+            )?
+        } else {
+            let size = source_pixel_bytes_for_dims(
+                meta.size_x,
+                meta.size_y,
+                samples,
+                self.bits_allocated,
+            )?;
+            let overflow = || BioFormatsError::Format("DICOM frame offset overflow".into());
+            let offset = u64::from(plane_index)
+                .checked_mul(size as u64)
+                .and_then(|n| self.pixel_data_offset.checked_add(n))
+                .ok_or_else(overflow)?;
+            let mut file = File::open(path)?;
+            let mut source =
+                vec![0; source_pixel_bytes_for_dims(w, h, samples, self.bits_allocated)?];
+            if w == meta.size_x && h == meta.size_y && self.ow_swapped {
+                let skew = ((offset - self.pixel_data_offset) % 2) as usize;
+                let mut words = vec![0; (source.len() + skew).next_multiple_of(2)];
+                file.seek(SeekFrom::Start(offset - skew as u64))?;
+                file.read_exact(&mut words)?;
+                for pair in words.as_chunks_mut::<2>().0 {
+                    pair.swap(0, 1);
+                }
+                let len = source.len();
+                source.copy_from_slice(&words[skew..skew + len]);
+            } else if w == meta.size_x && h == meta.size_y {
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut source)?;
+            } else {
+                let planes = if self.planar_configuration == 1 {
+                    samples as usize
+                } else {
+                    1
+                };
+                let pixel_bytes = meta.pixel_type.bytes_per_sample() * samples as usize / planes;
+                let stride = meta.size_x as usize * pixel_bytes;
+                let row_bytes = w as usize * pixel_bytes;
+                for (channel, dst) in source.chunks_exact_mut(row_bytes * h as usize).enumerate() {
+                    let first =
+                        channel * (size / planes) + y as usize * stride + x as usize * pixel_bytes;
+                    crate::common::io::read_raw_rows(
+                        &mut file,
+                        offset.checked_add(first as u64).ok_or_else(overflow)?,
+                        stride as u64,
+                        row_bytes,
+                        dst,
+                    )?;
+                }
+            }
+            source
+        };
+        let region = ImageMetadata {
+            size_x: w,
+            size_y: h,
+            size_c: meta.size_c,
+            pixel_type: meta.pixel_type,
+            bits_per_pixel: meta.bits_per_pixel,
+            is_little_endian: meta.is_little_endian,
+            ..Default::default()
+        };
+        let mut buf = normalize_native_pixels(
+            source,
+            &region,
+            self.source_samples_per_pixel,
+            self.bits_allocated,
+            self.bits_stored,
+            self.high_bit,
+            self.pixel_representation,
+            &self.palette,
+        );
+
+        if self.planar_configuration == 1 && meta.size_c > 1 && meta.is_interleaved {
+            buf = planar_to_interleaved(&buf, &region);
+        }
+        if self.photometric_interpretation.trim() == "MONOCHROME1" {
+            invert_monochrome1(
+                &mut buf,
+                &region,
+                self.max_pixel_range,
+                self.center_pixel_value,
+            );
+        }
+
+        Ok(buf)
     }
 
     fn read_encapsulated_frame_as_pixels(
         &self,
-        path: &Path,
+        file: &mut File,
         frame_index: u32,
         frame_meta: &ImageMetadata,
     ) -> Result<Vec<u8>> {
@@ -2567,34 +3347,53 @@ impl DicomReader {
         let frame = self
             .encapsulated_frames
             .get(frame_index as usize)
-            .or_else(|| {
-                if frame_index == 0 {
-                    self.encapsulated_frames.first()
-                } else {
-                    None
-                }
-            })
             .ok_or_else(|| BioFormatsError::Format("DICOM: missing pixel fragments".into()))?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
         let mut encoded = Vec::new();
-        for fragment in &frame.fragments {
-            f.seek(SeekFrom::Start(fragment.offset))
-                .map_err(BioFormatsError::Io)?;
-            let start = encoded.len();
-            encoded.resize(start + fragment.length as usize, 0);
-            f.read_exact(&mut encoded[start..])
-                .map_err(BioFormatsError::Io)?;
-        }
+        read_fragment_values(file, &frame.fragments, |length| {
+            encoded.resize(length, 0);
+            Ok(&mut encoded)
+        })?;
         let expected = expected_output_bytes(frame_meta)?;
 
         match syntax {
             EncapsulatedSyntax::Jpeg2000 => {
+                // Check the codestream header against the frame before
+                // decoding, so a corrupt SIZ cannot drive a huge decode.
+                let format = openjp2::Format::detect(&encoded).unwrap_or(openjp2::Format::J2k);
+                if let Ok(info) = openjp2::Decoder::new().format(format).inspect(&encoded) {
+                    if info.width != frame_meta.size_x || info.height != frame_meta.size_y {
+                        return Err(BioFormatsError::Codec(format!(
+                            "DICOM JPEG 2000 codestream is {}x{}, expected {}x{}",
+                            info.width, info.height, frame_meta.size_x, frame_meta.size_y
+                        )));
+                    }
+                }
                 let mut decoded = crate::common::codec::decompress_jpeg2000(&encoded)?;
                 if decoded.len() != expected {
                     return Err(BioFormatsError::Codec(format!(
                         "DICOM JPEG 2000 decoded {} bytes, expected {expected}",
                         decoded.len()
                     )));
+                }
+                // Codestreams may carry signed samples as unsigned stored
+                // bits. Sign-extend them like native data. Decoded values
+                // occupy the low bits, so HighBit is not consulted.
+                if self.pixel_representation == 1 {
+                    decoded = normalize_native_pixels(
+                        decoded,
+                        frame_meta,
+                        self.source_samples_per_pixel,
+                        self.bits_allocated,
+                        self.bits_stored,
+                        self.bits_stored.saturating_sub(1),
+                        self.pixel_representation,
+                        &self.palette,
+                    );
+                }
+                // Java passes isInterleaved() to the codec options, so the
+                // decoded samples follow the declared planar configuration.
+                if frame_meta.is_rgb && !frame_meta.is_interleaved {
+                    decoded = interleaved_to_planar(&decoded, frame_meta);
                 }
                 if self.photometric_interpretation.trim() == "MONOCHROME1" {
                     invert_monochrome1(
@@ -2614,6 +3413,26 @@ impl DicomReader {
                         "DICOM JPEG decoded {} bytes, expected {expected}",
                         decoded.len()
                     )));
+                }
+                // Codestreams may carry signed samples as unsigned stored
+                // bits. Sign-extend them like native data. Decoded values
+                // occupy the low bits, so HighBit is not consulted.
+                if self.pixel_representation == 1 {
+                    decoded = normalize_native_pixels(
+                        decoded,
+                        frame_meta,
+                        self.source_samples_per_pixel,
+                        self.bits_allocated,
+                        self.bits_stored,
+                        self.bits_stored.saturating_sub(1),
+                        self.pixel_representation,
+                        &self.palette,
+                    );
+                }
+                // Java passes isInterleaved() to the codec options, so the
+                // decoded samples follow the declared planar configuration.
+                if frame_meta.is_rgb && !frame_meta.is_interleaved {
+                    decoded = interleaved_to_planar(&decoded, frame_meta);
                 }
                 if self.photometric_interpretation.trim() == "MONOCHROME1" {
                     invert_monochrome1(
@@ -2636,11 +3455,12 @@ impl DicomReader {
                     bpp,
                 )?;
                 let mut buf = normalize_native_pixels(
-                    &native,
+                    native,
                     frame_meta,
                     self.source_samples_per_pixel,
                     self.bits_allocated,
                     self.bits_stored,
+                    self.high_bit,
                     self.pixel_representation,
                     &self.palette,
                 );
@@ -2663,31 +3483,76 @@ impl DicomReader {
 
     fn read_native_frame_as_tile(
         &self,
-        path: &Path,
-        frame_index: u32,
+        file: &mut File,
+        mut frame_index: u32,
         tile_meta: &ImageMetadata,
     ) -> Result<Vec<u8>> {
-        if self.encapsulated {
-            return self.read_encapsulated_frame_as_pixels(path, frame_index, tile_meta);
+        if !self.parts.is_empty() {
+            let index = self.parts.partition_point(|p| p.0 + p.1 <= frame_index);
+            let Some((first, _, path)) = self.parts.get(index).filter(|p| p.0 <= frame_index)
+            else {
+                // No concatenation part holds this frame.
+                return Ok(vec![0; expected_output_bytes(tile_meta)?]);
+            };
+            if Some(path) != self.path.as_ref() {
+                return self.with_file(path, |reader| {
+                    let path = reader.path.clone().ok_or(BioFormatsError::NotInitialized)?;
+                    reader.read_native_frame_as_tile(
+                        &mut File::open(path)?,
+                        frame_index - first,
+                        tile_meta,
+                    )
+                });
+            }
+            frame_index -= first;
         }
-        let source_plane_bytes = source_pixel_bytes_for_dims(
-            self.source_tile_width,
-            self.source_tile_height,
-            self.source_samples_per_pixel,
-            self.bits_allocated,
-        )?;
-        let plane_offset = self.pixel_data_offset + frame_index as u64 * source_plane_bytes as u64;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(plane_offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut source = vec![0u8; source_plane_bytes];
-        f.read_exact(&mut source).map_err(BioFormatsError::Io)?;
+        if self.encapsulated {
+            return self.read_encapsulated_frame_as_pixels(file, frame_index, tile_meta);
+        }
+        let source = if self.bits_allocated == 1 {
+            read_binary_frame(
+                file,
+                self.pixel_data_offset,
+                frame_index,
+                binary_frame_bits(
+                    self.source_tile_width,
+                    self.source_tile_height,
+                    self.source_samples_per_pixel,
+                )?,
+            )?
+        } else {
+            let source_plane_bytes = source_pixel_bytes_for_dims(
+                self.source_tile_width,
+                self.source_tile_height,
+                self.source_samples_per_pixel,
+                self.bits_allocated,
+            )?;
+            let plane_offset =
+                self.pixel_data_offset + frame_index as u64 * source_plane_bytes as u64;
+            let mut source = vec![0u8; source_plane_bytes];
+            if self.ow_swapped {
+                let skew = ((plane_offset - self.pixel_data_offset) % 2) as usize;
+                let mut words = vec![0; (source_plane_bytes + skew).next_multiple_of(2)];
+                file.seek(SeekFrom::Start(plane_offset - skew as u64))?;
+                file.read_exact(&mut words)?;
+                for pair in words.as_chunks_mut::<2>().0 {
+                    pair.swap(0, 1);
+                }
+                source.copy_from_slice(&words[skew..skew + source_plane_bytes]);
+            } else {
+                file.seek(SeekFrom::Start(plane_offset))
+                    .map_err(BioFormatsError::Io)?;
+                file.read_exact(&mut source).map_err(BioFormatsError::Io)?;
+            }
+            source
+        };
         let mut tile = normalize_native_pixels(
-            &source,
+            source,
             tile_meta,
             self.source_samples_per_pixel,
             self.bits_allocated,
             self.bits_stored,
+            self.high_bit,
             self.pixel_representation,
             &self.palette,
         );
@@ -2705,34 +3570,57 @@ impl DicomReader {
         Ok(tile)
     }
 
-    fn stitch_tiled_wsi(&self) -> Result<Vec<u8>> {
+    fn stitch_tiled_wsi(&self, plane: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let sample_bytes = meta.pixel_type.bytes_per_sample();
-        let channels = meta.size_c as usize;
-        let mut tile_meta = meta.clone();
-        tile_meta.size_x = self.source_tile_width;
-        tile_meta.size_y = self.source_tile_height;
-        tile_meta.size_z = 1;
-        tile_meta.image_count = 1;
-
-        let mut out = vec![0u8; expected_output_bytes(meta)?];
-        for frame in 0..self.source_frame_count {
-            let tile = self.read_native_frame_as_tile(path, frame, &tile_meta)?;
-            let (dst_x, dst_y) = self.tile_position(frame, meta);
-            if dst_x >= meta.size_x || dst_y >= meta.size_y {
+        crate::common::region::validate_region("DICOM", meta.size_x, meta.size_y, x, y, w, h)?;
+        let mut file = File::open(path)?;
+        let tile_meta = ImageMetadata {
+            size_x: self.source_tile_width,
+            size_y: self.source_tile_height,
+            size_c: u32::from(self.source_samples_per_pixel),
+            is_rgb: meta.is_rgb,
+            is_interleaved: meta.is_interleaved,
+            is_little_endian: meta.is_little_endian,
+            pixel_type: meta.pixel_type,
+            bits_per_pixel: meta.bits_per_pixel,
+            ..Default::default()
+        };
+        let planes = if meta.is_rgb && !meta.is_interleaved {
+            tile_meta.size_c as usize
+        } else {
+            1
+        };
+        let stride = meta.pixel_type.bytes_per_sample() * (tile_meta.size_c as usize / planes);
+        let size = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|n| n.checked_mul(stride * planes))
+            .ok_or_else(|| BioFormatsError::Format("DICOM region size overflow".into()))?;
+        let mut out = vec![0u8; size];
+        let tile_size = expected_output_bytes(&tile_meta)?;
+        let src_stride = self.source_tile_width as usize * stride;
+        let dst_stride = w as usize * stride;
+        for (frame, tx, ty) in self.intersecting_tiles(meta, plane, x, y, w, h) {
+            let left = tx.max(x);
+            let top = ty.max(y);
+            let right = tx.saturating_add(self.source_tile_width).min(x + w);
+            let bottom = ty.saturating_add(self.source_tile_height).min(y + h);
+            if left >= right || top >= bottom {
                 continue;
             }
-            let copy_w = self.source_tile_width.min(meta.size_x - dst_x) as usize;
-            let copy_h = self.source_tile_height.min(meta.size_y - dst_y) as usize;
-            let row_bytes = copy_w * channels * sample_bytes;
-            let src_stride = self.source_tile_width as usize * channels * sample_bytes;
-            let dst_stride = meta.size_x as usize * channels * sample_bytes;
-            for row in 0..copy_h {
-                let src = row * src_stride;
-                let dst =
-                    (dst_y as usize + row) * dst_stride + dst_x as usize * channels * sample_bytes;
-                out[dst..dst + row_bytes].copy_from_slice(&tile[src..src + row_bytes]);
+            let tile = self.read_native_frame_as_tile(&mut file, frame, &tile_meta)?;
+            if tile.len() < tile_size {
+                return Err(BioFormatsError::Format("Truncated DICOM tile".into()));
+            }
+            let row_bytes = (right - left) as usize * stride;
+            for plane in 0..planes {
+                let src_start = plane * (tile_size / planes) + (left - tx) as usize * stride;
+                let dst_start = plane * (size / planes) + (left - x) as usize * stride;
+                for row in top..bottom {
+                    let src = src_start + (row - ty) as usize * src_stride;
+                    let dst = dst_start + (row - y) as usize * dst_stride;
+                    out[dst..dst + row_bytes].copy_from_slice(&tile[src..src + row_bytes]);
+                }
             }
         }
         Ok(out)
@@ -2768,42 +3656,117 @@ impl DicomReader {
         }
     }
 
-    fn compressed_frame_index(&self, plane_index: u32, col: u64, row: u64) -> Result<u32> {
+    fn read_tile_payload<'a>(
+        &self,
+        plane: u32,
+        col: u32,
+        row: u32,
+        destination: impl FnOnce(usize) -> Result<&'a mut [u8]>,
+    ) -> Result<Option<usize>> {
+        let grid = self.tile_grid(plane)?;
+        grid.bounding_box(col, row)?;
+        let Some(mut index) = self.compressed_frame_index(plane, col.into(), row.into())? else {
+            return Ok(None);
+        };
+        if !self.parts.is_empty() {
+            let part = self.parts.partition_point(|p| p.0 + p.1 <= index);
+            let Some((first, _, path)) = self.parts.get(part).filter(|p| p.0 <= index) else {
+                return Ok(None);
+            };
+            if Some(path) != self.path.as_ref() {
+                return self.with_file(path, |reader| {
+                    reader.read_frame_payload(index - first, &grid, destination)
+                });
+            }
+            index -= first;
+        }
+        self.read_frame_payload(index, &grid, destination)
+    }
+
+    /// Read the stored bytes of one local frame of this file.
+    fn read_frame_payload<'a>(
+        &self,
+        index: u32,
+        grid: &crate::TileGrid,
+        destination: impl FnOnce(usize) -> Result<&'a mut [u8]>,
+    ) -> Result<Option<usize>> {
+        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if !self.encapsulated && self.bits_allocated == 1 {
+            let frame = read_binary_frame(
+                &mut File::open(path)?,
+                self.pixel_data_offset,
+                index,
+                binary_frame_bits(
+                    grid.first.width,
+                    grid.first.height,
+                    self.source_samples_per_pixel,
+                )?,
+            )?;
+            let n = frame.len();
+            destination(n)?[..n].copy_from_slice(&frame);
+            return Ok(Some(n));
+        }
+        let native;
+        let fragments = if self.encapsulated {
+            let Some(frame) = self.encapsulated_frames.get(index as usize) else {
+                return Ok(None);
+            };
+            frame.fragments.as_slice()
+        } else {
+            let len = source_pixel_bytes_for_dims(
+                grid.first.width,
+                grid.first.height,
+                self.source_samples_per_pixel,
+                self.bits_allocated,
+            )?;
+            let offset = (index as u64)
+                .checked_mul(len as u64)
+                .and_then(|n| self.pixel_data_offset.checked_add(n))
+                .ok_or_else(|| BioFormatsError::Format("DICOM frame offset overflow".into()))?;
+            native = [PixelFragment {
+                offset,
+                length: len as u64,
+            }];
+            &native
+        };
+        let size = read_fragment_values(&mut File::open(path)?, fragments, destination)?;
+        Ok((size != 0).then_some(size))
+    }
+
+    fn compressed_frame_index(&self, plane_index: u32, col: u64, row: u64) -> Result<Option<u32>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         if self.is_tiled_wsi() {
             let tiles_across = meta.size_x.div_ceil(self.source_tile_width.max(1)) as u64;
             let tiles_down = meta.size_y.div_ceil(self.source_tile_height.max(1)) as u64;
-            if plane_index != 0 || col >= tiles_across || row >= tiles_down {
+            if plane_index >= meta.image_count || col >= tiles_across || row >= tiles_down {
                 return Err(BioFormatsError::PlaneOutOfRange(plane_index));
             }
-            if !self.tile_positions.is_empty() {
-                let target_x = col as u32 * self.source_tile_width;
-                let target_y = row as u32 * self.source_tile_height;
-                return (0..self.source_frame_count)
-                    .find(|&frame| self.tile_position(frame, meta) == (target_x, target_y))
-                    .ok_or_else(|| {
-                        BioFormatsError::UnsupportedFormat(
-                            "DICOM: requested compressed tile has no source frame".into(),
-                        )
-                    });
+            let target_x = col as u32 * self.source_tile_width;
+            let target_y = row as u32 * self.source_tile_height;
+            if !self.slide.rows.is_empty() {
+                let Some(tiles) = self.slide.rows.get(&(plane_index, target_y)) else {
+                    return Ok(None);
+                };
+                let index = tiles.partition_point(|&(x, _)| x < target_x);
+                return Ok(tiles
+                    .get(index)
+                    .filter(|&&(x, _)| x == target_x)
+                    .map(|&(_, f)| f));
             }
-            let frame = row
-                .checked_mul(tiles_across)
-                .and_then(|v| v.checked_add(col))
-                .ok_or_else(|| BioFormatsError::Format("DICOM tile index overflows".into()))?;
+            let frame = self.dense_plane_base(plane_index, tiles_across, tiles_down)
+                + row * tiles_across
+                + col;
             if frame >= self.source_frame_count as u64 {
-                return Err(BioFormatsError::UnsupportedFormat(
-                    "DICOM: requested compressed tile has no source frame".into(),
-                ));
+                return Ok(None);
             }
-            Ok(frame as u32)
+            Ok(Some(frame as u32))
         } else {
             if col != 0 || row != 0 {
                 return Err(BioFormatsError::UnsupportedFormat(
                     "DICOM compressed extraction exposes one frame-sized tile per plane".into(),
                 ));
             }
-            Ok(plane_index)
+            Ok(Some(plane_index))
         }
     }
 }
@@ -2889,48 +3852,116 @@ impl FormatReader for DicomReader {
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("DICOMDIR"))
         {
-            let referenced = dicomdir_first_referenced_file(path).ok_or_else(|| {
-                BioFormatsError::UnsupportedFormat("DICOMDIR: no referenced image file".into())
-            })?;
-            if referenced
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("DICOMDIR"))
-            {
+            // initFile/makeFileList: one series per DICOMDIR series number
+            // (sorted), each listing its IMAGE files in directory order. Files
+            // with another pixel layout get their own series, as in
+            // build_dicom_file_list. Missing or unreadable files are skipped.
+            let referenced = dicomdir_referenced_files(path)?;
+            let single_series = referenced.len() == 1;
+            // (edf, ImageType, layout, files) of each series in order.
+            let mut groups: Vec<(bool, String, DicomLayout, Vec<(f64, PathBuf)>)> = Vec::new();
+            for (_, files) in referenced {
+                let mut layouts: Vec<(bool, String, DicomLayout, Vec<(f64, PathBuf)>)> = Vec::new();
+                for file in files {
+                    if file
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("DICOMDIR"))
+                    {
+                        continue;
+                    }
+                    let abs = std::fs::canonicalize(&file).unwrap_or(file);
+                    if self.file_planes.contains_key(&abs) {
+                        continue;
+                    }
+                    let Ok(attrs) = parse_dicom(&abs) else {
+                        continue;
+                    };
+                    let key = group_key_from_attrs(&attrs);
+                    // DicomReader: edf = ExtendedDepthOfField (0048,0012) is "yes".
+                    let edf = attrs
+                        .extra
+                        .get("(0048,0012)")
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"));
+                    let image_type = attrs.image_type.clone().unwrap_or_default();
+                    self.file_planes.insert(abs.clone(), attrs.into());
+                    match layouts
+                        .iter_mut()
+                        .find(|(_, _, layout, _)| *layout == key.layout)
+                    {
+                        Some((.., files)) => files.push((key.z_offset, abs)),
+                        None => {
+                            layouts.push((edf, image_type, key.layout, vec![(key.z_offset, abs)]))
+                        }
+                    }
+                }
+                groups.extend(layouts);
+            }
+            if groups.is_empty() {
+                self.close()?;
                 return Err(BioFormatsError::UnsupportedFormat(
-                    "DICOMDIR: self-referential entry".into(),
+                    "DICOMDIR: no referenced image file".into(),
                 ));
             }
-            return self.set_id(&referenced);
+            if single_series {
+                // A single DICOMDIR series is sorted by DicomFileInfo.compareTo:
+                // EDF images last, ImageType tokens 2..n-2 in descending order
+                // (VOLUME before THUMBNAIL, OVERVIEW, LABEL), larger images
+                // first, then zOffset. Each image layout then becomes a series
+                // (Java: a series or a flattened resolution) in that order.
+                groups.sort_by(|a, b| {
+                    let at: Vec<&str> = a.1.split('\\').collect();
+                    let bt: Vec<&str> = b.1.split('\\').collect();
+                    let end = at.len().min(bt.len()).saturating_sub(1);
+                    a.0.cmp(&b.0)
+                        .then_with(|| {
+                            (2..end)
+                                .find(|&i| at[i] != bt[i])
+                                .map_or(std::cmp::Ordering::Equal, |i| bt[i].cmp(at[i]))
+                        })
+                        .then_with(|| b.2.width.cmp(&a.2.width))
+                        .then_with(|| b.2.height.cmp(&a.2.height))
+                });
+                for (.., files) in &mut groups {
+                    files.sort_by(|a, b| a.0.total_cmp(&b.0));
+                }
+            }
+            self.series_files = groups
+                .into_iter()
+                .map(|(.., files)| files.into_iter().map(|(_, path)| path).collect())
+                .collect();
+            if let Err(err) = self.load_series(0, None) {
+                self.close()?;
+                return Err(err);
+            }
+            return Ok(());
         }
         // Parse the selected file first to derive its grouping key.
-        let attrs = parse_dicom(path)?;
+        let mut attrs = parse_dicom(path)?;
         let key = group_key_from_attrs(&attrs);
 
         // Scan the directory and group companion files into series (DicomReader
         // makeFileList / scanDirectory). When grouping yields nothing extra we
         // fall back to a single series containing just the selected file.
         let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let file_list = build_dicom_file_list(path, &key);
-
-        let mut series_files: Vec<Vec<PathBuf>> = file_list.into_values().collect();
-        if series_files.is_empty() {
-            series_files = vec![vec![abs.clone()]];
-        }
-
-        // Select the series that contains the originally requested file so that
-        // `series()` reflects it after set_id (Java keeps series 0 selected but
-        // the requested file is always present in the list).
-        let selected = series_files
-            .iter()
-            .position(|files| files.iter().any(|f| f == &abs))
-            .unwrap_or(0);
-
-        self.series_files = series_files;
-        let result = self.load_series(selected).and_then(|_| {
-            // Match Java: series 0 is selected after initialisation.
-            self.set_series(0)
-        });
+        self.file_planes.insert(
+            abs.clone(),
+            FilePlanes {
+                count: logical_plane_count(&attrs),
+                concatenation: attrs
+                    .concatenation_uid
+                    .clone()
+                    .map(|uid| (uid, attrs.concatenation_offset, attrs.number_of_frames)),
+                positions: [
+                    std::mem::take(&mut attrs.position_x),
+                    std::mem::take(&mut attrs.position_y),
+                    std::mem::take(&mut attrs.position_z),
+                ],
+            },
+        );
+        self.series_files = build_dicom_file_list(abs.clone(), &key, &mut self.file_planes);
+        let first = self.series_files.first().and_then(|files| files.first()) == Some(&abs);
+        let result = self.load_series(0, first.then_some(attrs));
         if let Err(err) = result {
             self.close()?;
             return Err(err);
@@ -2947,11 +3978,13 @@ impl FormatReader for DicomReader {
         self.pixel_size_x = None;
         self.pixel_size_y = None;
         self.pixel_size_z = None;
-        self.position_x.clear();
-        self.position_y.clear();
-        self.position_z.clear();
         self.channel_names.clear();
-        self.tile_positions.clear();
+        self.slide = SlideIndex::default();
+        self.companion = Default::default();
+        self.encapsulated_frames.clear();
+        self.file_planes.clear();
+        self.plane_ends.clear();
+        self.parts.clear();
         self.series_files.clear();
         self.current_series = 0;
         Ok(())
@@ -2966,7 +3999,7 @@ impl FormatReader for DicomReader {
             return Err(BioFormatsError::SeriesOutOfRange(s));
         }
         if s != self.current_series {
-            self.load_series(s)?;
+            self.load_series(s, None)?;
         }
         Ok(())
     }
@@ -2979,6 +4012,87 @@ impl FormatReader for DicomReader {
         self.meta
             .as_ref()
             .unwrap_or(crate::common::reader::uninitialized_metadata())
+    }
+
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane));
+        }
+        if let Some(grid) = self.with_companion(plane, |reader, local| reader.tile_grid(local))? {
+            return Ok(grid);
+        }
+
+        let codec = if !self.encapsulated {
+            crate::TileCodec::Passthrough
+        } else {
+            match classify_transfer_syntax(&self.transfer_syntax) {
+                EncapsulatedSyntax::Jpeg => crate::TileCodec::Jpeg,
+                EncapsulatedSyntax::Jpeg2000 => crate::TileCodec::Jpeg2000,
+                EncapsulatedSyntax::Rle
+                    if meta.pixel_type.bytes_per_sample() == 1 && !meta.is_rgb =>
+                {
+                    crate::TileCodec::DicomRle
+                }
+                _ => {
+                    return Err(BioFormatsError::UnsupportedFormat(
+                        "DICOM tile codec unavailable".into(),
+                    ))
+                }
+            }
+        };
+        let (width, height) = if self.is_tiled_wsi() {
+            (self.source_tile_width, self.source_tile_height)
+        } else {
+            (meta.size_x, meta.size_y)
+        };
+        if width == 0 || height == 0 {
+            return Err(BioFormatsError::Format("Zero DICOM tile size".into()));
+        }
+        Ok(crate::TileGrid {
+            last_size: None,
+            columns: meta.size_x.div_ceil(width),
+            rows: meta.size_y.div_ceil(height),
+            first: crate::TileBounds {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            codec,
+        })
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        if let Some(bytes) = self.with_companion(plane, |reader, local| {
+            reader.open_compressed_bytes(local, col, row)
+        })? {
+            return Ok(bytes);
+        }
+        let mut data = Vec::new();
+        let size = self.read_tile_payload(plane, col, row, |length| {
+            data.resize(length, 0);
+            Ok(&mut data)
+        })?;
+        Ok(size.map(|_| data))
+    }
+
+    fn open_compressed_bytes_into(
+        &mut self,
+        plane: u32,
+        col: u32,
+        row: u32,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>> {
+        if let Some(bytes) = self.with_companion(plane, |reader, local| {
+            reader.open_compressed_bytes_into(local, col, row, buf)
+        })? {
+            return Ok(bytes);
+        }
+        self.read_tile_payload(plane, col, row, |length| {
+            buf.get_mut(..length).ok_or_else(|| {
+                BioFormatsError::Format("Compressed tile buffer is too small".into())
+            })
+        })
     }
 
     fn compressed_level_info(
@@ -2995,17 +4109,15 @@ impl FormatReader for DicomReader {
                 reason: format!("DICOM resolution level {level} is not available"),
             });
         }
-        if self
-            .series_files
-            .get(self.current_series)
-            .is_some_and(|files| files.len() > 1)
-        {
-            return Ok(CompressedExtractionSupport::NotSupported {
-                reason:
-                    "DICOM compressed extraction for grouped multi-file series is not supported"
-                        .into(),
-            });
+        if let Some(mut support) = self.with_companion(plane_index, |reader, local| {
+            reader.compressed_level_info(local, level)
+        })? {
+            if let CompressedExtractionSupport::Supported(info) = &mut support {
+                info.plane_index = plane_index;
+            }
+            return Ok(support);
         }
+
         if !self.encapsulated {
             return Ok(CompressedExtractionSupport::NotSupported {
                 reason: "DICOM pixel data is not encapsulated".into(),
@@ -3081,27 +4193,58 @@ impl FormatReader for DicomReader {
                 "DICOM encapsulated frames are available only as original bytes".into(),
             ));
         }
-        if self
-            .series_files
-            .get(self.current_series)
-            .is_some_and(|files| files.len() > 1)
-        {
-            return Err(BioFormatsError::UnsupportedFormat(
-                "DICOM compressed extraction for grouped multi-file series is not supported".into(),
-            ));
+        if let Some(mut tile) = self.with_companion(plane_index, |reader, local| {
+            reader.read_compressed_tile(local, level, col, row, preferred_modes)
+        })? {
+            tile.plane_index = plane_index;
+            return Ok(tile);
         }
+
         let Some(codec) = self.compressed_codec() else {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "DICOM transfer syntax {} is not exposed by the compressed extraction API",
                 self.transfer_syntax
             )));
         };
-        let frame_index = self.compressed_frame_index(plane_index, col, row)?;
-        let frame = self
-            .encapsulated_frames
-            .get(frame_index as usize)
+        let no_frame = || {
+            BioFormatsError::UnsupportedFormat(
+                "DICOM: requested compressed tile has no source frame".into(),
+            )
+        };
+        let mut frame_index = self
+            .compressed_frame_index(plane_index, col, row)?
+            .ok_or_else(no_frame)?;
+        let mut source = None;
+        if !self.parts.is_empty() {
+            let part = self.parts.partition_point(|p| p.0 + p.1 <= frame_index);
+            let (first, _, path) = self
+                .parts
+                .get(part)
+                .filter(|p| p.0 <= frame_index)
+                .ok_or_else(no_frame)?;
+            frame_index -= first;
+            if Some(path) != self.path.as_ref() {
+                source = Some(self.with_file(path, |reader| {
+                    Ok((
+                        reader
+                            .encapsulated_frames
+                            .get(frame_index as usize)
+                            .cloned(),
+                        reader.path.clone(),
+                    ))
+                })?);
+            }
+        }
+        let (frame, path) = match &source {
+            Some((frame, path)) => (frame.as_ref(), path.as_ref()),
+            None => (
+                self.encapsulated_frames.get(frame_index as usize),
+                self.path.as_ref(),
+            ),
+        };
+        let frame = frame
             .ok_or_else(|| BioFormatsError::Format("DICOM: missing pixel fragments".into()))?;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let path = path.ok_or(BioFormatsError::NotInitialized)?;
         let bytes = if frame.fragments.len() == 1 {
             let fragment = &frame.fragments[0];
             CompressedBytes::FileRange {
@@ -3164,66 +4307,28 @@ impl FormatReader for DicomReader {
             }
         }
 
-        // For a series spanning several files, route the plane to the file that
-        // holds it and read it with that file's own pixel layout. The
-        // representative file's state already covers a single-file series.
-        let multi_file = self
-            .series_files
-            .get(self.current_series)
-            .map(|f| f.len() > 1)
-            .unwrap_or(false);
-        if multi_file {
-            let (file, local_plane) = self.locate_plane(plane_index)?;
-            return self.open_plane_from_file(&file, local_plane);
+        if let Some(data) =
+            self.with_companion(plane_index, |reader, local| reader.open_bytes(local))?
+        {
+            return Ok(data);
         }
 
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
 
         if self.is_tiled_wsi() {
-            return self.stitch_tiled_wsi();
+            return self.stitch_tiled_wsi(plane_index, 0, 0, meta.size_x, meta.size_y);
         }
 
         if self.encapsulated {
-            return self.read_encapsulated_frame_as_pixels(path, plane_index, meta);
-        }
-
-        let source_plane_bytes = source_pixel_bytes_for_dims(
-            self.source_tile_width.max(meta.size_x),
-            self.source_tile_height.max(meta.size_y),
-            self.source_samples_per_pixel,
-            self.bits_allocated,
-        )?;
-        let plane_offset = self.pixel_data_offset + plane_index as u64 * source_plane_bytes as u64;
-
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(plane_offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut source = vec![0u8; source_plane_bytes];
-        f.read_exact(&mut source).map_err(BioFormatsError::Io)?;
-        let mut buf = normalize_native_pixels(
-            &source,
-            meta,
-            self.source_samples_per_pixel,
-            self.bits_allocated,
-            self.bits_stored,
-            self.pixel_representation,
-            &self.palette,
-        );
-
-        if self.planar_configuration == 1 && meta.size_c > 1 && meta.is_interleaved {
-            buf = planar_to_interleaved(&buf, meta);
-        }
-        if self.photometric_interpretation.trim() == "MONOCHROME1" {
-            invert_monochrome1(
-                &mut buf,
+            return self.read_encapsulated_frame_as_pixels(
+                &mut File::open(path)?,
+                plane_index,
                 meta,
-                self.max_pixel_range,
-                self.center_pixel_value,
             );
         }
 
-        Ok(buf)
+        self.read_native_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -3234,6 +4339,26 @@ impl FormatReader for DicomReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
+        if let Some(data) = self.with_companion(plane_index, |reader, local| {
+            reader.open_bytes_region(local, x, y, w, h)
+        })? {
+            return Ok(data);
+        }
+        if self.is_tiled_wsi() {
+            if plane_index >= self.metadata().image_count {
+                return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+            }
+            return self.stitch_tiled_wsi(plane_index, x, y, w, h);
+        }
+        if !self.encapsulated
+            && !self.ow_swapped
+            && matches!(
+                java_effective_bits_allocated(self.bits_allocated),
+                8 | 16 | 32
+            )
+        {
+            return self.read_native_region(plane_index, x, y, w, h);
+        }
         let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         if meta.is_rgb && !meta.is_interleaved {
@@ -3313,7 +4438,7 @@ impl FormatReader for DicomReader {
             // Java DicomReader calls MetadataTools.populatePixels(..., true),
             // which creates one Plane entry per image plane even if no
             // per-plane position values are later populated.
-            let size_c = meta.size_c.max(1);
+            let size_c = if meta.is_rgb { 1 } else { meta.size_c.max(1) };
             let size_z = meta.size_z.max(1);
             img.planes = (0..plane_count as u32)
                 .map(|p| OmePlane {
@@ -3324,18 +4449,25 @@ impl FormatReader for DicomReader {
                 })
                 .collect();
             // DicomReader.java:1118/1126/1134: new Length(.., UNITS.MILLIMETER)
-            for p in 0..plane_count {
-                if p < self.position_x.len() {
-                    img.planes[p].position_x = self.position_x[p];
-                    img.planes[p].position_x_unit = self.position_x[p].map(|_| "mm".to_string());
-                }
-                if p < self.position_y.len() {
-                    img.planes[p].position_y = self.position_y[p];
-                    img.planes[p].position_y_unit = self.position_y[p].map(|_| "mm".to_string());
-                }
-                if p < self.position_z.len() {
-                    img.planes[p].position_z = self.position_z[p];
-                    img.planes[p].position_z_unit = self.position_z[p].map(|_| "mm".to_string());
+            // Keep each file's positions sparse until the planes themselves
+            // are requested. A missing position must not shift later files.
+            let mut start = 0;
+            if let Some(files) = self.series_files.get(self.current_series) {
+                for file in files {
+                    let Some(info) = self.file_planes.get(file) else {
+                        break;
+                    };
+                    let end = (start + info.count as usize).min(plane_count);
+                    let [xs, ys, zs] = &info.positions;
+                    for (i, plane) in img.planes[start..end].iter_mut().enumerate() {
+                        plane.position_x = xs.get(i).copied().flatten();
+                        plane.position_y = ys.get(i).copied().flatten();
+                        plane.position_z = zs.get(i).copied().flatten();
+                        plane.position_x_unit = plane.position_x.map(|_| "mm".to_string());
+                        plane.position_y_unit = plane.position_y.map(|_| "mm".to_string());
+                        plane.position_z_unit = plane.position_z.map(|_| "mm".to_string());
+                    }
+                    start = end;
                 }
             }
         }
@@ -3349,19 +4481,293 @@ impl FormatReader for DicomReader {
 
 use std::io::{BufWriter, Write};
 
+/// How a supplementary tag interacts with an existing dataset element.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionStrategy {
+    Append,
+    Ignore,
+    Replace,
+}
+
+/// Explicit VR little-endian value. SQ values contain encoded items.
+#[derive(Clone)]
+pub struct DicomTag {
+    pub group: u16,
+    pub element: u16,
+    pub vr: [u8; 2],
+    pub value: Vec<u8>,
+    pub strategy: ResolutionStrategy,
+}
+
+fn vr_width(vr: &[u8; 2]) -> Result<usize> {
+    Ok(match vr {
+        b"SS" | b"US" | b"OW" => 2,
+        b"AT" | b"SL" | b"UL" | b"OL" | b"FL" | b"OF" => 4,
+        b"SV" | b"UV" | b"OV" | b"FD" | b"OD" => 8,
+        b"AE" | b"AS" | b"CS" | b"DA" | b"DS" | b"DT" | b"IS" | b"LO" | b"LT" | b"OB" | b"PN"
+        | b"SH" | b"SQ" | b"ST" | b"TM" | b"UC" | b"UI" | b"UN" | b"UR" | b"UT" => 1,
+        _ => return Err(BioFormatsError::Format("Unknown DICOM VR".into())),
+    })
+}
+
+/// SQ contains items, each of which is an explicit little-endian dataset.
+/// Limit nesting and validate each child's bounds before creating the file.
+fn validate_sequence_contents(
+    data: &mut &[u8],
+    sequence: bool,
+    undefined: bool,
+    depth: u8,
+) -> Result<()> {
+    let invalid = || BioFormatsError::Format("Malformed supplementary DICOM sequence".into());
+    if depth > 64 {
+        return Err(invalid());
+    }
+    while !data.is_empty() {
+        let (group, element) = read_tag(data, true)?;
+        if undefined && group == 0xfffe && element == if sequence { 0xe0dd } else { 0xe00d } {
+            if read_u32_le(data)? != 0 {
+                return Err(invalid());
+            }
+            return Ok(());
+        }
+        let (nested, length) = if sequence {
+            if (group, element) != (0xfffe, 0xe000) {
+                return Err(invalid());
+            }
+            (true, read_u32_le(data)? as u64)
+        } else {
+            if group == 0xfffe {
+                return Err(invalid());
+            }
+            let (vr, len) = read_element_length_after_tag(data, true, true)?;
+            let width = vr_width(&vr)?;
+            if &vr != b"SQ" && !(len as usize).is_multiple_of(width) {
+                return Err(invalid());
+            }
+            (&vr == b"SQ", len)
+        };
+        if nested && length == u32::MAX as u64 {
+            validate_sequence_contents(data, !sequence, true, depth + 1)?;
+        } else {
+            if length % 2 != 0 {
+                return Err(invalid());
+            }
+            let (mut value, remaining) =
+                data.split_at_checked(length as usize).ok_or_else(invalid)?;
+            if nested {
+                validate_sequence_contents(&mut value, !sequence, false, depth + 1)?;
+            }
+            *data = remaining;
+        }
+    }
+    if undefined {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+impl DicomTag {
+    pub fn new(group: u16, element: u16, vr: [u8; 2], value: impl Into<Vec<u8>>) -> Self {
+        Self {
+            group,
+            element,
+            vr,
+            value: value.into(),
+            strategy: if &vr == b"SQ" {
+                ResolutionStrategy::Append
+            } else {
+                ResolutionStrategy::Replace
+            },
+        }
+    }
+    fn prepare(&mut self) -> Result<()> {
+        let width = vr_width(&self.vr)?;
+        if &self.vr == b"SQ" {
+            validate_sequence_contents(&mut self.value.as_slice(), true, false, 0)?;
+        }
+        if !self.value.len().is_multiple_of(width) {
+            return Err(BioFormatsError::Format(
+                "Misaligned binary DICOM value".into(),
+            ));
+        }
+        if self.value.len() % 2 != 0 {
+            self.value
+                .push(if matches!(&self.vr, b"UI" | b"OB" | b"UN") {
+                    0
+                } else {
+                    b' '
+                });
+        }
+        if self.value.len() > u32::MAX as usize
+            || (!vr_has_long_length(&self.vr) && self.value.len() > u16::MAX as usize)
+        {
+            return Err(BioFormatsError::Format(
+                "Invalid supplementary DICOM VR or length".into(),
+            ));
+        }
+        Ok(())
+    }
+    fn write(&self, w: &mut impl Write) -> Result<()> {
+        write_elem(w, self.group, self.element, &self.vr, &self.value)?;
+        Ok(())
+    }
+}
+
+/// Java ITagProvider. Providers are evaluated in registration order at write time.
+pub trait DicomTagProvider: Send + Sync {
+    fn tags(&self) -> Result<Vec<DicomTag>>;
+}
+impl<F: Fn() -> Result<Vec<DicomTag>> + Send + Sync> DicomTagProvider for F {
+    fn tags(&self) -> Result<Vec<DicomTag>> {
+        self()
+    }
+}
+
+#[derive(Clone)]
+struct DicomJsonProvider(Vec<DicomTag>);
+impl DicomTagProvider for DicomJsonProvider {
+    fn tags(&self) -> Result<Vec<DicomTag>> {
+        Ok(self.0.clone())
+    }
+}
+
+impl DicomJsonProvider {
+    fn read_tags(root: &serde_json::Value) -> Result<Vec<DicomTag>> {
+        let invalid = || BioFormatsError::Format("Invalid DICOM JSON metadata".into());
+        let mut tags = Vec::new();
+        for (name, obj) in root.as_object().ok_or_else(invalid)? {
+            if !obj.is_object() {
+                return Err(invalid());
+            }
+            let (g, e) = if let Some(tag) = obj.get("Tag") {
+                let (g, e) = tag
+                    .as_str()
+                    .ok_or_else(invalid)?
+                    .trim_matches(['(', ')'])
+                    .split_once(',')
+                    .ok_or_else(invalid)?;
+                (
+                    u16::from_str_radix(g.trim(), 16).map_err(|_| invalid())?,
+                    u16::from_str_radix(e.trim(), 16).map_err(|_| invalid())?,
+                )
+            } else {
+                *DICOM_DICTIONARY
+                    .by_name
+                    .get(&normalized_tag_name(name))
+                    .ok_or_else(invalid)?
+            };
+            let vr: [u8; 2] = obj["VR"]
+                .as_str()
+                .or_else(|| dicom_tag_info(g, e).map(|t| t.1))
+                .ok_or_else(invalid)?
+                .as_bytes()
+                .try_into()
+                .map_err(|_| invalid())?;
+            let mut tag = DicomTag::new(g, e, vr, Vec::new());
+            if let Some(strategy) = obj.get("ResolutionStrategy") {
+                tag.strategy = match strategy.as_str() {
+                    Some("APPEND") => ResolutionStrategy::Append,
+                    Some("IGNORE") => ResolutionStrategy::Ignore,
+                    Some("REPLACE") => ResolutionStrategy::Replace,
+                    _ => return Err(invalid()),
+                };
+            }
+            if &vr == b"SQ" {
+                if let Some(sequence) = obj.get("Sequence") {
+                    let mut children = Self::read_tags(sequence)?;
+                    children.sort_by_key(|t| (t.group, t.element));
+                    let mut item = Vec::new();
+                    for t in &mut children {
+                        t.prepare()?;
+                        t.write(&mut item)?;
+                    }
+                    tag.value.extend_from_slice(&[0xfe, 0xff, 0x00, 0xe0]);
+                    tag.value.extend_from_slice(
+                        &u32::try_from(item.len())
+                            .map_err(|_| invalid())?
+                            .to_le_bytes(),
+                    );
+                    tag.value.extend(item);
+                }
+            } else if let Some(value) = obj.get("Value") {
+                let text = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Number(n) => n.to_string(),
+                    _ => return Err(invalid()),
+                };
+                macro_rules! numbers {
+                    ($ty:ty) => {
+                        for v in text.split(',') {
+                            tag.value.extend_from_slice(
+                                &v.trim()
+                                    .parse::<$ty>()
+                                    .map_err(|_| invalid())?
+                                    .to_le_bytes(),
+                            );
+                        }
+                    };
+                }
+                match &vr {
+                    b"AT" | b"US" | b"OW" => numbers!(u16),
+                    b"SS" => numbers!(i16),
+                    b"SL" => numbers!(i32),
+                    b"SV" => numbers!(i64),
+                    b"UV" | b"OV" => numbers!(u64),
+                    b"UL" | b"OL" => numbers!(u32),
+                    b"FD" | b"OD" => numbers!(f64),
+                    b"FL" | b"OF" => numbers!(f32),
+                    b"OB" => numbers!(u8),
+                    _ => tag.value = text.into_bytes(),
+                }
+            }
+            tags.push(tag);
+        }
+        Ok(tags)
+    }
+}
+
 /// DICOM Secondary Capture writer.
 ///
 /// Produces valid DICOM files with Explicit VR Little Endian transfer syntax.
 /// Generates minimal UIDs for patient/study/series/instance.
 pub struct DicomWriter {
+    providers: Vec<Box<dyn DicomTagProvider>>,
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     planes: Vec<Vec<u8>>,
 }
 
 impl DicomWriter {
+    pub fn add_tag_provider(&mut self, provider: impl DicomTagProvider + 'static) -> Result<()> {
+        if self.path.is_some() {
+            return Err(BioFormatsError::Format(
+                "Set extra metadata before set_id".into(),
+            ));
+        }
+        self.providers.push(Box::new(provider));
+        Ok(())
+    }
+    pub fn set_extra_metadata(&mut self, path: &Path) -> Result<()> {
+        if self.path.is_some()
+            || !path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+        {
+            return Err(BioFormatsError::Format(
+                "Expected DICOM JSON before set_id".into(),
+            ));
+        }
+        let bytes = std::fs::read(path)?;
+        let root = serde_json::from_slice(&bytes).map_err(|e| {
+            BioFormatsError::Format(format!("Invalid DICOM JSON in {}: {e}", path.display()))
+        })?;
+        let tags = DicomJsonProvider::read_tags(&root)?;
+        self.add_tag_provider(DicomJsonProvider(tags))
+    }
+
     pub fn new() -> Self {
         DicomWriter {
+            providers: Vec::new(),
             path: None,
             meta: None,
             planes: Vec::new(),
@@ -3414,10 +4820,6 @@ fn write_elem_str(
     write_elem(w, group, elem, vr, &data)
 }
 
-fn write_elem_u16(w: &mut impl Write, group: u16, elem: u16, v: u16) -> std::io::Result<()> {
-    write_elem(w, group, elem, b"US", &v.to_le_bytes())
-}
-
 fn dicom_writer_bits(meta: &ImageMetadata) -> (u16, u16) {
     let allocated = match meta.pixel_type {
         PixelType::Bit => 1,
@@ -3434,13 +4836,16 @@ fn dicom_writer_bits(meta: &ImageMetadata) -> (u16, u16) {
 
 /// Generate a simple UID based on timestamp + counter.
 fn generate_uid(suffix: u32) -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
+        .map(|d| d.as_micros())
         .unwrap_or(0);
     // Root: 1.2.826.0.1 (dummy OID prefix for generated UIDs)
-    format!("1.2.826.0.1.{ts}.{suffix}")
+    format!("1.2.826.0.1.{ts}.{}.{seq}.{suffix}", std::process::id())
 }
 
 impl crate::common::writer::FormatWriter for DicomWriter {
@@ -3453,10 +4858,14 @@ impl crate::common::writer::FormatWriter for DicomWriter {
     }
 
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
-        if meta.pixel_type == PixelType::Bit {
-            return Err(BioFormatsError::Format(
-                "DICOM writer does not support PixelType::Bit".into(),
-            ));
+        if matches!(
+            meta.pixel_type,
+            PixelType::Bit | PixelType::Float32 | PixelType::Float64
+        ) {
+            return Err(BioFormatsError::Format(format!(
+                "DICOM writer does not support PixelType::{:?}",
+                meta.pixel_type
+            )));
         }
         self.meta = Some(meta.clone());
         self.planes.clear();
@@ -3477,13 +4886,20 @@ impl crate::common::writer::FormatWriter for DicomWriter {
             plane_index,
             data.len(),
         )?;
-        self.planes.push(data.to_vec());
+        let mut plane = data.to_vec();
+        let width = meta.pixel_type.bytes_per_sample();
+        if !meta.is_little_endian && width > 1 {
+            for sample in plane.chunks_exact_mut(width) {
+                sample.reverse();
+            }
+        }
+        self.planes.push(plane);
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let _path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         crate::formats::stack_writer::validate_complete("DICOM", meta, self.planes.len())?;
         if meta.size_x > u16::MAX as u32 || meta.size_y > u16::MAX as u32 {
             return Err(BioFormatsError::Format(format!(
@@ -3491,27 +4907,164 @@ impl crate::common::writer::FormatWriter for DicomWriter {
                 meta.size_x, meta.size_y
             )));
         }
-        let meta = self.meta.take().ok_or(BioFormatsError::NotInitialized)?;
-        let path = self.path.take().ok_or(BioFormatsError::NotInitialized)?;
+        let uid_study = generate_uid(1);
+        let uid_series = generate_uid(2);
+        let uid_instance = generate_uid(3);
+        let uid_sop_class = "1.2.840.10008.5.1.4.1.1.7"; // Secondary Capture
 
-        let f = File::create(&path).map_err(BioFormatsError::Io)?;
+        let mut tags = vec![
+            // Patient module
+            DicomTag::new(0x0010, 0x0010, *b"PN", "Anonymous"),
+            DicomTag::new(0x0010, 0x0020, *b"LO", "0"),
+            // Study module
+            DicomTag::new(0x0020, 0x000D, *b"UI", uid_study),
+            DicomTag::new(0x0020, 0x0010, *b"SH", "1"),
+            // Series module
+            DicomTag::new(0x0020, 0x000E, *b"UI", uid_series),
+            DicomTag::new(0x0020, 0x0011, *b"IS", "1"),
+            // SOP Common
+            DicomTag::new(0x0008, 0x0016, *b"UI", uid_sop_class),
+            DicomTag::new(0x0008, 0x0018, *b"UI", uid_instance),
+        ];
+        // Image module
+        let (bits_allocated, bits_stored) = dicom_writer_bits(meta);
+        let spp = if meta.is_rgb { meta.size_c as u16 } else { 1 };
+        let photometric = if meta.is_rgb { "RGB" } else { "MONOCHROME2" };
+        let pixel_rep: u16 = match meta.pixel_type {
+            PixelType::Int8 | PixelType::Int16 | PixelType::Int32 => 1,
+            _ => 0,
+        };
+
+        tags.push(DicomTag::new(0x0028, 0x0002, *b"US", (spp).to_le_bytes())); // SamplesPerPixel
+        tags.push(DicomTag::new(0x0028, 0x0004, *b"CS", photometric));
+        if meta.is_rgb {
+            let planar_configuration: u16 = if meta.is_interleaved { 0 } else { 1 };
+            tags.push(DicomTag::new(
+                0x0028,
+                0x0006,
+                *b"US",
+                (planar_configuration).to_le_bytes(),
+            )); // PlanarConfiguration
+        }
+        tags.push(DicomTag::new(
+            0x0028,
+            0x0010,
+            *b"US",
+            (meta.size_y as u16).to_le_bytes(),
+        )); // Rows
+        tags.push(DicomTag::new(
+            0x0028,
+            0x0011,
+            *b"US",
+            (meta.size_x as u16).to_le_bytes(),
+        )); // Columns
+        tags.push(DicomTag::new(
+            0x0028,
+            0x0100,
+            *b"US",
+            (bits_allocated).to_le_bytes(),
+        )); // BitsAllocated
+        tags.push(DicomTag::new(
+            0x0028,
+            0x0101,
+            *b"US",
+            (bits_stored).to_le_bytes(),
+        )); // BitsStored
+        tags.push(DicomTag::new(
+            0x0028,
+            0x0102,
+            *b"US",
+            (bits_stored - 1).to_le_bytes(),
+        )); // HighBit
+        tags.push(DicomTag::new(
+            0x0028,
+            0x0103,
+            *b"US",
+            (pixel_rep).to_le_bytes(),
+        )); // PixelRepresentation
+
+        if self.planes.len() > 1 {
+            tags.push(DicomTag::new(
+                0x0028,
+                0x0008,
+                *b"IS",
+                self.planes.len().to_string(),
+            )); // NumberOfFrames
+        }
+
+        let mut tags: std::collections::BTreeMap<_, _> = tags
+            .into_iter()
+            .map(|tag| ((tag.group, tag.element), tag))
+            .collect();
+        for provider in &self.providers {
+            for tag in provider.tags()? {
+                let key = (tag.group, tag.element);
+                if tag.strategy == ResolutionStrategy::Ignore && tags.contains_key(&key) {
+                    continue;
+                }
+                // The writer controls file meta, SOP class, pixel layout and pixel data.
+                if tag.group <= 2
+                    || tag.group >= 0x7fe0
+                    || matches!(
+                        key,
+                        (8, 0x16)
+                            | (0x48, 6 | 7 | 0x105 | 0x302 | 0x303)
+                            | (0x5200, 0x9230)
+                            | (0x28, 2 | 4 | 6 | 8 | 0x10 | 0x11 | 0x100..=0x103)
+                    )
+                {
+                    return Err(BioFormatsError::Format(
+                        "Supplementary tag conflicts with DICOM layout".into(),
+                    ));
+                }
+                if key == (8, 0x18) && (tag.vr != *b"UI" || tag.value.is_empty()) {
+                    return Err(BioFormatsError::Format("Invalid SOP Instance UID".into()));
+                }
+                if tag.strategy == ResolutionStrategy::Append {
+                    if let Some(existing) = tags.get_mut(&key) {
+                        if &tag.vr != b"SQ" || tag.vr != existing.vr {
+                            return Err(BioFormatsError::Format(
+                                "Only DICOM sequences can be appended".into(),
+                            ));
+                        }
+                        existing.value.extend(tag.value);
+                        continue;
+                    }
+                }
+                tags.insert(key, tag);
+            }
+        }
+        // Resolve provider failures before opening or truncating the destination.
+        for tag in tags.values_mut() {
+            tag.prepare()?;
+        }
+        let total_bytes: usize = self.planes.iter().map(|p| p.len()).sum();
+        let padded_total_bytes = u32::try_from(total_bytes)
+            .ok()
+            .and_then(|n| n.checked_add(n % 2))
+            .ok_or_else(|| {
+                BioFormatsError::Format("DICOM pixel data exceeds explicit length".into())
+            })?;
+        let f = File::create(path).map_err(BioFormatsError::Io)?;
         let mut w = BufWriter::new(f);
 
         // 128-byte preamble + DICM magic
         w.write_all(&[0u8; 128]).map_err(BioFormatsError::Io)?;
         w.write_all(b"DICM").map_err(BioFormatsError::Io)?;
 
-        let uid_study = generate_uid(1);
-        let uid_series = generate_uid(2);
-        let uid_instance = generate_uid(3);
-        let uid_sop_class = "1.2.840.10008.5.1.4.1.1.7"; // Secondary Capture
-
         // File Meta Information (group 0002)
         // First write meta elements to a buffer to compute group length
         let mut meta_buf: Vec<u8> = Vec::new();
         write_elem(&mut meta_buf, 0x0002, 0x0001, b"OB", &[0x00, 0x01]).unwrap(); // FileMetaVersion
         write_elem_str(&mut meta_buf, 0x0002, 0x0002, b"UI", uid_sop_class).unwrap(); // MediaStorageSOPClassUID
-        write_elem_str(&mut meta_buf, 0x0002, 0x0003, b"UI", &uid_instance).unwrap(); // MediaStorageSOPInstanceUID
+        write_elem(
+            &mut meta_buf,
+            0x0002,
+            0x0003,
+            b"UI",
+            &tags[&(8, 0x18)].value,
+        )
+        .unwrap(); // MediaStorageSOPInstanceUID
         write_elem_str(&mut meta_buf, 0x0002, 0x0010, b"UI", "1.2.840.10008.1.2.1").unwrap(); // TransferSyntax = Explicit VR LE
         write_elem_str(&mut meta_buf, 0x0002, 0x0012, b"UI", "1.2.826.0.1").unwrap(); // ImplementationClassUID
 
@@ -3526,60 +5079,10 @@ impl crate::common::writer::FormatWriter for DicomWriter {
         .map_err(BioFormatsError::Io)?;
         w.write_all(&meta_buf).map_err(BioFormatsError::Io)?;
 
-        // Patient module
-        write_elem_str(&mut w, 0x0010, 0x0010, b"PN", "Anonymous").map_err(BioFormatsError::Io)?;
-        write_elem_str(&mut w, 0x0010, 0x0020, b"LO", "0").map_err(BioFormatsError::Io)?;
-
-        // Study module
-        write_elem_str(&mut w, 0x0020, 0x000D, b"UI", &uid_study).map_err(BioFormatsError::Io)?;
-        write_elem_str(&mut w, 0x0020, 0x0010, b"SH", "1").map_err(BioFormatsError::Io)?;
-
-        // Series module
-        write_elem_str(&mut w, 0x0020, 0x000E, b"UI", &uid_series).map_err(BioFormatsError::Io)?;
-        write_elem_str(&mut w, 0x0020, 0x0011, b"IS", "1").map_err(BioFormatsError::Io)?;
-
-        // SOP Common
-        write_elem_str(&mut w, 0x0008, 0x0016, b"UI", uid_sop_class)
-            .map_err(BioFormatsError::Io)?;
-        write_elem_str(&mut w, 0x0008, 0x0018, b"UI", &uid_instance)
-            .map_err(BioFormatsError::Io)?;
-
-        // Image module
-        let (bits_allocated, bits_stored) = dicom_writer_bits(&meta);
-        let spp = if meta.is_rgb { meta.size_c as u16 } else { 1 };
-        let photometric = if meta.is_rgb { "RGB" } else { "MONOCHROME2" };
-        let pixel_rep: u16 = match meta.pixel_type {
-            PixelType::Int8 | PixelType::Int16 | PixelType::Int32 => 1,
-            _ => 0,
-        };
-
-        write_elem_u16(&mut w, 0x0028, 0x0002, spp).map_err(BioFormatsError::Io)?; // SamplesPerPixel
-        write_elem_str(&mut w, 0x0028, 0x0004, b"CS", photometric).map_err(BioFormatsError::Io)?;
-        if meta.is_rgb {
-            let planar_configuration = if meta.is_interleaved { 0 } else { 1 };
-            write_elem_u16(&mut w, 0x0028, 0x0006, planar_configuration)
-                .map_err(BioFormatsError::Io)?; // PlanarConfiguration
+        for tag in tags.values() {
+            tag.write(&mut w)?;
         }
-        write_elem_u16(&mut w, 0x0028, 0x0010, meta.size_y as u16).map_err(BioFormatsError::Io)?; // Rows
-        write_elem_u16(&mut w, 0x0028, 0x0011, meta.size_x as u16).map_err(BioFormatsError::Io)?; // Columns
-        write_elem_u16(&mut w, 0x0028, 0x0100, bits_allocated).map_err(BioFormatsError::Io)?; // BitsAllocated
-        write_elem_u16(&mut w, 0x0028, 0x0101, bits_stored).map_err(BioFormatsError::Io)?; // BitsStored
-        write_elem_u16(&mut w, 0x0028, 0x0102, bits_stored - 1).map_err(BioFormatsError::Io)?; // HighBit
-        write_elem_u16(&mut w, 0x0028, 0x0103, pixel_rep).map_err(BioFormatsError::Io)?; // PixelRepresentation
-
-        if self.planes.len() > 1 {
-            write_elem_str(
-                &mut w,
-                0x0028,
-                0x0008,
-                b"IS",
-                &self.planes.len().to_string(),
-            )
-            .map_err(BioFormatsError::Io)?; // NumberOfFrames
-        }
-
         // Pixel Data (7FE0,0010)
-        let total_bytes: usize = self.planes.iter().map(|p| p.len()).sum();
         w.write_all(&0x7FE0u16.to_le_bytes())
             .map_err(BioFormatsError::Io)?;
         w.write_all(&0x0010u16.to_le_bytes())
@@ -3587,8 +5090,7 @@ impl crate::common::writer::FormatWriter for DicomWriter {
         let pixel_data_vr = if bits_allocated <= 8 { b"OB" } else { b"OW" };
         w.write_all(pixel_data_vr).map_err(BioFormatsError::Io)?;
         w.write_all(&[0u8; 2]).map_err(BioFormatsError::Io)?; // reserved
-        let padded_total_bytes = total_bytes + (total_bytes % 2);
-        w.write_all(&(padded_total_bytes as u32).to_le_bytes())
+        w.write_all(&padded_total_bytes.to_le_bytes())
             .map_err(BioFormatsError::Io)?;
         for plane in &self.planes {
             w.write_all(plane).map_err(BioFormatsError::Io)?;
@@ -3598,6 +5100,9 @@ impl crate::common::writer::FormatWriter for DicomWriter {
         }
 
         w.flush().map_err(BioFormatsError::Io)?;
+        self.meta = None;
+        self.path = None;
+        self.providers.clear();
         self.planes.clear();
         Ok(())
     }
@@ -3610,6 +5115,453 @@ impl crate::common::writer::FormatWriter for DicomWriter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dicom_binary_frames_share_bytes_and_only_pad_at_end() {
+        let path = std::env::temp_dir().join(format!("bf-packed-{}.dcm", std::process::id()));
+        let mut data = vec![0; 128];
+        data.extend_from_slice(b"DICM");
+        write_elem(&mut data, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0").unwrap();
+        write_elem(&mut data, 40, 2, b"US", &1u16.to_le_bytes()).unwrap();
+        write_elem(&mut data, 40, 4, b"CS", b"MONOCHROME2 ").unwrap();
+        write_elem(&mut data, 40, 8, b"IS", b"3 ").unwrap();
+        for (tag, n) in [(16, 1u16), (17, 5), (256, 1), (257, 1), (258, 0), (259, 0)] {
+            write_elem(&mut data, 40, tag, b"US", &n.to_le_bytes()).unwrap();
+        }
+        // Three five-bit frames with values 21, 10 and 31.
+        write_elem(
+            &mut data,
+            0x7fe0,
+            16,
+            b"OB",
+            &(21u16 | (10 << 5) | (31 << 10)).to_le_bytes(),
+        )
+        .unwrap();
+        std::fs::write(&path, data).unwrap();
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 0, 1, 0, 1]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [0, 1, 0, 1, 0]);
+        assert_eq!(reader.open_bytes_region(2, 1, 0, 3, 1).unwrap(), [1, 1, 1]);
+        assert_eq!(
+            reader.open_compressed_bytes(1, 0, 0).unwrap().unwrap(),
+            [10]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dicom_partial_signed_word_preserves_native_endianness() {
+        for width in [1usize, 2, 4] {
+            for is_little_endian in [true, false] {
+                let meta = ImageMetadata {
+                    size_x: 1,
+                    size_y: 1,
+                    is_little_endian,
+                    ..Default::default()
+                };
+                let mut source = vec![0xff; width];
+                source[if is_little_endian { width - 1 } else { 0 }] = 0x0f;
+                let bits = width as u16 * 8;
+                let actual = normalize_native_pixels(
+                    source,
+                    &meta,
+                    1,
+                    bits,
+                    bits - 4,
+                    bits - 5,
+                    1,
+                    &PaletteLut::default(),
+                );
+                assert_eq!(actual, vec![0xff; width]);
+            }
+        }
+    }
+
+    #[test]
+    fn dicom_writer_integer_endianness_and_extended_metadata() {
+        use crate::common::writer::FormatWriter;
+        let dir = std::env::temp_dir().join(format!("bf_dcm_integer_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("image.dcm");
+        let mut uids = std::collections::HashSet::new();
+        for pixel_type in [PixelType::Uint16, PixelType::Uint32, PixelType::Int32] {
+            let width = pixel_type.bytes_per_sample();
+            let be = &[0x12, 0x34, 0xab, 0xcd, 0xfe, 0xdc, 0xba, 0x98][..width * 2];
+            let le = be
+                .chunks_exact(width)
+                .flat_map(|b| b.iter().rev().copied())
+                .collect::<Vec<_>>();
+            for is_little_endian in [true, false] {
+                let mut writer = DicomWriter::new();
+                writer
+                    .set_metadata(&ImageMetadata {
+                        size_x: 2,
+                        size_y: 1,
+                        pixel_type,
+                        is_little_endian,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                writer
+                    .add_tag_provider(|| {
+                        Ok(vec![
+                            DicomTag::new(0x11, 0x1010, *b"AT", [0x28, 0, 0x10, 0]),
+                            DicomTag::new(0x11, 0x1011, *b"SV", i64::MIN.to_le_bytes()),
+                            DicomTag::new(0x11, 0x1012, *b"UV", u64::MAX.to_le_bytes()),
+                        ])
+                    })
+                    .unwrap();
+                writer.set_id(&path).unwrap();
+                writer
+                    .save_bytes(0, if is_little_endian { &le } else { be })
+                    .unwrap();
+                writer.close().unwrap();
+                let mut reader = DicomReader::new();
+                reader.set_id(&path).unwrap();
+                assert_eq!(reader.metadata().pixel_type, pixel_type);
+                assert!(reader.metadata().is_little_endian);
+                assert_eq!(reader.open_bytes(0).unwrap(), le);
+                assert_eq!(
+                    reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+                    le[width..]
+                );
+                let attrs = parse_dicom(&path).unwrap();
+                assert!(uids.insert(attrs.extra["SOPInstanceUID"].clone()));
+                assert_eq!(attrs.extra["(0011,1010)"], "(0028,0010)");
+                assert_eq!(attrs.extra["(0011,1011)"], i64::MIN.to_string());
+                assert_eq!(attrs.extra["(0011,1012)"], u64::MAX.to_string());
+            }
+        }
+        let before = std::fs::read(&path).unwrap();
+        for pixel_type in [PixelType::Float32, PixelType::Float64, PixelType::Bit] {
+            let mut writer = DicomWriter::new();
+            writer.set_id(&path).unwrap();
+            assert!(writer
+                .set_metadata(&ImageMetadata {
+                    pixel_type,
+                    ..Default::default()
+                })
+                .is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn dicom_grouping_layout_uids_and_planar_rgb_positions() {
+        let dir = std::env::temp_dir().join(format!("bf_dcm_layout_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for (i, (width, bits, study, series)) in [
+            (2u16, 8u16, b"1.2 ", b"1.4 "),
+            (2, 8, b"1.2 ", b"1.4 "),
+            (2, 16, b"1.2 ", b"1.4 "),
+            (4, 8, b"1.2 ", b"1.4 "),
+            (6, 8, b"1.2 ", b"1.4 "),
+            (2, 8, b"1.8 ", b"1.4 "),
+            (2, 8, b"1.2 ", b"1.9 "),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bytes = Vec::new();
+            elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0");
+            elem_explicit(&mut bytes, 8, 0x22, b"DA", b"20261220");
+            elem_explicit(&mut bytes, 8, 0x32, b"TM", b"131415");
+            elem_explicit(&mut bytes, 0x20, 0xd, b"UI", study);
+            elem_explicit(&mut bytes, 0x20, 0xe, b"UI", series);
+            elem_explicit(
+                &mut bytes,
+                0x20,
+                0x13,
+                b"IS",
+                format!("{} ", 101 + i).as_bytes(),
+            );
+            elem_explicit(
+                &mut bytes,
+                0x20,
+                0x32,
+                b"DS",
+                format!("0\\0\\{i} ").as_bytes(),
+            );
+            elem_explicit(&mut bytes, 0x28, 4, b"CS", b"RGB ");
+            for (tag, value) in [
+                (2, 3),
+                (6, 1),
+                (0x10, 2),
+                (0x11, width),
+                (0x100, bits),
+                (0x101, bits),
+                (0x103, 0),
+            ] {
+                elem_explicit(&mut bytes, 0x28, tag, b"US", &value.to_le_bytes());
+            }
+            let data = (0..(width * 6 * bits / 8) as u8)
+                .map(|p| p + i as u8)
+                .collect::<Vec<_>>();
+            elem_explicit(&mut bytes, 0x7fe0, 0x10, b"OW", &data);
+            paths.push(dir.join(format!("{i}.dcm")));
+            std::fs::write(&paths[i], bytes).unwrap();
+        }
+        let mut reader = DicomReader::new();
+        reader.set_id(&paths[1]).unwrap();
+        assert_eq!(reader.series_count(), 4);
+        assert_eq!(reader.metadata().image_count, 2);
+        let ome = reader.ome_metadata().unwrap();
+        let planes = &ome.images[0].planes;
+        for i in 0..2 {
+            let plane = &planes[i as usize];
+            assert_eq!(
+                (plane.the_c, plane.the_z, plane.position_z),
+                (0, i, Some(i as f64))
+            );
+            assert_eq!(
+                reader.open_bytes_region(i, 1, 0, 1, 2).unwrap(),
+                [1, 3, 5, 7, 9, 11].map(|v| v + i as u8)
+            );
+        }
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn supplemental_dictionary_resolves_names_and_explicit_numbers() {
+        let tags = DicomJsonProvider::read_tags(&serde_json::json!({
+            "Patient'sAge":{"Value":"030Y"},
+            "privateLabel":{"Tag":"(0018,1030)", "Value":"Example"},
+            "INSTITUTION ADDRESS":{"Value":"Example"}
+        }))
+        .unwrap();
+        assert_eq!(tags.len(), 3);
+        assert!(tags
+            .iter()
+            .any(|t| t.group == 0x10 && t.element == 0x1010 && t.vr == *b"AS"));
+        assert!(tags
+            .iter()
+            .any(|t| t.group == 0x18 && t.element == 0x1030 && t.vr == *b"LO"));
+        assert!(tags
+            .iter()
+            .any(|t| t.group == 8 && t.element == 0x81 && t.vr == *b"ST"));
+        assert!(dicom_content_timestamp(Some("123é4567"), Some("000000")).is_none());
+    }
+
+    #[test]
+    fn grouped_dicom_routes_compressed_tiles_to_their_file() {
+        let dir = std::env::temp_dir().join(format!("bf_grouped_tiles_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.dcm"), dir.join("b.dcm")];
+        for (i, path) in paths.iter().enumerate() {
+            let mut bytes = Vec::new();
+            elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.4.50\0");
+            elem_explicit(&mut bytes, 8, 0x22, b"DA", b"20261220");
+            elem_explicit(&mut bytes, 8, 0x32, b"TM", b"131415");
+            elem_explicit(
+                &mut bytes,
+                0x20,
+                0x13,
+                b"IS",
+                if i == 0 { b"1 " } else { b"2 " },
+            );
+            elem_explicit(
+                &mut bytes,
+                0x28,
+                8,
+                b"IS",
+                if i == 0 { b"1 " } else { b"2 " },
+            );
+            for (element, value) in [
+                (0x10, 2u16),
+                (0x11, 2),
+                (2, 1),
+                (0x100, 8),
+                (0x101, 8),
+                (0x103, 0),
+            ] {
+                elem_explicit(&mut bytes, 0x28, element, b"US", &value.to_le_bytes());
+            }
+            let fragments = (0..=i)
+                .map(|local| vec![0xff, 0xd8, i as u8, local as u8])
+                .collect::<Vec<_>>();
+            elem_encapsulated_pixel_data(&mut bytes, &fragments);
+            std::fs::write(path, bytes).unwrap();
+        }
+        let mut reader = DicomReader::new();
+        reader.set_id(&paths[0]).unwrap();
+        assert_eq!(reader.metadata().image_count, 3);
+        assert_eq!(reader.tile_grid(1).unwrap().columns, 1);
+        let mut out = [0; 4];
+        assert_eq!(
+            reader
+                .open_compressed_bytes_into(1, 0, 0, &mut out)
+                .unwrap(),
+            Some(4)
+        );
+        assert_eq!(out, [255, 216, 1, 0]);
+        let CompressedExtractionSupport::Supported(info) =
+            reader.compressed_level_info(1, 0).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(info.plane_index, 1);
+        let tile = reader
+            .read_compressed_tile(1, 0, 0, 0, &[CompressedTileMode::OriginalBytes])
+            .unwrap();
+        assert_eq!(tile.plane_index, 1);
+        assert!(matches!(tile.bytes,CompressedBytes::FileRange{path,..} if path==paths[1]));
+        assert_eq!(
+            reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+            [255, 216, 0, 0]
+        );
+        assert_eq!(
+            reader.open_compressed_bytes(2, 0, 0).unwrap().unwrap(),
+            [255, 216, 1, 1]
+        );
+        assert!(reader.open_compressed_bytes(3, 0, 0).is_err());
+        for path in paths {
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn supplemental_tags_cannot_corrupt_layout_or_truncate_destination() {
+        use crate::common::writer::FormatWriter;
+        let path = std::env::temp_dir().join(format!("bf_bad_tags_{}.dcm", std::process::id()));
+        std::fs::write(&path, b"preserve").unwrap();
+        let mut duplicate = DicomTag::new(0x10, 0x10, *b"PN", "Duplicate");
+        duplicate.strategy = ResolutionStrategy::Append;
+        for tag in [
+            duplicate,
+            DicomTag::new(0x28, 0x10, *b"US", 99u16.to_le_bytes()),
+            DicomTag::new(0x7fe0, 0x10, *b"OB", [1, 2]),
+            DicomTag::new(0x48, 6, *b"UL", 2u32.to_le_bytes()),
+            DicomTag::new(0x48, 7, *b"UL", 2u32.to_le_bytes()),
+            DicomTag::new(0x48, 0x303, *b"UL", 2u32.to_le_bytes()),
+            DicomTag::new(0x11, 0x10, *b"ZZ", "Invalid"),
+            DicomTag::new(0x11, 0x10, *b"UL", [1, 2]),
+            DicomTag::new(0x11, 0x10, *b"SQ", [1]),
+            DicomTag::new(0x11, 0x10, *b"SQ", [254, 255, 0, 224, 2, 0, 0, 0, 1, 2]),
+        ] {
+            let mut writer = DicomWriter::new();
+            writer
+                .add_tag_provider(move || Ok(vec![tag.clone()]))
+                .unwrap();
+            writer
+                .set_metadata(&ImageMetadata {
+                    size_x: 2,
+                    size_y: 1,
+                    ..Default::default()
+                })
+                .unwrap();
+            writer.set_id(&path).unwrap();
+            writer.save_bytes(0, &[3, 7]).unwrap();
+            assert!(writer.close().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"preserve");
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn compressed_frames_exclude_item_headers_delimiters_and_trailing_elements() {
+        let path = std::env::temp_dir().join(format!("bf_fragment_{}.dcm", std::process::id()));
+        let mut bytes = Vec::new();
+        elem_encapsulated_pixel_data(&mut bytes, &[vec![1, 2], vec![3, 4], vec![5, 6]]);
+        bytes.extend_from_slice(b"trailing elements");
+        std::fs::write(&path, &bytes).unwrap();
+        let fragments = [20, 30, 40].map(|start| {
+            (
+                start,
+                PixelFragment {
+                    offset: start + 8,
+                    length: 2,
+                },
+            )
+        });
+        let mut reader = DicomReader::new();
+        reader.path = Some(path.clone());
+        reader.meta = Some(ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            image_count: 2,
+            ..Default::default()
+        });
+        reader.transfer_syntax = "1.2.840.10008.1.2.4.50".into();
+        reader.encapsulated = true;
+        reader.encapsulated_frames = frames_from_fragments(&fragments, &[0, 20], 2).unwrap();
+        assert_eq!(
+            reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+            [1, 2, 3, 4]
+        );
+        let mut buf = [23; 3];
+        assert!(reader
+            .open_compressed_bytes_into(0, 0, 0, &mut buf)
+            .is_err());
+        assert_eq!(buf, [23; 3]);
+        assert_eq!(
+            reader
+                .open_compressed_bytes_into(1, 0, 0, &mut buf)
+                .unwrap(),
+            Some(2)
+        );
+        assert_eq!(buf, [5, 6, 23]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn supplemental_json_and_provider_resolve_in_registration_order() {
+        use crate::common::writer::FormatWriter;
+        let path = std::env::temp_dir().join(format!("bf_tags_{}.dcm", std::process::id()));
+        let json = path.with_extension("json");
+        let mut writer = DicomWriter::new();
+        assert!(writer.set_extra_metadata(&path).is_err());
+        std::fs::write(&json, b"{").unwrap();
+        assert!(writer.set_extra_metadata(&json).is_err());
+        std::fs::write(&json, r#"{"PatientName":{"Value":"First"},"BodyPartExamined":{"Value":"BRAIN"},"ContributingEquipmentSequence":{"Sequence":{"Manufacturer":{"Value":"Example"}}}}"#).unwrap();
+        writer.set_extra_metadata(&json).unwrap();
+        writer
+            .add_tag_provider(|| {
+                let mut id = DicomTag::new(0x10, 0x20, *b"LO", "Ignored");
+                id.strategy = ResolutionStrategy::Ignore;
+                Ok(vec![
+                    id,
+                    DicomTag::new(0x10, 0x10, *b"PN", "Second"),
+                    DicomTag::new(8, 0x18, *b"UI", "1.2.3456789"),
+                ])
+            })
+            .unwrap();
+        writer
+            .set_metadata(&ImageMetadata {
+                size_x: 2,
+                size_y: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        writer.set_id(&path).unwrap();
+        assert!(writer.set_extra_metadata(&json).is_err());
+        writer.save_bytes(0, &[3, 7]).unwrap();
+        writer.close().unwrap();
+        let data = std::fs::read(&path).unwrap();
+        // Both the file meta header and dataset must use the final SOP instance UID.
+        assert_eq!(
+            data.windows(12).filter(|w| *w == b"1.2.3456789\0").count(),
+            2
+        );
+        for word in ["Second", "BRAIN ", "Example "] {
+            assert!(data.windows(word.len()).any(|w| w == word.as_bytes()));
+        }
+        for word in ["First", "Ignored", "Anonymous"] {
+            assert!(!data.windows(word.len()).any(|w| w == word.as_bytes()));
+        }
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [3, 7]);
+        std::fs::remove_file(json).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
 
     fn elem_explicit(bytes: &mut Vec<u8>, group: u16, element: u16, vr: &[u8; 2], value: &[u8]) {
         bytes.extend_from_slice(&group.to_le_bytes());
@@ -3768,6 +5720,192 @@ mod tests {
     }
 
     #[test]
+    fn dicom_wsi_sparse_focal_and_optical_positions_keep_frame_numbers() {
+        fn delimiter(out: &mut Vec<u8>, element: u16) {
+            out.extend(0xfffeu16.to_le_bytes());
+            out.extend(element.to_le_bytes());
+            out.extend(if element == 0xe000 { u32::MAX } else { 0 }.to_le_bytes());
+        }
+        fn sequence(out: &mut Vec<u8>, group: u16, element: u16) {
+            elem_explicit(out, group, element, b"SQ", &[]);
+            let n = out.len();
+            out[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!("bf_wsi_paths_{}.dcm", std::process::id()));
+        let mut bytes = Vec::new();
+        elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 0x28, 8, b"IS", b"6 ");
+        for (tag, n) in [(0x10, 1u16), (0x11, 1), (0x100, 8), (0x101, 8)] {
+            elem_explicit(&mut bytes, 0x28, tag, b"US", &n.to_le_bytes());
+        }
+        for (tag, n) in [(6, 2u32), (7, 1), (0x302, 2), (0x303, 2)] {
+            elem_explicit(&mut bytes, 0x48, tag, b"UL", &n.to_le_bytes());
+        }
+        sequence(&mut bytes, 0x5200, 0x9230);
+        // XY reversed, second frame missing its position, repeated XY at
+        // different focal planes and optical paths.
+        for (col, z, channel) in [
+            (2i32, 0, "A"),
+            (0, 0, "A"),
+            (1, 0, "A"),
+            (1, 1, "A"),
+            (2, 1, "A"),
+            (1, 0, "B"),
+        ] {
+            delimiter(&mut bytes, 0xe000);
+            if col != 0 {
+                sequence(&mut bytes, 0x48, 0x021a);
+                delimiter(&mut bytes, 0xe000);
+                elem_explicit(&mut bytes, 0x40, 0x74a, b"DS", format!("{z} ").as_bytes());
+                elem_explicit(&mut bytes, 0x48, 0x21e, b"SL", &col.to_le_bytes());
+                elem_explicit(&mut bytes, 0x48, 0x21f, b"SL", &1i32.to_le_bytes());
+                delimiter(&mut bytes, 0xe00d);
+                delimiter(&mut bytes, 0xe0dd);
+            }
+            sequence(&mut bytes, 0x48, 0x207);
+            delimiter(&mut bytes, 0xe000);
+            elem_explicit(
+                &mut bytes,
+                0x48,
+                0x106,
+                b"SH",
+                format!("{channel} ").as_bytes(),
+            );
+            delimiter(&mut bytes, 0xe00d);
+            delimiter(&mut bytes, 0xe0dd);
+            delimiter(&mut bytes, 0xe00d);
+        }
+        delimiter(&mut bytes, 0xe0dd);
+        elem_explicit(&mut bytes, 0x7fe0, 0x10, b"OB", &[11, 99, 10, 20, 21, 30]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        let m = reader.metadata();
+        assert_eq!(
+            (m.size_z, m.size_c, m.image_count, m.is_rgb),
+            (2, 2, 4, false)
+        );
+        for (p, expected) in [[10, 11], [30, 0], [20, 21], [0, 0]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(reader.open_bytes(p as u32).unwrap(), expected);
+            for (x, v) in expected.into_iter().enumerate() {
+                assert_eq!(
+                    reader
+                        .open_bytes_region(p as u32, x as u32, 0, 1, 1)
+                        .unwrap(),
+                    [v]
+                );
+                assert_eq!(
+                    reader.open_compressed_bytes(p as u32, x as u32, 0).unwrap(),
+                    (v != 0).then_some(vec![v])
+                );
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dicom_wsi_dense_focal_planes_and_unsupported_layouts() {
+        let path = std::env::temp_dir().join(format!("bf_wsi_dense_{}.dcm", std::process::id()));
+        let mut bytes = Vec::new();
+        elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 0x28, 8, b"IS", b"4 ");
+        for (tag, n) in [(0x10, 1u16), (0x11, 1), (0x100, 8), (0x101, 8)] {
+            elem_explicit(&mut bytes, 0x28, tag, b"US", &n.to_le_bytes());
+        }
+        for (tag, n) in [(6, 2u32), (7, 1), (0x303, 2)] {
+            elem_explicit(&mut bytes, 0x48, tag, b"UL", &n.to_le_bytes());
+        }
+        let depth_offset = bytes.len() - 4;
+        elem_explicit(&mut bytes, 0x7fe0, 0x10, b"OB", &[10, 11, 20, 21]);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_z, 2);
+        for (p, pixels) in [[10, 11], [20, 21]].into_iter().enumerate() {
+            assert_eq!(reader.open_bytes(p as u32).unwrap(), pixels);
+            assert_eq!(
+                reader
+                    .open_compressed_bytes(p as u32, 0, 0)
+                    .unwrap()
+                    .unwrap(),
+                [pixels[0]]
+            );
+        }
+        bytes[depth_offset] = 1;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(reader.set_id(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dicom_fragmented_jpeg_without_basic_offsets() {
+        let mut bytes = Vec::new();
+        elem_encapsulated_pixel_data(
+            &mut bytes,
+            &[
+                vec![0xff, 0xd8],
+                vec![0xff, 0xd9],
+                vec![0xff, 0xd8],
+                vec![1, 0xff, 0xd9],
+            ],
+        );
+        let parse = |data: &[u8], offsets: Vec<u64>| {
+            let mut r = std::io::Cursor::new(data);
+            r.set_position(12);
+            parse_encapsulated_pixel_data(
+                &mut r,
+                2,
+                EncapsulatedSyntax::Jpeg,
+                offsets,
+                data.len() as u64,
+            )
+        };
+        let frames = parse(&bytes, vec![]).unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].fragments.len(), 2);
+        assert_eq!(frames[1].fragments[0].offset, 48);
+        bytes[39] = 0;
+        assert!(parse(&bytes, vec![]).is_err());
+        assert!(parse(&bytes, vec![0, 21]).is_err());
+        assert_eq!(parse(&bytes, vec![0, 20]).unwrap()[1].fragments.len(), 2);
+    }
+    #[test]
+    fn dicom_wsi_planar_rgb_crop_preserves_channel_planes() {
+        let path = std::env::temp_dir().join(format!("bf_planar_{}.dcm", std::process::id()));
+        std::fs::write(&path, [1, 2, 11, 12, 21, 22, 3, 4, 13, 14, 23, 24]).unwrap();
+        let mut reader = DicomReader::new();
+        reader.path = Some(path.clone());
+        reader.meta = Some(ImageMetadata {
+            size_x: 4,
+            size_y: 1,
+            size_c: 3,
+            image_count: 1,
+            is_rgb: true,
+            is_interleaved: false,
+            ..Default::default()
+        });
+        reader.source_frame_count = 2;
+        reader.source_tile_width = 2;
+        reader.source_tile_height = 1;
+        reader.source_samples_per_pixel = 3;
+        reader.bits_allocated = 8;
+        reader.bits_stored = 8;
+        reader.planar_configuration = 1;
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 2, 1).unwrap(),
+            [2, 3, 12, 13, 22, 23]
+        );
+        assert_eq!(
+            reader.open_bytes(0).unwrap(),
+            [1, 2, 3, 4, 11, 12, 13, 14, 21, 22, 23, 24]
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn dicom_wsi_stitches_encapsulated_jpeg_tiles() {
         let dir = std::env::temp_dir().join(format!("bf_dicom_wsi_jpeg_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -3813,6 +5951,13 @@ mod tests {
         reader.set_id(&path).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (4, 2));
         assert_eq!(reader.metadata().image_count, 1);
+        assert_eq!(reader.tile_grid(0).unwrap().columns, 2);
+        assert_eq!(reader.tile_bounding_box(0, 1, 0).unwrap().x, 2);
+        assert!(reader
+            .open_compressed_bytes(0, 1, 0)
+            .unwrap()
+            .unwrap()
+            .starts_with(&[0xff, 0xd8]));
         let pixels = reader.open_bytes(0).unwrap();
         assert_eq!(pixels.len(), 8);
         for &px in &[pixels[0], pixels[1], pixels[4], pixels[5]] {
@@ -3822,6 +5967,33 @@ mod tests {
             assert!(px >= 232, "right tile pixel {px} should decode near 240");
         }
 
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(),
+            &pixels[5..7]
+        );
+        // A non-overlapping corrupt frame must not prevent a valid crop.
+        reader.encapsulated_frames[0].fragments[0].offset = u64::MAX;
+        assert_eq!(
+            reader.open_bytes_region(0, 2, 0, 2, 1).unwrap(),
+            &pixels[2..4]
+        );
+        assert!(reader.open_bytes_region(0, 0, 0, 1, 1).is_err());
+
+        reader.slide.rows.insert((0, 0), vec![(0, 1), (2, 0)]);
+        assert_eq!(reader.compressed_frame_index(0, 0, 0).unwrap(), Some(1));
+        assert_eq!(
+            reader.open_bytes_region(0, 0, 0, 2, 1).unwrap(),
+            &pixels[2..4]
+        );
+        reader.slide.rows.insert((0, 0), vec![(0, 1)]);
+        let mut untouched = [17u8; 32];
+        assert_eq!(
+            reader
+                .open_compressed_bytes_into(0, 1, 0, &mut untouched)
+                .unwrap(),
+            None
+        );
+        assert_eq!(untouched, [17u8; 32]);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
     }
@@ -3956,8 +6128,6 @@ mod tests {
             series: 7,
             instance_uid: Some("1.2.3.4.5.1".into()),
             specimen: Some("block-A".into()),
-            rows: 2,
-            columns: 2,
             ..Default::default()
         };
         let candidate = DicomGroupKey {
@@ -3982,8 +6152,7 @@ mod tests {
             instance_uid: Some("1.2.3.4.5.1".into()),
             specimen: Some("block-A".into()),
             is_wsi: true,
-            rows: 2,
-            columns: 2,
+            ..Default::default()
         };
         let candidate = DicomGroupKey {
             time: Some("130000".into()),
@@ -4016,7 +6185,748 @@ mod tests {
     }
 
     #[test]
-    fn classify_transfer_syntax_matches_java() {
+    fn dicom_rle_ignores_even_length_segment_padding() {
+        // PS3.5 G.3 pads odd-length segments with one zero byte. Java's
+        // PackbitsCodec stops at maxBytes and never reads that padding.
+        let mut data = rle_header(&[64, 68]);
+        data.extend_from_slice(&[1, 0x01, 0x03, 0]);
+        data.extend_from_slice(&[1, 0x02, 0x04, 0]);
+        assert_eq!(
+            decode_dicom_rle(&data, 1, 2, 1, 2).unwrap(),
+            vec![0x02, 0x01, 0x04, 0x03]
+        );
+        let mut short = rle_header(&[64]);
+        short.extend_from_slice(&[0, 7]);
+        assert!(decode_dicom_rle(&short, 2, 1, 1, 1).is_err());
+    }
+
+    fn native_dicom_file(
+        name: &str,
+        tags: &[(u16, u16, [u8; 2], Vec<u8>)],
+        pixels: &[u8],
+    ) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bf_dicom_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("{name}.dcm"));
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        for (group, element, vr, value) in tags {
+            elem_explicit(&mut bytes, *group, *element, vr, value);
+        }
+        if !pixels.is_empty() {
+            elem_explicit(&mut bytes, 0x7fe0, 0x0010, b"OW", pixels);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn dicom_high_bit_selects_stored_sample_bits() {
+        // BitsStored=12 with HighBit=15 keeps the samples in the top bits.
+        let mut pixels = Vec::new();
+        for v in [0xABC0u16, 0xFFF0, 0x0010, 0x0005] {
+            pixels.extend_from_slice(&v.to_le_bytes());
+        }
+        let tags = |representation: u16, high: u16| {
+            vec![
+                (0x0002, 0x0010, *b"UI", b"1.2.840.10008.1.2.1\0".to_vec()),
+                (0x0028, 0x0002, *b"US", 1u16.to_le_bytes().to_vec()),
+                (0x0028, 0x0004, *b"CS", b"MONOCHROME2 ".to_vec()),
+                (0x0028, 0x0010, *b"US", 1u16.to_le_bytes().to_vec()),
+                (0x0028, 0x0011, *b"US", 4u16.to_le_bytes().to_vec()),
+                (0x0028, 0x0100, *b"US", 16u16.to_le_bytes().to_vec()),
+                (0x0028, 0x0101, *b"US", 12u16.to_le_bytes().to_vec()),
+                (0x0028, 0x0102, *b"US", high.to_le_bytes().to_vec()),
+                (
+                    0x0028,
+                    0x0103,
+                    *b"US",
+                    representation.to_le_bytes().to_vec(),
+                ),
+            ]
+        };
+        let words = |bytes: Vec<u8>| -> Vec<u16> {
+            bytes
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect()
+        };
+        let path = native_dicom_file("highbit", &tags(0, 15), &pixels);
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            words(reader.open_bytes(0).unwrap()),
+            [0x0ABC, 0x0FFF, 0x0001, 0]
+        );
+        assert_eq!(
+            words(reader.open_bytes_region(0, 1, 0, 2, 1).unwrap()),
+            [0x0FFF, 0x0001]
+        );
+        let path = native_dicom_file("highbit_signed", &tags(1, 15), &pixels);
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            words(reader.open_bytes(0).unwrap()),
+            [0xFABC, 0xFFFF, 0x0001, 0]
+        );
+        // HighBit=BitsStored-1 keeps masking the low bits.
+        let path = native_dicom_file("highbit_low", &tags(0, 11), &pixels);
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            words(reader.open_bytes(0).unwrap()),
+            [0x0BC0, 0x0FF0, 0x0010, 5]
+        );
+        reader.close().unwrap();
+        for name in ["highbit", "highbit_signed", "highbit_low"] {
+            let dir = std::env::temp_dir().join(format!("bf_dicom_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn dicom_planar_jpeg_rgb_matches_declared_layout() {
+        let mut jpeg = Vec::new();
+        let rgb: Vec<u8> = (0..64).flat_map(|_| [250u8, 128, 5]).collect();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
+            .encode_image(&image::RgbImage::from_raw(8, 8, rgb).unwrap())
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("bf_dicom_planar_jpeg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("planar_jpeg.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(
+            &mut bytes,
+            0x0002,
+            0x0010,
+            b"UI",
+            b"1.2.840.10008.1.2.4.50\0",
+        );
+        elem_explicit(&mut bytes, 0x0028, 0x0002, b"US", &3u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0004, b"CS", b"RGB ");
+        elem_explicit(&mut bytes, 0x0028, 0x0006, b"US", &1u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0010, b"US", &8u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0011, b"US", &8u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0100, b"US", &8u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0101, b"US", &8u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0103, b"US", &0u16.to_le_bytes());
+        elem_encapsulated_pixel_data(&mut bytes, &[jpeg]);
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert!(reader.metadata().is_rgb && !reader.metadata().is_interleaved);
+        let pixels = reader.open_bytes(0).unwrap();
+        assert_eq!(pixels.len(), 192);
+        for (channel, expected) in [250i32, 128, 5].into_iter().enumerate() {
+            for &px in &pixels[channel * 64..(channel + 1) * 64] {
+                assert!(
+                    (i32::from(px) - expected).abs() <= 8,
+                    "channel {channel}: {px}"
+                );
+            }
+        }
+        let crop = reader.open_bytes_region(0, 2, 2, 2, 2).unwrap();
+        assert!(crop[..4].iter().all(|&v| v > 240) && crop[8..].iter().all(|&v| v < 16));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_implicit_dataset_and_trailing_pixel_padding() {
+        // The meta group declares Explicit VR Little Endian, but the dataset
+        // is implicit (pydicom SC_rgb_jpeg.dcm). Pixel Data also carries
+        // trailing padding (pydicom MR_small_padded.dcm).
+        fn implicit(out: &mut Vec<u8>, group: u16, element: u16, value: &[u8]) {
+            out.extend_from_slice(&group.to_le_bytes());
+            out.extend_from_slice(&element.to_le_bytes());
+            out.extend_from_slice(&(value.len() as u32).to_le_bytes());
+            out.extend_from_slice(value);
+        }
+        let dir = std::env::temp_dir().join(format!("bf_dicom_implicit_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("implicit.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.1\0");
+        implicit(&mut bytes, 0x0028, 0x0002, &1u16.to_le_bytes());
+        implicit(&mut bytes, 0x0028, 0x0004, b"MONOCHROME2 ");
+        implicit(&mut bytes, 0x0028, 0x0010, &2u16.to_le_bytes());
+        implicit(&mut bytes, 0x0028, 0x0011, &2u16.to_le_bytes());
+        implicit(&mut bytes, 0x0028, 0x0100, &8u16.to_le_bytes());
+        implicit(&mut bytes, 0x0028, 0x0101, &8u16.to_le_bytes());
+        implicit(&mut bytes, 0x0028, 0x0103, &0u16.to_le_bytes());
+        implicit(&mut bytes, 0x7fe0, 0x0010, &[1, 2, 3, 4, 0, 0, 0, 0]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_undefined_length_sequences_keep_channels_and_spacing() {
+        fn tag(out: &mut Vec<u8>, group: u16, element: u16, length: u32) {
+            out.extend_from_slice(&group.to_le_bytes());
+            out.extend_from_slice(&element.to_le_bytes());
+            out.extend_from_slice(&length.to_le_bytes());
+        }
+        fn sequence(out: &mut Vec<u8>, group: u16, element: u16) {
+            out.extend_from_slice(&group.to_le_bytes());
+            out.extend_from_slice(&element.to_le_bytes());
+            out.extend_from_slice(b"SQ\0\0");
+            out.extend_from_slice(&u32::MAX.to_le_bytes());
+        }
+        let mut tags = Vec::new();
+        // Two undefined-length optical path items, each starting with an
+        // undefined-length code sequence before the identifier.
+        sequence(&mut tags, 0x0048, 0x0105);
+        for (id, name) in [(b"1 ", b"DAPI"), (b"2 ", b"FITC")] {
+            tag(&mut tags, 0xfffe, 0xe000, u32::MAX);
+            sequence(&mut tags, 0x0022, 0x0016);
+            tag(&mut tags, 0xfffe, 0xe000, u32::MAX);
+            elem_explicit(&mut tags, 0x0008, 0x0100, b"SH", b"111741");
+            tag(&mut tags, 0xfffe, 0xe00d, 0);
+            tag(&mut tags, 0xfffe, 0xe0dd, 0);
+            elem_explicit(&mut tags, 0x0048, 0x0106, b"SH", id);
+            elem_explicit(&mut tags, 0x0048, 0x0107, b"ST", name);
+            tag(&mut tags, 0xfffe, 0xe00d, 0);
+        }
+        tag(&mut tags, 0xfffe, 0xe0dd, 0);
+        sequence(&mut tags, 0x5200, 0x9229);
+        tag(&mut tags, 0xfffe, 0xe000, u32::MAX);
+        sequence(&mut tags, 0x0028, 0x9110);
+        tag(&mut tags, 0xfffe, 0xe000, u32::MAX);
+        elem_explicit(&mut tags, 0x0028, 0x0030, b"DS", b"0.25\\0.5");
+        tag(&mut tags, 0xfffe, 0xe00d, 0);
+        tag(&mut tags, 0xfffe, 0xe0dd, 0);
+        tag(&mut tags, 0xfffe, 0xe00d, 0);
+        tag(&mut tags, 0xfffe, 0xe0dd, 0);
+
+        let dir = std::env::temp_dir().join(format!("bf_dicom_undef_sq_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("undef.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 0x0028, 0x0010, b"US", &1u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0011, b"US", &2u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0100, b"US", &8u16.to_le_bytes());
+        bytes.extend_from_slice(&tags);
+        elem_explicit(&mut bytes, 0x7fe0, 0x0010, b"OB", &[7, 9]);
+        std::fs::write(&path, bytes).unwrap();
+
+        let attrs = parse_dicom(&path).unwrap();
+        assert_eq!(attrs.channel_names, ["DAPI", "FITC"]);
+        assert_eq!(attrs.optical_ids, ["1", "2"]);
+        assert_eq!(
+            (attrs.pixel_size_x, attrs.pixel_size_y),
+            (Some(0.5), Some(0.25))
+        );
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [7, 9]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_undefined_length_sequence_item_past_eof_is_rejected_before_allocating() {
+        // A kept undefined-length sequence whose item claims ~4 GiB: the
+        // skip seeks past EOF, which must not size a value buffer.
+        let dir = std::env::temp_dir().join(format!("bf_dicom_sq_eof_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("sq_eof.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 0x0028, 0x0010, b"US", &1u16.to_le_bytes());
+        for word in [0x5200u16, 0x9229] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"SQ\0\0");
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        for word in [0xfffeu16, 0xe000] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(&0xffff_ff00u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 16]);
+        std::fs::write(&path, bytes).unwrap();
+
+        let err = parse_dicom(&path).err().expect("item past EOF");
+        assert!(matches!(err, BioFormatsError::InvalidData(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_deeply_nested_undefined_items_fail_without_exhausting_the_stack() {
+        // 100,000 nested undefined-length items take 800 KB of input; an
+        // unbounded skip aborted the process with a stack overflow.
+        let dir = std::env::temp_dir().join(format!("bf_dicom_deep_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("deep.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 0x0028, 0x0010, b"US", &2u16.to_le_bytes());
+        for word in [0x0009u16, 0x1010] {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"SQ\0\0");
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        for _ in 0..100_000 {
+            bytes.extend_from_slice(&[0xfe, 0xff, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xff]);
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let err = parse_dicom(&path).err().expect("nesting limit");
+        assert!(matches!(err, BioFormatsError::InvalidData(_)), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn slice_file(path: &Path, instance: u32, slice_location: &str, width: u16, value: u8) {
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(
+            &mut bytes,
+            8,
+            0x18,
+            b"UI",
+            format!("1.2.3.{instance}\0").as_bytes(),
+        );
+        elem_explicit(&mut bytes, 8, 0x22, b"DA", b"20261221");
+        elem_explicit(&mut bytes, 8, 0x32, b"TM", b"101010");
+        elem_explicit(&mut bytes, 0x20, 0x11, b"IS", b"1 ");
+        elem_explicit(
+            &mut bytes,
+            0x20,
+            0x13,
+            b"IS",
+            format!("{instance} ").as_bytes(),
+        );
+        if !slice_location.is_empty() {
+            elem_explicit(&mut bytes, 0x20, 0x1041, b"DS", slice_location.as_bytes());
+        }
+        elem_explicit(&mut bytes, 0x28, 4, b"CS", b"MONOCHROME2 ");
+        for (tag, v) in [
+            (2, 1),
+            (0x10, 2),
+            (0x11, width),
+            (0x100, 8),
+            (0x101, 8),
+            (0x103, 0),
+        ] {
+            elem_explicit(&mut bytes, 0x28, tag, b"US", &v.to_le_bytes());
+        }
+        elem_explicit(
+            &mut bytes,
+            0x7fe0,
+            0x10,
+            b"OB",
+            &vec![value; 2 * width as usize],
+        );
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn dicom_grouped_planes_follow_slice_location_like_java() {
+        // Java DicomFileInfo.compareTo sorts single-frame files by
+        // SliceLocation (zero when absent) before instance order. Java read
+        // equivalent 32 x 32 files as 3, 1, 2, 4. The 3-wide file keeps its
+        // own series after the selected layout.
+        let dir = std::env::temp_dir().join(format!("bf_dicom_sliceloc_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (i, (instance, location, width)) in [
+            (1, "", 2),
+            (2, "5 ", 2),
+            (3, "-4", 2),
+            (4, "5 ", 2),
+            (5, "1 ", 3),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            slice_file(
+                &dir.join(format!("{i}.dcm")),
+                instance,
+                location,
+                width,
+                i as u8 + 1,
+            );
+        }
+        let mut reader = DicomReader::new();
+        reader.set_id(&dir.join("0.dcm")).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        let planes = (0..4)
+            .map(|p| reader.open_bytes(p).unwrap()[0])
+            .collect::<Vec<_>>();
+        assert_eq!(planes, [3, 1, 2, 4]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicomdir_exposes_each_referenced_series() {
+        // Java lists IMAGE records under the preceding SERIES record's
+        // number: series 1 (two files) and series 2 (one file).
+        let dir = std::env::temp_dir().join(format!("bf_dicomdir_series_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("A")).unwrap();
+        std::fs::create_dir_all(dir.join("B")).unwrap();
+        slice_file(&dir.join("A").join("I1"), 1, "", 2, 11);
+        slice_file(&dir.join("A").join("I2"), 2, "", 2, 12);
+        slice_file(&dir.join("B").join("I1"), 1, "", 3, 21);
+        let item = |content: Vec<u8>| {
+            let mut v = vec![0xfe, 0xff, 0x00, 0xe0];
+            v.extend_from_slice(&(content.len() as u32).to_le_bytes());
+            v.extend(content);
+            v
+        };
+        let record = |kind: &[u8], tag: (u16, u16, &[u8; 2]), value: &[u8]| {
+            let mut v = Vec::new();
+            elem_explicit(&mut v, 4, 0x1430, b"CS", kind);
+            elem_explicit(&mut v, tag.0, tag.1, tag.2, value);
+            item(v)
+        };
+        let mut records = Vec::new();
+        records.extend(record(b"SERIES", (0x20, 0x11, b"IS"), b"1 "));
+        records.extend(record(b"IMAGE ", (4, 0x1500, b"CS"), b"A\\I1"));
+        records.extend(record(b"IMAGE ", (4, 0x1500, b"CS"), b"A\\I2"));
+        records.extend(record(b"SERIES", (0x20, 0x11, b"IS"), b"2 "));
+        records.extend(record(b"IMAGE ", (4, 0x1500, b"CS"), b"B\\I1"));
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 4, 0x1220, b"SQ", &records);
+        std::fs::write(dir.join("DICOMDIR"), bytes).unwrap();
+
+        let mut reader = DicomReader::new();
+        reader.set_id(&dir.join("DICOMDIR")).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.metadata().image_count, 2);
+        assert_eq!(reader.open_bytes(1).unwrap(), [12; 4]);
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [21; 6]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicomdir_single_series_layouts_follow_java_size_order() {
+        // DicomFileInfo.compareTo sorts one DICOMDIR series by size, largest
+        // first, before splitting layouts into series (WSI DICOMDIRs list the
+        // thumbnail between pyramid levels).
+        let dir = std::env::temp_dir().join(format!("bf_dicomdir_order_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        slice_file(&dir.join("I1"), 1, "", 2, 12);
+        slice_file(&dir.join("I2"), 2, "", 4, 14);
+        slice_file(&dir.join("I3"), 3, "", 3, 13);
+        let mut records = Vec::new();
+        for (kind, tag, value) in [
+            (&b"SERIES"[..], (0x20, 0x11, b"IS"), &b"1 "[..]),
+            (b"IMAGE ", (4, 0x1500, b"CS"), b"I1"),
+            (b"IMAGE ", (4, 0x1500, b"CS"), b"I2"),
+            (b"IMAGE ", (4, 0x1500, b"CS"), b"I3"),
+        ] {
+            let mut v = Vec::new();
+            elem_explicit(&mut v, 4, 0x1430, b"CS", kind);
+            elem_explicit(&mut v, tag.0, tag.1, tag.2, value);
+            records.extend_from_slice(&[0xfe, 0xff, 0x00, 0xe0]);
+            records.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            records.extend(v);
+        }
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 4, 0x1220, b"SQ", &records);
+        std::fs::write(dir.join("DICOMDIR"), bytes).unwrap();
+
+        let mut reader = DicomReader::new();
+        reader.set_id(&dir.join("DICOMDIR")).unwrap();
+        assert_eq!(reader.series_count(), 3);
+        for (series, width) in [(0, 4), (1, 3), (2, 2)] {
+            reader.set_series(series).unwrap();
+            assert_eq!(reader.metadata().size_x, width, "series {series}");
+            assert_eq!(reader.open_bytes(0).unwrap()[0], 10 + width as u8);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_jpeg2000_unsigned_codestream_with_signed_representation() {
+        // pydicom J2K_pixelrep_mismatch.dcm: 13 stored bits encoded as an
+        // unsigned codestream while PixelRepresentation is 1.
+        let values: [i16; 4] = [-2000, -1, 0, 4095];
+        let raw: Vec<u8> = values
+            .iter()
+            .flat_map(|&v| ((v as u16) & 0x1fff).to_le_bytes())
+            .collect();
+        let j2k = crate::common::codec::encode_jpeg2000(&raw, 2, 2, 1, 13, false).unwrap();
+        let dir = std::env::temp_dir().join(format!("bf_dicom_j2k_sign_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("j2k.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(
+            &mut bytes,
+            0x0002,
+            0x0010,
+            b"UI",
+            b"1.2.840.10008.1.2.4.90\0",
+        );
+        elem_explicit(&mut bytes, 0x0028, 0x0002, b"US", &1u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0004, b"CS", b"MONOCHROME2 ");
+        elem_explicit(&mut bytes, 0x0028, 0x0010, b"US", &2u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0011, b"US", &2u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0100, b"US", &16u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0101, b"US", &13u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0102, b"US", &12u16.to_le_bytes());
+        elem_explicit(&mut bytes, 0x0028, 0x0103, b"US", &1u16.to_le_bytes());
+        elem_encapsulated_pixel_data(&mut bytes, &[j2k]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        let got: Vec<i16> = reader
+            .open_bytes(0)
+            .unwrap()
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(got, values);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_wsi_concatenation_places_parts_by_frame_offset() {
+        // Two TILED_FULL parts of one 4 x 2 matrix with 2 x 2 tiles.
+        let dir = std::env::temp_dir().join(format!("bf_dicom_concat_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = [dir.join("a.dcm"), dir.join("b.dcm")];
+        for (i, path) in paths.iter().enumerate() {
+            let mut bytes = vec![0u8; 128];
+            bytes.extend_from_slice(b"DICM");
+            elem_explicit(&mut bytes, 2, 0x10, b"UI", b"1.2.840.10008.1.2.1\0");
+            elem_explicit(&mut bytes, 8, 0x22, b"DA", b"20261220");
+            elem_explicit(&mut bytes, 8, 0x32, b"TM", b"131415");
+            elem_explicit(&mut bytes, 0x20, 0x0e, b"UI", b"1.2.3.4\0");
+            elem_explicit(&mut bytes, 0x20, 0x13, b"IS", b"1 ");
+            elem_explicit(&mut bytes, 0x20, 0x9161, b"UI", b"1.2.3.5\0");
+            elem_explicit(&mut bytes, 0x20, 0x9228, b"UL", &(i as u32).to_le_bytes());
+            elem_explicit(&mut bytes, 0x28, 8, b"IS", b"1 ");
+            for (element, value) in [(0x10, 2u16), (0x11, 2), (2, 1), (0x100, 8), (0x101, 8)] {
+                elem_explicit(&mut bytes, 0x28, element, b"US", &value.to_le_bytes());
+            }
+            elem_explicit(&mut bytes, 0x48, 6, b"UL", &4u32.to_le_bytes());
+            elem_explicit(&mut bytes, 0x48, 7, b"UL", &2u32.to_le_bytes());
+            elem_explicit(&mut bytes, 0x7fe0, 0x10, b"OB", &[10 * (i as u8 + 1); 4]);
+            std::fs::write(path, bytes).unwrap();
+        }
+        for path in &paths {
+            let mut reader = DicomReader::new();
+            reader.set_id(path).unwrap();
+            let meta = reader.metadata();
+            assert_eq!((meta.size_x, meta.size_y, meta.image_count), (4, 2, 1));
+            assert_eq!(
+                reader.open_bytes(0).unwrap(),
+                [10, 10, 20, 20, 10, 10, 20, 20]
+            );
+            assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), [10, 20]);
+            assert_eq!(
+                reader.open_compressed_bytes(0, 1, 0).unwrap().unwrap(),
+                [20; 4]
+            );
+            assert_eq!(
+                reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap(),
+                [10; 4]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_segmented_and_offset_palettes_map_pixel_values() {
+        let words = |v: &[u16]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let descriptor = |entries: u16, first: u16| words(&[entries, first, 16]);
+        // Discrete 10,20,30; linear to 50 over two entries; indirect replay
+        // of the first segment (gdcm-US-ALOKA-16.dcm uses such tables).
+        let segmented = words(&[0, 3, 10, 20, 30, 1, 2, 50, 2, 1, 0, 0]);
+        let tags = vec![
+            (0x0002, 0x0010, *b"UI", b"1.2.840.10008.1.2.1\0".to_vec()),
+            (0x0028, 0x0002, *b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0004, *b"CS", b"PALETTE COLOR ".to_vec()),
+            (0x0028, 0x0010, *b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0011, *b"US", 2u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0100, *b"US", 8u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0101, *b"US", 8u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0103, *b"US", 0u16.to_le_bytes().to_vec()),
+            (0x0028, 0x1101, *b"US", descriptor(8, 0)),
+            (0x0028, 0x1102, *b"US", descriptor(8, 0)),
+            (0x0028, 0x1103, *b"US", descriptor(2, 3)),
+            (0x0028, 0x1203, *b"OW", words(&[7, 9])),
+            (0x0028, 0x1221, *b"OW", segmented.clone()),
+            (0x0028, 0x1222, *b"OW", segmented),
+        ];
+        let path = native_dicom_file("segmented_palette", &tags, &[0, 4]);
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        let lut = reader.metadata().lookup_table.clone().unwrap();
+        assert_eq!(lut.red, [10, 20, 30, 40, 50, 10, 20, 30]);
+        assert_eq!(lut.green, lut.red);
+        // FirstMapped=3: values 0..=3 map to the first entry.
+        assert_eq!(lut.blue, [7, 7, 7, 7, 9]);
+        assert_eq!(reader.open_bytes(0).unwrap(), [0, 4]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dicom_undefined_length_un_holds_implicit_vr_items() {
+        // PS3.5 6.2.2: UN with undefined length is encoded as an Implicit VR
+        // Little Endian sequence, even in an explicit-VR dataset.
+        let dir = std::env::temp_dir().join(format!("bf_dicom_un_seq_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("un.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.1\0");
+        elem_explicit(&mut bytes, 0x0009, 0x0010, b"LO", b"PRIVATE ");
+        bytes.extend_from_slice(&[
+            0x09, 0, 0x01, 0x10, b'U', b'N', 0, 0, 0xff, 0xff, 0xff, 0xff,
+        ]);
+        bytes.extend_from_slice(&[0xfe, 0xff, 0x00, 0xe0, 0xff, 0xff, 0xff, 0xff]);
+        // Implicit VR element (0008,0100) length 4.
+        bytes.extend_from_slice(&[0x08, 0, 0x00, 0x01, 4, 0, 0, 0]);
+        bytes.extend_from_slice(b"ABCD");
+        bytes.extend_from_slice(&[0xfe, 0xff, 0x0d, 0xe0, 0, 0, 0, 0]);
+        bytes.extend_from_slice(&[0xfe, 0xff, 0xdd, 0xe0, 0, 0, 0, 0]);
+        for (element, vr, value) in [
+            (0x0002u16, b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0004, b"CS", b"MONOCHROME2 ".to_vec()),
+            (0x0010, b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0011, b"US", 2u16.to_le_bytes().to_vec()),
+            (0x0100, b"US", 8u16.to_le_bytes().to_vec()),
+            (0x0101, b"US", 8u16.to_le_bytes().to_vec()),
+            (0x0103, b"US", 0u16.to_le_bytes().to_vec()),
+        ] {
+            elem_explicit(&mut bytes, 0x0028, element, vr, &value);
+        }
+        elem_explicit(&mut bytes, 0x7fe0, 0x0010, b"OB", &[7, 9]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 1));
+        assert_eq!(reader.open_bytes(0).unwrap(), [7, 9]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dicom_original_metadata_uses_java_keys() {
+        let tags = vec![
+            (0x0002, 0x0010, *b"UI", b"1.2.840.10008.1.2.1\0".to_vec()),
+            (0x0008, 0x103e, *b"LO", b"  Series A ".to_vec()),
+            (0x0009, 0x1001, *b"LO", b"private".to_vec()),
+            (0x0028, 0x0002, *b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0004, *b"CS", b"MONOCHROME2 ".to_vec()),
+            (0x0028, 0x0010, *b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0011, *b"US", 2u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0100, *b"US", 8u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0101, *b"US", 8u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0103, *b"US", 0u16.to_le_bytes().to_vec()),
+        ];
+        let path = native_dicom_file("java_keys", &tags, &[1, 2]);
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        let meta = &reader.metadata().series_metadata;
+        let get = |key: &str| match meta.get(key) {
+            Some(MetadataValue::String(v)) => v.clone(),
+            other => panic!("{key}: {other:?}"),
+        };
+        // DicomAttribute.formatTag (lower-case hex) + dictionary description.
+        assert_eq!(get("0002,0010 Transfer Syntax UID"), "1.2.840.10008.1.2.1");
+        assert_eq!(get("0008,103e Series Description"), "Series A");
+        assert_eq!(get("0009,1001"), "private");
+        assert_eq!(get("0028,0011 Columns"), "2");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dicom_unsigned_palette_first_mapped_above_32767() {
+        let words = |v: &[u16]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<u8>>();
+        let mut tags = vec![
+            (0x0002, 0x0010, *b"UI", b"1.2.840.10008.1.2.1\0".to_vec()),
+            (0x0028, 0x0002, *b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0004, *b"CS", b"PALETTE COLOR ".to_vec()),
+            (0x0028, 0x0010, *b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0011, *b"US", 1u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0100, *b"US", 16u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0101, *b"US", 16u16.to_le_bytes().to_vec()),
+            (0x0028, 0x0103, *b"US", 0u16.to_le_bytes().to_vec()),
+        ];
+        for element in 0x1101..=0x1103 {
+            tags.push((0x0028, element, *b"US", words(&[2, 40_000, 16])));
+        }
+        for element in 0x1201..=0x1203 {
+            tags.push((0x0028, element, *b"OW", words(&[7, 9])));
+        }
+        let path = native_dicom_file("palette_first_mapped_unsigned", &tags, &[0x41, 0x9c]);
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        let lut = reader.metadata().lookup_table.clone().unwrap();
+        // FirstMapped is US for unsigned data: 40000 maps to the first entry.
+        assert_eq!(lut.red.len(), 40_002);
+        assert_eq!((lut.red[0], lut.red[40_000], lut.red[40_001]), (7, 7, 9));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn dicom_big_endian_ow_bytes_are_swapped_within_words() {
+        // pydicom SC_rgb_small_odd_big_endian.dcm and OBXXXX1A_expb.dcm store
+        // 8-bit samples as OW in Explicit VR Big Endian.
+        fn be(out: &mut Vec<u8>, group: u16, element: u16, vr: &[u8; 2], value: &[u8]) {
+            out.extend_from_slice(&group.to_be_bytes());
+            out.extend_from_slice(&element.to_be_bytes());
+            out.extend_from_slice(vr);
+            if vr_has_long_length(vr) {
+                out.extend_from_slice(&[0, 0]);
+                out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            } else {
+                out.extend_from_slice(&(value.len() as u16).to_be_bytes());
+            }
+            out.extend_from_slice(value);
+        }
+        let dir = std::env::temp_dir().join(format!("bf_dicom_be_ow_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("be.dcm");
+        let mut bytes = vec![0u8; 128];
+        bytes.extend_from_slice(b"DICM");
+        elem_explicit(&mut bytes, 0x0002, 0x0010, b"UI", b"1.2.840.10008.1.2.2\0");
+        be(&mut bytes, 0x0028, 0x0002, b"US", &1u16.to_be_bytes());
+        be(&mut bytes, 0x0028, 0x0004, b"CS", b"MONOCHROME2 ");
+        be(&mut bytes, 0x0028, 0x0008, b"IS", b"2 ");
+        be(&mut bytes, 0x0028, 0x0010, b"US", &1u16.to_be_bytes());
+        be(&mut bytes, 0x0028, 0x0011, b"US", &3u16.to_be_bytes());
+        be(&mut bytes, 0x0028, 0x0100, b"US", &8u16.to_be_bytes());
+        be(&mut bytes, 0x0028, 0x0101, b"US", &8u16.to_be_bytes());
+        be(&mut bytes, 0x0028, 0x0103, b"US", &0u16.to_be_bytes());
+        be(&mut bytes, 0x7fe0, 0x0010, b"OW", &[2, 1, 4, 3, 6, 5]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = DicomReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [4, 5, 6]);
+        assert_eq!(reader.open_bytes_region(1, 1, 0, 2, 1).unwrap(), [5, 6]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_transfer_syntax_uses_complete_uids() {
+        for suffix in ["4.80", "4.100", "4.900", "50"] {
+            assert_eq!(
+                classify_transfer_syntax(&format!("1.2.840.10008.1.2.{suffix}")),
+                EncapsulatedSyntax::Unknown
+            );
+        }
+        assert_eq!(
+            classify_transfer_syntax("1.2.840.10008.1.2.1.99"),
+            EncapsulatedSyntax::Deflate
+        );
         assert_eq!(
             classify_transfer_syntax("1.2.840.10008.1.2.4.90"),
             EncapsulatedSyntax::Jpeg2000

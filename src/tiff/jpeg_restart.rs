@@ -78,6 +78,140 @@ struct JpegHeader {
     scan_start: usize,
 }
 
+/// JPEGTurboServiceImpl.initialize/getCompressedTile. Each restart interval
+/// spans a single tile row of MCUs. Only read the requested intervals.
+pub(crate) struct NdpiTiles {
+    pub grid: crate::TileGrid,
+    header: JpegHeader,
+    offset: u64,
+    length: u64,
+    markers: Vec<u64>,
+}
+
+impl NdpiTiles {
+    pub fn new(
+        file: &mut std::fs::File,
+        offset: u64,
+        length: u64,
+        markers: Vec<u64>,
+        jpeg_tables: Option<&[u8]>,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        let invalid = || BioFormatsError::Format("Invalid NDPI restart grid".into());
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end > file.metadata().map_or(0, |m| m.len()))
+        {
+            return Err(invalid());
+        }
+        let n = markers
+            .get(1)
+            .copied()
+            .unwrap_or(length)
+            .min(length)
+            .min(1 << 20);
+        let mut header = parse_ndpi_header(&read_at(file, offset, n as usize)?, jpeg_tables)
+            .ok_or_else(invalid)?;
+        let mcu_width = 8 * u32::from(header.max_h);
+        let mcu_height = 8 * u32::from(header.max_v);
+        if width == 0 || height == 0 || width.div_ceil(mcu_width) % header.restart_interval != 0 {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "NDPI restart intervals must align with MCU rows".into(),
+            ));
+        }
+        let tile_width = header.restart_interval * mcu_width;
+        let tile_height = tile_width.min(512);
+        if tile_width > u16::MAX as u32 || tile_height % mcu_height != 0 || markers.len() < 2 {
+            return Err(invalid());
+        }
+        let grid = crate::TileGrid {
+            last_size: None,
+            columns: width.div_ceil(tile_width),
+            rows: height.div_ceil(tile_height),
+            first: crate::TileBounds {
+                x: 0,
+                y: 0,
+                width: tile_width,
+                height: tile_height,
+            },
+            codec: crate::TileCodec::Jpeg,
+        };
+        header.header[header.sof_height_offset..header.sof_height_offset + 2]
+            .copy_from_slice(&(tile_height as u16).to_be_bytes());
+        header.header[header.sof_width_offset..header.sof_width_offset + 2]
+            .copy_from_slice(&(tile_width as u16).to_be_bytes());
+        Ok(Self {
+            grid,
+            header,
+            offset,
+            length,
+            markers,
+        })
+    }
+    pub fn compressed_tile(
+        &self,
+        file: &mut std::fs::File,
+        col: u32,
+        row: u32,
+    ) -> Result<Option<Vec<u8>>> {
+        self.grid.bounding_box(col, row)?;
+        let mult = self.grid.first.height / (8 * u32::from(self.header.max_v));
+        let mut data = self.header.header.clone();
+        let invalid = || BioFormatsError::Format("Invalid NDPI restart offset".into());
+        for i in 0..mult {
+            let index = (u64::from(row) * u64::from(mult) + u64::from(i))
+                .checked_mul(self.grid.columns.into())
+                .and_then(|v| v.checked_add(col.into()))
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(invalid)?;
+            if index >= self.markers.len() {
+                if i == 0 {
+                    return Ok(None);
+                }
+                break;
+            }
+            let relative = |v: u64| {
+                v.checked_sub(self.markers[0])
+                    .and_then(|d| d.checked_add(self.header.scan_start as u64))
+                    .filter(|&v| v <= self.length)
+                    .ok_or_else(invalid)
+            };
+            let start = relative(self.markers[index])?;
+            let end = self
+                .markers
+                .get(index + 1)
+                .copied()
+                .map(relative)
+                .transpose()?
+                .unwrap_or(self.length);
+            let n = end
+                .checked_sub(start)
+                .and_then(|v| v.checked_sub(2))
+                .ok_or_else(invalid)?;
+            file.seek(SeekFrom::Start(self.offset + start))?;
+            if file.take(n).read_to_end(&mut data)? as u64 != n {
+                return Err(invalid());
+            }
+            data.extend([0xff, 0xd0 + (i % 8) as u8]);
+        }
+        data.extend([0xff, 0xd9]);
+        Ok(Some(data))
+    }
+}
+
+// Keep header patch offsets in the reconstructed JPEG, but scan offsets
+// in the physical strip so table insertion never shifts the entropy data.
+fn parse_ndpi_header(bytes: &[u8], tables: Option<&[u8]>) -> Option<JpegHeader> {
+    let Some(tables) = tables else {
+        return parse_header_only(bytes);
+    };
+    let merged = merge_jpeg_tables(tables, bytes);
+    let mut header = parse_header_only(&merged)?;
+    header.scan_start = header.scan_start.checked_sub(merged.len() - bytes.len())?;
+    Some(header)
+}
+
 /// Parse only the JPEG marker segments up to and including SOS (no entropy
 /// scan). Returns the header geometry needed to build a windowed sub-JPEG.
 fn parse_header_only(jpeg: &[u8]) -> Option<JpegHeader> {
@@ -215,12 +349,8 @@ pub(crate) fn decode_rows_ndpi<R: Read + Seek>(
         .unwrap_or(HEADER_CAP)
         .min(HEADER_CAP);
     let header_len = header_len.min(strip_byte_count).max(2) as usize;
-    let mut head_buf = read_at(reader, strip_offset, header_len).ok()?;
-    // Abbreviated streams keep the tables in JPEGTables (tag 347); splice them in.
-    if let Some(tables) = jpeg_tables {
-        head_buf = merge_jpeg_tables(tables, &head_buf);
-    }
-    let hdr = parse_header_only(&head_buf)?;
+    let head_buf = read_at(reader, strip_offset, header_len).ok()?;
+    let hdr = parse_ndpi_header(&head_buf, jpeg_tables)?;
 
     let mcu_w = 8 * hdr.max_h as u32;
     let mcu_h = 8 * hdr.max_v as u32;
@@ -657,5 +787,42 @@ impl JpegRestartIndex {
         h: u32,
     ) -> Option<Result<DecodedBand>> {
         self.decode_rows(jpeg, y, h, JpegColor::Default)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ndpi_grid_rejects_cross_row_restarts_and_keeps_physical_offsets() {
+        let path = std::env::temp_dir().join(format!("bf-ndpi-restart-{}.jpg", std::process::id()));
+        // Abbreviated, one-component stream with a DRI of 16 MCUs.
+        let mut bytes = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 0, 0, 0, 1, 1, 0x11, 0, 0xff, 0xdd, 0, 4, 0, 16,
+            0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0,
+        ];
+        let scan = bytes.len() as u64;
+        bytes.extend([0x42, 0xff, 0xd0, 0x43, 0xff, 0xd9]);
+        std::fs::write(&path, &bytes).unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let tables = [0xff, 0xd8, 0xff, 0xfe, 0, 4, 1, 2, 0xff, 0xd9];
+        let mut grid = |width| {
+            NdpiTiles::new(
+                &mut file,
+                0,
+                bytes.len() as u64,
+                vec![scan, scan + 3],
+                Some(&tables),
+                width,
+                8,
+            )
+        };
+        assert!(grid(2056).is_err());
+        let tiles = grid(256).unwrap();
+        let tile = tiles.compressed_tile(&mut file, 1, 0).unwrap().unwrap();
+        assert_eq!(&tile[..8], &tables[..8]);
+        assert_eq!(tile[scan as usize + 6], 0x43);
+        std::fs::remove_file(path).unwrap();
     }
 }

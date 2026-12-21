@@ -14,13 +14,12 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
+use crate::common::region::validate_region;
 
 // ── NIfTI datatype codes ─────────────────────────────────────────────────────
 //
-// Mirrors NiftiReader.populatePixelType. Datatype 128 (RGB24) falls through to
-// case 256 in Java, so Bio-Formats reports INT8 with sizeC=3. Datatype 2304
-// also falls through to the Java default and throws.
+// NIfTI RGB24 and RGBA32 store unsigned interleaved components.
+// Java NiftiReader.populatePixelType falls through both switch cases.
 fn nifti_pixel_type(datatype: i16) -> Result<(PixelType, Option<u32>)> {
     Ok(match datatype {
         1 | 2 => (PixelType::Uint8, None),
@@ -28,7 +27,8 @@ fn nifti_pixel_type(datatype: i16) -> Result<(PixelType, Option<u32>)> {
         8 => (PixelType::Int32, None),
         16 => (PixelType::Float32, None),
         64 => (PixelType::Float64, None),
-        128 => (PixelType::Int8, Some(3)),
+        128 => (PixelType::Uint8, Some(3)),
+        2304 => (PixelType::Uint8, Some(4)),
         256 => (PixelType::Int8, None),
         512 => (PixelType::Uint16, None),
         768 => (PixelType::Uint32, None),
@@ -195,14 +195,14 @@ fn is_nifti_magic(magic: &[u8; 4]) -> bool {
     magic == b"n+1\0" || magic == b"ni1\0"
 }
 
-fn java_vox_offset(vox_offset: f32) -> Result<u64> {
-    let offset = vox_offset as i32;
-    if offset < 0 {
+fn voxel_offset(vox_offset: f32, paired: bool) -> Result<u64> {
+    if !vox_offset.is_finite() || vox_offset < 0.0 || vox_offset >= u64::MAX as f32 {
         return Err(BioFormatsError::Format(
-            "NIfTI/Analyze: negative pixel offset".into(),
+            "NIfTI/Analyze: invalid pixel offset".into(),
         ));
     }
-    Ok(offset as u64)
+    // NIfTI-1 reserves the 348-byte header and four extension bytes in .nii.
+    Ok((vox_offset as u64).max(if paired { 0 } else { 352 }))
 }
 
 fn build_metadata(hdr: &NiftiHeader) -> Result<ImageMetadata> {
@@ -210,9 +210,21 @@ fn build_metadata(hdr: &NiftiHeader) -> Result<ImageMetadata> {
     // then multiplies sizeC by the extra dims dim[5..] when nDimensions > 4.
     // In this struct hdr.dim[0..6] correspond to NIfTI dim[1..7].
     let size_x = positive_dim(hdr.dim[0], "SizeX")?;
-    let size_y = positive_dim(hdr.dim[1], "SizeY")?;
-    let mut size_z = optional_dim(hdr.dim[2], "SizeZ")?;
-    let mut size_t = optional_dim(hdr.dim[3], "SizeT")?;
+    let size_y = if hdr.ndim >= 2 {
+        positive_dim(hdr.dim[1], "SizeY")?
+    } else {
+        1
+    };
+    let size_z = if hdr.ndim >= 3 {
+        optional_dim(hdr.dim[2], "SizeZ")?
+    } else {
+        1
+    };
+    let size_t = if hdr.ndim >= 4 {
+        optional_dim(hdr.dim[3], "SizeT")?
+    } else {
+        1
+    };
 
     // extraDims = dim[5], dim[6], dim[7] → hdr.dim[4], hdr.dim[5], hdr.dim[6].
     let extra_dims = [hdr.dim[4], hdr.dim[5], hdr.dim[6]];
@@ -227,29 +239,23 @@ fn build_metadata(hdr: &NiftiHeader) -> Result<ImageMetadata> {
         }
     }
 
-    if size_z == 0 {
-        size_z = 1;
-    }
-    if size_t == 0 {
-        size_t = 1;
-    }
-
-    // Java computes imageCount = sizeZ * sizeT * sizeC BEFORE populatePixelType
-    // overrides sizeC for colour datatypes, so the colour override does not
-    // change imageCount.
+    // Dimensions above T index whole planes even for packed color data.
+    let channel_planes = size_c;
     let image_count = size_z
         .checked_mul(size_t)
         .and_then(|n| n.checked_mul(size_c))
         .ok_or_else(|| BioFormatsError::Format("NIfTI/Analyze image count overflows".into()))?;
 
-    // Pixel type; colour datatypes (128/2304) also override sizeC.
     let (pixel_type, color_size_c) = nifti_pixel_type(hdr.datatype)?;
-    if let Some(c) = color_size_c {
-        size_c = c;
+    let is_rgb = color_size_c.is_some();
+    size_c = size_c
+        .checked_mul(color_size_c.unwrap_or(1))
+        .ok_or_else(|| BioFormatsError::Format("NIfTI/Analyze sample count overflows".into()))?;
+    if hdr.datatype == 1 && hdr.bitpix == 1 {
+        return Err(BioFormatsError::UnsupportedFormat(
+            "Packed binary NIfTI samples".into(),
+        ));
     }
-
-    // Java: rgb = sizeC > 1 && imageCount == sizeZ*sizeT.
-    let is_rgb = size_c > 1 && image_count == size_z * size_t;
 
     let mut meta_map: HashMap<String, MetadataValue> = HashMap::new();
     if !hdr.descrip.is_empty() {
@@ -318,10 +324,14 @@ fn build_metadata(hdr: &NiftiHeader) -> Result<ImageMetadata> {
         size_c,
         size_t,
         pixel_type,
-        bits_per_pixel: (hdr.bitpix.max(0)) as u16,
+        bits_per_pixel: (pixel_type.bytes_per_sample() * 8) as u16,
         image_count,
-        // Java NiftiReader uses dimensionOrder "XYCZT".
-        dimension_order: DimensionOrder::XYCZT,
+        // NIfTI stores Z fastest, followed by time, then extra dimensions.
+        dimension_order: if channel_planes > 1 {
+            DimensionOrder::XYZTC
+        } else {
+            DimensionOrder::XYCZT
+        },
         is_rgb,
         is_interleaved: is_rgb,
         is_indexed: false,
@@ -356,13 +366,63 @@ fn optional_dim(value: i16, label: &str) -> Result<u32> {
 
 // ── Reader ────────────────────────────────────────────────────────────────────
 
+enum PixelStream {
+    Raw(BufReader<File>),
+    Gzip {
+        decoder: Box<flate2::read::MultiGzDecoder<BufReader<File>>>,
+        position: u64,
+    },
+}
+
+impl PixelStream {
+    fn open(path: &Path, gz: bool) -> Result<Self> {
+        let file = BufReader::new(File::open(path)?);
+        if gz {
+            Ok(Self::Gzip {
+                decoder: Box::new(flate2::read::MultiGzDecoder::new(file)),
+                position: 0,
+            })
+        } else {
+            Ok(Self::Raw(file))
+        }
+    }
+
+    fn read_at(&mut self, offset: u64, count: u64, out: &mut Vec<u8>) -> Result<()> {
+        let source: &mut dyn Read = match self {
+            Self::Raw(file) => {
+                file.seek(SeekFrom::Start(offset))?;
+                file
+            }
+            Self::Gzip { decoder, position } => {
+                let skip = offset - *position;
+                if skip > 0
+                    && std::io::copy(&mut decoder.by_ref().take(skip), &mut std::io::sink())?
+                        != skip
+                {
+                    return Err(BioFormatsError::InvalidData(
+                        "Truncated NIfTI gzip stream".into(),
+                    ));
+                }
+                *position = offset + count;
+                decoder
+            }
+        };
+        // Grow with actual input so a truncated file cannot force allocation
+        // of a large declared plane before any pixels have been read.
+        if source.take(count).read_to_end(out)? as u64 != count {
+            return Err(BioFormatsError::InvalidData("Truncated NIfTI plane".into()));
+        }
+        Ok(())
+    }
+}
+
 pub struct NiftiReader {
     axes: [Option<crate::common::orientation::Orientation>; 5],
     hdr_path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     data_path: Option<PathBuf>,
     data_offset: u64,
-    little_endian: bool,
+    stream: Option<PixelStream>,
     is_gz: bool,
 }
 
@@ -374,48 +434,56 @@ impl NiftiReader {
             meta: None,
             data_path: None,
             data_offset: 0,
-            little_endian: true,
+            stream: None,
             is_gz: false,
         }
     }
 
-    fn load_raw(&self, plane_index: u32) -> Result<Vec<u8>> {
+    fn load_region(&mut self, plane: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data_path = self
-            .data_path
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?;
-
-        let bps = meta.pixel_type.bytes_per_sample();
+        if plane >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane));
+        }
+        validate_region("NIfTI", meta.size_x, meta.size_y, x, y, w, h)?;
         let samples = if meta.is_rgb {
-            meta.size_c.max(1) as usize
+            meta.size_c / (meta.image_count / meta.size_z / meta.size_t)
         } else {
             1
         };
-        let plane_bytes = meta.size_x as usize * meta.size_y as usize * samples * bps;
-        let plane_offset = plane_index as u64 * plane_bytes as u64;
-
-        let f = File::open(data_path).map_err(BioFormatsError::Io)?;
-
-        if self.is_gz {
-            // Decompress all then seek (gzip has no random access)
-            let mut dec = flate2::read::GzDecoder::new(BufReader::new(f));
-            let mut all = Vec::new();
-            dec.read_to_end(&mut all).map_err(BioFormatsError::Io)?;
-            let start = (self.data_offset + plane_offset) as usize;
-            let end = start + plane_bytes;
-            if end > all.len() {
-                return Err(BioFormatsError::InvalidData("plane out of range".into()));
+        let pixel = u64::from(samples) * meta.pixel_type.bytes_per_sample() as u64;
+        let stride = u64::from(meta.size_x) * pixel;
+        let row = u64::from(w) * pixel;
+        let overflow = || BioFormatsError::Format("NIfTI pixel range overflows".into());
+        let start = (u64::from(plane) * u64::from(meta.size_y) + u64::from(y))
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(u64::from(x) * pixel))
+            .and_then(|v| v.checked_add(self.data_offset))
+            .ok_or_else(overflow)?;
+        start
+            .checked_add(u64::from(h - 1) * stride + row)
+            .ok_or_else(overflow)?;
+        let path = self
+            .data_path
+            .as_ref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        // Return a decoder to the cache only after a successful read.
+        let mut stream = match self.stream.take() {
+            Some(PixelStream::Gzip { position, .. }) if position > start => {
+                PixelStream::open(path, true)?
             }
-            Ok(all[start..end].to_vec())
+            Some(stream) => stream,
+            None => PixelStream::open(path, self.is_gz)?,
+        };
+        let mut out = Vec::new();
+        if row == stride {
+            stream.read_at(start, row * u64::from(h), &mut out)?;
         } else {
-            let mut f = f;
-            f.seek(SeekFrom::Start(self.data_offset + plane_offset))
-                .map_err(BioFormatsError::Io)?;
-            let mut buf = vec![0u8; plane_bytes];
-            f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-            Ok(buf)
+            for dy in 0..u64::from(h) {
+                stream.read_at(start + dy * stride, row, &mut out)?;
+            }
         }
+        self.stream = Some(stream);
+        Ok(out)
     }
 }
 
@@ -525,7 +593,12 @@ impl FormatReader for NiftiReader {
         };
         self.axes = [None; 5];
         if let Some(terms) = terms {
-            for (i, position) in [0, 1, 3].into_iter().enumerate() {
+            let z_axis = if meta.dimension_order == DimensionOrder::XYZTC {
+                2
+            } else {
+                3
+            };
+            for (i, position) in [0, 1, z_axis].into_iter().enumerate() {
                 let mut axis = Orientation::new(OrientationType::Anatomical, terms[i]);
                 if hdr.magic != [0; 4]
                     && read_f32(&hdr_bytes, 280 + i * 20, hdr.little_endian) < 0.0
@@ -538,7 +611,7 @@ impl FormatReader for NiftiReader {
 
         // Determine data file and offset
         let is_hdr = path_str.ends_with(".hdr");
-        let data_offset = java_vox_offset(hdr.vox_offset)?;
+        let data_offset = voxel_offset(hdr.vox_offset, is_hdr)?;
         let data_path = if is_hdr {
             // Java routes any '.hdr' input to a similarly named '.img' file and
             // still applies the header's vox_offset when reading planes.
@@ -559,7 +632,7 @@ impl FormatReader for NiftiReader {
         self.hdr_path = Some(path.to_path_buf());
         self.data_path = Some(data_path);
         self.data_offset = data_offset;
-        self.little_endian = hdr.little_endian;
+        self.stream = None;
         self.is_gz = is_gz;
         Ok(())
     }
@@ -569,6 +642,7 @@ impl FormatReader for NiftiReader {
         self.hdr_path = None;
         self.meta = None;
         self.data_path = None;
+        self.stream = None;
         Ok(())
     }
 
@@ -595,11 +669,8 @@ impl FormatReader for NiftiReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let count = self.meta.as_ref().map(|m| m.image_count).unwrap_or(0);
-        if plane_index >= count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        self.load_raw(plane_index)
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        self.load_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -610,14 +681,7 @@ impl FormatReader for NiftiReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let samples = if meta.is_rgb {
-            meta.size_c.max(1) as usize
-        } else {
-            1
-        };
-        crop_full_plane("NIfTI", &full, meta, samples, x, y, w, h)
+        self.load_region(plane_index, x, y, w, h)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -646,8 +710,23 @@ impl FormatReader for NiftiReader {
         img.physical_size_x = get_f("voxel_size_x_mm");
         img.physical_size_y = get_f("voxel_size_y_mm");
         img.physical_size_z = get_f("voxel_size_z_mm");
-        // Java: store.setPixelsTimeIncrement(new Time(deltaT, timeUnit)).
-        img.time_increment = get_f("time_increment");
+        if let Some(MetadataValue::String(unit)) = meta.series_metadata.get("spatial_unit") {
+            img.physical_size_x_unit = img.physical_size_x.map(|_| unit.clone());
+            img.physical_size_y_unit = img.physical_size_y.map(|_| unit.clone());
+            img.physical_size_z_unit = img.physical_size_z.map(|_| unit.clone());
+        }
+        // OmeImage represents intervals in seconds. Spectral axes do not
+        // represent intervals of time (NIfTI codes Hz, ppm and radians/s).
+        let units = match meta.series_metadata.get("xyzt_units") {
+            Some(MetadataValue::Int(code)) => *code as u8 & 0x38,
+            _ => 0,
+        };
+        img.time_increment = get_f("time_increment").and_then(|dt| match units {
+            UNITS_MSEC => Some(dt / 1_000.0),
+            UNITS_USEC => Some(dt / 1_000_000.0),
+            0 | 8 => Some(dt),
+            _ => None,
+        });
         if let Some(MetadataValue::String(d)) = meta.series_metadata.get("description") {
             img.description = Some(d.clone());
         }
@@ -748,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn rgb24_datatype_reports_int8_like_java_fallthrough() {
+    fn rgb24_samples_are_unsigned() {
         let mut buf = synthetic_header(0);
         // datatype = 128 (RGB24), bitpix = 24.
         buf[70..72].copy_from_slice(&128i16.to_le_bytes());
@@ -757,26 +836,23 @@ mod tests {
         let hdr = parse_header(&buf).unwrap();
         let meta = build_metadata(&hdr).unwrap();
 
-        assert_eq!(meta.pixel_type, PixelType::Int8);
+        assert_eq!(meta.pixel_type, PixelType::Uint8);
+        assert_eq!(meta.bits_per_pixel, 8);
         assert_eq!(meta.size_c, 3);
         assert!(meta.is_rgb);
         assert!(meta.is_interleaved);
     }
 
     #[test]
-    fn rgba32_datatype_is_unsupported_like_java_fallthrough() {
+    fn rgba32_has_four_unsigned_samples() {
         let mut buf = synthetic_header(0);
-        // Java NiftiReader case 2304 sets UINT8/sizeC=4 but has no break, so it
-        // falls through to default and throws.
         buf[70..72].copy_from_slice(&2304i16.to_le_bytes());
         buf[72..74].copy_from_slice(&32i16.to_le_bytes());
-
-        let hdr = parse_header(&buf).unwrap();
-        let err = build_metadata(&hdr).unwrap_err();
-
-        assert!(err
-            .to_string()
-            .contains("Unsupported NIfTI data type: 2304"));
+        let meta = build_metadata(&parse_header(&buf).unwrap()).unwrap();
+        assert_eq!(
+            (meta.pixel_type, meta.size_c, meta.bits_per_pixel),
+            (PixelType::Uint8, 4, 8)
+        );
     }
 
     fn tmp_path(name: &str) -> PathBuf {
@@ -894,7 +970,7 @@ mod tests {
     }
 
     #[test]
-    fn single_nii_uses_header_vox_offset_without_defaulting_to_header_end() {
+    fn single_nii_never_reads_pixels_from_header() {
         let path = tmp_path("zero_offset.nii");
         let mut bytes = synthetic_header(0);
         bytes[40..42].copy_from_slice(&2i16.to_le_bytes());
@@ -902,14 +978,85 @@ mod tests {
         bytes[44..46].copy_from_slice(&1i16.to_le_bytes());
         bytes[46..50].fill(0);
         bytes[108..112].copy_from_slice(&0f32.to_le_bytes());
+        bytes.resize(352, 0);
         bytes.extend_from_slice(&[9, 8]);
         std::fs::write(&path, bytes).unwrap();
 
         let mut reader = NiftiReader::new();
         reader.set_id(&path).unwrap();
 
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![92, 1]);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![9, 8]);
 
         let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn nifti_color_stacks_stream_forward_and_restart_for_earlier_crops() {
+        use std::io::Write;
+        for gz in [false, true] {
+            let path = tmp_path(if gz { "stack.nii.gz" } else { "stack.nii" });
+            let mut data = synthetic_header(UNITS_MM | UNITS_MSEC);
+            for (i, d) in [5i16, 3, 2, 2, 2, 2].into_iter().enumerate() {
+                data[40 + i * 2..42 + i * 2].copy_from_slice(&d.to_le_bytes());
+            }
+            data[70..72].copy_from_slice(&128i16.to_le_bytes());
+            data[72..74].copy_from_slice(&24i16.to_le_bytes());
+            data.resize(352, 0);
+            data.extend(0u8..144);
+            if gz {
+                let mut enc =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                enc.write_all(&data).unwrap();
+                data = enc.finish().unwrap();
+            }
+            std::fs::write(&path, data).unwrap();
+            let mut r = NiftiReader::new();
+            r.set_id(&path).unwrap();
+            let meta = r.metadata();
+            assert_eq!(
+                (meta.image_count, meta.size_c, meta.dimension_order),
+                (8, 6, DimensionOrder::XYZTC)
+            );
+            let ome = r.ome_metadata().unwrap();
+            let image = &ome.images[0];
+            assert_eq!(image.physical_size_x_unit.as_deref(), Some("mm"));
+            assert_eq!(image.time_increment, Some(0.0045));
+            assert_eq!(image.channels.len(), 2);
+            assert_eq!(image.channels[1].samples_per_pixel, 3);
+            assert_eq!(
+                r.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
+                [21, 22, 23, 30, 31, 32]
+            );
+            if gz {
+                assert!(matches!(
+                    r.stream,
+                    Some(PixelStream::Gzip { position: 385, .. })
+                ));
+            }
+            assert_eq!(r.open_bytes(7).unwrap(), (126u8..144).collect::<Vec<_>>());
+            assert_eq!(r.open_bytes_region(0, 0, 1, 1, 1).unwrap(), [9, 10, 11]);
+            assert!(r.open_bytes_region(0, 3, 0, 1, 1).is_err());
+            r.close().unwrap();
+            assert!(r.stream.is_none());
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn nifti_region_does_not_require_unrequested_rows() {
+        let path = tmp_path("short.nii");
+        let mut bytes = synthetic_header(UNITS_METER | UNITS_USEC);
+        bytes.resize(352, 0);
+        bytes.extend([0, 1, 2, 3]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut r = NiftiReader::new();
+        r.set_id(&path).unwrap();
+        assert_eq!(r.open_bytes_region(0, 1, 0, 3, 1).unwrap(), [1, 2, 3]);
+        assert!(r.open_bytes(0).is_err());
+        assert_eq!(
+            r.ome_metadata().unwrap().images[0].time_increment,
+            Some(0.0000045)
+        );
+        assert_eq!(r.open_bytes_region(0, 0, 0, 1, 1).unwrap(), [0]);
+        std::fs::remove_file(path).unwrap();
     }
 }

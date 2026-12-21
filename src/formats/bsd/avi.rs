@@ -494,7 +494,11 @@ fn resolve_indexed_frame(
 
 // AVI compression codec constants (from the Java AVIReader).
 const AVI_MSRLE: u32 = 1;
-const AVI_MS_VIDEO: u32 = 1296126531; // "MSVC"
+const AVI_MS_VIDEO: u32 = 1296126531; // "CRAM"
+/// Other fourccs for the same Microsoft Video 1 codec (FFmpeg's riff.c tags
+/// for AV_CODEC_ID_MSVIDEO1; FFmpeg writes "MSVC"). Java AVIReader accepts only
+/// "CRAM"; these are mapped onto AVI_MS_VIDEO when the strf header is read.
+const AVI_MS_VIDEO_ALIASES: [&[u8; 4]; 5] = [b"MSVC", b"msvc", b"cram", b"WHAM", b"wham"];
 const AVI_JPEG: u32 = 1196444237; // "MJPG"
 const AVI_Y8: u32 = 538982489; // "Y800"
 const AVI_CINEPAK: u32 = 1684633187; // "cvid"
@@ -591,6 +595,10 @@ pub struct AviReader {
     bit_count: u16,
     /// Last decoded Cinepak frame (for inter-coded strips) and its index.
     last_cinepak: Option<(u32, Vec<u8>)>,
+    /// Java AVIReader `lastImage` / `lastImageNo`: the last decoded MS Video 1
+    /// frame (decoder output layout) and its plane index (-1 = none).
+    last_image: Option<Vec<u8>>,
+    last_image_no: i64,
 }
 
 impl AviReader {
@@ -605,6 +613,8 @@ impl AviReader {
             compression: 0,
             bit_count: 24,
             last_cinepak: None,
+            last_image: None,
+            last_image_no: -1,
         }
     }
 }
@@ -634,7 +644,11 @@ impl FormatReader for AviReader {
         f.read_to_end(&mut buf).map_err(BioFormatsError::Io)?;
         let parsed = parse_avi(&buf)?;
 
-        let compression = parsed.compression_int;
+        let compression = if AVI_MS_VIDEO_ALIASES.contains(&&parsed.compression) {
+            AVI_MS_VIDEO
+        } else {
+            parsed.compression_int
+        };
         // Supported codecs: uncompressed (0), MSRLE, MS_VIDEO, JPEG/MotionJPEG, Y8.
         let supported = matches!(
             compression,
@@ -736,7 +750,7 @@ impl FormatReader for AviReader {
                 (3u32, PixelType::Uint8, true, false)
             }
         } else if compression == AVI_MS_VIDEO && bit_count == 16 {
-            // MS Video 1 16-bit RGB555 decodes to interleaved RGB888.
+            // MS Video 1 16-bit RGB555 decodes to planar (not interleaved) RGB.
             (3u32, PixelType::Uint8, true, false)
         } else if compression == AVI_MSRLE || compression == AVI_MS_VIDEO {
             if palette.is_some() {
@@ -835,7 +849,12 @@ impl FormatReader for AviReader {
         // Stored DIB scan-line stride: biWidth padded to a 4-byte boundary,
         // times bytes-per-pixel (bit_count / 8). For sub-byte (4-bit) data this
         // is unused (its own packed layout is handled separately).
-        self.stored_row = if bit_count >= 8 && bmp_width != 0 {
+        self.stored_row = if compression == 0 && bit_count == 16 && bmp_width != 0 {
+            // 16-bit DIB rows are padded to a 4-byte boundary. Java's
+            // (bmpWidth + npad) * 2 pads the pixel count instead, which
+            // overstates the stride whenever bmpWidth % 4 == 2.
+            (bmp_width as usize * 2).div_ceil(4) * 4
+        } else if bit_count >= 8 && bmp_width != 0 {
             let npad = (4 - (bmp_width as usize) % 4) % 4;
             (bmp_width as usize + npad) * (bit_count as usize / 8)
         } else {
@@ -854,6 +873,8 @@ impl FormatReader for AviReader {
         self.frame_offsets.clear();
         self.top_down = false;
         self.last_cinepak = None;
+        self.last_image = None;
+        self.last_image_no = -1;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -1045,14 +1066,49 @@ impl FormatReader for AviReader {
         }
 
         if compression == AVI_MS_VIDEO {
-            let mut raw = vec![0u8; stored_size as usize];
-            f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
+            // AVIReader.uncompress: reuse/cache the last decoded frame and feed
+            // it to the codec as options.previousImage, decoding the frames in
+            // between sequentially when it is not the immediate predecessor.
+            let no = plane_index as i64;
+            let plane = if self.last_image_no == no {
+                self.last_image.clone().unwrap_or_default()
+            } else {
+                let mut previous_image = if self.last_image_no == no - 1 {
+                    self.last_image.take()
+                } else {
+                    None
+                };
+                if previous_image.is_none() {
+                    // Java only walks forward from lastImageNo + 1; a backward
+                    // seek would reuse a later frame as the reference, so
+                    // restart from frame 0 instead.
+                    if self.last_image_no >= no {
+                        self.last_image = None;
+                        self.last_image_no = -1;
+                    }
+                    while self.last_image_no < no - 1 {
+                        self.open_bytes((self.last_image_no + 1) as u32)?;
+                    }
+                    previous_image = self.last_image.take();
+                }
+                let mut raw = vec![0u8; stored_size as usize];
+                f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
+                let buf = crate::common::codec::decompress_msvideo(
+                    &raw,
+                    width,
+                    height,
+                    bit_count as u32,
+                    previous_image.as_deref(),
+                )?;
+                self.last_image = Some(buf.clone());
+                self.last_image_no = no;
+                buf
+            };
             if bit_count == 16 {
-                // 16-bit RGB555: decoder returns interleaved RGB888 directly.
-                return crate::common::codec::decompress_msvideo(&raw, width, height, 2);
+                // 16-bit RGB555: decoder returns planar R,G,B (not interleaved).
+                return Ok(plane);
             }
             // 8-bit palettized: decoder returns an index plane.
-            let plane = crate::common::codec::decompress_msvideo(&raw, width, height, 1)?;
             if channels == 1 {
                 // indexed single-channel
                 return Ok(plane);
@@ -1159,10 +1215,14 @@ impl FormatReader for AviReader {
         let mut out = vec![0u8; plane_bytes];
 
         if bit_count == 16 {
-            // 16-bit: stored as packed 5-6-5 or similar RGB; here we read
-            // UINT16 samples and apply BGR swap. Each pixel = 1 uint16 stored,
-            // but reported as 3-channel UINT16 (one stored value per channel
-            // is not available) — fall back to broadcasting the value.
+            // 16-bit BI_RGB: each stored pixel is one little-endian RGB555
+            // value (bit 15 unused). Java AVIReader reports this as UINT16,
+            // sizeC = 3, RGB, not interleaved (interleaved = bmpBitsPerPixel
+            // != 16) and intends R,G,B order (bgrToRgb), but copies the packed
+            // shorts unsplit and misaligned. Here the data matches that
+            // metadata: three planar R,G,B UINT16 planes, each 5-bit component
+            // scaled to 0..65535.
+            let plane = width as usize * height as usize;
             for y in 0..height as usize {
                 let src_y = if top_down { y } else { height as usize - 1 - y };
                 for xpix in 0..width as usize {
@@ -1171,14 +1231,14 @@ impl FormatReader for AviReader {
                         break;
                     }
                     let v = u16::from_le_bytes([buf[s], buf[s + 1]]);
-                    // unpack 5-6-5 into per-channel 16-bit (scaled to 0..65535)
-                    let r = ((v >> 11) & 0x1f) as u32 * 65535 / 31;
-                    let g = ((v >> 5) & 0x3f) as u32 * 65535 / 63;
+                    let r = ((v >> 10) & 0x1f) as u32 * 65535 / 31;
+                    let g = ((v >> 5) & 0x1f) as u32 * 65535 / 31;
                     let b = (v & 0x1f) as u32 * 65535 / 31;
-                    let dst = (y * width as usize + xpix) * 3 * 2;
-                    out[dst..dst + 2].copy_from_slice(&(r as u16).to_le_bytes());
-                    out[dst + 2..dst + 4].copy_from_slice(&(g as u16).to_le_bytes());
-                    out[dst + 4..dst + 6].copy_from_slice(&(b as u16).to_le_bytes());
+                    let p = y * width as usize + xpix;
+                    for (c, value) in [r, g, b].into_iter().enumerate() {
+                        let dst = (c * plane + p) * 2;
+                        out[dst..dst + 2].copy_from_slice(&(value as u16).to_le_bytes());
+                    }
                 }
             }
             return Ok(out);
@@ -1218,6 +1278,25 @@ impl FormatReader for AviReader {
         let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().unwrap();
         let spp = meta.size_c as usize;
+        if !meta.is_interleaved && spp > 1 {
+            // Planar (16-bit MS Video 1 / uncompressed RGB555): crop each
+            // channel plane.
+            let plane = full.len() / spp;
+            let mut out = Vec::new();
+            for c in 0..spp {
+                out.extend(crop_full_plane(
+                    "AVI",
+                    &full[c * plane..(c + 1) * plane],
+                    meta,
+                    1,
+                    x,
+                    y,
+                    w,
+                    h,
+                )?);
+            }
+            return Ok(out);
+        }
         crop_full_plane("AVI", &full, meta, spp, x, y, w, h)
     }
 

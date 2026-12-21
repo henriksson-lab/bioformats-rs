@@ -53,15 +53,18 @@ pub fn expected_plane_len(meta: &ImageMetadata) -> Result<usize> {
             "writer image dimensions must be positive (non-zero)".into(),
         ));
     }
-    let len = meta.size_x as u64
-        * meta.size_y as u64
-        * samples_per_pixel(meta) as u64
-        * meta.pixel_type.bytes_per_sample() as u64;
-    usize::try_from(len).map_err(|_| {
-        crate::error::BioFormatsError::Format(
-            "writer expected plane byte count overflows usize".into(),
-        )
-    })
+    // A plane must be representable as one Rust slice. Narrowing or
+    // wrapping even one factor can turn an oversized input into zero.
+    (meta.size_x as usize)
+        .checked_mul(meta.size_y as usize)
+        .and_then(|n| n.checked_mul(samples_per_pixel(meta)))
+        .and_then(|n| n.checked_mul(meta.pixel_type.bytes_per_sample()))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or_else(|| {
+            crate::error::BioFormatsError::Format(
+                "writer expected plane byte count exceeds slice limit".into(),
+            )
+        })
 }
 
 /// Convert planar RGB/sample planes to interleaved sample order when Java

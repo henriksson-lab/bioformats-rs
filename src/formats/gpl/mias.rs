@@ -1468,21 +1468,21 @@ const AL3D_MAGIC_STRING: &str = "Alicona";
 const AL3D_FULL_MAGIC_STRING: &str = "AliconaImaging";
 
 pub struct AliconaReader {
-    path: Option<PathBuf>,
+    file: Option<std::io::BufReader<std::fs::File>>,
     meta: Option<ImageMetadata>,
     texture_offset: u64,
     num_bytes: usize,
-    padded_rows: bool,
+    stride: u64,
 }
 
 impl AliconaReader {
     pub fn new() -> Self {
         AliconaReader {
-            path: None,
+            file: None,
             meta: None,
             texture_offset: 0,
             num_bytes: 0,
-            padded_rows: false,
+            stride: 0,
         }
     }
 }
@@ -1498,7 +1498,7 @@ struct Al3dParseResult {
     meta: ImageMetadata,
     texture_offset: u64,
     num_bytes: usize,
-    padded_rows: bool,
+    stride: u64,
 }
 
 fn al3d_pixel_type_from_bytes(bytes: usize) -> Result<PixelType> {
@@ -1529,21 +1529,33 @@ fn parse_al3d_offset(value: &str, key: &str) -> Result<u64> {
     })
 }
 
-fn parse_al3d(path: &Path) -> Result<Al3dParseResult> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-    if data.len() < 17 {
+fn al3d_string(field: &[u8]) -> String {
+    // ISO-8859-1 fields are NUL-terminated. Also accept space padding.
+    field
+        .iter()
+        .copied()
+        .take_while(|&v| v != 0)
+        .map(char::from)
+        .collect::<String>()
+        .trim_matches(|c: char| c <= ' ')
+        .to_owned()
+}
+
+fn parse_al3d(data: &mut std::io::BufReader<std::fs::File>) -> Result<Al3dParseResult> {
+    let len = data.get_ref().metadata()?.len();
+    let mut magic = [0; 17];
+    if len < 17 {
         return Err(BioFormatsError::UnsupportedFormat(
             "AL3D file too short for magic string".into(),
         ));
     }
-    let magic = String::from_utf8_lossy(&data[..17]);
-    if magic.trim() != AL3D_FULL_MAGIC_STRING {
+    data.read_exact(&mut magic)?;
+    if al3d_string(&magic) != AL3D_FULL_MAGIC_STRING {
         return Err(BioFormatsError::UnsupportedFormat(
             "AL3D file is missing AliconaImaging magic".into(),
         ));
     }
 
-    let mut pos = 17usize;
     let mut count = 2usize;
     let mut i = 0usize;
     let mut width = 0u32;
@@ -1555,17 +1567,15 @@ fn parse_al3d(path: &Path) -> Result<Al3dParseResult> {
     let mut series_metadata = HashMap::new();
 
     while i < count {
-        let tag = data.get(pos..pos + 52).ok_or_else(|| {
-            BioFormatsError::UnsupportedFormat("AL3D tag table is truncated".into())
-        })?;
-        let key = String::from_utf8_lossy(&tag[..20])
-            .trim_matches(char::from(0))
-            .trim()
-            .to_string();
-        let value = String::from_utf8_lossy(&tag[20..50])
-            .trim_matches(char::from(0))
-            .trim()
-            .to_string();
+        let mut tag = [0; 52];
+        if len < 17 + 52 * (i as u64 + 1) {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "AL3D tag table is truncated".into(),
+            ));
+        }
+        data.read_exact(&mut tag)?;
+        let key = al3d_string(&tag[..20]);
+        let value = al3d_string(&tag[20..50]);
         series_metadata.insert(key.clone(), MetadataValue::String(value.clone()));
 
         match key.as_str() {
@@ -1583,7 +1593,6 @@ fn parse_al3d(path: &Path) -> Result<Al3dParseResult> {
             _ => {}
         }
 
-        pos += 52;
         i += 1;
     }
 
@@ -1598,42 +1607,77 @@ fn parse_al3d(path: &Path) -> Result<Al3dParseResult> {
         ));
     }
 
-    let (pixel_type, size_c, size_t, image_count, texture_offset, num_bytes, padded_rows) =
+    let icon_offset = match series_metadata.get("IconOffset") {
+        Some(MetadataValue::String(value)) => value.parse::<u64>().ok(),
+        _ => None,
+    };
+    let section_end = |offset| {
+        [Some(depth_offset), icon_offset, Some(len)]
+            .into_iter()
+            .flatten()
+            .filter(|&v| v > offset)
+            .min()
+            .unwrap_or(len)
+    };
+    let (pixel_type, size_c, image_count, texture_offset, num_bytes, stride) =
         if texture_offset != 0 {
             if image_count == 0 {
                 return Err(BioFormatsError::UnsupportedFormat(
                     "AL3D file has zero image planes".into(),
                 ));
             }
-            let divisor = (width as u64)
-                .checked_mul(height as u64)
-                .and_then(|v| v.checked_mul(image_count as u64))
+            let stride = u64::from(width).next_multiple_of(8);
+            let rows = u64::from(height) * u64::from(image_count);
+            let block = stride.checked_mul(rows).ok_or_else(|| {
+                BioFormatsError::Format("AL3D byte-depth divisor overflows".into())
+            })?;
+            let available = section_end(texture_offset)
+                .checked_sub(texture_offset)
                 .ok_or_else(|| {
-                    BioFormatsError::Format("AL3D byte-depth divisor overflows".into())
+                    BioFormatsError::UnsupportedFormat("AL3D texture payload is missing".into())
                 })?;
-            if data.len() as u64 <= texture_offset || divisor == 0 {
+            // Every texture byte plane has independently aligned rows.
+            // Avoid guessing the precision of partial byte planes.
+            let num_bytes = if available.is_multiple_of(block) {
+                available / block
+            } else {
+                // Keep the legacy diagnostic for unknown byte depths.
+                let estimate = available / (u64::from(width) * rows);
+                al3d_pixel_type_from_bytes(estimate as usize)?;
                 return Err(BioFormatsError::UnsupportedFormat(
-                    "AL3D texture payload is missing".into(),
+                    "AL3D pixel payload does not match padded rows".into(),
                 ));
-            }
-            let num_bytes = ((data.len() as u64 - texture_offset) / divisor) as usize;
-            let pixel_type = al3d_pixel_type_from_bytes(num_bytes)?;
-            let size_c = if has_c { 3 } else { 1 };
-            let size_t = image_count / size_c;
+            };
+            let pixel_type = al3d_pixel_type_from_bytes(num_bytes as usize)?;
+            let size_c = if has_c && image_count.is_multiple_of(3) {
+                3
+            } else {
+                1
+            };
             (
                 pixel_type,
                 size_c,
-                size_t,
                 image_count,
                 texture_offset,
-                num_bytes,
-                true,
+                num_bytes as usize,
+                stride,
             )
         } else {
-            (PixelType::Float32, 1, 1, 1, depth_offset, 4, false)
+            let bytes = u64::from(width) * 4;
+            let aligned = bytes.next_multiple_of(8);
+            // Preserve legacy tightly packed depth data when the section
+            // exactly matches it. Standard depth scanlines align to 8 bytes.
+            let stride = if bytes.checked_mul(u64::from(height))
+                == section_end(depth_offset).checked_sub(depth_offset)
+            {
+                bytes
+            } else {
+                aligned
+            };
+            (PixelType::Float32, 1, 1, depth_offset, 4, stride)
         };
-
-    let mut meta = ImageMetadata {
+    let size_t = image_count / size_c;
+    let meta = ImageMetadata {
         size_x: width,
         size_y: height,
         size_z: 1,
@@ -1655,37 +1699,33 @@ fn parse_al3d(path: &Path) -> Result<Al3dParseResult> {
         modulo_c: None,
         modulo_t: None,
     };
-    if meta.size_t == 0 {
-        meta.size_t = 1;
-    }
-
-    let pad = if padded_rows {
-        (8 - (width % 8)) % 8
+    let row_bytes = u64::from(width)
+        * if pixel_type == PixelType::Float32 {
+            4
+        } else {
+            1
+        };
+    let byte_planes = if pixel_type == PixelType::Float32 {
+        1
     } else {
-        0
+        num_bytes as u64
     };
-    let plane_size = (width as u64)
-        .checked_add(pad as u64)
-        .and_then(|v| v.checked_mul(height as u64))
-        .and_then(|v| v.checked_mul(num_bytes as u64))
-        .ok_or_else(|| BioFormatsError::Format("AL3D padded plane size overflows".into()))?;
-    let required_len =
-        texture_offset
-            .checked_add(plane_size.checked_mul(image_count as u64).ok_or_else(|| {
-                BioFormatsError::Format("AL3D pixel payload size overflows".into())
-            })?)
-            .ok_or_else(|| BioFormatsError::Format("AL3D file size overflows".into()))?;
-    if (data.len() as u64) < required_len {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "AL3D pixel payload is shorter than declared ({} < {required_len})",
-            data.len()
-        )));
+    let required_len = stride
+        .checked_mul(height as u64)
+        .and_then(|v| v.checked_mul(byte_planes))
+        .and_then(|v| v.checked_mul(image_count as u64))
+        .and_then(|v| texture_offset.checked_add(v - (stride - row_bytes)))
+        .ok_or_else(|| BioFormatsError::Format("AL3D pixel payload size overflows".into()))?;
+    if texture_offset < 17 + 52 * count as u64 || section_end(texture_offset) < required_len {
+        return Err(BioFormatsError::UnsupportedFormat(
+            "AL3D pixel payload is outside its declared section".into(),
+        ));
     }
     Ok(Al3dParseResult {
         meta,
         texture_offset,
         num_bytes,
-        padded_rows,
+        stride,
     })
 }
 
@@ -1703,21 +1743,23 @@ impl FormatReader for AliconaReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let parsed = parse_al3d(path)?;
-        self.path = Some(path.to_path_buf());
+        self.close()?;
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let parsed = parse_al3d(&mut file)?;
+        self.file = Some(file);
         self.texture_offset = parsed.texture_offset;
         self.num_bytes = parsed.num_bytes;
-        self.padded_rows = parsed.padded_rows;
+        self.stride = parsed.stride;
         self.meta = Some(parsed.meta);
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.file = None;
         self.meta = None;
         self.texture_offset = 0;
         self.num_bytes = 0;
-        self.padded_rows = false;
+        self.stride = 0;
         Ok(())
     }
 
@@ -1744,96 +1786,7 @@ impl FormatReader for AliconaReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let path = self
-            .path
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?
-            .clone();
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-
-        let width = meta.size_x as usize;
-        let height = meta.size_y as usize;
-        let pad = if self.padded_rows {
-            (8 - (width % 8)) % 8
-        } else {
-            0
-        };
-        let padded_row = width + pad;
-        let plane_samples = padded_row
-            .checked_mul(height)
-            .ok_or_else(|| BioFormatsError::Format("AL3D padded plane size overflows".into()))?;
-        let plane_stride = plane_samples.checked_mul(self.num_bytes).ok_or_else(|| {
-            BioFormatsError::Format("AL3D padded plane byte size overflows".into())
-        })?;
-        let plane_offset = self
-            .texture_offset
-            .checked_add(
-                (plane_index as u64)
-                    .checked_mul(plane_stride as u64)
-                    .ok_or_else(|| BioFormatsError::Format("AL3D plane offset overflows".into()))?,
-            )
-            .ok_or_else(|| BioFormatsError::Format("AL3D plane offset overflows".into()))?;
-        let plane_bytes = width
-            .checked_mul(height)
-            .and_then(|v| v.checked_mul(self.num_bytes))
-            .ok_or_else(|| BioFormatsError::Format("AL3D plane byte size overflows".into()))?;
-
-        if meta.pixel_type == PixelType::Float32 {
-            let mut buf = vec![0u8; plane_bytes];
-            f.seek(SeekFrom::Start(plane_offset))
-                .map_err(BioFormatsError::Io)?;
-            for row in 0..height {
-                let dst = row * width * self.num_bytes;
-                f.read_exact(&mut buf[dst..dst + width * self.num_bytes])
-                    .map_err(BioFormatsError::Io)?;
-                if pad > 0 && row + 1 < height {
-                    f.seek(SeekFrom::Current((pad * self.num_bytes) as i64))
-                        .map_err(BioFormatsError::Io)?;
-                }
-            }
-            return Ok(buf);
-        }
-
-        let mut planar = vec![0u8; plane_bytes];
-        for byte_index in 0..self.num_bytes {
-            let byte_plane_offset = plane_offset
-                .checked_add(
-                    (byte_index as u64)
-                        .checked_mul(plane_samples as u64)
-                        .ok_or_else(|| {
-                            BioFormatsError::Format("AL3D byte-plane offset overflows".into())
-                        })?,
-                )
-                .ok_or_else(|| {
-                    BioFormatsError::Format("AL3D byte-plane offset overflows".into())
-                })?;
-            f.seek(SeekFrom::Start(byte_plane_offset))
-                .map_err(BioFormatsError::Io)?;
-            for row in 0..height {
-                let dst = byte_index * width * height + row * width;
-                f.read_exact(&mut planar[dst..dst + width])
-                    .map_err(BioFormatsError::Io)?;
-                if pad > 0 && row + 1 < height {
-                    f.seek(SeekFrom::Current(pad as i64))
-                        .map_err(BioFormatsError::Io)?;
-                }
-            }
-        }
-
-        if self.num_bytes == 1 {
-            return Ok(planar);
-        }
-        let mut buf = vec![0u8; plane_bytes];
-        let samples = width * height;
-        for i in 0..samples {
-            for j in 0..self.num_bytes {
-                buf[i * self.num_bytes + j] = planar[samples * j + i];
-            }
-        }
-        Ok(buf)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -1844,9 +1797,96 @@ impl FormatReader for AliconaReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("AL3D", &full, meta, 1, x, y, w, h)
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        crate::common::region::validate_region("AL3D", meta.size_x, meta.size_y, x, y, w, h)?;
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let bpp = self.num_bytes;
+        let depth = meta.pixel_type == PixelType::Float32;
+        let planes = if depth { 1 } else { bpp };
+        let row_len = (w as usize)
+            .checked_mul(bpp)
+            .ok_or_else(|| BioFormatsError::Format("AL3D row size overflows".into()))?;
+        let len = row_len
+            .checked_mul(h as usize)
+            .ok_or_else(|| BioFormatsError::Format("AL3D region size overflows".into()))?;
+        let mut out = vec![0; len];
+        let mut scratch = if planes > 1 {
+            vec![0; w as usize]
+        } else {
+            Vec::new()
+        };
+        // Full padded extents were checked during parsing. Samples in each
+        // texture byte plane run from least to most significant byte.
+        for byte in 0..planes {
+            let block = u64::from(plane_index) * planes as u64 + byte as u64;
+            let first_row = block * u64::from(meta.size_y) + u64::from(y);
+            let start = self.texture_offset
+                + first_row * self.stride
+                + u64::from(x) * (bpp / planes) as u64;
+            file.seek(SeekFrom::Start(start))?;
+            for (row, dst) in out.chunks_exact_mut(row_len).enumerate() {
+                if row > 0 {
+                    file.seek_relative(self.stride as i64 - (row_len / planes) as i64)?;
+                }
+                if planes == 1 {
+                    file.read_exact(dst)?;
+                } else {
+                    file.read_exact(&mut scratch)?;
+                    for (sample, &value) in dst.chunks_exact_mut(bpp).zip(&scratch) {
+                        sample[byte] = value;
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        use crate::common::ome_metadata::{get_physical_size, OmeObjective};
+        let meta = self.meta.as_ref()?;
+        let mut ome = OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.first_mut()?;
+        let number = |name| match meta.series_metadata.get(name) {
+            Some(MetadataValue::String(s)) => s.parse::<f64>().ok().filter(|v| v.is_finite()),
+            _ => None,
+        };
+        let size = |name| {
+            number(name)
+                .and_then(|value| get_physical_size(value, Some("m")))
+                .map(|p| p.0)
+        };
+        image.physical_size_x = size("PixelSizeXMeter");
+        image.physical_size_y = size("PixelSizeYMeter");
+        image.instrument_ref = Some(0);
+        image.objective_ref = Some(0);
+        let mut instrument = OmeInstrument {
+            id: Some("Instrument:0".into()),
+            objectives: vec![OmeObjective {
+                id: Some("Objective:0:0".into()),
+                calibrated_magnification: number("Magnification"),
+                working_distance: number("WorkingDistance"),
+                correction: Some("Other".into()),
+                immersion: Some("Other".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        if let Some(voltage) = number("Voltage") {
+            instrument.detectors.push(OmeDetector {
+                id: Some("Detector:0:0".into()),
+                detector_type: Some("Other".into()),
+                ..Default::default()
+            });
+            if let Some(channel) = image.channels.first_mut() {
+                channel.detector_ref = Some("Detector:0:0".into());
+                channel.detector_settings_voltage = Some(voltage);
+            }
+        }
+        ome.instruments = vec![instrument];
+        Some(ome)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1859,12 +1899,124 @@ impl FormatReader for AliconaReader {
     }
 }
 
+#[cfg(test)]
+mod alicona_tests {
+    use super::*;
+    fn fixture(name: &str, tags: &[(&str, &str)], payload: &[u8]) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("bf-alicona-{}-{name}.al3d", std::process::id()));
+        let mut bytes = b"AliconaImaging\0\r\n".to_vec();
+        let count = tags.len().to_string();
+        let offset = (17 + (tags.len() + 2) * 52).to_string();
+        for (key, value) in [("Version", "1"), ("TagCount", count.as_str())]
+            .into_iter()
+            .chain(tags.iter().copied())
+        {
+            let value = if value == "offset" {
+                offset.as_str()
+            } else {
+                value
+            };
+            let mut field = [0; 52];
+            field[..key.len()].copy_from_slice(key.as_bytes());
+            field[20..20 + value.len()].copy_from_slice(value.as_bytes());
+            field[50..].copy_from_slice(b"\r\n");
+            bytes.extend_from_slice(&field);
+        }
+        bytes.extend_from_slice(payload);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn alicona_depth_rows_align_in_bytes_and_keep_raw_samples() {
+        let samples = [1.0f32, 2., 3., -1., 4., 5., 3.0e15];
+        let payload = samples
+            .iter()
+            .flat_map(|f| f.to_le_bytes())
+            .collect::<Vec<_>>();
+        let path = fixture(
+            "depth",
+            &[
+                ("Cols", "3"),
+                ("Rows", "2"),
+                ("DepthImageOffset", "offset"),
+                ("PixelSizeXMeter", "0.000002"),
+                ("PixelSizeYMeter", "0.000003"),
+                ("Voltage", "12"),
+                ("Magnification", "25"),
+            ],
+            &payload,
+        );
+        let mut reader = AliconaReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(),
+            payload[20..]
+        );
+        assert_eq!(
+            reader.open_bytes(0).unwrap(),
+            [&payload[..12], &payload[16..]].concat()
+        );
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].physical_size_x, Some(2.));
+        assert_eq!(ome.images[0].physical_size_y, Some(3.));
+        assert_eq!(
+            ome.images[0].channels[0].detector_settings_voltage,
+            Some(12.)
+        );
+        assert_eq!(
+            ome.instruments[0].objectives[0].calibrated_magnification,
+            Some(25.)
+        );
+        reader.close().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn alicona_texture_planes_have_independent_row_padding() {
+        let mut payload = Vec::new();
+        for i in 0..6u8 {
+            for j in 0..2u8 {
+                let v = 10 * i + 3 * j;
+                payload.extend_from_slice(&[v, v + 1, v + 2, 0, 0, 0, 0, 0]);
+            }
+        }
+        let path = fixture(
+            "texture",
+            &[
+                ("Cols", "3"),
+                ("Rows", "2"),
+                ("NumberOfPlanes", "3"),
+                ("TexturePtr", "1"),
+                ("TextureImageOffset", "offset"),
+            ],
+            &payload,
+        );
+        let mut reader = AliconaReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_c, 3);
+        assert_eq!(reader.metadata().pixel_type, PixelType::Uint16);
+        assert_eq!(
+            reader.open_bytes_region(2, 1, 0, 2, 2).unwrap(),
+            [41, 51, 42, 52, 44, 54, 45, 55]
+        );
+        assert_eq!(
+            reader.open_bytes(1).unwrap(),
+            [20, 30, 21, 31, 22, 32, 23, 33, 24, 34, 25, 35]
+        );
+        assert!(reader.open_bytes_region(2, 2, 0, 2, 1).is_err());
+        assert!(reader.set_id(&path.with_extension("missing")).is_err());
+        assert_eq!(reader.series_count(), 0);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
 // ── FeiSerReader ──────────────────────────────────────────────────────────────
 
 /// FEI SER format: electron-microscopy image series from TEM/STEM systems.
-/// Magic: bytes 0-1 == 0x97 0x01 (series file signature).
+/// Series identifier 0x0197 follows the byte-order marker.
 pub struct FeiSerReader {
-    path: Option<PathBuf>,
+    file: Option<std::fs::File>,
     meta: Option<ImageMetadata>,
     data_offsets: Vec<u64>,
 }
@@ -1872,7 +2024,7 @@ pub struct FeiSerReader {
 impl FeiSerReader {
     pub fn new() -> Self {
         FeiSerReader {
-            path: None,
+            file: None,
             meta: None,
             data_offsets: Vec::new(),
         }
@@ -1887,6 +2039,7 @@ impl Default for FeiSerReader {
 
 #[derive(Debug)]
 struct SerParseResult {
+    file: std::fs::File,
     meta: ImageMetadata,
     data_offsets: Vec<u64>,
 }
@@ -1895,29 +2048,6 @@ const SER_MAGIC: u16 = 0x0197;
 const SER_2D_IMAGE_DATA_TYPE: u32 = 0x4122;
 const SER_LONG_OFFSET_VERSION: u16 = 0x0220;
 const SER_2D_ELEMENT_HEADER_LEN: u64 = 50;
-
-fn read_u16_le(data: &[u8], offset: usize, label: &str) -> Result<u16> {
-    let bytes = data.get(offset..offset + 2).ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!("FEI SER header is too short for {label}"))
-    })?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
-
-fn read_u32_le(data: &[u8], offset: usize, label: &str) -> Result<u32> {
-    let bytes = data.get(offset..offset + 4).ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!("FEI SER header is too short for {label}"))
-    })?;
-    Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
-}
-
-fn read_u64_le(data: &[u8], offset: usize, label: &str) -> Result<u64> {
-    let bytes = data.get(offset..offset + 8).ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!("FEI SER header is too short for {label}"))
-    })?;
-    Ok(u64::from_le_bytes([
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-    ]))
-}
 
 fn ser_pixel_type(dtype: u16) -> Result<PixelType> {
     match dtype {
@@ -1935,145 +2065,131 @@ fn ser_pixel_type(dtype: u16) -> Result<PixelType> {
     }
 }
 
-fn parse_ser_element_header(data: &[u8], offset: u64) -> Result<(u32, u32, PixelType, u64)> {
-    let offset_usize = usize::try_from(offset)
-        .map_err(|_| BioFormatsError::Format("FEI SER element offset overflows".into()))?;
-    let end = offset
-        .checked_add(SER_2D_ELEMENT_HEADER_LEN)
-        .ok_or_else(|| BioFormatsError::Format("FEI SER element header offset overflows".into()))?;
-    if end > data.len() as u64 {
+fn parse_ser(path: &Path) -> Result<SerParseResult> {
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    if len < 28 {
         return Err(BioFormatsError::UnsupportedFormat(
-            "FEI SER image element header is shorter than declared".into(),
+            "FEI SER header is too short".into(),
         ));
     }
-    let dtype = read_u16_le(data, offset_usize + 40, "element pixel type")?;
-    let width = read_u32_le(data, offset_usize + 42, "element width")?;
-    let height = read_u32_le(data, offset_usize + 46, "element height")?;
-    if width == 0 || height == 0 {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "FEI SER image element has zero image dimensions".into(),
-        ));
+    let mut prefix = [0; 2];
+    file.read_exact(&mut prefix)?;
+    // FEI writes II. Also accept MM exports and older prefixless inputs.
+    match &prefix {
+        b"II" => read_ser::<byteorder::LittleEndian>(file, len, true),
+        b"MM" => read_ser::<byteorder::BigEndian>(file, len, false),
+        [0x97, 0x01] => {
+            file.rewind()?;
+            read_ser::<byteorder::LittleEndian>(file, len, true)
+        }
+        _ => Err(BioFormatsError::UnsupportedFormat(
+            "FEI SER invalid byte order or identifier".into(),
+        )),
     }
-    Ok((width, height, ser_pixel_type(dtype)?, end))
 }
 
-fn parse_ser(path: &Path) -> Result<SerParseResult> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-    if data.len() < 28 {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "FEI SER header is too short for safe image decoding".to_string(),
-        ));
-    }
-    let series_id = read_u16_le(&data, 0, "series id")?;
-    if series_id != SER_MAGIC {
+fn read_ser<E: byteorder::ByteOrder>(
+    mut file: std::fs::File,
+    len: u64,
+    little_endian: bool,
+) -> Result<SerParseResult> {
+    use byteorder::ReadBytesExt;
+    if file.read_u16::<E>()? != SER_MAGIC {
         return Err(BioFormatsError::UnsupportedFormat(
             "FEI SER header is missing 0x0197 magic".into(),
         ));
     }
-    let version = read_u16_le(&data, 2, "series version")?;
-    let data_type_id = read_u32_le(&data, 4, "data type id")?;
+    let version = file.read_u16::<E>()?;
+    let data_type_id = file.read_u32::<E>()?;
     if data_type_id != SER_2D_IMAGE_DATA_TYPE {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "FEI SER only supports 2D image data elements, found type 0x{data_type_id:04x}"
         )));
     }
-    let tag_type_id = read_u32_le(&data, 8, "tag type id")?;
-    let total = read_u32_le(&data, 12, "total element count")?;
-    let valid = read_u32_le(&data, 16, "valid element count")?;
+    let tag_type_id = file.read_u32::<E>()?;
+    let total = file.read_u32::<E>()?;
+    let valid = file.read_u32::<E>()?;
     if total == 0 || valid == 0 || valid > total {
         return Err(BioFormatsError::UnsupportedFormat(
             "FEI SER header has invalid element counts".into(),
         ));
     }
-
-    let (offset_array_offset, number_dimensions_offset) = if version >= SER_LONG_OFFSET_VERSION {
-        (read_u64_le(&data, 20, "offset array offset")?, 28usize)
+    let offset_size = if version >= SER_LONG_OFFSET_VERSION {
+        8
     } else {
-        (
-            read_u32_le(&data, 20, "offset array offset")? as u64,
-            24usize,
-        )
+        4
     };
-    let number_dimensions = read_u32_le(&data, number_dimensions_offset, "dimension count")?;
+    let read_offset = |r: &mut dyn Read| -> std::io::Result<u64> {
+        if offset_size == 8 {
+            r.read_u64::<E>()
+        } else {
+            r.read_u32::<E>().map(u64::from)
+        }
+    };
+    let table = read_offset(&mut file)?;
+    let number_dimensions = file.read_u32::<E>()?;
     if number_dimensions > 16 {
         return Err(BioFormatsError::UnsupportedFormat(
             "FEI SER header has implausible dimension count".into(),
         ));
     }
-    if offset_array_offset == 0 || offset_array_offset >= data.len() as u64 {
+    let header_end = file.stream_position()?;
+    if table < header_end || table > len || u64::from(valid) * offset_size > len - table {
         return Err(BioFormatsError::UnsupportedFormat(
-            "FEI SER offset array is missing or outside the file".into(),
+            "FEI SER offset array is missing or shorter than declared".into(),
         ));
     }
-
-    let offset_size = if version >= SER_LONG_OFFSET_VERSION {
-        8u64
-    } else {
-        4u64
-    };
-    let offset_array_bytes = (valid as u64)
-        .checked_mul(offset_size)
-        .ok_or_else(|| BioFormatsError::Format("FEI SER offset array size overflows".into()))?;
-    let offset_array_end = offset_array_offset
-        .checked_add(offset_array_bytes)
-        .ok_or_else(|| BioFormatsError::Format("FEI SER offset array end overflows".into()))?;
-    if offset_array_end > data.len() as u64 {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "FEI SER offset array is shorter than declared".into(),
-        ));
-    }
-
-    let mut data_offsets = Vec::with_capacity(valid as usize);
-    let base = usize::try_from(offset_array_offset)
-        .map_err(|_| BioFormatsError::Format("FEI SER offset array offset overflows".into()))?;
-    for i in 0..valid as usize {
-        let entry_offset = base + i * offset_size as usize;
-        let element_offset = if offset_size == 8 {
-            read_u64_le(&data, entry_offset, "element offset")?
-        } else {
-            read_u32_le(&data, entry_offset, "element offset")? as u64
-        };
-        if element_offset == 0 || element_offset >= data.len() as u64 {
+    let table_end = table + u64::from(valid) * offset_size;
+    file.seek(SeekFrom::Start(table))?;
+    let mut data_offsets = Vec::new();
+    let mut offsets = std::io::BufReader::new(&mut file);
+    for _ in 0..valid {
+        let start = read_offset(&mut offsets)?;
+        if start < header_end || start > len || SER_2D_ELEMENT_HEADER_LEN > len - start {
             return Err(BioFormatsError::UnsupportedFormat(
-                "FEI SER image element offset is missing or outside the file".into(),
+                "FEI SER image element offset is outside the file".into(),
             ));
         }
-        data_offsets.push(element_offset);
+        data_offsets.push(start);
     }
 
-    let (width, height, pixel_type, first_payload_offset) =
-        parse_ser_element_header(&data, data_offsets[0])?;
-    let plane_bytes = (width as u64)
-        .checked_mul(height as u64)
-        .and_then(|n| n.checked_mul(pixel_type.bytes_per_sample() as u64))
-        .ok_or_else(|| BioFormatsError::Format("FEI SER plane size overflows".into()))?;
-    let first_payload_end = first_payload_offset
-        .checked_add(plane_bytes)
-        .ok_or_else(|| BioFormatsError::Format("FEI SER payload end overflows".into()))?;
-    if first_payload_end > data.len() as u64 {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "FEI SER image payload is shorter than declared".into(),
-        ));
-    }
-    for &offset in data_offsets.iter().skip(1) {
-        let (frame_w, frame_h, frame_pixel_type, payload_offset) =
-            parse_ser_element_header(&data, offset)?;
-        if frame_w != width || frame_h != height || frame_pixel_type != pixel_type {
+    // Only the final ten bytes of each 2D calibration header describe the
+    // image layout. Never load the pixel array while validating metadata.
+    let mut layout = None;
+    for offset in &mut data_offsets {
+        file.seek(SeekFrom::Start(*offset + 40))?;
+        let mut header = [0; 10];
+        file.read_exact(&mut header)?;
+        let pt = ser_pixel_type(E::read_u16(&header))?;
+        let w = E::read_u32(&header[2..]);
+        let h = E::read_u32(&header[6..]);
+        if w == 0 || h == 0 {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "FEI SER image element has zero image dimensions".into(),
+            ));
+        }
+        let current = (w, h, pt);
+        if layout.is_some_and(|first| first != current) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "FEI SER mixed image element dimensions or pixel types are not supported".into(),
             ));
         }
-        let payload_end = payload_offset
-            .checked_add(plane_bytes)
-            .ok_or_else(|| BioFormatsError::Format("FEI SER payload end overflows".into()))?;
-        if payload_end > data.len() as u64 {
+        layout = Some(current);
+        let payload = *offset + SER_2D_ELEMENT_HEADER_LEN;
+        let bytes = (u64::from(w) * u64::from(h))
+            .checked_mul(pt.bytes_per_sample() as u64)
+            .ok_or_else(|| BioFormatsError::Format("FEI SER plane size overflows".into()))?;
+        if bytes > len - payload || (*offset < table_end && payload + bytes > table) {
             return Err(BioFormatsError::UnsupportedFormat(
-                "FEI SER image payload is shorter than declared".into(),
+                "FEI SER image payload is shorter than declared or overlaps offset array".into(),
             ));
         }
+        *offset = payload;
     }
-
+    let (width, height, pixel_type) = layout.expect("valid element count is positive");
     let mut meta = simple_meta(width, height, valid, pixel_type);
+    meta.is_little_endian = little_endian;
     meta.series_metadata.insert(
         "format".to_string(),
         MetadataValue::String("FEI SER".to_string()),
@@ -2090,7 +2206,11 @@ fn parse_ser(path: &Path) -> Result<SerParseResult> {
         "ser_number_dimensions".to_string(),
         MetadataValue::Int(number_dimensions as i64),
     );
-    Ok(SerParseResult { meta, data_offsets })
+    Ok(SerParseResult {
+        file,
+        meta,
+        data_offsets,
+    })
 }
 
 impl FormatReader for FeiSerReader {
@@ -2103,19 +2223,22 @@ impl FormatReader for FeiSerReader {
     }
 
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
-        header.len() >= 2 && header[0] == 0x97 && header[1] == 0x01
+        header.starts_with(b"II\x97\x01")
+            || header.starts_with(b"MM\x01\x97")
+            || header.starts_with(b"\x97\x01")
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        self.close()?;
         let parsed = parse_ser(path)?;
-        self.path = Some(path.to_path_buf());
+        self.file = Some(parsed.file);
         self.meta = Some(parsed.meta);
         self.data_offsets = parsed.data_offsets;
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.file = None;
         self.meta = None;
         self.data_offsets.clear();
         Ok(())
@@ -2145,29 +2268,7 @@ impl FormatReader for FeiSerReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let path = self
-            .path
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?
-            .clone();
-        let offset = *self
-            .data_offsets
-            .get(plane_index as usize)
-            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-        let payload_offset = offset
-            .checked_add(SER_2D_ELEMENT_HEADER_LEN)
-            .ok_or_else(|| BioFormatsError::Format("FEI SER payload offset overflows".into()))?;
-        let plane_bytes =
-            meta.size_x as usize * meta.size_y as usize * meta.pixel_type.bytes_per_sample();
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(payload_offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -2178,13 +2279,93 @@ impl FormatReader for FeiSerReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("FEI SER", &full, meta, 1, x, y, w, h)
+        let payload = *self
+            .data_offsets
+            .get(plane_index as usize)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+        crate::common::region::validate_region("FEI SER", meta.size_x, meta.size_y, x, y, w, h)?;
+        let bps = meta.pixel_type.bytes_per_sample() as u64;
+        let length = usize::try_from(u64::from(w) * u64::from(h) * bps)
+            .map_err(|_| BioFormatsError::Format("FEI SER region size overflows".into()))?;
+        let mut out = vec![0; length];
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let start = payload + (u64::from(y) * u64::from(meta.size_x) + u64::from(x)) * bps;
+        let stride = u64::from(meta.size_x) * bps;
+        crate::common::io::read_raw_rows(file, start, stride, length / h as usize, &mut out)?;
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        self.open_bytes(plane_index)
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let (w, h) = (meta.size_x.min(256), meta.size_y.min(256));
+        self.open_bytes_region(
+            plane_index,
+            (meta.size_x - w) / 2,
+            (meta.size_y - h) / 2,
+            w,
+            h,
+        )
+    }
+}
+
+#[cfg(test)]
+mod fei_ser_tests {
+    use super::*;
+    use byteorder::{BigEndian, LittleEndian, WriteBytesExt};
+    fn check<E: byteorder::ByteOrder>(prefix: &[u8], version: u16) {
+        let path =
+            std::env::temp_dir().join(format!("bf_ser_{}_{}.ser", std::process::id(), version));
+        let mut data = prefix.to_vec();
+        for v in [SER_MAGIC, version] {
+            data.write_u16::<E>(v).unwrap();
+        }
+        for v in [0x4122, 0x4152, 1, 1] {
+            data.write_u32::<E>(v).unwrap();
+        }
+        if version == 0x220 {
+            data.write_u64::<E>(64).unwrap()
+        } else {
+            data.write_u32::<E>(64).unwrap()
+        }
+        data.write_u32::<E>(0).unwrap();
+        data.resize(64, 0);
+        if version == 0x220 {
+            data.write_u64::<E>(96).unwrap()
+        } else {
+            data.write_u32::<E>(96).unwrap()
+        }
+        data.resize(96 + 40, 0);
+        data.write_u16::<E>(2).unwrap();
+        data.write_u32::<E>(3).unwrap();
+        data.write_u32::<E>(2).unwrap();
+        for i in 1..=6 {
+            data.write_u16::<E>(i).unwrap();
+        }
+        std::fs::write(&path, &data).unwrap();
+        let mut r = FeiSerReader::new();
+        assert!(r.is_this_type_by_bytes(&data));
+        r.set_id(&path).unwrap();
+        assert_eq!(r.metadata().is_little_endian, prefix != b"MM");
+        assert_eq!(r.open_bytes(0).unwrap(), data[146..]);
+        assert_eq!(
+            r.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
+            [&data[148..152], &data[154..158]].concat()
+        );
+        std::fs::write(&path, &data[..157]).unwrap();
+        assert!(r.set_id(&path).is_err());
+        assert!(matches!(
+            r.open_bytes(0),
+            Err(BioFormatsError::NotInitialized)
+        ));
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn fei_ser_offsets_and_endian() {
+        check::<LittleEndian>(b"II", 0x210);
+        check::<LittleEndian>(b"II", 0x220);
+        check::<BigEndian>(b"MM", 0x220);
+        check::<LittleEndian>(b"", 0x210);
     }
 }
 

@@ -12,7 +12,6 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
-use crate::common::region::crop_full_plane;
 use crate::common::writer::FormatWriter;
 
 // ---- header parsing ---------------------------------------------------------
@@ -286,20 +285,24 @@ fn make_sane_dimension_order(order: &str) -> DimensionOrder {
     }
 }
 
-fn pixel_type_from_ics(significant_bits: u8, format: &str, sign: &str) -> PixelType {
-    match (significant_bits, format, sign) {
-        (1, _, _) => PixelType::Bit,
-        (8, _, "signed") => PixelType::Int8,
-        (8, _, _) => PixelType::Uint8,
-        (16, _, "signed") => PixelType::Int16,
-        (16, _, _) => PixelType::Uint16,
-        (32, "real", _) => PixelType::Float32,
-        (32, _, "signed") => PixelType::Int32,
-        (32, _, _) => PixelType::Uint32,
-        // Java pixelTypeFromBytes(8, ...) returns DOUBLE for any 8-byte type,
-        // so a 64-bit integer maps to Float64 (there is no Int64 pixel type).
-        (64, _, _) => PixelType::Float64,
-        _ => PixelType::Uint8,
+fn pixel_type_from_ics(storage_bits: u8, format: &str, sign: &str) -> Result<PixelType> {
+    let unsupported = || {
+        BioFormatsError::UnsupportedFormat(format!(
+            "ICS unsupported {storage_bits}-bit {format} samples"
+        ))
+    };
+    match (storage_bits, format, sign) {
+        (32, "real", _) => Ok(PixelType::Float32),
+        (64, "real", _) => Ok(PixelType::Float64),
+        (_, "real" | "complex", _) => Err(unsupported()),
+        (1, _, _) => Ok(PixelType::Bit),
+        (8, _, "signed") => Ok(PixelType::Int8),
+        (8, _, _) => Ok(PixelType::Uint8),
+        (16, _, "signed") => Ok(PixelType::Int16),
+        (16, _, _) => Ok(PixelType::Uint16),
+        (32, _, "signed") => Ok(PixelType::Int32),
+        (32, _, _) => Ok(PixelType::Uint32),
+        _ => Err(unsupported()),
     }
 }
 
@@ -332,6 +335,11 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
     for (axis, &sz) in axes.iter().zip(sizes.iter()) {
         match axis.as_str() {
             "bits" => {
+                if sz > 64 {
+                    return Err(BioFormatsError::UnsupportedFormat(format!(
+                        "ICS sample width {sz}"
+                    )));
+                }
                 bits_per_pixel = sz;
                 while bits_per_pixel % 8 != 0 {
                     bits_per_pixel += 1;
@@ -352,7 +360,9 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
                 if size_t == 0 {
                     size_t = sz;
                 } else {
-                    size_t *= sz;
+                    size_t = size_t.checked_mul(sz).ok_or_else(|| {
+                        BioFormatsError::InvalidData("ICS T axis overflow".into())
+                    })?;
                 }
                 if !dim_order.contains('T') {
                     dim_order.push('T');
@@ -363,7 +373,9 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
                 if size_c == 0 {
                     size_c = sz;
                 } else {
-                    size_c *= sz;
+                    size_c = size_c.checked_mul(sz).ok_or_else(|| {
+                        BioFormatsError::InvalidData("ICS channel count overflow".into())
+                    })?;
                 }
                 // storedRGB / rgb depend on whether channel axis preceded X.
                 stored_rgb = size_x == 0;
@@ -403,7 +415,7 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
         8
     };
 
-    let pixel_type = pixel_type_from_ics(sig, &hdr.format, &hdr.sign);
+    let pixel_type = pixel_type_from_ics(sig, &hdr.format, &hdr.sign)?;
 
     let _ = stored_rgb;
 
@@ -473,10 +485,15 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
     }
 
     // imageCount = sizeZ * sizeT, times sizeC only when not RGB.
-    let mut image_count = size_z * size_t;
-    if !is_rgb {
-        image_count *= size_c;
+    if size_x == 0 || size_y == 0 {
+        return Err(BioFormatsError::InvalidData(
+            "ICS requires non-zero X and Y sizes".into(),
+        ));
     }
+    let image_count = size_z
+        .checked_mul(size_t)
+        .and_then(|n| n.checked_mul(if is_rgb { 1 } else { size_c }))
+        .ok_or_else(|| BioFormatsError::InvalidData("ICS plane count overflow".into()))?;
 
     Ok(ImageMetadata {
         size_x,
@@ -485,7 +502,11 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
         size_c,
         size_t,
         pixel_type,
-        bits_per_pixel: (sig).into(),
+        bits_per_pixel: if hdr.significant_bits > 0 && hdr.significant_bits <= sig {
+            hdr.significant_bits.into()
+        } else {
+            sig.into()
+        },
         image_count,
         dimension_order,
         is_rgb,
@@ -504,7 +525,100 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
 
 // ---- reader -----------------------------------------------------------------
 
+/// A single decoded window allows forward reads across planes and repeated
+/// small crops without retaining a complete uncompressed stack.
+struct GzipWindow {
+    decoder: flate2::read::MultiGzDecoder<File>,
+    start: usize,
+    bytes: Vec<u8>,
+}
+
+struct IcsPixels {
+    file: File,
+    offset: u64,
+    length: usize,
+    compressed: bool,
+    window: Option<GzipWindow>,
+}
+
+impl IcsPixels {
+    fn read_gzip(&mut self, mut start: usize, mut out: &mut [u8]) -> std::io::Result<()> {
+        const WINDOW: usize = 1024 * 1024;
+        if self.window.as_ref().is_none_or(|win| start < win.start) {
+            self.file.seek(SeekFrom::Start(self.offset))?;
+            self.window = Some(GzipWindow {
+                decoder: flate2::read::MultiGzDecoder::new(self.file.try_clone()?),
+                start: 0,
+                bytes: Vec::new(),
+            });
+        }
+        let win = self.window.as_mut().unwrap();
+        while !out.is_empty() {
+            let end = win.start + win.bytes.len();
+            if start >= end {
+                let skip = (start - end) as u64;
+                if skip > 0
+                    && std::io::copy(
+                        &mut Read::by_ref(&mut win.decoder).take(skip),
+                        &mut std::io::sink(),
+                    )? != skip
+                {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                win.start = start;
+                win.bytes.resize(WINDOW.min(self.length - start), 0);
+                win.decoder.read_exact(&mut win.bytes)?;
+                if start + win.bytes.len() == self.length {
+                    // Verify the gzip checksum when the last window is loaded.
+                    let _ = win.decoder.read(&mut [0])?;
+                }
+            }
+            let bytes = &win.bytes[start - win.start..];
+            let n = bytes.len().min(out.len());
+            out[..n].copy_from_slice(&bytes[..n]);
+            start += n;
+            out = &mut out[n..];
+        }
+        Ok(())
+    }
+
+    fn read_at(&mut self, start: usize, out: &mut [u8]) -> Result<()> {
+        if start
+            .checked_add(out.len())
+            .is_none_or(|end| end > self.length)
+        {
+            return Err(BioFormatsError::InvalidData(
+                "ICS pixel span exceeds declared image".into(),
+            ));
+        }
+        if self.compressed {
+            match self.read_gzip(start, out) {
+                Ok(()) => return Ok(()),
+                Err(err) => {
+                    self.window = None;
+                    // Some raw files falsely declare gzip. Only retry as raw
+                    // when the entire stored payload fits that layout exactly.
+                    if self.file.metadata()?.len().checked_sub(self.offset)
+                        != Some(self.length as u64)
+                    {
+                        return Err(err.into());
+                    }
+                    self.compressed = false;
+                }
+            }
+        }
+        let at = self
+            .offset
+            .checked_add(start as u64)
+            .ok_or_else(|| BioFormatsError::InvalidData("ICS offset overflow".into()))?;
+        self.file.seek(SeekFrom::Start(at))?;
+        self.file.read_exact(out)?;
+        Ok(())
+    }
+}
+
 pub struct IcsReader {
+    pixels: Option<IcsPixels>,
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     header: Option<IcsHeader>,
@@ -513,6 +627,7 @@ pub struct IcsReader {
 impl IcsReader {
     pub fn new() -> Self {
         IcsReader {
+            pixels: None,
             path: None,
             meta: None,
             header: None,
@@ -551,17 +666,6 @@ impl IcsReader {
         } else {
             Ok(ics_path.to_path_buf())
         }
-    }
-
-    fn normalize_endianness(&self, mut buf: Vec<u8>) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let bps = meta.pixel_type.bytes_per_sample();
-        if !meta.is_little_endian && bps > 1 {
-            for chunk in buf.chunks_exact_mut(bps) {
-                chunk.reverse();
-            }
-        }
-        Ok(buf)
     }
 
     fn plane_coords(meta: &ImageMetadata, plane_index: u32) -> (u32, u32, u32) {
@@ -658,62 +762,6 @@ impl IcsReader {
         index
     }
 
-    fn data_payload(&self) -> Result<Vec<u8>> {
-        let hdr = self
-            .header
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let ics_path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data_path = Self::data_path(ics_path, hdr)?;
-        let mut f = File::open(&data_path).map_err(BioFormatsError::Io)?;
-
-        // Java opens the companion .ids stream for ICS1 and records offset 0;
-        // the header-derived data offset applies only to embedded ICS2 pixels.
-        let data_offset = if hdr.version < 2.0 {
-            0
-        } else {
-            hdr.data_offset
-        };
-        let mut data = Vec::new();
-        if hdr.gzip_compressed {
-            f.seek(SeekFrom::Start(data_offset))
-                .map_err(BioFormatsError::Io)?;
-            let mut dec = flate2::read::GzDecoder::new(f);
-            if dec.read_to_end(&mut data).is_ok() {
-                return Ok(data);
-            }
-
-            // Java ICSReader falls back to raw reads when a file declares gzip
-            // compression but the stream is not actually gzip-compressed.
-            data.clear();
-            let mut raw = File::open(&data_path).map_err(BioFormatsError::Io)?;
-            raw.seek(SeekFrom::Start(data_offset))
-                .map_err(BioFormatsError::Io)?;
-            raw.read_to_end(&mut data).map_err(BioFormatsError::Io)?;
-        } else {
-            f.seek(SeekFrom::Start(data_offset))
-                .map_err(BioFormatsError::Io)?;
-            f.read_to_end(&mut data).map_err(BioFormatsError::Io)?;
-        }
-        Ok(data)
-    }
-
-    fn data_file_and_offset(&self) -> Result<(File, u64)> {
-        let hdr = self
-            .header
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let ics_path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data_path = Self::data_path(ics_path, hdr)?;
-        let data_offset = if hdr.version < 2.0 {
-            0
-        } else {
-            hdr.data_offset
-        };
-        let file = File::open(&data_path).map_err(BioFormatsError::Io)?;
-        Ok((file, data_offset))
-    }
-
     fn axis_strides(hdr: &IcsHeader) -> Result<Vec<usize>> {
         let mut strides = vec![0usize; hdr.order.len()];
         let mut stride = 1usize;
@@ -730,280 +778,117 @@ impl IcsReader {
         Ok(strides)
     }
 
-    fn load_lifetime_plane(&self, plane_index: u32) -> Result<Vec<u8>> {
+    fn read_raw_region(
+        &mut self,
+        plane_index: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let hdr = self
             .header
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?;
-        let bytes_per_sample = meta.pixel_type.bytes_per_sample();
-        let plane_bytes = (meta.size_x as usize)
-            .checked_mul(meta.size_y as usize)
-            .and_then(|px| px.checked_mul(bytes_per_sample))
-            .ok_or_else(|| BioFormatsError::InvalidData("ICS plane byte size overflow".into()))?;
-        let start = (plane_index as usize)
-            .checked_mul(plane_bytes)
-            .ok_or_else(|| BioFormatsError::InvalidData("ICS byte offset overflow".into()))?;
-        let end = start
-            .checked_add(plane_bytes)
-            .ok_or_else(|| BioFormatsError::InvalidData("ICS byte offset overflow".into()))?;
-        let payload = self.data_payload()?;
-        if end > payload.len() {
-            return Err(BioFormatsError::InvalidData(
-                "plane out of range in ICS data".into(),
-            ));
-        }
-        let mut out = payload[start..end].to_vec();
-        if hdr.invert_y && meta.size_y > 1 {
-            let row_len = meta.size_x as usize * bytes_per_sample;
-            let h = meta.size_y as usize;
-            for r in 0..h / 2 {
-                let top = r * row_len;
-                let bottom = (h - r - 1) * row_len;
-                for i in 0..row_len {
-                    out.swap(top + i, bottom + i);
-                }
-            }
-        }
-        self.normalize_endianness(out)
-    }
-
-    fn read_raw_region(&self, plane_index: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let hdr = self
-            .header
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?;
-
-        if x.checked_add(w).is_none_or(|v| v > meta.size_x)
-            || y.checked_add(h).is_none_or(|v| v > meta.size_y)
-        {
-            return Err(BioFormatsError::InvalidData(format!(
-                "ICS region {x},{y} {w}x{h} outside {}x{}",
-                meta.size_x, meta.size_y
-            )));
-        }
-
-        if hdr.lifetime {
-            let full = self.load_lifetime_plane(plane_index)?;
-            return crop_full_plane("ICS", &full, meta, 1, x, y, w, h);
-        }
-
-        if hdr.gzip_compressed {
-            let full = self.load_raw_data(plane_index)?;
-            let samples_per_pixel = if meta.is_rgb { meta.size_c.max(1) } else { 1 } as usize;
-            return crop_full_plane("ICS", &full, meta, samples_per_pixel, x, y, w, h);
-        }
-
-        let bytes_per_sample = meta.pixel_type.bytes_per_sample();
-        let samples_per_pixel = if meta.is_rgb { meta.size_c.max(1) } else { 1 } as usize;
-        let out_len = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|px| px.checked_mul(samples_per_pixel))
-            .and_then(|samples| samples.checked_mul(bytes_per_sample))
-            .ok_or_else(|| BioFormatsError::InvalidData("ICS region byte size overflow".into()))?;
-        let fixed_coords = self.axis_coords_for_plane(meta, plane_index)?;
-        let strides = Self::axis_strides(hdr)?;
-        let x_axis = hdr
-            .order
-            .iter()
-            .position(|axis| axis == "x" || axis == "width")
-            .ok_or_else(|| BioFormatsError::Format("ICS missing X axis".into()))?;
-        let y_axis = hdr
-            .order
-            .iter()
-            .position(|axis| axis == "y" || axis == "height")
-            .ok_or_else(|| BioFormatsError::Format("ICS missing Y axis".into()))?;
-        let channel_axis = meta
-            .is_rgb
-            .then(|| {
-                hdr.order.iter().position(|axis| {
-                    !matches!(
-                        axis.as_str(),
-                        "bits" | "x" | "width" | "y" | "height" | "z" | "depth" | "t" | "time"
-                    )
-                })
-            })
-            .flatten();
-        let mut out = vec![0u8; out_len];
-        let (mut file, data_offset) = self.data_file_and_offset()?;
-
-        for row in 0..h as usize {
-            let logical_y = y as usize + row;
-            let source_y = if hdr.invert_y {
-                meta.size_y as usize - 1 - logical_y
+        crate::common::region::validate_region("ICS", meta.size_x, meta.size_y, x, y, w, h)?;
+        let bps = meta.pixel_type.bytes_per_sample();
+        let samples = if meta.is_rgb { meta.size_c as usize } else { 1 };
+        let overflow = || BioFormatsError::InvalidData("ICS sample offset overflow".into());
+        let (base, dx, dy, components) = if hdr.lifetime && meta.modulo_c.is_some() {
+            let width = meta.size_x as usize;
+            let bins = meta.size_c as usize;
+            let time = plane_index as usize / bins;
+            let channel = plane_index as usize % bins;
+            let area = width * meta.size_y as usize;
+            if meta.is_interleaved {
+                (time * area * bins + channel, bins, width * bins, vec![0])
             } else {
-                logical_y
-            };
-
-            if samples_per_pixel == 1 && strides[x_axis] == 1 {
-                let mut coords = fixed_coords.clone();
-                coords[x_axis] = x;
-                coords[y_axis] = source_y as u32;
-                let sample_index = coords
-                    .iter()
-                    .zip(strides.iter())
-                    .try_fold(0usize, |acc, (&coord, &stride)| {
-                        (coord as usize)
-                            .checked_mul(stride)
-                            .and_then(|v| acc.checked_add(v))
-                    })
-                    .ok_or_else(|| {
-                        BioFormatsError::InvalidData("ICS sample offset overflow".into())
-                    })?;
-                let src = data_offset
-                    .checked_add(sample_index.checked_mul(bytes_per_sample).ok_or_else(|| {
-                        BioFormatsError::InvalidData("ICS byte offset overflow".into())
-                    })? as u64)
-                    .ok_or_else(|| {
-                        BioFormatsError::InvalidData("ICS byte offset overflow".into())
-                    })?;
-                let row_bytes = w as usize * bytes_per_sample;
-                let dst = row * row_bytes;
-                file.seek(SeekFrom::Start(src))
-                    .map_err(BioFormatsError::Io)?;
-                file.read_exact(&mut out[dst..dst + row_bytes])
-                    .map_err(BioFormatsError::Io)?;
-                continue;
+                (plane_index as usize * area, 1, width, vec![0])
             }
-
-            for col in 0..w as usize {
-                for s in 0..samples_per_pixel {
-                    let mut coords = fixed_coords.clone();
-                    coords[x_axis] = x + col as u32;
-                    coords[y_axis] = source_y as u32;
-                    if let Some(axis) = channel_axis {
-                        coords[axis] = s as u32;
+        } else {
+            let fixed = self.axis_coords_for_plane(meta, plane_index)?;
+            let strides = Self::axis_strides(hdr)?;
+            let mut dx = 0;
+            let mut dy = 0;
+            let mut base = 0usize;
+            let mut components = vec![0usize; samples];
+            let mut divisor = 1usize;
+            for (i, axis) in hdr.order.iter().enumerate() {
+                let stride = strides[i];
+                let size = hdr.sizes[i].max(1) as usize;
+                match axis.as_str() {
+                    "x" | "width" => dx = stride,
+                    "y" | "height" => dy = stride,
+                    "bits" | "z" | "depth" | "time" | "t" => (),
+                    _ if meta.is_rgb => {
+                        for (sample, offset) in components.iter_mut().enumerate() {
+                            *offset += (sample / divisor % size) * stride;
+                        }
+                        divisor *= size;
                     }
-                    let sample_index = coords
-                        .iter()
-                        .zip(strides.iter())
-                        .try_fold(0usize, |acc, (&coord, &stride)| {
-                            (coord as usize)
-                                .checked_mul(stride)
-                                .and_then(|v| acc.checked_add(v))
-                        })
-                        .ok_or_else(|| {
-                            BioFormatsError::InvalidData("ICS sample offset overflow".into())
-                        })?;
-                    let src = data_offset
-                        .checked_add(sample_index.checked_mul(bytes_per_sample).ok_or_else(
-                            || BioFormatsError::InvalidData("ICS byte offset overflow".into()),
-                        )? as u64)
-                        .ok_or_else(|| {
-                            BioFormatsError::InvalidData("ICS byte offset overflow".into())
-                        })?;
-                    let dst = ((row * w as usize + col) * samples_per_pixel + s) * bytes_per_sample;
-                    file.seek(SeekFrom::Start(src))
-                        .map_err(BioFormatsError::Io)?;
-                    file.read_exact(&mut out[dst..dst + bytes_per_sample])
-                        .map_err(BioFormatsError::Io)?;
+                    _ => (),
                 }
+                base = base
+                    .checked_add(fixed[i] as usize * stride)
+                    .ok_or_else(overflow)?;
             }
-        }
-
-        self.normalize_endianness(out)
-    }
-
-    fn load_raw_data(&self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let hdr = self
-            .header
-            .as_ref()
+            (base, dx, dy, components)
+        };
+        let source = self
+            .pixels
+            .as_mut()
             .ok_or(BioFormatsError::NotInitialized)?;
-
-        if hdr.lifetime {
-            return self.load_lifetime_plane(plane_index);
-        }
-
-        let bytes_per_sample = meta.pixel_type.bytes_per_sample();
-        let samples_per_pixel = if meta.is_rgb { meta.size_c.max(1) } else { 1 } as usize;
-        let plane_samples = (meta.size_x as usize)
-            .checked_mul(meta.size_y as usize)
-            .and_then(|px| px.checked_mul(samples_per_pixel))
-            .ok_or_else(|| BioFormatsError::InvalidData("ICS plane size overflow".into()))?;
-        let plane_bytes = plane_samples
-            .checked_mul(bytes_per_sample)
-            .ok_or_else(|| BioFormatsError::InvalidData("ICS plane byte size overflow".into()))?;
-
-        let payload = self.data_payload()?;
-        let fixed_coords = self.axis_coords_for_plane(meta, plane_index)?;
-        let strides = Self::axis_strides(hdr)?;
-
-        let x_axis = hdr
-            .order
-            .iter()
-            .position(|axis| axis == "x" || axis == "width")
-            .ok_or_else(|| BioFormatsError::Format("ICS missing X axis".into()))?;
-        let y_axis = hdr
-            .order
-            .iter()
-            .position(|axis| axis == "y" || axis == "height")
-            .ok_or_else(|| BioFormatsError::Format("ICS missing Y axis".into()))?;
-        let channel_axis = meta
-            .is_rgb
-            .then(|| {
-                hdr.order.iter().position(|axis| {
-                    !matches!(
-                        axis.as_str(),
-                        "bits" | "x" | "width" | "y" | "height" | "z" | "depth" | "t" | "time"
-                    )
-                })
-            })
-            .flatten();
-
-        let mut out = vec![0u8; plane_bytes];
-        for y in 0..meta.size_y as usize {
-            for x in 0..meta.size_x as usize {
-                for s in 0..samples_per_pixel {
-                    let mut coords = fixed_coords.clone();
-                    coords[x_axis] = x as u32;
-                    coords[y_axis] = y as u32;
-                    if let Some(axis) = channel_axis {
-                        coords[axis] = s as u32;
+        let row_len = w as usize * samples * bps;
+        let mut out = vec![0; row_len * h as usize];
+        let first_y = if hdr.invert_y { meta.size_y - y - h } else { y } as usize;
+        let first = base + x as usize * dx + first_y * dy;
+        let packed = dx == samples && components.iter().copied().eq(0..samples);
+        if packed && dy * bps == row_len {
+            source.read_at(first * bps, &mut out)?;
+        } else {
+            // Bound the input buffer even for layouts with very long strides.
+            let span = components.last().copied().unwrap_or(0) + 1;
+            let mut block = Vec::new();
+            for (row, dst) in out.chunks_exact_mut(row_len).enumerate() {
+                let start = first + row * dy;
+                if packed {
+                    source.read_at(start * bps, dst)?;
+                    continue;
+                }
+                if span * bps > 1024 * 1024 {
+                    for (col, pixel) in dst.chunks_exact_mut(samples * bps).enumerate() {
+                        for (&component, value) in
+                            components.iter().zip(pixel.chunks_exact_mut(bps))
+                        {
+                            source.read_at((start + col * dx + component) * bps, value)?;
+                        }
                     }
-                    let sample_index = coords
-                        .iter()
-                        .zip(strides.iter())
-                        .try_fold(0usize, |acc, (&coord, &stride)| {
-                            (coord as usize)
-                                .checked_mul(stride)
-                                .and_then(|v| acc.checked_add(v))
-                        })
-                        .ok_or_else(|| {
-                            BioFormatsError::InvalidData("ICS sample offset overflow".into())
-                        })?;
-                    let src = sample_index.checked_mul(bytes_per_sample).ok_or_else(|| {
-                        BioFormatsError::InvalidData("ICS byte offset overflow".into())
-                    })?;
-                    let end = src.checked_add(bytes_per_sample).ok_or_else(|| {
-                        BioFormatsError::InvalidData("ICS byte offset overflow".into())
-                    })?;
-                    if end > payload.len() {
-                        return Err(BioFormatsError::InvalidData(
-                            "plane out of range in ICS data".into(),
-                        ));
+                    continue;
+                }
+                let batch = ((1024 * 1024 / bps - span) / dx + 1).min(w as usize);
+                for (i, pixels) in dst.chunks_mut(batch * samples * bps).enumerate() {
+                    let n = pixels.len() / (samples * bps);
+                    block.resize(((n - 1) * dx + span) * bps, 0);
+                    source.read_at((start + i * batch * dx) * bps, &mut block)?;
+                    for (col, pixel) in pixels.chunks_exact_mut(samples * bps).enumerate() {
+                        for (&component, value) in
+                            components.iter().zip(pixel.chunks_exact_mut(bps))
+                        {
+                            let at = (col * dx + component) * bps;
+                            value.copy_from_slice(&block[at..at + bps]);
+                        }
                     }
-                    let dst =
-                        ((y * meta.size_x as usize + x) * samples_per_pixel + s) * bytes_per_sample;
-                    out[dst..dst + bytes_per_sample].copy_from_slice(&payload[src..end]);
                 }
             }
         }
-        // SVI Huygens files are inverted on the Y axis (Java ICSReader.openBytes
-        // flips full rows top-to-bottom when invertY is set).
-        if hdr.invert_y && meta.size_y > 1 {
-            let row_len = meta.size_x as usize * samples_per_pixel * bytes_per_sample;
-            let h = meta.size_y as usize;
-            for r in 0..h / 2 {
-                let top = r * row_len;
-                let bottom = (h - r - 1) * row_len;
-                for i in 0..row_len {
-                    out.swap(top + i, bottom + i);
-                }
+        if hdr.invert_y {
+            for row in 0..h as usize / 2 {
+                let (top, bottom) = out.split_at_mut((h as usize - row - 1) * row_len);
+                top[row * row_len..(row + 1) * row_len].swap_with_slice(&mut bottom[..row_len]);
             }
         }
-        self.normalize_endianness(out)
+        Ok(out)
     }
 }
 
@@ -1028,9 +913,7 @@ impl FormatReader for IcsReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.path = None;
-        self.header = None;
-        self.meta = None;
+        self.close()?;
 
         let ics_path = Self::header_path(path);
         let hdr = IcsHeader::parse(&ics_path)?;
@@ -1041,6 +924,34 @@ impl FormatReader for IcsReader {
                 return Err(BioFormatsError::Format("IDS file not found.".into()));
             }
         }
+        if hdr.version >= 2.0 && hdr.data_offset == 0 {
+            return Err(BioFormatsError::InvalidData(
+                "ICS2 missing end of header".into(),
+            ));
+        }
+        let data_path = Self::data_path(&ics_path, &hdr)?;
+        let length = hdr
+            .order
+            .iter()
+            .zip(&hdr.sizes)
+            .filter(|(axis, _)| axis.as_str() != "bits")
+            .try_fold(meta.pixel_type.bytes_per_sample(), |n, (_, size)| {
+                n.checked_mul((*size).max(1) as usize)
+            })
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| BioFormatsError::InvalidData("ICS image byte size overflow".into()))?;
+        let offset = if hdr.version < 2.0 {
+            0
+        } else {
+            hdr.data_offset
+        };
+        self.pixels = Some(IcsPixels {
+            file: File::open(data_path)?,
+            offset,
+            length,
+            compressed: hdr.gzip_compressed,
+            window: None,
+        });
         self.path = Some(ics_path);
         self.header = Some(hdr);
         self.meta = Some(meta);
@@ -1048,6 +959,7 @@ impl FormatReader for IcsReader {
     }
 
     fn close(&mut self) -> Result<()> {
+        self.pixels = None;
         self.path = None;
         self.meta = None;
         self.header = None;
@@ -1079,7 +991,8 @@ impl FormatReader for IcsReader {
         if plane_index >= count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        self.load_raw_data(plane_index)
+        let m = self.metadata();
+        self.read_raw_region(plane_index, 0, 0, m.size_x, m.size_y)
     }
 
     fn open_bytes_region(
@@ -1329,6 +1242,125 @@ mod tests {
     }
 
     #[test]
+    fn ics_rejects_unrepresentable_samples_without_reinterpreting_bytes() {
+        assert!(pixel_type_from_ics(64, "integer", "unsigned").is_err());
+        assert!(pixel_type_from_ics(16, "real", "signed").is_err());
+        assert_eq!(
+            pixel_type_from_ics(64, "real", "signed").unwrap(),
+            PixelType::Float64
+        );
+    }
+
+    #[test]
+    fn ics_big_endian_payload_matches_metadata_and_significant_bits() {
+        let dir = tmp_dir("native_endian");
+        let path = dir.join("words.ics");
+        let mut bytes=b"ics_version\t2.0\nlayout\torder\tbits x y\nlayout\tsizes\t16 2 1\nlayout\tsignificant_bits\t12\nrepresentation\tformat\tinteger\nrepresentation\tbyte_order\t2 1\nend\n".to_vec();
+        bytes.extend([0x01, 0x23, 0x04, 0x56]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut r = IcsReader::new();
+        r.set_id(&path).unwrap();
+        assert!(!r.metadata().is_little_endian);
+        assert_eq!(r.metadata().bits_per_pixel, 12);
+        assert_eq!(r.open_bytes(0).unwrap(), [1, 0x23, 4, 0x56]);
+        assert_eq!(r.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [4, 0x56]);
+        r.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_writer_interleaves_planar_rgb_words() {
+        let dir = tmp_dir("rgb_words");
+        for name in ["words.ics", "paired.ids"] {
+            let path = dir.join(name);
+            let mut writer = IcsWriter::new();
+            writer
+                .set_metadata(&ImageMetadata {
+                    size_x: 2,
+                    size_y: 1,
+                    size_c: 3,
+                    is_rgb: true,
+                    is_interleaved: false,
+                    is_little_endian: false,
+                    pixel_type: PixelType::Uint16,
+                    bits_per_pixel: 12,
+                    ..Default::default()
+                })
+                .unwrap();
+            writer.set_id(&path).unwrap();
+            writer
+                .save_bytes(0, &[0, 1, 0, 2, 0, 11, 0, 12, 0, 21, 0, 22])
+                .unwrap();
+            writer.close().unwrap();
+            let mut r = IcsReader::new();
+            r.set_id(&path).unwrap();
+            assert!(r.metadata().is_little_endian && r.metadata().is_interleaved);
+            assert_eq!(r.metadata().bits_per_pixel, 12);
+            assert_eq!(
+                r.open_bytes(0).unwrap(),
+                [1, 0, 11, 0, 21, 0, 2, 0, 12, 0, 22, 0]
+            );
+            assert_eq!(
+                r.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+                [2, 0, 12, 0, 22, 0]
+            );
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_gzip_window_reuses_forward_stream_and_rewinds() {
+        let dir = tmp_dir("stream");
+        let path = dir.join("stack.ics");
+        let mut bytes=b"ics_version\t2.0\nlayout\torder\tbits x y z\nlayout\tsizes\t8 1024 1024 3\nrepresentation\tcompression\tgzip\nhistory\tsoftware\tSVI\nend\n".to_vec();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for plane in 1..=3 {
+            let mut data = vec![plane; 1024 * 1024];
+            data[1023 * 1024 + 4] = plane + 10;
+            gzip.write_all(&data).unwrap();
+        }
+        bytes.extend(gzip.finish().unwrap());
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes_region(0, 4, 0, 1, 2).unwrap(), [11, 1]);
+        assert_eq!(reader.open_bytes_region(1, 4, 0, 1, 2).unwrap(), [12, 2]);
+        assert_eq!(reader.open_bytes_region(2, 4, 0, 1, 2).unwrap(), [13, 3]);
+        assert!(
+            reader
+                .pixels
+                .as_ref()
+                .unwrap()
+                .window
+                .as_ref()
+                .unwrap()
+                .bytes
+                .len()
+                <= 1024 * 1024
+        );
+        assert_eq!(reader.open_bytes_region(0, 4, 0, 1, 2).unwrap(), [11, 1]);
+        reader.close().unwrap();
+        assert!(reader.pixels.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_multi_axis_stored_channels_do_not_overlap_pixels() {
+        let dir = tmp_dir("multi_c");
+        let path = dir.join("planes.ics");
+        let mut bytes =
+            b"ics_version\t2.0\nlayout\torder\tbits p ch x y\nlayout\tsizes\t8 2 2 2 1\nend\n"
+                .to_vec();
+        bytes.extend(1u8..=8);
+        std::fs::write(&path, bytes).unwrap();
+        let mut r = IcsReader::new();
+        r.set_id(&path).unwrap();
+        assert_eq!(r.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [5, 6, 7, 8]);
+        r.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn failed_reopen_clears_previous_reader_state() {
         let dir = tmp_dir("failed_reopen");
         let valid_ics = dir.join("valid_then_bad.ics");
@@ -1551,7 +1583,7 @@ mod tests {
             companion.file_name().unwrap().to_string_lossy()
         );
         std::fs::write(&ics, header).unwrap();
-        std::fs::write(&companion, [1, 2, 3, 4, 11, 12, 13, 14, 21, 22, 23, 24]).unwrap();
+        std::fs::write(&companion, [1, 11, 21, 2, 12, 22, 3, 13, 23, 4, 14, 24]).unwrap();
 
         let mut reader = IcsReader::new();
         reader.set_id(&ics).unwrap();
@@ -1751,6 +1783,7 @@ impl FormatWriter for IcsWriter {
 
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
         self.meta = Some(meta.clone());
+        self.planes.clear();
         Ok(())
     }
 
@@ -1772,7 +1805,25 @@ impl FormatWriter for IcsWriter {
             idx,
             data.len(),
         )?;
-        self.planes.push(bytes_as_little_endian(meta, data));
+        let plane = if meta.is_rgb && !meta.is_interleaved && meta.size_c > 1 {
+            let channels = meta.size_c as usize;
+            let bps = meta.pixel_type.bytes_per_sample();
+            let plane_bytes = data.len() / channels;
+            let mut interleaved = vec![0; data.len()];
+            for (pixel, dst) in interleaved.chunks_exact_mut(channels * bps).enumerate() {
+                for (c, value) in dst.chunks_exact_mut(bps).enumerate() {
+                    let src = c * plane_bytes + pixel * bps;
+                    value.copy_from_slice(&data[src..src + bps]);
+                    if !meta.is_little_endian {
+                        value.reverse();
+                    }
+                }
+            }
+            interleaved
+        } else {
+            bytes_as_little_endian(meta, data)
+        };
+        self.planes.push(plane);
         Ok(())
     }
 
@@ -1795,7 +1846,23 @@ impl FormatWriter for IcsWriter {
 
         // Write ICS2 as one .ics file, or Java-style ICS1 as .ics metadata
         // plus a sibling .ids pixel file when the requested path ends in .ids.
-        let mut f = File::create(&metadata_path).map_err(BioFormatsError::Io)?;
+        let open = |p: &Path| {
+            File::options()
+                .create(true)
+                .write(true)
+                .truncate(false)
+                .open(p)
+        };
+        let mut f = open(&metadata_path)?;
+        let mut pixel_file = if write_ics1_pair {
+            Some(open(&path)?)
+        } else {
+            None
+        };
+        f.set_len(0)?;
+        if let Some(raw) = &pixel_file {
+            raw.set_len(0)?;
+        }
 
         let bps = meta.pixel_type.bytes_per_sample() * 8;
         let (format_str, sign_str) = match meta.pixel_type {
@@ -1848,7 +1915,12 @@ impl FormatWriter for IcsWriter {
         write!(f, "layout\tparameters\t{}\r\n", order_parts.len()).map_err(BioFormatsError::Io)?;
         write!(f, "layout\torder\t{}\r\n", order_parts.join(" ")).map_err(BioFormatsError::Io)?;
         write!(f, "layout\tsizes\t{}\r\n", size_parts.join(" ")).map_err(BioFormatsError::Io)?;
-        write!(f, "layout\tsignificant_bits\t{}\r\n", bps).map_err(BioFormatsError::Io)?;
+        let significant = match meta.bits_per_pixel as usize {
+            0 | 8 if bps > 8 => bps,
+            n if n > 0 && n <= bps => n,
+            _ => bps,
+        };
+        write!(f, "layout\tsignificant_bits\t{}\r\n", significant).map_err(BioFormatsError::Io)?;
         write!(f, "representation\tformat\t{}\r\n", format_str).map_err(BioFormatsError::Io)?;
         write!(f, "representation\tsign\t{}\r\n", sign_str).map_err(BioFormatsError::Io)?;
         write!(
@@ -1870,12 +1942,6 @@ impl FormatWriter for IcsWriter {
         // reason. The leading `ics_version\t2.0\r\n` line stays CRLF because the v2
         // probe reads a fixed 17 bytes and needs that line to be exactly 17 long.
         writeln!(f, "end").map_err(BioFormatsError::Io)?;
-        let mut pixel_file = if write_ics1_pair {
-            Some(File::create(&path).map_err(BioFormatsError::Io)?)
-        } else {
-            None
-        };
-
         let mut output_planes = vec![None; self.planes.len()];
         for (input_index, plane) in self.planes.iter().enumerate() {
             let (z, c, t) = ics_plane_coords(&meta, input_index as u32);

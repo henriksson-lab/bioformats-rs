@@ -233,7 +233,7 @@ fn build_lof_with_xml(xml: &str, pixels: &[u8]) -> Vec<u8> {
     b.extend_from_slice(&0i32.to_le_bytes()); // chunk length
     b.push(0x2a); // marker
     b.extend_from_slice(&xml_units.to_le_bytes());
-    b.extend_from_slice(&utf16le(&xml));
+    b.extend_from_slice(&utf16le(xml));
     b
 }
 
@@ -252,6 +252,54 @@ fn lof_detects_magic() {
     assert!(!reader.is_this_type_by_bytes(&wrong));
     assert!(reader.is_this_type_by_name(std::path::Path::new("x.lof")));
     assert!(!reader.is_this_type_by_name(std::path::Path::new("x.tif")));
+}
+
+#[test]
+fn lof_dispatch_precedes_plausible_mrc_dimensions() {
+    let pixels = vec![19; 64 * 16];
+    let mut bytes = build_lof(64, 16, 1, &pixels);
+    // The chunk length makes the first three little-endian words
+    // plausible MRC dimensions (112, 128, 3882).
+    bytes[4..8].copy_from_slice(&128u32.to_le_bytes());
+    let path = temp_path("collision").with_extension("lof");
+    std::fs::write(&path, bytes).unwrap();
+    let mut r = bioformats::ImageReader::open(&path).unwrap();
+    assert_eq!(r.metadata().size_x, 64);
+    assert_eq!(r.open_bytes(0).unwrap(), pixels);
+    for _ in 0..2 {
+        let mut memo = bioformats::Memoizer::open(&path).unwrap();
+        assert_eq!(memo.metadata().size_x, 64);
+        assert_eq!(memo.open_bytes(0).unwrap(), pixels);
+    }
+    let name = path.file_name().unwrap().to_string_lossy();
+    std::fs::remove_file(path.with_file_name(format!(".{name}.bfmemo"))).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn lof_uses_declared_row_stride_and_excludes_xml_from_truncated_planes() {
+    let xml = r#"<Image><ImageDescription>
+<Channels><ChannelDescription Resolution="8" BytesInc="1"/></Channels>
+<Dimensions>
+<DimensionDescription DimID="1" NumberOfElements="3" BytesInc="1"/>
+<DimensionDescription DimID="2" NumberOfElements="2" BytesInc="4"/>
+<DimensionDescription DimID="3" NumberOfElements="3" BytesInc="8"/>
+</Dimensions></ImageDescription></Image>"#;
+    let path = temp_path("padded.lof");
+    std::fs::write(
+        &path,
+        build_lof_with_xml(
+            xml,
+            &[1, 2, 3, 99, 4, 5, 6, 99, 7, 8, 9, 99, 10, 11, 12, 99, 13],
+        ),
+    )
+    .unwrap();
+    let mut r = LofReader::new();
+    r.set_id(&path).unwrap();
+    assert_eq!(r.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
+    assert_eq!(r.open_bytes_region(1, 1, 0, 2, 2).unwrap(), [8, 9, 11, 12]);
+    assert_eq!(r.open_bytes(2).unwrap(), [0; 6]);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[test]

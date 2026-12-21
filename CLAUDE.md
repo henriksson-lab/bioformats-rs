@@ -40,7 +40,7 @@ cargo build --features openslide     # Enable OpenSlide-based whole-slide reader
 
 Licensing split (mirrors upstream Bio-Formats' `formats-bsd`/`formats-gpl` modules):
 ```bash
-cargo build --no-default-features --features "jpegxr,zarr,tissuefaxs"   # BSD-2-Clause only: excludes all GPL-derived readers
+cargo build --no-default-features --features "jpegxr,tissuefaxs"   # BSD-2-Clause only: excludes all GPL-derived readers
 ```
 The `gpl` feature is on by default (full format coverage, matching this crate's own
 `GPL-2.0-or-later` license). Disabling it excludes every reader ported from upstream's

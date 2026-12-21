@@ -36,6 +36,35 @@ struct ParsedOmeSeries {
     external_planes: Vec<Option<ExternalPlane>>,
 }
 
+impl ParsedOmeSeries {
+    /// Borrow ordinary or packed multi-plane blocks. Split RGB needs interleaving.
+    fn inline_plane(&self, index: u32) -> Result<Option<&[u8]>> {
+        let meta = &self.meta;
+        if index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(index));
+        }
+        let bytes = self.plane_bytes()?;
+        let source = if let [packed] = self.planes.as_slice() {
+            (index as usize)
+                .checked_mul(bytes)
+                .and_then(|offset| packed.get(offset..))
+        } else {
+            self.planes.get(index as usize).map(Vec::as_slice)
+        };
+        Ok(source.and_then(|block| block.get(..bytes)))
+    }
+
+    fn plane_bytes(&self) -> Result<usize> {
+        let meta = &self.meta;
+        let samples = crate::common::ome_metadata::rgb_channel_count(meta) as usize;
+        (meta.size_x as usize)
+            .checked_mul(meta.size_y as usize)
+            .and_then(|n| n.checked_mul(meta.pixel_type.bytes_per_sample()))
+            .and_then(|n| n.checked_mul(samples))
+            .ok_or_else(|| BioFormatsError::Format("OME-XML plane byte count overflow".into()))
+    }
+}
+
 /// A logical plane resolved to a companion TIFF file and IFD index, mirroring
 /// the `OMETiffPlane` structure in Java's `OMETiffReader`.
 #[derive(Debug, Clone)]
@@ -59,33 +88,23 @@ const B64_TABLE: [u8; 256] = {
     t
 };
 
-fn base64_decode(input: &str) -> Vec<u8> {
-    let input: Vec<u8> = input
-        .bytes()
-        .filter(|&b| !b.is_ascii_whitespace())
-        .collect();
-    let n = input.len();
-    if n == 0 {
-        return vec![];
-    }
-    let mut out = Vec::with_capacity((n / 4) * 3 + 3);
-    let mut i = 0;
-    while i + 3 < n {
-        let a = B64_TABLE[input[i] as usize];
-        let b = B64_TABLE[input[i + 1] as usize];
-        let c = B64_TABLE[input[i + 2] as usize];
-        let d = B64_TABLE[input[i + 3] as usize];
+pub(crate) fn base64_decode(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut bytes = input.bytes().filter(|b| !b.is_ascii_whitespace());
+    while let (Some(a), Some(b), Some(c), Some(d)) =
+        (bytes.next(), bytes.next(), bytes.next(), bytes.next())
+    {
+        let [a, b, c, d] = [a, b, c, d].map(|v| B64_TABLE[v as usize]);
         if a == 255 || b == 255 {
             break;
         }
         out.push((a << 2) | (b >> 4));
-        if input[i + 2] != b'=' && c != 255 {
+        if c != 255 {
             out.push((b << 4) | (c >> 2));
         }
-        if input[i + 3] != b'=' && d != 255 {
+        if d != 255 {
             out.push((c << 6) | d);
         }
-        i += 4;
     }
     out
 }
@@ -265,7 +284,7 @@ fn pixel_type_from_attr(value: &str) -> Result<(PixelType, u8)> {
     })
 }
 
-fn channel_samples_per_pixel(pixels_xml: &str, size_c: u32) -> Result<Vec<u32>> {
+fn channel_samples_per_pixel(pixels_xml: &str) -> Result<Vec<u32>> {
     let mut samples = Vec::new();
     for pos in tag_positions(pixels_xml, "Channel") {
         let tag = start_tag_at(pixels_xml, pos);
@@ -282,31 +301,55 @@ fn channel_samples_per_pixel(pixels_xml: &str, size_c: u32) -> Result<Vec<u32>> 
         }
         samples.push(spp);
     }
-    while samples.len() < size_c as usize {
-        samples.push(1);
-    }
-    samples.truncate(size_c as usize);
     Ok(samples)
 }
 
-fn parse_bindata_blocks(pixels_xml: &str) -> Result<(Vec<Vec<u8>>, Option<String>)> {
-    let mut blocks = Vec::new();
-    let mut first_big_endian = None;
-    for pos in tag_positions(pixels_xml, "BinData") {
+fn parse_bindata_blocks(pixels_xml: &str, pixels_tag: &str) -> Result<(Vec<Vec<u8>>, bool)> {
+    let positions = tag_positions(pixels_xml, "BinData");
+    let endian = |tag: &str| xml_attr(tag, "BigEndian").or_else(|| xml_attr(tag, "bigendian"));
+    let big_endian = if positions.is_empty() {
+        true
+    } else {
+        endian(pixels_tag)
+            .or_else(|| {
+                positions
+                    .iter()
+                    .find_map(|&pos| endian(start_tag_at(pixels_xml, pos)))
+            })
+            .map(|value| ome_xml_bool(&value, "BigEndian"))
+            .transpose()?
+            .unwrap_or(false)
+    };
+    let mut blocks = Vec::with_capacity(positions.len());
+    for pos in positions {
         let tag = start_tag_at(pixels_xml, pos);
-        if first_big_endian.is_none() {
-            first_big_endian = xml_attr(tag, "BigEndian").or_else(|| xml_attr(tag, "bigendian"));
-        }
         let compression = xml_attr(tag, "Compression")
             .or_else(|| xml_attr(tag, "compression"))
             .unwrap_or_else(|| "none".to_string());
         let content_start = pos + tag.len();
-        let content_end = end_tag_start_after(pixels_xml, pos, "BinData").unwrap_or(content_start);
-        let b64_text = pixels_xml.get(content_start..content_end).unwrap_or("");
+        let content_end = if tag.ends_with("/>") {
+            content_start
+        } else {
+            end_tag_start_after(pixels_xml, pos, "BinData")
+                .ok_or_else(|| BioFormatsError::Format("Unclosed OME-XML BinData".into()))?
+        };
+        let b64_text = &pixels_xml[content_start..content_end];
+        // An explicitly empty element represents a blank plane, even if a
+        // compressor is named. Never treat a failed decode as a blank plane.
+        if b64_text.trim().is_empty() && xml_attr(tag, "Length").is_none_or(|v| v == "0") {
+            blocks.push(Vec::new());
+            continue;
+        }
         let raw = base64_decode(b64_text);
-        blocks.push(decompress_bindata(raw, &compression)?);
+        let decoded = decompress_bindata(raw, &compression, !big_endian)?;
+        if decoded.is_empty() {
+            return Err(BioFormatsError::Format(
+                "OME-XML BinData pixel payload is shorter than expected".into(),
+            ));
+        }
+        blocks.push(decoded);
     }
-    Ok((blocks, first_big_endian))
+    Ok((blocks, big_endian))
 }
 
 /// Decompress an inline `<BinData>` payload according to its `Compression`
@@ -318,14 +361,14 @@ fn parse_bindata_blocks(pixels_xml: &str) -> Result<(Vec<Vec<u8>>, Option<String
 /// - `JPEG` → JPEG via `codec::decompress_jpeg`
 /// - `bzip2` → bzip2 via `codec::decompress_bzip2`
 /// - unknown values → raw bytes (Java falls through without decompression)
-fn decompress_bindata(data: Vec<u8>, compression: &str) -> Result<Vec<u8>> {
+fn decompress_bindata(data: Vec<u8>, compression: &str, little_endian: bool) -> Result<Vec<u8>> {
     if data.is_empty() {
         return Ok(data);
     }
     match compression {
         "none" | "" => Ok(data),
         "zlib" => crate::common::codec::decompress_deflate(&data),
-        "J2K" => crate::common::codec::decompress_jpeg2000(&data),
+        "J2K" => crate::common::codec::decompress_jpeg2000_with_endianness(&data, little_endian),
         "JPEG" => crate::common::codec::decompress_jpeg(&data),
         "bzip2" => crate::common::codec::decompress_bzip2(&data),
         _ => Ok(data),
@@ -495,81 +538,50 @@ fn resolve_companion(base_dir: Option<&Path>, filename: &str) -> Option<PathBuf>
     None
 }
 
-/// Cheaply determine the byte order of a companion TIFF by opening it.
 fn companion_is_little_endian(path: &Path) -> Result<bool> {
-    let mut reader = crate::tiff::TiffReader::new();
-    reader.set_id(path)?;
-    Ok(reader.is_little_endian())
+    Ok(crate::tiff::parser::TiffParser::new(fs::File::open(path)?)?.little_endian)
 }
 
-/// Read one external plane: open the companion TIFF with the crate's
-/// `TiffReader` and read the IFD recorded in `plane`. The companion is a plain
-/// (non-OME) TIFF, so its IFDs map sequentially onto series planes; we locate
-/// the series whose `ifd_indices` contains the target IFD and read the matching
-/// plane index from it.
-fn read_external_plane(plane: &ExternalPlane, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-    let mut reader = crate::tiff::TiffReader::new();
-    reader.set_id(&plane.path)?;
-
-    // Find (series, plane-within-series) for the requested global IFD index.
-    let mut target: Option<(usize, usize)> = None;
-    for (si, s) in reader.series_list().iter().enumerate() {
-        if let Some(pos) = s.ifd_indices.iter().position(|&idx| idx == plane.ifd) {
-            target = Some((si, pos));
-            break;
+/// TiffData indexes the physical IFD chain even when a companion contains
+/// its own OME mapping. Retain the last reader for repeated crops and planes.
+fn read_external_plane(
+    cache: &mut Option<(PathBuf, crate::tiff::TiffReader)>,
+    plane: &ExternalPlane,
+    meta: &ImageMetadata,
+    region: (u32, u32, u32, u32),
+) -> Result<Vec<u8>> {
+    let (x, y, w, h) = region;
+    if cache.as_ref().is_none_or(|(path, _)| path != &plane.path) {
+        let mut reader = crate::tiff::TiffReader::new();
+        reader.set_id(&plane.path)?;
+        *cache = Some((plane.path.clone(), reader));
+    }
+    let (_, reader) = cache.as_mut().unwrap();
+    let mut bytes = reader.read_physical_ifd_region(plane.ifd, x, y, w, h)?;
+    let bps = meta.pixel_type.bytes_per_sample();
+    let samples = crate::common::ome_metadata::rgb_channel_count(meta) as usize;
+    let channel_bytes = w as usize * h as usize * bps;
+    if bytes.len() != channel_bytes * samples {
+        return Err(BioFormatsError::Format(
+            "OME-XML companion pixels do not match Pixels dimensions or sample size".into(),
+        ));
+    }
+    if bps > 1 && reader.is_little_endian() != meta.is_little_endian {
+        for sample in bytes.chunks_exact_mut(bps) {
+            sample.reverse();
         }
     }
-    // Fallback: assume IFD index == plane index in series 0 (typical companion).
-    let (series_idx, plane_idx) = target.unwrap_or((0, plane.ifd));
-
-    reader.set_series(series_idx)?;
-    if x == 0 && y == 0 {
-        let meta = reader.metadata();
-        if w == meta.size_x && h == meta.size_y {
-            return reader.open_bytes(plane_idx as u32);
+    if samples == 1 {
+        return Ok(bytes);
+    }
+    // TIFF returns planar samples. Standalone OME-XML exposes interleaved RGB.
+    let mut out = Vec::with_capacity(bytes.len());
+    for src in (0..channel_bytes).step_by(bps) {
+        for channel in bytes.chunks_exact(channel_bytes) {
+            out.extend_from_slice(&channel[src..src + bps]);
         }
     }
-    reader.open_bytes_region(plane_idx as u32, x, y, w, h)
-}
-
-/// Reassemble Java OMEXMLWriter-style RGB `<BinData>` blocks.
-///
-/// OMEXMLWriter writes one BinData element per RGB sample for each logical
-/// plane. The public reader API returns a single interleaved RGB plane, so the
-/// per-sample blocks need to be woven back together before region cropping.
-fn interleave_split_rgb_bindata(
-    planes: &[Vec<u8>],
-    plane_index: usize,
-    samples: usize,
-    pixels_per_plane: usize,
-    bytes_per_sample: usize,
-) -> Option<Vec<u8>> {
-    if samples <= 1 {
-        return None;
-    }
-    let channel_len = pixels_per_plane.checked_mul(bytes_per_sample)?;
-    let base = plane_index.checked_mul(samples)?;
-    if base.checked_add(samples)? > planes.len() {
-        return None;
-    }
-    let sample_blocks = &planes[base..base + samples];
-    if sample_blocks
-        .iter()
-        .any(|block| block.len() < channel_len || block.len() == channel_len * samples)
-    {
-        return None;
-    }
-
-    let mut out = vec![0u8; channel_len.checked_mul(samples)?];
-    for pixel in 0..pixels_per_plane {
-        for sample in 0..samples {
-            let src = pixel * bytes_per_sample;
-            let dst = (pixel * samples + sample) * bytes_per_sample;
-            out[dst..dst + bytes_per_sample]
-                .copy_from_slice(&sample_blocks[sample][src..src + bytes_per_sample]);
-        }
-    }
-    Some(out)
+    Ok(out)
 }
 
 /// Build the logical-plane -> (file, IFD) mapping for a Pixels block that
@@ -745,33 +757,25 @@ fn parse_ome_xml_series_with_base(
             .or_else(|| xml_attr(pixels_tag, "dimensionorder"))
             .ok_or_else(|| BioFormatsError::Format("OME-XML missing DimensionOrder".into()))?;
         let dim_order = dimension_order_from_attr(&dim_order_str)?;
-        let samples = channel_samples_per_pixel(pixels_xml, logical_c)?;
-        let max_spp = samples.iter().copied().max().unwrap_or(1);
+        let samples = channel_samples_per_pixel(pixels_xml)?;
+        let max_spp = samples.first().copied().unwrap_or(1);
         let is_rgb = max_spp > 1;
-        let exposed_c = if is_rgb { max_spp } else { logical_c };
-        // For RGB channels each plane bundles `SamplesPerPixel` samples, so the
-        // number of effective (separately-addressable) channels is reduced:
-        //   effectiveSizeC = SizeC / SamplesPerPixel
-        // imageCount = SizeZ * SizeT * effectiveSizeC.
-        let effective_c = if max_spp > 1 {
-            (logical_c / max_spp).max(1)
-        } else {
-            logical_c
-        };
-        if max_spp > 1 && effective_c > 1 {
+        // Some older files declare SizeC=1 for a single packed RGB channel.
+        let exposed_c = if logical_c == 1 { max_spp } else { logical_c };
+        if samples.iter().any(|&n| n != max_spp) || exposed_c % max_spp != 0 {
             return Err(BioFormatsError::UnsupportedFormat(
-                "OME-XML: multiple logical RGB channels are not representable by ImageMetadata"
-                    .into(),
+                "OME-XML requires a uniform SamplesPerPixel dividing SizeC".into(),
             ));
         }
+        let effective_c = exposed_c / max_spp;
         let image_count = size_z
             .checked_mul(effective_c)
             .and_then(|v| v.checked_mul(size_t))
             .ok_or_else(|| BioFormatsError::Format("OME-XML plane count overflow".into()))?;
 
-        let (planes, first_bindata_big_endian) = parse_bindata_blocks(pixels_xml)?;
+        let (planes, inline_big_endian) = parse_bindata_blocks(pixels_xml, pixels_tag)?;
         if !planes.is_empty() {
-            let samples_per_plane = if is_rgb { exposed_c as usize } else { 1 };
+            let samples_per_plane = max_spp as usize;
             let pixels_per_plane =
                 (size_x as usize)
                     .checked_mul(size_y as usize)
@@ -797,7 +801,7 @@ fn parse_ome_xml_series_with_base(
                         BioFormatsError::Format("OME-XML pixel byte count overflow".into())
                     })?;
             if planes.len() == 1 {
-                if planes[0].len() < expected_total {
+                if planes[0].len() < expected_total && !(planes[0].is_empty() && image_count == 1) {
                     return Err(BioFormatsError::Format(format!(
                         "OME-XML BinData pixel payload is shorter than expected: {} < {expected_total}",
                         planes[0].len()
@@ -810,20 +814,7 @@ fn parse_ome_xml_series_with_base(
                         .iter()
                         .take(image_count as usize * samples_per_plane)
                         .all(|plane| plane.len() >= channel_bytes && plane.len() < plane_bytes);
-                if split_rgb_blocks {
-                    for (index, plane) in planes
-                        .iter()
-                        .take(image_count as usize * samples_per_plane)
-                        .enumerate()
-                    {
-                        if plane.len() < channel_bytes {
-                            return Err(BioFormatsError::Format(format!(
-                                "OME-XML BinData sample block {index} is shorter than expected: {} < {channel_bytes}",
-                                plane.len()
-                            )));
-                        }
-                    }
-                } else {
+                if !split_rgb_blocks {
                     if planes.len() < image_count as usize {
                         return Err(BioFormatsError::Format(format!(
                             "OME-XML has {} BinData planes but expected {image_count}",
@@ -831,7 +822,7 @@ fn parse_ome_xml_series_with_base(
                         )));
                     }
                     for (index, plane) in planes.iter().take(image_count as usize).enumerate() {
-                        if plane.len() < plane_bytes {
+                        if !plane.is_empty() && plane.len() < plane_bytes {
                             return Err(BioFormatsError::Format(format!(
                                 "OME-XML BinData plane {index} is shorter than expected: {} < {plane_bytes}",
                                 plane.len()
@@ -841,14 +832,9 @@ fn parse_ome_xml_series_with_base(
                 }
             }
         }
-        let pixels_big_endian =
-            xml_attr(pixels_tag, "BigEndian").or_else(|| xml_attr(pixels_tag, "bigendian"));
-        let inline_pixels_present = planes.iter().any(|p| !p.is_empty());
+        let inline_pixels_present = !planes.is_empty();
         let mut is_big_endian = if inline_pixels_present {
-            match pixels_big_endian.or(first_bindata_big_endian) {
-                Some(value) => ome_xml_bool(&value, "BigEndian")?,
-                None => false,
-            }
+            inline_big_endian
         } else {
             // Java OMEXMLReader only derives endianness when BinData elements
             // are present. MetadataOnly/no-pixel OME-XML therefore reports
@@ -940,6 +926,7 @@ pub struct OmeXmlReader {
     series: Vec<ParsedOmeSeries>,
     current_series: usize,
     raw_xml: Option<String>,
+    companion: Option<(PathBuf, crate::tiff::TiffReader)>,
 }
 
 impl OmeXmlReader {
@@ -949,6 +936,7 @@ impl OmeXmlReader {
             series: Vec::new(),
             current_series: 0,
             raw_xml: None,
+            companion: None,
         }
     }
 }
@@ -979,7 +967,7 @@ impl FormatReader for OmeXmlReader {
         // relative to the directory containing the .ome file.
         let base_dir = path.parent();
         let series = parse_ome_xml_series_with_base(&xml, base_dir)?;
-        self.raw_xml = Some(xml.clone());
+        self.raw_xml = Some(xml);
         self.series = series;
         self.current_series = 0;
         self.path = Some(path.to_path_buf());
@@ -991,6 +979,7 @@ impl FormatReader for OmeXmlReader {
         self.series.clear();
         self.current_series = 0;
         self.raw_xml = None;
+        self.companion = None;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -1015,57 +1004,8 @@ impl FormatReader for OmeXmlReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let series = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let meta = &series.meta;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let bps = meta.pixel_type.bytes_per_sample();
-        let samples = if meta.is_rgb { meta.size_c as usize } else { 1 };
-        let plane_bytes = (meta.size_x * meta.size_y) as usize * bps * samples;
-
-        // External pixels referenced via <TiffData> companion TIFFs.
-        if !series.external_planes.is_empty() {
-            match series.external_planes.get(plane_index as usize) {
-                Some(Some(ext)) => return read_external_plane(ext, 0, 0, meta.size_x, meta.size_y),
-                // Missing/unresolved plane: return a black plane (Java fills the
-                // buffer with the fill color for non-existent planes).
-                _ => return Ok(vec![0u8; plane_bytes]),
-            }
-        }
-
-        if meta.is_rgb {
-            if let Some(plane) = interleave_split_rgb_bindata(
-                &series.planes,
-                plane_index as usize,
-                samples,
-                (meta.size_x * meta.size_y) as usize,
-                bps,
-            ) {
-                return Ok(plane);
-            }
-        }
-
-        if let Some(plane) = series.planes.get(plane_index as usize) {
-            if series.planes.len() > 1 || plane.len() == plane_bytes {
-                return Ok(plane.clone());
-            }
-        }
-        // If single BinData block contains all planes, slice it
-        if !series.planes.is_empty() {
-            let offset = plane_index as usize * plane_bytes;
-            let src = &series.planes[0];
-            if offset + plane_bytes <= src.len() {
-                return Ok(src[offset..offset + plane_bytes].to_vec());
-            }
-        }
-        if series.planes.is_empty() {
-            return Ok(vec![0u8; plane_bytes]);
-        }
-        Err(BioFormatsError::PlaneOutOfRange(plane_index))
+        let meta = self.metadata();
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -1076,36 +1016,57 @@ impl FormatReader for OmeXmlReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        // For external companion-TIFF planes, read the cropped region directly
-        // from the TIFF so we don't materialise the whole plane first.
+        let series = self
+            .series
+            .get(self.current_series)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        let meta = &series.meta;
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("OME-XML", meta.size_x, meta.size_y, x, y, w, h)?;
+        series.plane_bytes()?;
+        let bps = meta.pixel_type.bytes_per_sample();
+        let samples = crate::common::ome_metadata::rgb_channel_count(meta) as usize;
+        let len = w as usize * h as usize * bps * samples;
+        if let Some(Some(ext)) = series.external_planes.get(plane_index as usize) {
+            return read_external_plane(&mut self.companion, ext, meta, (x, y, w, h));
+        }
+        if let Some(plane) = series.inline_plane(plane_index)? {
+            if len == plane.len() {
+                return Ok(plane.to_vec());
+            }
+            return crop_full_plane("OME-XML", plane, meta, samples, x, y, w, h);
+        }
+        if series.planes.is_empty()
+            || series
+                .planes
+                .get(plane_index as usize)
+                .is_some_and(Vec::is_empty)
         {
-            let series = self
-                .series
-                .get(self.current_series)
-                .ok_or(BioFormatsError::NotInitialized)?;
-            if !series.external_planes.is_empty() {
-                let meta = &series.meta;
-                if plane_index >= meta.image_count {
-                    return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-                }
-                match series.external_planes.get(plane_index as usize) {
-                    Some(Some(ext)) => {
-                        let ext = ext.clone();
-                        return read_external_plane(&ext, x, y, w, h);
-                    }
-                    _ => {
-                        validate_region("OME-XML", meta.size_x, meta.size_y, x, y, w, h)?;
-                        let bps = meta.pixel_type.bytes_per_sample();
-                        let samples = if meta.is_rgb { meta.size_c as usize } else { 1 };
-                        return Ok(vec![0u8; w as usize * h as usize * bps * samples]);
-                    }
+            return Ok(vec![0; len]);
+        }
+        // Java OMEXMLWriter can store one block per RGB sample. Weave only
+        // pixels within the requested rectangle, skipping other rows entirely.
+        let base = plane_index as usize * samples;
+        let blocks = series
+            .planes
+            .get(base..base + samples)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+        let mut out = Vec::with_capacity(len);
+        for row in y..y + h {
+            let start = (row as usize * meta.size_x as usize + x as usize) * bps;
+            for src in (start..start + w as usize * bps).step_by(bps) {
+                for block in blocks {
+                    out.extend_from_slice(
+                        block
+                            .get(src..src + bps)
+                            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?,
+                    );
                 }
             }
         }
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.metadata();
-        let samples = if meta.is_rgb { meta.size_c as usize } else { 1 };
-        crop_full_plane("OME-XML", &full, meta, samples, x, y, w, h)
+        Ok(out)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1183,6 +1144,28 @@ impl OmeXmlWriter {
     }
 }
 
+// The generic stack validator treats all RGB samples as one plane.
+// Fold logical channels into the plane count only for that validation.
+fn validation_layout(meta: &ImageMetadata) -> Result<std::borrow::Cow<'_, ImageMetadata>> {
+    let spp = crate::common::ome_metadata::rgb_channel_count(meta);
+    if !meta.is_rgb || spp == meta.size_c {
+        return Ok(std::borrow::Cow::Borrowed(meta));
+    }
+    if spp > meta.size_c || meta.size_c % spp != 0 {
+        return Err(BioFormatsError::Format(
+            "Invalid OME-XML RGB sample count".into(),
+        ));
+    }
+    let mut layout = meta.clone();
+    layout.size_c = spp;
+    layout.size_t = meta
+        .size_t
+        .max(1)
+        .checked_mul(meta.size_c / spp)
+        .ok_or_else(|| BioFormatsError::Format("OME-XML plane count overflow".into()))?;
+    Ok(std::borrow::Cow::Owned(layout))
+}
+
 impl Default for OmeXmlWriter {
     fn default() -> Self {
         Self::new()
@@ -1214,7 +1197,7 @@ impl crate::common::writer::FormatWriter for OmeXmlWriter {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         crate::formats::stack_writer::validate_next_plane(
             "OME-XML",
-            meta,
+            validation_layout(meta)?.as_ref(),
             self.planes.len(),
             plane_index,
             data.len(),
@@ -1226,7 +1209,11 @@ impl crate::common::writer::FormatWriter for OmeXmlWriter {
     fn close(&mut self) -> Result<()> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::validate_complete("OME-XML", meta, self.planes.len())?;
+        crate::formats::stack_writer::validate_complete(
+            "OME-XML",
+            validation_layout(meta)?.as_ref(),
+            self.planes.len(),
+        )?;
 
         let mut ome = self
             .ome
@@ -1289,7 +1276,7 @@ impl crate::common::writer::FormatWriter for OmeXmlWriter {
             }
         }
 
-        let samples_per_pixel = crate::common::writer::samples_per_pixel(meta);
+        let samples_per_pixel = crate::common::ome_metadata::rgb_channel_count(meta) as usize;
         let bytes_per_sample = meta.pixel_type.bytes_per_sample();
         let pixels_per_plane = meta.size_x as usize * meta.size_y as usize;
         let channel_len = pixels_per_plane * bytes_per_sample;
@@ -1521,6 +1508,116 @@ mod tests {
         assert!(map[3].is_none());
         let _ = std::fs::remove_file(companion);
         let _ = std::fs::remove_dir(dir);
+    }
+
+    #[test]
+    fn inline_jpeg2000_respects_pixels_and_bindata_byte_order() {
+        let compressed =
+            crate::common::codec::encode_jpeg2000(&[0x34, 0x12].repeat(64), 8, 8, 1, 16, false)
+                .unwrap();
+        let data = base64_encode(&compressed);
+        for (attr, little) in [("", false), ("BigEndian='false'", true)] {
+            let xml = format!(
+                r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint16" SizeX="8" SizeY="8" SizeZ="1" SizeC="1" SizeT="1" {attr}><BinData Compression="J2K" BigEndian="true">{data}</BinData></Pixels></Image></OME>"#
+            );
+            let series = parse_ome_xml_series_with_base(&xml, None).unwrap();
+            assert_eq!(series[0].meta.is_little_endian, little);
+            assert_eq!(
+                &series[0].planes[0][..2],
+                if little { &[0x34, 0x12] } else { &[0x12, 0x34] }
+            );
+        }
+    }
+
+    #[test]
+    fn empty_bindata_preserves_following_plane_and_rejects_missing_payload() {
+        let path = temp_path("blank.ome");
+        let xml = r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="1" SizeZ="2" SizeC="1" SizeT="1"><BinData BigEndian="false" Length="0" Compression="zlib"/><BinData>A QI=</BinData></Pixels></Image></OME>"#;
+        fs::write(&path, xml).unwrap();
+        let mut reader = OmeXmlReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [0, 0]);
+        assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [0]);
+        assert_eq!(reader.open_bytes(1).unwrap(), [1, 2]);
+        fs::write(&path, xml.replace(r#"Length="0""#, r#"Length="1""#)).unwrap();
+        assert!(reader.set_id(&path).is_err());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn multiple_rgb_channels_round_trip() {
+        use crate::common::writer::FormatWriter;
+        let path = temp_path("multi.ome");
+        fs::write(&path, r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="6" SizeT="1"><Channel SamplesPerPixel="3"/><Channel SamplesPerPixel="3"/><BinData>AQIDBAUG</BinData><BinData>BwgJCgsM</BinData></Pixels></Image></OME>"#).unwrap();
+        let mut reader = OmeXmlReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_c, 6);
+        assert_eq!(reader.metadata().image_count, 2);
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 0, 1, 1).unwrap(),
+            [10, 11, 12]
+        );
+        let mut writer = OmeXmlWriter::new();
+        writer.set_metadata(reader.metadata()).unwrap();
+        writer.set_id(&path).unwrap();
+        for i in 0..2 {
+            writer
+                .save_bytes(i, &reader.open_bytes(i).unwrap())
+                .unwrap();
+        }
+        writer.close().unwrap();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(1).unwrap(), [7, 8, 9, 10, 11, 12]);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn split_rgb_region_interleaves_requested_columns() {
+        let path = temp_path("split.ome");
+        let xml = r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="2" SizeZ="1" SizeC="3" SizeT="1"><Channel SamplesPerPixel="3"/><BinData>AQIDBA==</BinData><BinData>BQYHCA==</BinData><BinData>CQoLDA==</BinData></Pixels></Image></OME>"#;
+        fs::write(&path, xml).unwrap();
+        let mut reader = OmeXmlReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
+            [2, 6, 10, 4, 8, 12]
+        );
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn external_tiff_rgb_matches_inline_layout_and_clears_cache() {
+        use crate::common::writer::FormatWriter;
+        let dir = temp_path("companion");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("pixels.ome");
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_c: 3,
+            image_count: 1,
+            pixel_type: PixelType::Uint8,
+            bits_per_pixel: 8,
+            is_rgb: true,
+            is_interleaved: true,
+            ..Default::default()
+        };
+        let mut writer = crate::tiff::TiffWriter::new();
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&dir.join("rgb.tif")).unwrap();
+        writer.save_bytes(0, &[1, 2, 3, 4, 5, 6]).unwrap();
+        writer.close().unwrap();
+        let xml = r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="3" SizeT="1"><Channel SamplesPerPixel="3"/><TiffData IFD="0" PlaneCount="1"><UUID FileName="rgb.tif">urn:uuid:rgb</UUID></TiffData></Pixels></Image></OME>"#;
+        fs::write(&path, xml).unwrap();
+        let mut reader = OmeXmlReader::new();
+        reader.set_id(&path).unwrap();
+        assert!(reader.metadata().is_interleaved);
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
+        assert!(reader.companion.is_some());
+        assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [4, 5, 6]);
+        reader.close().unwrap();
+        assert!(reader.companion.is_none());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

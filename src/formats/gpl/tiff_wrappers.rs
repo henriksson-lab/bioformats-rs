@@ -609,7 +609,9 @@ impl NdpiReader {
             .and_then(|idx| self.inner.ifd(idx))
             .map(|ifd| ifd.get(NDPI_MARKER_TAG).is_some())
             .unwrap_or(false);
-        if !marked_ndpi_ifd {
+        // Only levels decoded by the NDPI service (useTiffParser == false)
+        // are interleaved. TiffParser levels stay channel-separated.
+        if !marked_ndpi_ifd || !self.metadata().is_interleaved {
             return buf;
         }
         Self::ndpi_pixel_bytes_for_metadata(m, buf)
@@ -654,9 +656,12 @@ impl NdpiReader {
                     (conv(tag::X_RESOLUTION), conv(tag::Y_RESOLUTION))
                 })
                 .unwrap_or((None, None));
+            // NDPIReader.initMetadataStore: `if (i > 0) { date, physical
+            // size } else { plane positions, channel name, wavelength }`.
             let mut planes = self
                 .inner
                 .ifd(ifd_idx)
+                .filter(|_| i == 0)
                 .and_then(|ifd| {
                     let position_x = ifd
                         .get(NDPI_X_POSITION)
@@ -690,7 +695,7 @@ impl NdpiReader {
                 samples_per_pixel: metadata.size_c.max(1),
                 ..Default::default()
             };
-            if let Some(ifd) = self.inner.ifd(ifd_idx) {
+            if let Some(ifd) = self.inner.ifd(ifd_idx).filter(|_| i == 0) {
                 if let Some(name) = ifd
                     .get(NDPI_FILTER_SET_NAME)
                     .and_then(|v| v.as_str())
@@ -1110,6 +1115,12 @@ impl FormatReader for NdpiReader {
     }
     fn open_thumb_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
         self.inner.open_thumb_bytes(p)
+    }
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.inner.tile_grid(plane)
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        self.inner.open_compressed_bytes(plane, col, row)
     }
     fn compressed_level_info(
         &self,
@@ -1751,6 +1762,7 @@ impl FormatReader for LeicaScnReader {
         self.current_public_metadata = None;
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
+        self.inner.set_no_subresolutions(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
         if self.inner.series_count() == 0 {
@@ -1795,6 +1807,12 @@ impl FormatReader for LeicaScnReader {
     }
     fn open_thumb_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
         self.inner.open_thumb_bytes(p)
+    }
+    fn tile_grid(&self, plane: u32) -> Result<crate::TileGrid> {
+        self.inner.tile_grid(plane)
+    }
+    fn open_compressed_bytes(&mut self, plane: u32, col: u32, row: u32) -> Result<Option<Vec<u8>>> {
+        self.inner.open_compressed_bytes(plane, col, row)
     }
     fn compressed_level_info(
         &self,
@@ -2616,6 +2634,13 @@ impl VentanaReader {
                 .map(|metadata| metadata.size_c.max(1))
                 .unwrap_or(1);
             let physical = physical.map(|value| {
+                // Java getScaledPhysicalSize(pixelSize, core(pos[0], 0).sizeX,
+                // getSizeX()) uses the core sizes, which are the stitched
+                // sizes when tiles are reassembled, not the raw IFD widths.
+                let stitched = &self.stitched_resolution_sizes;
+                if self.reassemble && logical_series == 0 && resolution < stitched.len() {
+                    return value * stitched[0].0 as f64 / stitched[resolution].0 as f64;
+                }
                 let base = &self.inner.series_list()[logical_series].metadata;
                 let current = self
                     .inner
@@ -2706,6 +2731,10 @@ impl VentanaReader {
         // Snapshot of tiles + areas to avoid borrow conflicts during inner reads.
         let tiles = self.tiles.clone();
         let areas = self.areas.clone();
+        // Java cachedTiles: many full-resolution tiles map onto one
+        // sub-resolution TIFF tile; decode each once per call.
+        let mut cached_tiles: std::collections::HashMap<(i64, i64), Vec<u8>> =
+            std::collections::HashMap::new();
         for tile in &tiles {
             // Tile placement rect in full-resolution stitched space.
             let mut box_x = tile.real_x;
@@ -2772,13 +2801,29 @@ impl VentanaReader {
             if src_w <= 0 || src_h <= 0 {
                 continue;
             }
-            let src = self.inner.open_bytes_region(
-                0,
-                src_x as u32,
-                src_y as u32,
-                src_w as u32,
-                src_h as u32,
-            )?;
+            let src_owned;
+            let src: &[u8] = if scale == 1 {
+                src_owned = self.inner.open_bytes_region(
+                    0,
+                    src_x as u32,
+                    src_y as u32,
+                    src_w as u32,
+                    src_h as u32,
+                )?;
+                &src_owned
+            } else {
+                if !cached_tiles.contains_key(&(src_x, src_y)) {
+                    let b = self.inner.open_bytes_region(
+                        0,
+                        src_x as u32,
+                        src_y as u32,
+                        src_w as u32,
+                        src_h as u32,
+                    )?;
+                    cached_tiles.insert((src_x, src_y), b);
+                }
+                &cached_tiles[&(src_x, src_y)]
+            };
             for row in iy0..iy1 {
                 // Source coordinates within the scaled tile (Java realRow / x-x).
                 let sy = src_off_y + (row - box_y) as usize;
@@ -2844,6 +2889,7 @@ impl FormatReader for VentanaReader {
         self.file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
+        self.inner.set_no_subresolutions(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
         if self.inner.series_count() > 0 {
@@ -3149,6 +3195,23 @@ mod leica_scn_ventana_tests {
             VentanaReader::stitched_size_for_resolution(1000, 901, 777, 333),
             (300, 259)
         );
+    }
+
+    #[test]
+    fn ventana_reassembled_subresolution_physical_size_scales_from_stitched_width() {
+        // Overlap stitching makes the public full-resolution width differ
+        // from the raw IFD width. Scaling must use the public (core) sizes.
+        let path = temp_path("ventana_stitched_scale", "bif");
+        write_ventana_bif_two_resolution_tiff(&path);
+        let mut reader = VentanaReader::new();
+        reader.set_id(&path).unwrap();
+        reader.reassemble = true;
+        reader.stitched_resolution_sizes = vec![(4, 4), (1, 1)];
+        reader.build_ome_images();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].physical_size_x, Some(0.25));
+        assert_eq!(ome.images[1].physical_size_x, Some(1.0));
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -12859,13 +12922,13 @@ mod ndpi_offset64_tests {
             Spec {
                 width: 4,
                 height: 4,
-                pixels: vec![0; 4 * 4 * 3],
+                pixels: (0..4 * 4 * 3).map(|i| i as u8).collect(),
                 first: true,
             },
             Spec {
                 width: 2,
                 height: 2,
-                pixels: vec![0; 2 * 2 * 3],
+                pixels: (0..2 * 2 * 3).map(|i| 100 + i as u8).collect(),
                 first: false,
             },
             Spec {
@@ -12887,8 +12950,10 @@ mod ndpi_offset64_tests {
             } else {
                 None
             };
-            let filter_set_name = if spec.first { Some("DAPI") } else { None };
-            let entry_count = 10u16 + u16::from(spec.first) * 7;
+            // Real NDPI files carry the marker, filter set and wavelength
+            // tags in every IFD.
+            let filter_set_name = Some("DAPI");
+            let entry_count = 13u16 + u16::from(spec.first) * 4;
             let ifd_start = data.len() as u32;
             let after_ifd = ifd_start + 2 + u32::from(entry_count) * 12 + 4;
             let metadata_len = metadata.map(|s| s.len() as u32 + 1).unwrap_or(0);
@@ -12913,8 +12978,8 @@ mod ndpi_offset64_tests {
             push_ifd_long(&mut data, tag::ROWS_PER_STRIP, spec.height);
             push_ifd_long(&mut data, tag::STRIP_BYTE_COUNTS, spec.pixels.len() as u32);
             push_ifd_short(&mut data, tag::PLANAR_CONFIGURATION, 1);
+            push_ifd_long(&mut data, NDPI_MARKER_TAG, 1);
             if let Some(metadata) = metadata {
-                push_ifd_long(&mut data, NDPI_MARKER_TAG, 1);
                 push_ifd_float(&mut data, NDPI_X_POSITION, 12.5);
                 push_ifd_float(&mut data, NDPI_Y_POSITION, 25.0);
                 push_ifd_short(&mut data, NDPI_CAPTURE_MODE, capture_mode);
@@ -12924,14 +12989,14 @@ mod ndpi_offset64_tests {
                     metadata.len() as u32 + 1,
                     metadata_offset,
                 );
-                push_ifd_ascii(
-                    &mut data,
-                    NDPI_FILTER_SET_NAME,
-                    filter_set_name.unwrap().len() as u32 + 1,
-                    filter_set_name_offset,
-                );
-                push_ifd_short(&mut data, NDPI_WAVELENGTH, 461);
             }
+            push_ifd_ascii(
+                &mut data,
+                NDPI_FILTER_SET_NAME,
+                filter_set_name.unwrap().len() as u32 + 1,
+                filter_set_name_offset,
+            );
+            push_ifd_short(&mut data, NDPI_WAVELENGTH, 461);
             push_u32_le(&mut data, next_ifd);
             if let Some(metadata) = metadata {
                 data.extend_from_slice(metadata.as_bytes());
@@ -12945,6 +13010,29 @@ mod ndpi_offset64_tests {
         }
 
         data
+    }
+
+    #[test]
+    fn ndpi_small_rgb_levels_stay_channel_separated() {
+        // NDPIReader.useTiffParser: IFDs at most MAX_SIZE wide/high are read
+        // by TiffParser and returned channel-separated (interleaved=false).
+        let path = temp_ndpi_path("small-rgb-planar");
+        std::fs::write(&path, synthetic_ndpi_capture_mode_tiff(6)).unwrap();
+        let mut reader = NdpiReader::new();
+        reader.set_id(&path).unwrap();
+        reader.set_series(1).unwrap();
+        assert!(reader.metadata().is_rgb);
+        assert!(!reader.metadata().is_interleaved);
+        let mut planar = Vec::new();
+        for c in 0..3u8 {
+            planar.extend((0..4u8).map(|i| 100 + i * 3 + c));
+        }
+        assert_eq!(reader.open_bytes(0).unwrap(), planar);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(),
+            vec![103, 104, 105]
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -13013,6 +13101,10 @@ mod ndpi_offset64_tests {
         assert_eq!(ome.images[0].planes[0].position_y, Some(25.0));
         assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI"));
         assert_eq!(ome.images[0].channels[0].emission_wavelength, Some(461.0));
+        // NDPIReader sets channel names only for series 0, although every
+        // real NDPI IFD carries the filter set name.
+        assert_eq!(ome.images[1].channels[0].name, None);
+        assert_eq!(ome.images[1].channels[0].emission_wavelength, None);
 
         let _ = std::fs::remove_file(path);
     }

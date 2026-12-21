@@ -20,17 +20,19 @@ use crate::common::region::crop_full_plane;
 
 /// INRIMAGE-4 volumetric format (`.inr`).
 ///
-/// Header is 256 ASCII bytes with `#INRIMAGE-4#{` magic, followed by raw
+/// Header consists of 256-byte ASCII blocks with `#INRIMAGE-4#{` magic, followed by raw
 /// pixel data. Key=value pairs in the header define dimensions and pixel type.
 pub struct InrReader {
-    path: Option<PathBuf>,
+    data_offset: u64,
+    file: Option<std::fs::File>,
     meta: Option<ImageMetadata>,
 }
 
 impl InrReader {
     pub fn new() -> Self {
         InrReader {
-            path: None,
+            data_offset: 0,
+            file: None,
             meta: None,
         }
     }
@@ -57,24 +59,30 @@ impl FormatReader for InrReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-
-        // Header is first 256 bytes interpreted as ASCII text
-        if data.len() < 256 || !data.starts_with(b"#INRIMAGE-4#{") {
+        let mut file = std::fs::File::open(path)?;
+        let file_len = file.metadata()?.len();
+        let mut header_bytes = [0; 256];
+        if file_len < 256 {
             return Err(BioFormatsError::UnsupportedFormat(
-                "INR file is missing the 256-byte INRIMAGE-4 header".into(),
+                "INR header is truncated".into(),
             ));
         }
-        let header_bytes = &data[..256];
-        let header_text = String::from_utf8_lossy(header_bytes);
+        file.read_exact(&mut header_bytes)?;
+        if !header_bytes.starts_with(b"#INRIMAGE-4#{") {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "INR file is missing the INRIMAGE-4 header".into(),
+            ));
+        }
+        let header_text = String::from_utf8_lossy(&header_bytes);
 
         let mut size_x: Option<u32> = None;
         let mut size_y: Option<u32> = None;
         let mut size_z: u32 = 1;
         let mut size_t: u32 = 1;
         let mut bpp: Option<u32> = None;
-        // Java: isSigned = TYPE.toLowerCase().startsWith("signed")
-        let mut is_signed = false;
+        let mut sample_kind = String::new();
+        let mut little_endian = false;
+        let mut series_metadata = HashMap::new();
         let mut physical_size_x: Option<f64> = None;
         let mut physical_size_y: Option<f64> = None;
         let mut physical_size_z: Option<f64> = None;
@@ -84,6 +92,7 @@ impl FormatReader for InrReader {
             if let Some(pos) = line.find('=') {
                 let key = line[..pos].trim();
                 let val = line[pos + 1..].trim();
+                series_metadata.insert(key.to_owned(), MetadataValue::String(val.to_owned()));
                 match key {
                     "XDIM" => {
                         if let Ok(n) = val.parse::<u32>() {
@@ -114,10 +123,12 @@ impl FormatReader for InrReader {
                             }
                         }
                     }
-                    "TYPE" => {
-                        // Java INRReader.java:127-129:
-                        //   isSigned = value.toLowerCase().startsWith("signed")
-                        is_signed = val.to_ascii_lowercase().starts_with("signed");
+                    "TYPE" => sample_kind = val.to_ascii_lowercase(),
+                    // CGAL ImageIO/inr_impl.h identifies little-endian CPUs
+                    // explicitly. Preserve Java's big-endian default otherwise.
+                    "CPU" => {
+                        little_endian =
+                            matches!(val.to_ascii_lowercase().as_str(), "alpha" | "decm" | "pc")
                     }
                     "VX" => {
                         physical_size_x = val.parse::<f64>().ok();
@@ -142,24 +153,25 @@ impl FormatReader for InrReader {
         let bpp = bpp.ok_or_else(|| {
             BioFormatsError::UnsupportedFormat("INR header missing PIXSIZE".into())
         })?;
-        // Java INRReader.java:158-159:
-        //   pixelType = FormatTools.pixelTypeFromBytes(nBits / 8, isSigned, false)
-        // Map purely by byte width; signed-ness chosen by `is_signed`. There is
-        // no floating-point branch in Java for INR (fp is always false), so an
-        // 8-byte sample maps to DOUBLE (Float64).
-        let bytes = bpp / 8;
-        let pixel_type = match bytes {
-            1 if is_signed => PixelType::Int8,
-            1 => PixelType::Uint8,
-            2 if is_signed => PixelType::Int16,
-            2 => PixelType::Uint16,
-            4 if is_signed => PixelType::Int32,
-            4 => PixelType::Uint32,
-            8 => PixelType::Float64,
+        let signed = sample_kind.starts_with("signed");
+        let pixel_type = match (sample_kind.as_str(), bpp) {
+            ("float", 32) => PixelType::Float32,
+            ("float", 64) => PixelType::Float64,
+            ("float", _) => {
+                return Err(BioFormatsError::UnsupportedFormat(format!(
+                    "INR unsupported {bpp}-bit float"
+                )))
+            }
+            (_, 8) if signed => PixelType::Int8,
+            (_, 8) => PixelType::Uint8,
+            (_, 16) if signed => PixelType::Int16,
+            (_, 16) => PixelType::Uint16,
+            (_, 32) if signed => PixelType::Int32,
+            (_, 32) => PixelType::Uint32,
             _ => {
                 return Err(BioFormatsError::UnsupportedFormat(format!(
                     "INR unsupported pixel size: {bpp} bits"
-                )));
+                )))
             }
         };
 
@@ -184,13 +196,27 @@ impl FormatReader for InrReader {
                     .ok_or_else(|| BioFormatsError::Format("INR image size overflows".into()))?,
             )
             .ok_or_else(|| BioFormatsError::Format("INR image size overflows".into()))?;
-        if (data.len() as u64) < expected {
+        if file_len < expected {
             return Err(BioFormatsError::UnsupportedFormat(
                 "INR pixel payload is shorter than declared dimensions".into(),
             ));
         }
 
-        let mut series_metadata = HashMap::new();
+        // Extended INR headers can contain user text before the final
+        // block's ##} marker. Older one-block files may omit the marker.
+        let mut data_offset = 256;
+        if !header_text.lines().any(|line| line.trim() == "##}") {
+            let candidate = file_len - expected + 256;
+            if candidate > 256 && candidate.is_multiple_of(256) {
+                file.seek(SeekFrom::Start(candidate - 4))?;
+                let mut marker = [0; 4];
+                file.read_exact(&mut marker)?;
+                if &marker == b"##}\n" {
+                    data_offset = candidate;
+                }
+            }
+        }
+        self.data_offset = data_offset;
         if let Some(v) = physical_size_x.filter(|v| *v > 0.0) {
             series_metadata.insert("PhysicalSizeX".into(), MetadataValue::Float(v));
         }
@@ -201,7 +227,7 @@ impl FormatReader for InrReader {
             series_metadata.insert("PhysicalSizeZ".into(), MetadataValue::Float(v));
         }
 
-        self.path = Some(path.to_path_buf());
+        self.file = Some(file);
         self.meta = Some(ImageMetadata {
             size_x,
             size_y,
@@ -215,7 +241,7 @@ impl FormatReader for InrReader {
             is_rgb: false,
             is_interleaved: false,
             is_indexed: false,
-            is_little_endian: false,
+            is_little_endian: little_endian,
             resolution_count: 1,
             thumbnail: false,
             series_metadata,
@@ -228,7 +254,7 @@ impl FormatReader for InrReader {
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.file = None;
         self.meta = None;
         Ok(())
     }
@@ -260,41 +286,53 @@ impl FormatReader for InrReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let bps = (meta.bits_per_pixel / 8) as usize;
-        let plane_bytes = meta.size_x as usize * meta.size_y as usize * bps;
-        let offset = 256u64 + (plane_index as u64) * (plane_bytes as u64);
-
-        let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
+        self.open_bytes_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
         &mut self,
         plane_index: u32,
-        _x: u32,
-        _y: u32,
+        x: u32,
+        y: u32,
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let meta = self
-            .meta
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?
-            .clone();
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        // Read full plane then crop (simple approach)
-        let full = self.open_bytes(plane_index)?;
-        crop_full_plane("INR", &full, &meta, 1, _x, _y, w, h)
+        crate::common::region::validate_region("INR", meta.size_x, meta.size_y, x, y, w, h)?;
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        // INR interleaves VDIM components at each voxel. Retain the Java
+        // XYZTC axes while extracting the selected component from each row.
+        let z = plane_index % meta.size_z;
+        let component = plane_index / meta.size_z;
+        let bytes = meta.pixel_type.bytes_per_sample();
+        let stride = bytes * meta.size_t as usize;
+        let first = self.data_offset
+            + ((u64::from(z) * u64::from(meta.size_y) + u64::from(y)) * u64::from(meta.size_x)
+                + u64::from(x))
+                * stride as u64;
+        let row_bytes = w as usize * bytes;
+        let mut pixels = vec![0; row_bytes * h as usize];
+        let row_stride = u64::from(meta.size_x) * stride as u64;
+        if meta.size_t == 1 {
+            crate::common::io::read_raw_rows(file, first, row_stride, row_bytes, &mut pixels)?;
+            return Ok(pixels);
+        }
+        let mut interleaved = vec![0; w as usize * stride];
+        let start = component as usize * bytes;
+        for (row, out) in pixels.chunks_exact_mut(row_bytes).enumerate() {
+            file.seek(SeekFrom::Start(first + row as u64 * row_stride))?;
+            file.read_exact(&mut interleaved)?;
+            for (voxel, dst) in interleaved
+                .chunks_exact(stride)
+                .zip(out.chunks_exact_mut(bytes))
+            {
+                dst.copy_from_slice(&voxel[start..start + bytes]);
+            }
+        }
+        Ok(pixels)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -3146,22 +3184,55 @@ mod inr_tests {
     }
 
     #[test]
-    fn inr_cpu_header_does_not_change_java_core_endianness() {
-        let tmp = std::env::temp_dir();
-        let body = "XDIM=1\nYDIM=1\nPIXSIZE=16 bits\nTYPE=unsigned fixed\nCPU=pc\n";
-        let path = write_inr(&tmp, "inr_cpu_endian_test.inr", body, &[0, 1]);
-
-        let mut r = InrReader::new();
-        r.set_id(&path).unwrap();
-        assert!(
-            !r.metadata().is_little_endian,
-            "Java INRReader leaves CoreMetadata.littleEndian at its default false value"
-        );
-        let _ = std::fs::remove_file(&path);
+    fn inr_reads_interleaved_float_vectors_in_declared_byte_order() {
+        for cpu in ["sun", "pc", "alpha", "decm", "sgi"] {
+            let little = cpu != "sun" && cpu != "sgi";
+            let body =
+                format!("XDIM=2\nYDIM=2\nZDIM=2\nVDIM=2\nPIXSIZE=32 bits\nTYPE=float\nCPU={cpu}\n");
+            let encode = |n: i32| {
+                let v = n as f32 + 0.5;
+                if little {
+                    v.to_le_bytes()
+                } else {
+                    v.to_be_bytes()
+                }
+            };
+            let data: Vec<_> = (0..16).flat_map(encode).collect();
+            let path = write_inr(
+                &std::env::temp_dir(),
+                &format!("vector-{cpu}.inr"),
+                &body,
+                &data,
+            );
+            let mut reader = InrReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.metadata().is_little_endian, little);
+            assert_eq!(reader.metadata().pixel_type, PixelType::Float32);
+            assert_eq!(
+                reader.open_bytes_region(3, 1, 0, 1, 2).unwrap(),
+                [encode(11), encode(15)].concat()
+            );
+            assert_eq!(
+                reader.open_bytes(1).unwrap(),
+                [encode(8), encode(10), encode(12), encode(14)].concat()
+            );
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
-    /// Pixel type derives from byte width + signed flag (Java line 158-159);
-    /// 8 bytes maps to Float64/DOUBLE, never a 32-bit Float branch.
+    #[test]
+    fn inr_skips_extended_header_blocks() {
+        let mut data = b"#INRIMAGE-4#{\nXDIM=1\nYDIM=1\nPIXSIZE=8 bits\n#".to_vec();
+        data.resize(507, b'a');
+        data.extend_from_slice(b"\n##}\n\x7f");
+        let path = std::env::temp_dir().join("extended-inr-header.inr");
+        std::fs::write(&path, data).unwrap();
+        let mut reader = InrReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [127]);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn pixel_type_by_byte_width() {
         let tmp = std::env::temp_dir();
@@ -3173,8 +3244,7 @@ mod inr_tests {
             ("signed fixed", 32, PixelType::Int32),
             ("unsigned fixed", 32, PixelType::Uint32),
             ("float", 64, PixelType::Float64),
-            // 32-bit float has no Java-specific branch; width 4 unsigned -> Uint32
-            ("float", 32, PixelType::Uint32),
+            ("float", 32, PixelType::Float32),
         ];
         for (i, (ty, bits, expected)) in cases.iter().enumerate() {
             let body = format!("XDIM=1\nYDIM=1\nPIXSIZE={} bits\nTYPE={}\n", bits, ty);

@@ -69,6 +69,7 @@ const FILES: &[&str] = &[
     "svs/CMU-1-Small-Region.svs",
     "scn/Leica-1.scn",
     "ndpi/CMU-1.ndpi",
+    "obf/test-v6-short-write.obf",
     "dv/P-TRE_12_R3D_D3D.dv",
     "gatan/SmallMontage0000.dm4",
     "sdt/FocalCheck.sdt",
@@ -425,6 +426,53 @@ struct Score {
 /// independent reconstruction (see the hdf5-pure-rust repo's hdf5.txt) — so where
 /// we differ from Java here, Java is the wrong side.
 const JAVA_LIBHDF5_DIVERGENCE: &[(&str, &[usize])] = &[("bdv/HisYFP-SPIM.h5", &[31, 32])];
+
+#[test]
+#[cfg(feature = "gpl")]
+fn raw_composites_match_independent_fixture_offsets() {
+    // The Photoshop composite follows the 818000-byte layer section and
+    // compression word. SOLIS data follows the first frame timestamp.
+    for (rel, start, width, height, samples, bytes) in [
+        ("psd/sample_rgb.psd", 818068, 640, 426, 3, 1),
+        ("sif/image.sif", 2656, 512, 512, 1, 4),
+    ] {
+        let path = testdata(rel);
+        if !path.is_file() {
+            continue;
+        }
+        let source = std::fs::read(&path).unwrap();
+        let data = &source[start..start + width * height * samples * bytes];
+        let mut reader = ImageReader::open(&path).unwrap();
+        assert!(reader.open_bytes(0).unwrap().as_slice() == data, "{rel}");
+        for (x, y) in [(0, 0), ((width - 256) / 2, (height - 256) / 2)] {
+            let actual = reader
+                .open_bytes_region(0, x as u32, y as u32, 256, 256)
+                .unwrap();
+            assert_eq!(actual.len(), 256 * 256 * samples * bytes);
+            for (row, line) in actual.chunks_exact(256 * bytes).enumerate() {
+                let pos = ((row / 256 * height + y + row % 256) * width + x) * bytes;
+                assert_eq!(line, &data[pos..pos + line.len()], "{rel} row {row}");
+            }
+        }
+    }
+}
+
+// These two Java readers choose the wrong start of the pixel array. Keep the
+// strict gate on each individual window. The independent CRCs come from the
+// uncompressed planar PSD composite at 818068 (also checked with Pillow)
+// and the primary Andor acquisition at 2656, after its timestamp. See the
+// round 4 audit for the layout and the additional full-byte comparisons.
+fn independent_pixel_crc(rel: &str, java_crc: u64) -> Option<u64> {
+    match (rel, java_crc) {
+        ("psd/sample_rgb.psd", 589144136) => Some(2367717293),
+        ("psd/sample_rgb.psd", 2819041976) => Some(961222742),
+        ("psd/sample_rgb.psd", 3568003938) => Some(252670418),
+        ("sif/image.sif", 412028554) => Some(588080069),
+        ("sif/image.sif", 3757330250) => Some(2320147314),
+        ("sif/image.sif", 3139241805) => Some(2610605041),
+        _ => None,
+    }
+}
 
 fn is_known_java_divergence(rel: &str, series: usize) -> bool {
     JAVA_LIBHDF5_DIVERGENCE
@@ -824,19 +872,27 @@ fn java_parity() {
             // divergence is a hard fail. All three checks fold into one per-series
             // bucket (bitwise / tolerant / ⚠ Java-bug / ✗).
             //
-            // Memory guard: strip-based whole-slide levels decode the entire
-            // gigapixel plane even for a 256px crop. Skip the pixel compare for
-            // series whose nominal full plane exceeds the budget (core+OME still
-            // compared, and smaller pyramid levels — separate series — are
-            // compared), so the harness can't exhaust RAM. The whole-plane (b)
-            // reads only happen where Java tagged the plane small (<= 4 MiB),
-            // so they never blow the budget.
-            let plane_bytes = m.size_x as u64
-                * m.size_y as u64
-                * m.size_c.max(1) as u64
-                * m.pixel_type.bytes_per_sample() as u64;
-            const PLANE_BUDGET: u64 = 512 << 20; // 512 MiB
-            let budget_ok = plane_bytes <= PLANE_BUDGET;
+            // Keep the full-plane budget for readers which may materialize
+            // an entire strip. Allow only known windowed readers and bounded
+            // JPEG tiles above the limit, including tiled Leica SCN levels.
+            let plane_bytes = u64::from(m.size_x)
+                .saturating_mul(m.size_y.into())
+                .saturating_mul(m.size_c.max(1).into())
+                .saturating_mul(m.pixel_type.bytes_per_sample() as u64);
+            const PLANE_BUDGET: u64 = 512 << 20;
+            let budget_ok = plane_bytes <= PLANE_BUDGET
+                || ((rel.ends_with(".ndpi") || rel.ends_with(".vsi") || rel.ends_with(".scn"))
+                    && reader.tile_grid(0).is_ok_and(|grid| {
+                        let jpeg = if rel.ends_with(".scn") {
+                            grid.codec
+                                == bioformats::TileCodec::Tiff(
+                                    bioformats::tiff::ifd::Compression::JpegNew,
+                                )
+                        } else {
+                            grid.codec == bioformats::TileCodec::Jpeg
+                        };
+                        jpeg && grid.first.width <= 4096 && grid.first.height <= 4096
+                    }));
             let planes = if budget_ok {
                 js["planeCrc"].as_array().cloned().unwrap_or_default()
             } else {
@@ -849,6 +905,7 @@ fn java_parity() {
             };
             let mut px_total = 0usize;
             let mut px_exact = 0usize;
+            let mut px_independent = 0usize;
             let mut px_tol = 0usize;
             let mut px_jpeg_relaxed = 0usize;
             let mut worst_tol = 0u8;
@@ -866,6 +923,7 @@ fn java_parity() {
 
             // Outcome of one region compare against Java's CRC/len/(b64).
             enum Out {
+                Independent,
                 Exact,
                 Tol(u8),
                 JpegCrcOnly(String),
@@ -876,6 +934,7 @@ fn java_parity() {
             macro_rules! record {
                 ($out:expr, $new:expr) => {{
                     match $out {
+                        Out::Independent => px_independent += 1,
                         Out::Exact => px_exact += 1,
                         Out::Tol(d) => {
                             px_tol += 1;
@@ -904,6 +963,13 @@ fn java_parity() {
             }
             let cmp = |rbuf: &[u8], jcrc: u64, jlen: u64, jb64: Option<&str>, label: &str| -> Out {
                 let rcrc = crc32_ieee(rbuf) as u64;
+                if let Some(expected) = independent_pixel_crc(rel, jcrc) {
+                    return if rcrc == expected && rbuf.len() as u64 == jlen {
+                        Out::Independent
+                    } else {
+                        Out::Bad(format!("{label}: expected independent CRC {expected}, got {rcrc} ({} bytes, expected {jlen})", rbuf.len()))
+                    };
+                }
                 if rcrc == jcrc && rbuf.len() as u64 == jlen {
                     return Out::Exact;
                 }
@@ -968,7 +1034,10 @@ fn java_parity() {
                 // (b) whole-plane CRC — only where Java emitted it (small
                 // planes). Always NEW coverage (the old harness never read
                 // beyond the 256² crop).
-                if let Some(fcrc) = pj["fullCrc"].as_u64() {
+                if let Some(fcrc) = pj["fullCrc"]
+                    .as_u64()
+                    .filter(|_| plane_bytes <= PLANE_BUDGET)
+                {
                     px_total += 1;
                     full_checks += 1;
                     let out = match reader.open_bytes(p) {
@@ -1015,10 +1084,13 @@ fn java_parity() {
             }
 
             if px_total > 0 {
-                let passed = px_exact + px_tol + px_jpeg_relaxed;
+                let passed = px_exact + px_tol + px_jpeg_relaxed + px_independent;
                 let coverage =
                     format!("{px_total} checks [crop+{full_checks} full+{off_checks} offset]");
-                if passed == px_total && px_tol == 0 && px_jpeg_relaxed == 0 {
+                if passed == px_total && px_independent > 0 {
+                    println!("  s{si} pixels ⚠ Java-divergent ({passed}/{coverage}) — {px_independent} verified against independent CRCs");
+                    score.px_java_div += 1;
+                } else if passed == px_total && px_tol == 0 && px_jpeg_relaxed == 0 {
                     println!("  s{si} pixels ✓  {px_exact}/{coverage} bitwise");
                     score.px_exact += 1;
                 } else if passed == px_total {
@@ -1407,4 +1479,220 @@ fn rust_rgb_channel_count(meta: &bioformats::common::metadata::ImageMetadata) ->
             })?
         })
         .unwrap_or_else(|| meta.size_c.max(1))
+}
+
+// Java Bio-Formats 9.0.0 ImageReader, plane 0, tile (0,0). CRCs cover
+// only the payload. For SVS and VSI JPEG stop at EOI, before the next
+// JPEG header. For SVS LZW use StripByteCounts once (Java doubles it).
+// For DICOM exclude the eight-byte sequence delimiter after the frame.
+#[cfg(feature = "gpl")]
+#[test]
+#[ignore = "requires local microscopy fixtures"]
+fn compressed_tiles_match_java_9() {
+    let mut failures = Vec::new();
+    let mut compared = 0;
+    for (name, series, columns, rows, width, height, len, crc) in [
+        (
+            "ome-tiff/tubhiswt_C0.ome.tif",
+            0,
+            1,
+            512,
+            512,
+            1,
+            512,
+            3130293969,
+        ),
+        (
+            "svs/CMU-1-Small-Region.svs",
+            0,
+            10,
+            13,
+            240,
+            240,
+            3969,
+            3145234177,
+        ),
+        (
+            "svs/CMU-1-Small-Region.svs",
+            1,
+            1,
+            67,
+            387,
+            7,
+            3583,
+            2095951715,
+        ),
+        (
+            "svs/CMU-1-Small-Region.svs",
+            2,
+            1,
+            27,
+            1280,
+            16,
+            17907,
+            96313451,
+        ),
+        ("ndpi/CMU-1.ndpi", 0, 25, 75, 2048, 512, 44376, 1857059736),
+        ("ndpi/CMU-1.ndpi", 1, 25, 19, 512, 512, 10264, 1278767496),
+        ("ndpi/CMU-1.ndpi", 2, 25, 19, 128, 128, 1409, 1829254188),
+        ("ndpi/CMU-1.ndpi", 3, 1, 1, 800, 596, 53800, 227102205),
+        ("ndpi/CMU-1.ndpi", 4, 1, 1, 1191, 408, 57144, 1320206540),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            0,
+            75,
+            33,
+            512,
+            512,
+            30993,
+            2782860043,
+        ),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            1,
+            38,
+            17,
+            512,
+            512,
+            16551,
+            1368658420,
+        ),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            2,
+            19,
+            9,
+            512,
+            512,
+            9054,
+            2667442423,
+        ),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            3,
+            10,
+            5,
+            512,
+            512,
+            42084,
+            1051649496,
+        ),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            4,
+            5,
+            3,
+            512,
+            512,
+            69883,
+            1575045159,
+        ),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            5,
+            3,
+            2,
+            512,
+            512,
+            48401,
+            985750147,
+        ),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            6,
+            2,
+            1,
+            512,
+            512,
+            24840,
+            763727945,
+        ),
+        (
+            "vsi/HN 485 HNSCC APOBEC3A-1.1000.vsi",
+            7,
+            1,
+            1,
+            512,
+            512,
+            12527,
+            3835581028,
+        ),
+        (
+            "dicom/CT-MONO2-16-chest.dcm",
+            0,
+            1,
+            1,
+            512,
+            400,
+            143474,
+            413527580,
+        ),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata")
+            .join(name);
+        if !path.is_file() {
+            continue;
+        }
+        let mut reader = ImageReader::open(&path).unwrap();
+        reader.set_series(series).unwrap();
+        let grid = reader.tile_grid(0).unwrap();
+        eprintln!("{name} {series} {grid:?}");
+        if (grid.columns, grid.rows, grid.first.width, grid.first.height)
+            != (columns, rows, width, height)
+        {
+            failures.push(format!("{name}/{series} geometry"));
+            continue;
+        }
+        let bytes = reader.open_compressed_bytes(0, 0, 0).unwrap().unwrap();
+        compared += 1;
+        reader.close_file().unwrap();
+        reader.reopen_file().unwrap();
+        assert_eq!(reader.series(), series);
+        assert_eq!(reader.tile_grid(0).unwrap(), grid);
+        let mut buf = vec![0; bytes.len()];
+        assert_eq!(
+            reader
+                .open_compressed_bytes_into(0, 0, 0, &mut buf)
+                .unwrap(),
+            Some(bytes.len())
+        );
+        assert_eq!(crc32_ieee(&buf), crc32_ieee(&bytes));
+        if name.starts_with("ndpi/") || name.starts_with("svs/") || name.starts_with("vsi/") {
+            if grid.codec != bioformats::TileCodec::Tiff(bioformats::tiff::ifd::Compression::Lzw) {
+                let decoded = bioformats::common::codec::decompress_jpeg(&bytes).unwrap();
+                assert!(!decoded.is_empty());
+                assert_eq!(decoded.len() % (width as usize * 3), 0);
+            }
+        }
+        if (bytes.len(), crc32_ieee(&bytes)) != (len, crc) {
+            failures.push(format!(
+                "{name}/{series} length {} crc {}",
+                bytes.len(),
+                crc32_ieee(&bytes)
+            ));
+        }
+    }
+    assert!(compared > 0, "No tile fixtures present");
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+// Plane zero from IFormatReader.openThumbBytes on the Java 9 fork at
+// c9363bc130. These optional real fixtures supplement the synthetic oracles.
+#[test]
+#[ignore = "requires the local real-image corpus"]
+fn raster_thumbnail_java_oracles() {
+    for (rel, len, crc) in [
+        ("gatan/SmallMontage0000.dm4", 65536, 0xd42f4011),
+        ("dm3/clem_fig3b.dm3", 65536, 0x2d398005),
+        ("psd/fgf8_pcw5.psd", 31232, 0xc37150a5),
+        ("sif/image.sif", 65536, 0xa51a3853),
+        ("psd/sample_rgb.psd", 32640, 0x7fb3b414),
+        ("bmp/scribble_P_RGB.bmp", 12288, 0x2d0f9e9e),
+        ("spe/test_000_.spe", 2048, 0xf1e8ba9e),
+    ] {
+        let mut reader = ImageReader::open(&testdata(rel)).unwrap();
+        let data = reader.open_thumb_bytes(0).unwrap();
+        assert_eq!((data.len(), crc32_ieee(&data)), (len, crc), "{rel}");
+    }
 }
