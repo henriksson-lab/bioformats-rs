@@ -1,6 +1,6 @@
 [package]
 name = "bioformats"
-version = "0.1.10"
+version = "0.2.0"
 edition = "2021"
 description = "Pure Rust translation of Bio-Formats — read/write scientific image formats"
 # Describes the default/full build (matches upstream Bio-Formats' own

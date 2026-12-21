@@ -19,6 +19,7 @@ The internal Metakit table reader used for Volocity is translated from
 `b8b3a629a6dd9bf422949f6b175b9e310ba6e252`.
 
 
+* 2026-12-21: Version 0.2.0. Tracks Bio-Formats 9.0.0; uses `openjpeg2-pure-rs` 0.2; repeated parallel translation audits fixed TIFF/JPEG 2000 pyramids, codecs (CCITT, lossless and 12-bit JPEG, LZO, MS Video 1, Cinepak), whole-slide wrappers, DICOM and other readers, and JPEG 2000 crops now decode only the requested region. See [the audit log](audit/translation-round6-2026-12-21.md).
 * 2026-12-20: Updated to Bio-Formats 9.0.0, including file reopening, DICOM tag providers, physical size scaling, SlideBook7 annotations, complex OBF samples and compressed tile access.
 * 2026-10-26: Added incucyte support (experimental, not in upstream)
 * 2026-10-26: Updated the Bio-Formats translation to `d54bf462e3`: channel targets, CellSens stacks and pyramid metadata, anatomical orientations, MINC/FDF handling, and Operetta paths.
