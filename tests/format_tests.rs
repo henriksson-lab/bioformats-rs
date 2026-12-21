@@ -10362,19 +10362,23 @@ fn ome_xml_byte_detection_matches_java_xml_ome_prefix() {
 }
 
 #[test]
-fn ome_xml_slices_multichannel_bindata_with_samples_per_pixel() {
+fn ome_xml_ignores_samples_per_pixel_like_java() {
     let path = tmp("rgb_bindata.ome");
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <OME><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="2" SizeC="1" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="3"/><BinData Length="6">AQIDBAUG</BinData></Pixels></Image></OME>"#;
     std::fs::write(&path, xml).unwrap();
 
+    // Java OMEXMLReader: sizeC = Pixels/@SizeC, imageCount = Z*C*T,
+    // rgb = interleaved = false; SamplesPerPixel does not change the layout.
     let mut reader = ImageReader::open(&path).unwrap();
-    assert_eq!(reader.metadata().size_c, 3);
-    assert!(reader.metadata().is_rgb);
-    assert!(reader.metadata().is_interleaved);
+    assert_eq!(reader.metadata().size_c, 1);
+    assert!(!reader.metadata().is_rgb);
+    assert!(!reader.metadata().is_interleaved);
     assert_eq!(reader.metadata().image_count, 2);
-    assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3]);
-    assert_eq!(reader.open_bytes(1).unwrap(), vec![4, 5, 6]);
+    // One block holding every plane is read as packed planes (Java clamps
+    // every plane to the start of the block).
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![1]);
+    assert_eq!(reader.open_bytes(1).unwrap(), vec![2]);
 }
 
 #[test]
@@ -10416,7 +10420,7 @@ fn ome_xml_unknown_bindata_compression_falls_through_to_raw_like_java() {
 }
 
 #[test]
-fn ome_xml_supports_multiple_logical_rgb_channels() {
+fn ome_xml_multiple_rgb_channels_count_every_sample_plane_like_java() {
     let path = tmp("multi_logical_rgb.ome");
     let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
 <OME><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="6" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="3"/><Channel ID="Channel:0:1" SamplesPerPixel="3"/></Pixels></Image></OME>"#;
@@ -10424,7 +10428,8 @@ fn ome_xml_supports_multiple_logical_rgb_channels() {
 
     let reader = ImageReader::open(&path).unwrap();
     assert_eq!(reader.metadata().size_c, 6);
-    assert_eq!(reader.metadata().image_count, 2);
+    assert_eq!(reader.metadata().image_count, 6);
+    assert!(!reader.metadata().is_rgb);
     let _ = std::fs::remove_file(path);
 }
 
@@ -17555,4 +17560,102 @@ fn avi_uncompressed_rgb555_is_planar_uint16_and_matches_ffmpeg() {
         }
         let _ = std::fs::remove_file(&path);
     }
+}
+
+fn write_u16_tiff_plane(path: &std::path::Path, value: u16) {
+    let mut meta = ImageMetadata::default();
+    meta.size_x = 4;
+    meta.size_y = 3;
+    meta.size_z = 1;
+    meta.size_c = 1;
+    meta.size_t = 1;
+    meta.pixel_type = PixelType::Uint16;
+    meta.bits_per_pixel = 16;
+    meta.image_count = 1;
+    meta.is_little_endian = true;
+    meta.resolution_count = 1;
+    let plane: Vec<u8> = (0..12u16).flat_map(|i| (value + i).to_le_bytes()).collect();
+    ImageWriter::save(path, &meta, &[plane]).unwrap();
+}
+
+#[test]
+fn perkinelmer_htm_paragraph_tokens_define_dimensions_and_plane_metadata() {
+    // Java PerkinElmerReader splits the .htm on HTML_REGEX (<p>, <br>, ...),
+    // so "Experiment details:" / "Pixel Size X" / "Camera Data" / "Slice Z
+    // positions" pairs must survive; planes are XYCTZ with per-channel
+    // exposure and per-slice Z positions.
+    let dir = isolated_tmp_dir("perkin_htm_tokens");
+    let htm = "<HTML><HEAD>Image Width<br>4<br>Image Length<br>3<br>\
+        Experiment details:<br>2 Wavelengths 3 Frames 2 Slices<br>\
+        Pixel Size X<br>0.5<br>Pixel Size Y<br>0.25<br>\
+        Start Time:<br>10:00:00 (03/14/2012)<br>Finish Time:<br>10:00:12 (03/14/2012)<br>\
+        Camera Data 1: Exposure 100 ms, Emission (525/50 nm) Excitation 488/10nm<br>\
+        Camera Data 2: Exposure 200 ms, Emission (610/40 nm) Excitation 561/10nm<br>\
+        x<br>Slice Z positions<br>1.5<br>2.5<br></body></HTML>";
+    std::fs::write(dir.join("exp.htm"), htm).unwrap();
+    for no in 0..12u16 {
+        let name = format!("exp_{:04}_{:03}.tif", no % 2 + 1, no / 2 + 1);
+        write_u16_tiff_plane(&dir.join(name), no * 100);
+    }
+    let mut pe = bioformats::formats::gpl::perkinelmer::PerkinElmerReader::new();
+    pe.set_id(&dir.join("exp.htm")).unwrap();
+    let m = pe.metadata();
+    assert_eq!((m.size_x, m.size_y, m.size_z, m.size_c, m.size_t), (4, 3, 2, 2, 3));
+    let ome = pe.ome_metadata().unwrap();
+    let img = &ome.images[0];
+    assert_eq!(img.physical_size_x, Some(0.5));
+    assert_eq!(img.physical_size_y, Some(0.25));
+    assert_eq!(img.acquisition_date.as_deref(), Some("2012-03-14T10:00:12"));
+    assert_eq!(img.channels[1].emission_wavelength, Some(610.0));
+    assert_eq!(img.planes.len(), 12);
+    // Plane 7 under XYCTZ: c=1, t=0, z=1.
+    let p = &img.planes[7];
+    assert_eq!((p.the_z, p.the_c, p.the_t), (1, 1, 0));
+    assert_eq!(p.exposure_time, Some(0.2));
+    assert_eq!(p.position_z, Some(2.5));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn prairie_odd_bit_depth_and_ome_plane_metadata() {
+    // Java PrairieReader takes the pixel type from the TIFF (bitDepth 13 only
+    // sets bitsPerPixel) and populates date, physical sizes, per-frame stage
+    // positions and relativeTime DeltaT.
+    let dir = isolated_tmp_dir("prairie_bitdepth13");
+    let mut frames = String::new();
+    for idx in 1..=2u16 {
+        let name = format!("run_Ch1_{idx:06}.ome.tif");
+        write_u16_tiff_plane(&dir.join(&name), idx * 10);
+        frames.push_str(&format!(
+            "<Frame relativeTime=\"{}\" index=\"{idx}\">\n\
+             <File channel=\"1\" channelName=\"Ch1\" page=\"1\" filename=\"{name}\" />\n\
+             <PVStateShard>\n<PVStateValue key=\"positionCurrent\">\n\
+             <SubindexedValues index=\"ZAxis\">\n<SubindexedValue subindex=\"0\" value=\"{}\" />\n\
+             </SubindexedValues>\n</PVStateValue>\n</PVStateShard>\n</Frame>\n",
+            idx as f64 * 0.5,
+            idx * 2
+        ));
+    }
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n\
+         <PVScan version=\"5.4\" date=\"3/14/2012 1:11:12 PM\">\n<PVStateShard>\n\
+         <PVStateValue key=\"micronsPerPixel\">\n<IndexedValue index=\"XAxis\" value=\"0.5\" />\n\
+         <IndexedValue index=\"YAxis\" value=\"0.25\" />\n</PVStateValue>\n\
+         <PVStateValue key=\"bitDepth\" value=\"13\" />\n</PVStateShard>\n\
+         <Sequence type=\"ZSeries\" cycle=\"1\">\n{frames}</Sequence>\n</PVScan>\n"
+    );
+    std::fs::write(dir.join("run.xml"), xml).unwrap();
+    let mut r = bioformats::formats::gpl::prairie::PrairieReader::new();
+    r.set_id(&dir.join("run.xml")).expect("bitDepth 13 must open");
+    assert_eq!(r.metadata().pixel_type, PixelType::Uint16);
+    assert_eq!(r.metadata().bits_per_pixel, 13);
+    assert_eq!(r.metadata().size_z, 2);
+    let ome = r.ome_metadata().unwrap();
+    let img = &ome.images[0];
+    assert_eq!(img.acquisition_date.as_deref(), Some("2012-03-14T13:11:12"));
+    assert_eq!(img.physical_size_x, Some(0.5));
+    assert_eq!(img.physical_size_y, Some(0.25));
+    assert_eq!(img.planes[1].delta_t, Some(1.0));
+    assert_eq!(img.planes[1].position_z, Some(4.0));
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -215,9 +215,10 @@ fn load_apng(path: &Path) -> Result<Option<(ImageMetadata, Vec<Vec<u8>>)>> {
         offset = next_offset;
     }
 
-    if frame_count == 0 {
-        return Ok(None);
-    }
+    // A still PNG (no acTL) is the default image alone. Decode it with the
+    // same unfiltering as APNGReader.decode so that tRNS is not expanded into
+    // an extra alpha channel and 16-bit gray+alpha stays two uint16 samples.
+    let frame_count = frame_count.max(1);
     if let Some(control) = current_control.take() {
         if !current_fdat.is_empty() {
             frames.push(ApngFrame {
@@ -1200,5 +1201,72 @@ impl FormatWriter for PngWriter {
 
     fn can_do_stacks(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend((data.len() as u32).to_be_bytes());
+        out.extend(kind);
+        out.extend(data);
+        out.extend([0; 4]); // CRC is not checked by APNGReader
+    }
+
+    fn still_png(bit_depth: u8, color_type: u8, rows: &[Vec<u8>], extra: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend(2u32.to_be_bytes());
+        ihdr.extend((rows.len() as u32).to_be_bytes());
+        ihdr.extend([bit_depth, color_type, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        for (kind, data) in extra {
+            chunk(&mut out, kind, data);
+        }
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        for row in rows {
+            z.write_all(&[0]).unwrap();
+            z.write_all(row).unwrap();
+        }
+        chunk(&mut out, b"IDAT", &z.finish().unwrap());
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// APNGReader ignores tRNS (no synthesized alpha channel) and keeps 16-bit
+    /// gray+alpha as two uint16 samples; image-crate decoding expanded tRNS to
+    /// an alpha channel and converted gray+alpha 16 to 8-bit RGB.
+    #[test]
+    fn still_png_ignores_trns_and_keeps_16bit_gray_alpha() {
+        let dir = std::env::temp_dir().join(format!("bioformats_png_trns_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let rgb = dir.join("rgb_trns.png");
+        let rows = vec![vec![1, 2, 3, 4, 5, 6]];
+        std::fs::write(&rgb, still_png(8, 2, &rows, &[(b"tRNS", &[0, 1, 0, 2, 0, 3])])).unwrap();
+        let mut r = PngReader::new();
+        r.set_id(&rgb).unwrap();
+        assert_eq!(r.metadata().size_c, 3);
+        assert_eq!(r.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
+
+        let gray = dir.join("gray_trns.png");
+        std::fs::write(&gray, still_png(8, 0, &[vec![7, 8]], &[(b"tRNS", &[0, 7])])).unwrap();
+        r.set_id(&gray).unwrap();
+        assert_eq!(r.metadata().size_c, 1);
+        assert!(!r.metadata().is_rgb);
+        assert_eq!(r.open_bytes(0).unwrap(), [7, 8]);
+
+        let graya = dir.join("graya16.png");
+        let rows = vec![vec![0x12, 0x34, 0xff, 0xfe, 0x56, 0x78, 0x00, 0x01]];
+        std::fs::write(&graya, still_png(16, 4, &rows, &[])).unwrap();
+        r.set_id(&graya).unwrap();
+        let meta = r.metadata();
+        assert_eq!((meta.size_c, meta.pixel_type, meta.is_little_endian), (2, PixelType::Uint16, false));
+        assert_eq!(r.open_bytes(0).unwrap(), rows[0]);
+        r.close().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1036,6 +1036,7 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
     // so the scene selector must match every position.
     let mut collapse_all = false;
     let mut position_collapsed = false;
+    let is_group_files = true;
     if max_resolution == 0 && plane_count > 0 {
         let lhs = image_count_full as u64 * series_count as u64;
         let rhs = plane_count as u64 * scan_dim as u64;
@@ -1045,18 +1046,26 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
                 && plane_count != t_count
                 && (plane_count % (series_count as u32 * sz)) == 0
             {
-                // ZeissCZIReader:947-950 (guarded by !isGroupFiles(); this crate
-                // never groups files, so the guard is always satisfied).
-                if c.positions > 1
+                // ZeissCZIReader:947-950 is guarded by `!isGroupFiles()`.
+                // Java readers group files by default (FormatReader.group =
+                // true, and this crate groups numbered "(n).czi" parts like
+                // Java), so the guard is false and positions never collapse
+                // here.
+                if !is_group_files
+                    && c.positions > 1
                     && plane_count == (image_count_full * series_count as u32) / c.positions as u32
                 {
                     series_count /= c.positions;
                     c.positions = 1;
                     position_collapsed = true;
                 }
-            } else if plane_count == t_count || plane_count == image_count_full || c.positions > 1 {
+            } else if plane_count == t_count
+                || plane_count == image_count_full
+                || (!is_group_files && c.positions > 1)
+            {
                 // ZeissCZIReader:952-960: image was fully fused; collapse to one
-                // series. (!isGroupFiles() is always true here.)
+                // series. The `!isGroupFiles() && positions > 1` alternative is
+                // false under Java's default grouping (see above).
                 c.positions = 1;
                 c.acquisitions = 1;
                 c.mosaics = 1;
@@ -1780,6 +1789,25 @@ fn compute_resolutions(
         }
         .sort_key()
     });
+    // ZeissCZIReader:1094-1103 sizes each reduced level as the base level's
+    // size divided by the level's downsampling factor, and openBytes
+    // (ZeissCZIReader:395-439) places every reduced tile relative to the base
+    // level's minimum row/column before dividing by that factor. A reduced
+    // level's own stored-tile bounding box can be offset and a few pixels
+    // larger or smaller, so derive reduced extents from the base level.
+    if let Some(base) = resolutions
+        .first()
+        .filter(|base| base.scale_x == 1 && base.scale_y == 1)
+        .cloned()
+    {
+        for res in resolutions.iter_mut().skip(1) {
+            if res.scale_x > 1 || res.scale_y > 1 {
+                res.origin = base.origin;
+                res.width = base.width / res.scale_x as u32;
+                res.height = base.height / res.scale_y as u32;
+            }
+        }
+    }
     if resolutions.is_empty() {
         resolutions.push(CziResolution {
             origin: (0, 0),
@@ -1794,7 +1822,10 @@ fn compute_resolutions(
 }
 
 impl CziResolution {
-    fn tile_origin(&self, entry: &DirEntry) -> (u32, u32) {
+    /// Tile position in this level's pixel grid. Signed: a reduced-level tile
+    /// may start before the base level's minimum row/column, which Java's
+    /// Region intersection simply clips (ZeissCZIReader:433-441).
+    fn tile_origin(&self, entry: &DirEntry) -> (i64, i64) {
         if entry.dim_stored_size("X") as u32 == self.width
             && entry.dim_stored_size("Y") as u32 == self.height
         {
@@ -1802,10 +1833,7 @@ impl CziResolution {
         }
         let x = i64::from(entry.dim_start("X")) - i64::from(self.origin.0);
         let y = i64::from(entry.dim_start("Y")) - i64::from(self.origin.1);
-        (
-            (x / i64::from(self.scale_x)) as u32,
-            (y / i64::from(self.scale_y)) as u32,
-        )
+        (x / i64::from(self.scale_x), y / i64::from(self.scale_y))
     }
 }
 
@@ -2901,29 +2929,34 @@ impl FormatReader for ZeissCziReader {
         let res = &self.current_resolutions()[self.current_resolution];
         for entry in self.matching_entries(plane_index).unwrap_or_default() {
             let (tile_x, tile_y) = res.tile_origin(entry);
-            let tile_w = entry.dim_stored_size("X").max(0) as u32;
-            let tile_h = entry.dim_stored_size("Y").max(0) as u32;
-            if tile_x >= meta.size_x || tile_y >= meta.size_y {
+            let tile_w = i64::from(entry.dim_stored_size("X").max(0));
+            let tile_h = i64::from(entry.dim_stored_size("Y").max(0));
+            if tile_x >= i64::from(meta.size_x) || tile_y >= i64::from(meta.size_y) {
                 return Err(BioFormatsError::Format(
                     "CZI tile bounds exceed output plane".into(),
                 ));
             }
-            let left = x.max(tile_x);
-            let top = y.max(tile_y);
-            let right = (x + w).min(tile_x.saturating_add(tile_w));
-            let bottom = (y + h).min(tile_y.saturating_add(tile_h));
+            let left = i64::from(x).max(tile_x);
+            let top = i64::from(y).max(tile_y);
+            let right = i64::from(x + w).min(tile_x + tile_w);
+            let bottom = i64::from(y + h).min(tile_y + tile_h);
             if left >= right || top >= bottom {
                 continue;
             }
+            // Every value below is now inside the requested region, so the
+            // differences and coordinates are non-negative.
+            let (x, y) = (i64::from(x), i64::from(y));
             let tile = Self::read_subblock(path, entry, pixel_bytes)?;
-            let tile_stride = czi_row_stride(tile_w, tile_h, pixel_bytes, tile.len())?;
+            let tile_stride =
+                czi_row_stride(tile_w as u32, tile_h as u32, pixel_bytes, tile.len())?;
             let copy_bytes = (right - left) as usize * pixel_bytes;
+            let w = w as usize;
             let swap =
                 czi_should_swap_bgr_to_rgb(meta, self.packed_spp as usize, entry.compression);
             for row in top..bottom {
                 let src =
                     (row - tile_y) as usize * tile_stride + (left - tile_x) as usize * pixel_bytes;
-                let dst = ((row - y) as usize * w as usize + (left - x) as usize) * pixel_bytes;
+                let dst = ((row - y) as usize * w + (left - x) as usize) * pixel_bytes;
                 let output = &mut out[dst..dst + copy_bytes];
                 let available = tile.len().saturating_sub(src).min(copy_bytes);
                 if available > 0 {
@@ -3007,6 +3040,11 @@ impl FormatReader for ZeissCziReader {
         let mut occupied = std::collections::HashSet::with_capacity(entries.len());
         for entry in &entries {
             let (x, y) = res.tile_origin(entry);
+            let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
+                return Ok(CompressedExtractionSupport::NotSupported {
+                    reason: "CZI compressed subblock starts before the level origin".into(),
+                });
+            };
             if x % tile_width != 0
                 || y % tile_height != 0
                 || x >= res.width
@@ -3098,7 +3136,9 @@ impl FormatReader for ZeissCziReader {
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
         for entry in entries {
             let (x, y) = res.tile_origin(entry);
-            let (origin_x, origin_y) = (u64::from(x), u64::from(y));
+            let (Ok(origin_x), Ok(origin_y)) = (u64::try_from(x), u64::try_from(y)) else {
+                continue;
+            };
             if origin_x / u64::from(info.tile_width) != col
                 || origin_y / u64::from(info.tile_height) != row
             {
@@ -3558,6 +3598,9 @@ impl FormatReader for ZeissCziReader {
         let scenes = scene_xml
             .map(|v| element_blocks(v, "Scene"))
             .unwrap_or_default();
+        // Image index of each logical series' full-resolution image, i.e.
+        // Java's coreIndexToSeries(img) for the base core index `img`.
+        let mut series_base_images = Vec::with_capacity(self.series.len());
         for (logical_series, series) in self.series.iter().enumerate() {
             let count = if self.flattened_resolutions {
                 series.resolutions.len().max(1)
@@ -3598,6 +3641,9 @@ impl FormatReader for ZeissCziReader {
                     series.resolutions.len().max(1) as u32
                 };
                 let image_index = ome.images.len();
+                if resolution == 0 {
+                    series_base_images.push(image_index);
+                }
                 if let Some((_, name, _)) = &series.attachment {
                     ome.images.push(crate::common::ome_metadata::OmeImage {
                         name: Some(name.clone()),
@@ -3800,6 +3846,147 @@ impl FormatReader for ZeissCziReader {
                 ome.images.push(image);
                 let _ = ome.populate_pixels(&meta, image_index);
             }
+        }
+
+        // ZeissCZIReader.translateExperiment (RegionsSetup branch, taken only
+        // when TilesSetup has no PositionGroups): sample-holder template shape
+        // grid, well shape ids and tile-region field names.
+        let mut plate_rows = 0i32;
+        let mut plate_columns = 0i32;
+        let mut plate_positions: Vec<String> = Vec::new();
+        let mut field_names: Vec<String> = Vec::new();
+        let acquisition = first_element_body(&self.meta_xml, "Experiment")
+            .and_then(|v| first_element_body(v, "ExperimentBlocks"))
+            .and_then(|v| first_element_body(v, "AcquisitionBlock"));
+        if let Some(acquisition) = acquisition {
+            let has_position_groups = first_element_body(acquisition, "TilesSetup")
+                .is_some_and(|v| find_start_tag(v, "PositionGroups", 0).is_some());
+            let regions_setup = (!has_position_groups)
+                .then(|| find_start_tag(acquisition, "RegionsSetup", 0))
+                .flatten();
+            if let Some((start, _, _)) = regions_setup {
+                let activated = start_tag_slice(acquisition, start)
+                    .and_then(|tag| xml_start_tag_attr(tag, "IsActivated"));
+                let sample_holder = first_element_body(&acquisition[start..], "RegionsSetup")
+                    .and_then(|v| first_element_body(v, "SampleHolder"));
+                if let Some(sample_holder) = sample_holder
+                    .filter(|_| !activated.is_some_and(|v| v.eq_ignore_ascii_case("false")))
+                {
+                    if let Some(template) = first_element_body(sample_holder, "Template") {
+                        // Java parses rows then columns in one try block.
+                        if let Some(rows) = child_value(template, "ShapeRows") {
+                            if let Ok(rows) = rows.parse() {
+                                plate_rows = rows;
+                                if let Some(Ok(columns)) =
+                                    child_value(template, "ShapeColumns").map(|v| v.parse())
+                                {
+                                    plate_columns = columns;
+                                }
+                            }
+                        } else if let Some(Ok(columns)) =
+                            child_value(template, "ShapeColumns").map(|v| v.parse())
+                        {
+                            plate_columns = columns;
+                        }
+                        let mut wells = element_blocks(sample_holder, "SingleTileRegionArray");
+                        if wells.is_empty() {
+                            wells = element_blocks(sample_holder, "TileRegion");
+                        }
+                        for well in wells {
+                            if let Some(value) = child_value(well, "TemplateShapeId") {
+                                plate_positions.push(value);
+                            }
+                        }
+                    }
+                    for array in element_blocks(sample_holder, "SingleTileRegionArray") {
+                        for region in element_blocks(array, "SingleTileRegion") {
+                            field_names.push(
+                                start_tag_slice(region, 0)
+                                    .and_then(|tag| xml_start_tag_attr(tag, "Name"))
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // ZeissCZIReader.translateInformation: for plates, the scene shapes
+        // replace the well ids and the scene names become the field names.
+        if scene_xml.is_some() && !plate_positions.is_empty() {
+            plate_positions.clear();
+            field_names.clear();
+            for scene in &scenes {
+                let scene_name = start_tag_slice(scene, 0)
+                    .and_then(|tag| xml_start_tag_attr(tag, "Name"))
+                    .unwrap_or_default();
+                for shape in element_blocks(scene, "Shape") {
+                    let id = start_tag_slice(shape, 0)
+                        .and_then(|tag| xml_start_tag_attr(tag, "Id"))
+                        .unwrap_or_default();
+                    if !plate_positions.contains(&id) {
+                        plate_positions.push(id);
+                    }
+                    field_names.push(scene_name.clone());
+                }
+            }
+        }
+        // ZeissCZIReader.initFile:1297-1352: Plate/Well/WellSample.
+        if plate_rows > 0 && plate_columns > 0 && !plate_positions.is_empty() {
+            let mut plate = crate::common::ome_metadata::OmePlate {
+                id: Some(crate::common::ome_metadata::create_lsid("Plate", &[0])),
+                rows: plate_rows as u32,
+                columns: plate_columns as u32,
+                ..Default::default()
+            };
+            let fields_per_well = if field_names.is_empty() {
+                1
+            } else {
+                field_names.len() / plate_positions.len()
+            };
+            let mut next_well = 0usize;
+            let mut next_field = 0usize;
+            for &image_index in &series_base_images {
+                let Some(position) = plate_positions.get(next_well) else {
+                    continue;
+                };
+                let index: Vec<&str> = position.split('-').collect();
+                if index.len() != 2 {
+                    continue;
+                }
+                let (Ok(row), Ok(column)) = (index[0].parse::<i32>(), index[1].parse::<i32>())
+                else {
+                    continue;
+                };
+                let (row, column) = (row - 1, column - 1);
+                if row >= 0 && column >= 0 {
+                    while plate.wells.len() <= next_well {
+                        plate.wells.push(Default::default());
+                    }
+                    let well = &mut plate.wells[next_well];
+                    well.id = Some(crate::common::ome_metadata::create_lsid(
+                        "Well",
+                        &[0, next_well],
+                    ));
+                    well.row = row as u32;
+                    well.column = column as u32;
+                    while well.well_samples.len() <= next_field {
+                        well.well_samples.push(Default::default());
+                    }
+                    let sample = &mut well.well_samples[next_field];
+                    sample.id = Some(crate::common::ome_metadata::create_lsid(
+                        "WellSample",
+                        &[0, next_well, next_field],
+                    ));
+                    sample.image_ref = Some(image_index);
+                    sample.index = image_index as u32;
+                    next_field += 1;
+                    if next_field == fields_per_well {
+                        next_field = 0;
+                        next_well += 1;
+                    }
+                }
+            }
+            ome.plates.push(plate);
         }
         Some(ome)
     }
@@ -5179,6 +5366,92 @@ mod tests {
     }
 
     #[test]
+    fn czi_reduced_levels_use_base_extent_and_origin_like_java() {
+        // Base level: two 3x2 tiles side by side -> 6x2. The reduced tile's own
+        // bounding box (stored 2x1 at logical x=2) would give a 2x1 level at
+        // origin x=2; Java sizes the level as base/2 = 3x1 and places the
+        // tile at (2 - baseMinCol) / 2 = 1 (ZeissCZIReader:395-439, 1094-1103).
+        let entries = vec![
+            (
+                directory_entry_stored_xy(0, 0, 0, 0, 3, 2, 3, 2, 0),
+                vec![1, 2, 3, 4, 5, 6],
+            ),
+            (
+                directory_entry_stored_xy(0, 0, 3, 0, 3, 2, 3, 2, 0),
+                vec![7, 8, 9, 10, 11, 12],
+            ),
+            (
+                directory_entry_stored_xy(0, 0, 2, 0, 4, 2, 2, 1, 0),
+                vec![20, 21],
+            ),
+        ];
+        let path = write_synthetic_czi_entries("reduced_level_extent", entries);
+        let mut reader = ZeissCziReader::new();
+        reader.set_flattened_resolutions(false).unwrap();
+        reader.set_id(&path).unwrap();
+
+        assert_eq!(reader.resolution_count(), 2);
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (6, 2));
+        reader.set_resolution(1).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (3, 1));
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![0, 20, 21]);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn czi_sample_holder_regions_and_scene_shapes_populate_plate_like_java() {
+        // translateExperiment reads the template grid; translateInformation
+        // replaces the well ids by the scene shape ids and uses the scene names
+        // as field names; initFile:1297-1352 links one WellSample per series.
+        let xml = r#"<ImageDocument><Metadata>
+<Experiment><ExperimentBlocks><AcquisitionBlock>
+<TilesSetup IsActivated="true"></TilesSetup>
+<RegionsSetup IsActivated="true"><SampleHolder>
+<Template Name="Multichamber 96"><ShapeColumns>12</ShapeColumns><ShapeRows>8</ShapeRows></Template>
+<TileRegions><TileRegion Name="B2"><TemplateShapeId>2-2</TemplateShapeId></TileRegion>
+<TileRegion Name="B3"><TemplateShapeId>2-3</TemplateShapeId></TileRegion></TileRegions>
+</SampleHolder></RegionsSetup>
+</AcquisitionBlock></ExperimentBlocks></Experiment>
+<Information><Image><Dimensions><S><Scenes>
+<Scene Index="0" Name="P1"><Shape Id="2-2" Name="B2"/></Scene>
+<Scene Index="1" Name="P2"><Shape Id="2-3" Name="B3"/></Scene>
+</Scenes></S></Dimensions></Image></Information>
+</Metadata></ImageDocument>"#;
+        let entries = vec![
+            (directory_entry_scene(0, 0, 0, 2, 1), vec![1, 2]),
+            (directory_entry_scene(0, 0, 1, 2, 1), vec![3, 4]),
+        ];
+        let path = write_synthetic_czi_with_xml("plate_layout", entries, xml);
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 2);
+
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.plates.len(), 1);
+        let plate = &ome.plates[0];
+        assert_eq!((plate.rows, plate.columns), (8, 12));
+        assert_eq!(plate.wells.len(), 2);
+        let layout: Vec<_> = plate
+            .wells
+            .iter()
+            .map(|w| {
+                (
+                    w.row,
+                    w.column,
+                    w.well_samples
+                        .iter()
+                        .map(|s| s.image_ref)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(layout, vec![(1, 1, vec![Some(0)]), (1, 2, vec![Some(1)])]);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn czi_sparse_logical_plane_returns_fill_buffer() {
         let entries = vec![(directory_entry_dims(0, 0, 1, 0, 0, 2, 1, 0), vec![7, 8])];
         let path = write_synthetic_czi_entries("sparse_logical_plane", entries);
@@ -5396,6 +5669,47 @@ mod tests {
         assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2]);
 
         assert!(reader.set_series(2).is_err());
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn czi_unbalanced_scene_mosaics_keep_one_series_per_scene_like_java() {
+        // Scene 0 has three mosaic tiles, scene 1 only two, so
+        // imageCount * positions * mosaics (6) exceeds the stored planes (5).
+        // Java's fusion collapse (ZeissCZIReader:952-960) only applies the
+        // `positions > 1` alternative when `!isGroupFiles()`; with Java's
+        // default grouping it instead divides out the mosaics (961-964),
+        // leaving one stitched series per scene (Zeiss-5-Flat.czi layout).
+        fn tile(scene: i32, mosaic: i32, x: i32) -> Vec<u8> {
+            let mut entry = vec![0; 256];
+            put_i32(&mut entry, 18, 0);
+            put_i32(&mut entry, 28, 6);
+            entry[32..52].copy_from_slice(&dimension_entry("X", x, 2));
+            entry[52..72].copy_from_slice(&dimension_entry("Y", 0, 1));
+            entry[72..92].copy_from_slice(&dimension_entry("C", 0, 1));
+            entry[92..112].copy_from_slice(&dimension_entry("M", mosaic, 1));
+            entry[112..132].copy_from_slice(&dimension_entry("S", scene, 1));
+            entry[132..152].copy_from_slice(&dimension_entry("R", 0, 1));
+            entry
+        }
+        let entries = vec![
+            (tile(0, 0, 0), vec![1, 2]),
+            (tile(0, 1, 2), vec![3, 4]),
+            (tile(0, 2, 4), vec![5, 6]),
+            (tile(1, 0, 10), vec![7, 8]),
+            (tile(1, 1, 12), vec![9, 10]),
+        ];
+        let path = write_synthetic_czi_entries("unbalanced_scene_mosaics", entries);
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(&path).unwrap();
+
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (6, 1));
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        reader.set_series(1).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (4, 1));
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![7, 8, 9, 10]);
 
         fs::remove_file(path).unwrap();
     }

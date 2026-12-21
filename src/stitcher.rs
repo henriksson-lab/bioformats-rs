@@ -46,6 +46,10 @@ pub struct FileStitcher {
     no_stitch: bool,
     /// The currently-open reader (index into `files`).
     current_reader: Option<(usize, Box<dyn FormatReader>)>,
+    /// Java `ExternalSeries` keeps one initialized reader per file (up to
+    /// `MAX_READERS`), so switching files does not re-parse them. Readers of
+    /// files other than the current one are parked here.
+    idle_readers: std::collections::HashMap<usize, Box<dyn FormatReader>>,
     /// Reader configuration is retained for initial probing and lazy reopen.
     reader_options: crate::registry::ImageReaderOptions,
     flattened_resolutions: bool,
@@ -148,6 +152,7 @@ impl FileStitcher {
                 resolution_meta: None,
                 no_stitch: true,
                 current_reader: Some((0, first)),
+                idle_readers: std::collections::HashMap::new(),
                 reader_options: options,
                 flattened_resolutions,
             });
@@ -170,6 +175,7 @@ impl FileStitcher {
             resolution_meta: None,
             no_stitch: false,
             current_reader: Some((0, first)),
+            idle_readers: std::collections::HashMap::new(),
             reader_options: options,
             flattened_resolutions,
         })
@@ -223,6 +229,11 @@ impl FileStitcher {
                 return f(reader.as_ref(), local);
             }
         }
+        if let Some(reader) = self.idle_readers.get(&file) {
+            if reader.series() == series && reader.resolution() == self.current_resolution {
+                return f(reader.as_ref(), local);
+            }
+        }
         let mut reader = crate::registry::open_reader_boxed_with_options(
             &self.files[file],
             self.reader_options,
@@ -246,14 +257,23 @@ impl FileStitcher {
                 return Ok(&mut self.current_reader.as_mut().unwrap().1);
             }
         }
-        // Close current reader and open the new one
-        if let Some((_, mut r)) = self.current_reader.take() {
-            let _ = r.close();
+        // Java ExternalSeries: one reader per file when there are at most
+        // MAX_READERS files, otherwise a single reader re-initialized per file.
+        const MAX_READERS: usize = 1000;
+        if let Some((idx, mut r)) = self.current_reader.take() {
+            if self.files.len() > MAX_READERS {
+                let _ = r.close();
+            } else {
+                self.idle_readers.insert(idx, r);
+            }
         }
-        let reader = crate::registry::open_reader_boxed_with_options(
-            &self.files[file_idx],
-            self.reader_options,
-        )?;
+        let reader = match self.idle_readers.remove(&file_idx) {
+            Some(reader) => reader,
+            None => crate::registry::open_reader_boxed_with_options(
+                &self.files[file_idx],
+                self.reader_options,
+            )?,
+        };
         self.current_reader = Some((file_idx, reader));
         Ok(&mut self.current_reader.as_mut().unwrap().1)
     }
@@ -344,143 +364,216 @@ fn discover_sequence(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(matches.into_iter().map(|(_, p)| p).collect())
 }
 
+/// Ports Java `FileStitcher.initFile` (axis guessing + `swapDimensions`),
+/// `computeAxisLengths` and `computeIndices`, precomputing the
+/// `{file, image}` pair for every stitched plane.
 fn stitch_layout(
     files: &[PathBuf],
     base_meta: &ImageMetadata,
     pattern: Option<&FilePattern>,
 ) -> Result<(ImageMetadata, Vec<(usize, usize, u32)>)> {
-    let mut meta = base_meta.clone();
-    let base_size_z = base_meta.size_z.max(1);
-    let base_size_c = base_meta.size_c.max(1);
-    let base_size_t = base_meta.size_t.max(1);
-    let base_image_count = base_meta.image_count.max(1);
-    let file_axes = pattern
-        .and_then(|pattern| infer_file_axes(files, pattern, base_meta))
-        .unwrap_or_else(|| FileAxisLayout {
-            file_coords: (0..files.len()).map(|i| (0, 0, i as u32)).collect(),
-            size_z: 1,
-            size_c: 1,
-            size_t: files.len() as u32,
-            axis_types: pattern.map(AxisGuesser::guess).unwrap_or_default(),
-            adjusted_order: dimension_order_str(base_meta.dimension_order).to_string(),
-        });
+    // initFile: AxisGuesser(fp, reader.getDimensionOrder(), reader.getSizeZ(),
+    // reader.getSizeT(), reader.getEffectiveSizeC(), reader.isOrderCertain())
+    let base_order = dimension_order_str(base_meta.dimension_order);
+    // ImageMetadata has no orderCertain field. Readers that record it do so
+    // in series metadata; otherwise use Java's defaults: CoreMetadata leaves
+    // orderCertain false, while FakeReader defaults it to true.
+    let order_certain = match base_meta.series_metadata.get("orderCertain") {
+        Some(MetadataValue::Bool(certain)) => *certain,
+        _ => files.first().is_some_and(|file| {
+            file.to_string_lossy().to_ascii_lowercase().ends_with(".fake")
+        }),
+    };
+    let guess = pattern.map(|pattern| {
+        AxisGuesser::guess_with_dims(
+            pattern,
+            base_order,
+            base_meta.size_z,
+            base_meta.size_t,
+            effective_size_c(base_meta),
+            order_certain,
+        )
+    });
+    let adjusted_order = guess
+        .as_ref()
+        .map(|guess| guess.adjusted_order.clone())
+        .unwrap_or_else(|| base_order.to_string());
 
-    meta.dimension_order =
-        dimension_order_from_str(&file_axes.adjusted_order).unwrap_or(base_meta.dimension_order);
-    meta.size_z = checked_axis_mul(base_size_z, file_axes.size_z, "Z")?;
-    meta.size_c = checked_axis_mul(base_size_c, file_axes.size_c, "C")?;
-    meta.size_t = checked_axis_mul(base_size_t, file_axes.size_t, "T")?;
-    let stitched_effective_c =
-        checked_axis_mul(effective_size_c(base_meta), file_axes.size_c, "C")?;
-    meta.image_count = meta
-        .size_z
-        .checked_mul(stitched_effective_c)
-        .and_then(|v| v.checked_mul(meta.size_t))
-        .ok_or_else(|| BioFormatsError::Format("Stitched plane count overflow".into()))?;
-
-    let mut plane_map = vec![None; meta.image_count as usize];
-    for (file_idx, &(file_z, file_c, file_t)) in file_axes.file_coords.iter().enumerate() {
-        for local_plane in 0..base_image_count {
-            let (local_z, local_c, local_t) = plane_to_zct(local_plane, base_meta)
-                .ok_or_else(|| BioFormatsError::Format("Invalid base plane index".into()))?;
-            let z = file_z * base_size_z + local_z;
-            let c = file_c * effective_size_c(base_meta) + local_c;
-            let t = file_t * base_size_t + local_t;
-            let stitched = zct_to_plane(z, c, t, &meta)
-                .ok_or_else(|| BioFormatsError::Format("Invalid stitched plane index".into()))?;
-            plane_map[stitched as usize] = Some((file_idx, 0, local_plane));
+    // DimensionSwapper.swapDimensions(adjustedOrder) on each file's reader:
+    // the per-file Z/C/T sizes are relabelled by axis position.
+    let mut dims = [0u32; 5];
+    let old_order = base_order.as_bytes();
+    for (axis, size) in [
+        (b'Z', base_meta.size_z),
+        (b'C', base_meta.size_c),
+        (b'T', base_meta.size_t),
+    ] {
+        if let Some(pos) = old_order.iter().position(|&a| a == axis) {
+            dims[pos] = size;
         }
     }
+    let new_size = |axis: u8| {
+        adjusted_order
+            .bytes()
+            .position(|a| a == axis)
+            .map(|pos| dims[pos])
+            .unwrap_or(1)
+            .max(1)
+    };
+    let mut file_meta = base_meta.clone();
+    file_meta.size_z = new_size(b'Z');
+    file_meta.size_c = new_size(b'C');
+    file_meta.size_t = new_size(b'T');
+    file_meta.dimension_order =
+        dimension_order_from_str(&adjusted_order).unwrap_or(base_meta.dimension_order);
+    let rgb_channels = rgb_channel_count(base_meta);
+    let file_effective_c = (file_meta.size_c / rgb_channels).max(1);
 
-    let plane_map = plane_map
-        .into_iter()
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| BioFormatsError::Format("Incomplete stitched plane map".into()))?;
+    // computeAxisLengths: block axis types and element counts. With no
+    // usable pattern, Java treats the file list as one T axis.
+    let mut axes: Vec<AxisType> = guess
+        .as_ref()
+        .map(|guess| guess.axis_types.clone())
+        .unwrap_or_default();
+    let mut count: Vec<u32> = pattern
+        .map(|pattern| {
+            pattern
+                .blocks
+                .iter()
+                .map(|block| block.value_labels().len() as u32)
+                .collect()
+        })
+        .unwrap_or_default();
+    // Each file's position along every pattern block.
+    let mut file_positions: Option<std::collections::HashMap<Vec<u32>, usize>> = None;
+    if let Some(pattern) = pattern.filter(|_| !axes.is_empty()) {
+        let mut map = std::collections::HashMap::with_capacity(files.len());
+        for (file_idx, file) in files.iter().enumerate() {
+            let position = pattern
+                .match_text_for_path(file)
+                .and_then(|name| pattern.match_filename(&name))
+                .and_then(|values| {
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, value)| {
+                            pattern.blocks[idx].position_of(value).map(|p| p as u32)
+                        })
+                        .collect::<Option<Vec<_>>>()
+                });
+            match position {
+                Some(position) => {
+                    map.entry(position).or_insert(file_idx);
+                }
+                None => {
+                    map.clear();
+                    break;
+                }
+            }
+        }
+        if !map.is_empty() {
+            file_positions = Some(map);
+        }
+    }
+    if file_positions.is_none() {
+        axes = vec![AxisType::Time];
+        count = vec![files.len() as u32];
+    }
+
+    let mut len_z = vec![file_meta.size_z];
+    let mut len_c = vec![file_effective_c];
+    let mut len_t = vec![file_meta.size_t];
+    let mut meta = base_meta.clone();
+    meta.dimension_order = file_meta.dimension_order;
+    meta.size_z = file_meta.size_z;
+    meta.size_c = file_meta.size_c;
+    meta.size_t = file_meta.size_t;
+    for (axis, &n) in axes.iter().zip(&count) {
+        match axis {
+            AxisType::Z => {
+                meta.size_z = checked_axis_mul(meta.size_z, n, "Z")?;
+                len_z.push(n);
+            }
+            AxisType::Channel => {
+                meta.size_c = checked_axis_mul(meta.size_c, n, "C")?;
+                len_c.push(n);
+            }
+            AxisType::Time => {
+                meta.size_t = checked_axis_mul(meta.size_t, n, "T")?;
+                len_t.push(n);
+            }
+            AxisType::Series | AxisType::Unknown => {}
+        }
+    }
+    let stitched_effective_c = (meta.size_c / rgb_channels).max(1);
+    meta.image_count = meta
+        .size_z
+        .checked_mul(meta.size_t)
+        .and_then(|v| v.checked_mul(stitched_effective_c))
+        .ok_or_else(|| BioFormatsError::Format("Stitched plane count overflow".into()))?;
+
+    // computeIndices for every stitched plane.
+    let raster_to_position = |lengths: &[u32], mut raster: u32| -> Vec<u32> {
+        lengths
+            .iter()
+            .map(|&len| {
+                let len = len.max(1);
+                let pos = raster % len;
+                raster /= len;
+                pos
+            })
+            .collect()
+    };
+    let mut plane_map = Vec::with_capacity(meta.image_count as usize);
+    for no in 0..meta.image_count {
+        let (z, c, t) = plane_to_zct(no, &meta)
+            .ok_or_else(|| BioFormatsError::Format("Invalid stitched plane index".into()))?;
+        let pos_z = raster_to_position(&len_z, z);
+        let pos_c = raster_to_position(&len_c, c);
+        let pos_t = raster_to_position(&len_t, t);
+        let (mut iz, mut ic, mut it) = (1, 1, 1);
+        let pos: Vec<u32> = axes
+            .iter()
+            .map(|axis| match axis {
+                AxisType::Z => {
+                    iz += 1;
+                    pos_z[iz - 1]
+                }
+                AxisType::Channel => {
+                    ic += 1;
+                    pos_c[ic - 1]
+                }
+                AxisType::Time => {
+                    it += 1;
+                    pos_t[it - 1]
+                }
+                AxisType::Series | AxisType::Unknown => 0,
+            })
+            .collect();
+        let file_idx = match &file_positions {
+            Some(map) => *map.get(&pos).ok_or_else(|| {
+                BioFormatsError::Format("Incomplete stitched plane map".into())
+            })?,
+            None => pos[0] as usize,
+        };
+        let local = zct_to_plane(pos_z[0], pos_c[0], pos_t[0], &file_meta)
+            .ok_or_else(|| BioFormatsError::Format("Invalid base plane index".into()))?;
+        plane_map.push((file_idx, 0, local));
+    }
+
     if let Some(pattern) = pattern {
+        let file_axes = FileAxisLayout {
+            file_count: files.len(),
+            axis_types: guess.map(|guess| guess.axis_types).unwrap_or_default(),
+        };
         annotate_file_pattern_metadata(&mut meta, pattern, &file_axes);
     }
     Ok((meta, plane_map))
 }
 
 struct FileAxisLayout {
-    file_coords: Vec<(u32, u32, u32)>,
-    size_z: u32,
-    size_c: u32,
-    size_t: u32,
+    file_count: usize,
     axis_types: Vec<AxisType>,
-    adjusted_order: String,
-}
-
-fn infer_file_axes(
-    files: &[PathBuf],
-    pattern: &FilePattern,
-    base_meta: &ImageMetadata,
-) -> Option<FileAxisLayout> {
-    // Feed the reader's per-file dimension order and Z/T/C sizes into the
-    // guesser so Java's step 2 (Z/T swap) and step 3 (size-aware back-fill)
-    // apply. The single-file dimension order is uncertain for a stitched
-    // dataset, so pass `is_certain = false`.
-    let guess = AxisGuesser::guess_with_dims(
-        pattern,
-        dimension_order_str(base_meta.dimension_order),
-        base_meta.size_z,
-        base_meta.size_t,
-        base_meta.size_c,
-        false,
-    );
-    let guessed = guess.axis_types;
-    if !guessed
-        .iter()
-        .any(|axis| matches!(axis, AxisType::Z | AxisType::Channel | AxisType::Time))
-    {
-        return None;
-    }
-    if has_duplicate_inferred_axis(&guessed) {
-        return None;
-    }
-
-    let mut file_values = Vec::with_capacity(files.len());
-    for file in files {
-        let name = pattern.match_text_for_path(file)?;
-        file_values.push(pattern.match_filename(&name)?);
-    }
-
-    let axis_len = |axis_type| {
-        guessed
-            .iter()
-            .position(|axis| *axis == axis_type)
-            .map(|idx| pattern.blocks[idx].value_labels().len() as u32)
-            .unwrap_or(1)
-    };
-    let size_z = axis_len(AxisType::Z);
-    let size_c = axis_len(AxisType::Channel);
-    let size_t = axis_len(AxisType::Time);
-
-    let mut file_coords = Vec::with_capacity(files.len());
-    for values in file_values {
-        let mut z = 0;
-        let mut c = 0;
-        let mut t = 0;
-        for (idx, value) in values.iter().enumerate() {
-            let ordinal = pattern.blocks[idx].position_of(value)? as u32;
-            match guessed[idx] {
-                AxisType::Z => z = ordinal,
-                AxisType::Channel => c = ordinal,
-                AxisType::Time => t = ordinal,
-                AxisType::Series | AxisType::Unknown => {}
-            }
-        }
-        file_coords.push((z, c, t));
-    }
-
-    Some(FileAxisLayout {
-        file_coords,
-        size_z,
-        size_c,
-        size_t,
-        axis_types: guessed,
-        adjusted_order: guess.adjusted_order,
-    })
 }
 
 fn annotate_file_pattern_metadata(
@@ -519,11 +612,11 @@ fn annotate_file_pattern_metadata(
     }
     meta.series_metadata.insert(
         "FilePattern file count".to_string(),
-        MetadataValue::Int(file_axes.file_coords.len() as i64),
+        MetadataValue::Int(file_axes.file_count as i64),
     );
     meta.series_metadata.insert(
         "FilePattern File Count".to_string(),
-        MetadataValue::Int(file_axes.file_coords.len() as i64),
+        MetadataValue::Int(file_axes.file_count as i64),
     );
 
     let axes = file_axes
@@ -676,12 +769,6 @@ fn dimension_order_from_str(order: &str) -> Option<crate::common::metadata::Dime
     }
 }
 
-fn has_duplicate_inferred_axis(axes: &[AxisType]) -> bool {
-    [AxisType::Z, AxisType::Channel, AxisType::Time]
-        .iter()
-        .any(|axis| axes.iter().filter(|candidate| *candidate == axis).count() > 1)
-}
-
 fn checked_axis_mul(base: u32, files: u32, axis: &str) -> Result<u32> {
     base.checked_mul(files)
         .ok_or_else(|| BioFormatsError::Format(format!("Stitched {axis} size overflow")))
@@ -709,17 +796,27 @@ fn effective_size_c(meta: &ImageMetadata) -> u32 {
     }
 }
 
+/// Java `FormatTools.getZCTCoords` for `meta`'s order and effective C.
 fn plane_to_zct(plane_index: u32, meta: &ImageMetadata) -> Option<(u32, u32, u32)> {
-    for t in 0..meta.size_t {
-        for z in 0..meta.size_z {
-            for c in 0..effective_size_c(meta) {
-                if zct_to_plane(z, c, t, meta)? == plane_index {
-                    return Some((z, c, t));
-                }
-            }
+    let order = dimension_order_str(meta.dimension_order).as_bytes();
+    let mut coords = [0u32; 3];
+    let mut raster = plane_index;
+    for axis in &order[2..] {
+        let (slot, len) = match axis {
+            b'Z' => (0, meta.size_z),
+            b'C' => (1, effective_size_c(meta)),
+            _ => (2, meta.size_t),
+        };
+        if len == 0 {
+            return None;
         }
+        coords[slot] = raster % len;
+        raster /= len;
     }
-    None
+    if raster != 0 {
+        return None;
+    }
+    Some((coords[0], coords[1], coords[2]))
 }
 
 fn zct_to_plane(z: u32, c: u32, t: u32, meta: &ImageMetadata) -> Option<u32> {
@@ -789,6 +886,9 @@ impl FormatReader for FileStitcher {
 
     fn close(&mut self) -> Result<()> {
         if let Some((_, mut r)) = self.current_reader.take() {
+            let _ = r.close();
+        }
+        for (_, mut r) in self.idle_readers.drain() {
             let _ = r.close();
         }
         self.metas.clear();
@@ -3510,6 +3610,7 @@ mod tests {
             resolution_meta: None,
             no_stitch: false,
             current_reader: None,
+            idle_readers: std::collections::HashMap::new(),
             reader_options: crate::registry::ImageReaderOptions::default(),
             flattened_resolutions: true,
         };
@@ -3561,12 +3662,82 @@ mod tests {
             stitched.dimension_order,
             crate::common::metadata::DimensionOrder::XYTCZ
         );
+        // Java swapDimensions relabels each file's two Z planes as T.
         assert_eq!(
             (stitched.size_z, stitched.size_c, stitched.size_t),
-            (4, 2, 1)
+            (2, 2, 2)
         );
         assert_eq!(stitched.image_count, 8);
         assert_eq!(plane_map.len(), 8);
+    }
+
+    fn stitched_plane_names(r: &FileStitcher) -> Vec<(String, u32)> {
+        r.plane_maps[0]
+            .iter()
+            .map(|(f, _, local)| {
+                let name = r.files[*f].file_name().unwrap().to_string_lossy();
+                (name.split('&').next().unwrap().to_string(), *local)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn stitcher_multiple_blocks_on_one_axis_match_java_compute_indices() {
+        // Oracle: Java FileStitcher on img_a<1-2>_b<1-2>_d<1-3> (Z=2,T=2 per
+        // file) gives a->C, b->T, d->T: Z=2 C=2 T=12, first block fastest.
+        with_temp_dir("multiaxis", |dir| {
+            let suffix = "&sizeX=4&sizeY=4&sizeZ=2&sizeT=2.fake";
+            for a in 1..=2 {
+                for b in 1..=2 {
+                    for d in 1..=3 {
+                        touch(&dir.join(format!("img_a{a}_b{b}_d{d}{suffix}")));
+                    }
+                }
+            }
+            let mut r = FileStitcher::open(&dir.join(format!("img_a1_b1_d1{suffix}"))).unwrap();
+            let m = r.metadata();
+            assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (2, 2, 12, 48));
+            // Alternating files keeps both readers initialized (Java
+            // ExternalSeries holds one reader per file) instead of re-parsing.
+            for plane in [0, 2, 1, 3] {
+                r.open_bytes(plane).unwrap();
+            }
+            assert_eq!(r.idle_readers.len(), 1);
+            assert!(r.idle_readers.contains_key(&r.plane_maps[0][0].0));
+            let names = stitched_plane_names(&r);
+            let at = |i: usize| (names[i].0.as_str(), names[i].1);
+            assert_eq!(at(0), ("img_a1_b1_d1", 0));
+            assert_eq!(at(1), ("img_a1_b1_d1", 1));
+            assert_eq!(at(2), ("img_a2_b1_d1", 0));
+            assert_eq!(at(4), ("img_a1_b1_d1", 2));
+            assert_eq!(at(8), ("img_a1_b2_d1", 0));
+            assert_eq!(at(16), ("img_a1_b1_d2", 0));
+            assert_eq!(at(47), ("img_a2_b2_d3", 3));
+        });
+    }
+
+    #[test]
+    fn stitcher_zt_swap_relabels_per_file_sizes_like_java() {
+        // Oracle: Java FileStitcher on img_z<1-3> with sizeZ=4 per file and an
+        // uncertain order gives Z=3 T=4 order XYTCZ (per-file Z becomes T).
+        with_temp_dir("ztswap", |dir| {
+            let suffix = "&sizeX=4&sizeY=4&sizeZ=4&orderCertain=false.fake";
+            for z in 1..=3 {
+                touch(&dir.join(format!("img_z{z}{suffix}")));
+            }
+            let r = FileStitcher::open(&dir.join(format!("img_z1{suffix}"))).unwrap();
+            let m = r.metadata();
+            assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (3, 1, 4, 12));
+            assert_eq!(
+                m.dimension_order,
+                crate::common::metadata::DimensionOrder::XYTCZ
+            );
+            let names = stitched_plane_names(&r);
+            for (i, (name, local)) in names.iter().enumerate() {
+                assert_eq!(name, &format!("img_z{}", i / 4 + 1));
+                assert_eq!(*local, (i % 4) as u32);
+            }
+        });
     }
 
     #[test]

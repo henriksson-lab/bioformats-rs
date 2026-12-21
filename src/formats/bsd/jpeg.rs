@@ -30,14 +30,22 @@ impl Default for JpegReader {
 
 fn load_jpeg(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
     use image::GenericImageView;
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
-    let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Jpeg)
+    // Java decodes through ImageIO with no fixed allocation cap (and switches
+    // to TileJPEGReader above 8192x8192). The image crate's default 512 MiB
+    // decode limit would otherwise reject large but valid JPEGs.
+    let file = std::io::BufReader::new(std::fs::File::open(path).map_err(BioFormatsError::Io)?);
+    let mut decoder = image::ImageReader::with_format(file, image::ImageFormat::Jpeg);
+    decoder.no_limits();
+    let img = decoder
+        .decode()
         .map_err(|e| BioFormatsError::Format(e.to_string()))?;
     let (w, h) = img.dimensions();
     let is_rgb = img.color().channel_count() > 1;
     let (size_c, planar) = if is_rgb {
-        let rgb = img.to_rgb8();
-        let interleaved = rgb.into_raw();
+        let interleaved = match img {
+            image::DynamicImage::ImageRgb8(rgb) => rgb.into_raw(),
+            other => other.to_rgb8().into_raw(),
+        };
         // Java's JPEGReader reports isInterleaved() == false: openBytes returns
         // the plane with channels separated (all R, then all G, then all B).
         // Convert the interleaved RGBRGB buffer from the `image` crate into
@@ -127,10 +135,9 @@ impl FormatReader for JpegReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        if plane_index != 0 {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        self.pixels.clone().ok_or(BioFormatsError::NotInitialized)
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let (w, h) = (meta.size_x, meta.size_y);
+        self.open_bytes_region(plane_index, 0, 0, w, h)
     }
 
     fn open_bytes_region(
@@ -141,8 +148,12 @@ impl FormatReader for JpegReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = self.meta.as_ref().unwrap();
+        if plane_index != 0 {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        // Crop from the decoded plane without copying the whole image first.
+        let full = self.pixels.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         validate_region("JPEG", meta.size_x, meta.size_y, x, y, w, h)?;
         // Pixels are stored channel-separated (planar). Crop each channel's
         // plane independently and concatenate so the output stays planar,

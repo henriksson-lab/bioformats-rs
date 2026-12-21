@@ -961,9 +961,6 @@ fn parse_channel_names(
     le: bool,
 ) -> Vec<String> {
     let mut names = Vec::new();
-    if channel_colors_offset == 0 {
-        return names;
-    }
     let base = channel_colors_offset as usize;
     // Need at least the two offset ints at base+12 and base+16.
     if base + 20 > file_bytes.len() {
@@ -1007,9 +1004,6 @@ fn parse_channel_colors(
     le: bool,
 ) -> Vec<[u8; 3]> {
     let mut colors = Vec::new();
-    if channel_colors_offset == 0 {
-        return colors;
-    }
     let base = channel_colors_offset as usize;
     if base + 16 > file_bytes.len() {
         return colors;
@@ -1044,7 +1038,7 @@ fn parse_channel_colors(
 
 fn parse_lsm_timestamps(file_bytes: &[u8], timestamp_offset: u32, le: bool) -> Vec<f64> {
     let base = timestamp_offset as usize;
-    if timestamp_offset == 0 || base + 8 > file_bytes.len() {
+    if base + 8 > file_bytes.len() {
         return Vec::new();
     }
     // Java seeks to offset + 4 and reads the stamp count, then one double per
@@ -1075,7 +1069,7 @@ fn parse_lsm_position_table(
 ) -> Vec<[f64; 3]> {
     let mut positions = Vec::new();
     let mut p = offset as usize;
-    if offset == 0 || p + 4 > file_bytes.len() {
+    if p + 4 > file_bytes.len() {
         return positions;
     }
     let n_positions = read_i32_lsm(file_bytes, p, le);
@@ -1098,13 +1092,21 @@ fn parse_lsm_position_table(
     positions
 }
 
-fn parse_lsm_positions(file_bytes: &[u8], info: &LsmInfo, le: bool) -> Vec<[f64; 3]> {
+fn parse_lsm_positions(
+    positions: Option<(&[u8], u32)>,
+    tile_positions: Option<(&[u8], u32)>,
+    origin_um: [f64; 3],
+    le: bool,
+) -> Vec<[f64; 3]> {
     // Java reads OffsetPositions first, then OffsetTilePositions. Tile entries
     // are added to existing coordinates for the same index, or appended when no
     // base position exists (ZeissLSMReader.java:1050-1098).
-    let mut positions =
-        parse_lsm_position_table(file_bytes, info.position_offset, info.origin_um, le);
-    let tiles = parse_lsm_position_table(file_bytes, info.tile_position_offset, info.origin_um, le);
+    let mut positions = positions
+        .map(|(file, offset)| parse_lsm_position_table(file, offset, origin_um, le))
+        .unwrap_or_default();
+    let tiles = tile_positions
+        .map(|(file, offset)| parse_lsm_position_table(file, offset, origin_um, le))
+        .unwrap_or_default();
     for (i, tile) in tiles.into_iter().enumerate() {
         if let Some(position) = positions.get_mut(i) {
             position[0] += tile[0];
@@ -1119,7 +1121,7 @@ fn parse_lsm_positions(file_bytes: &[u8], info: &LsmInfo, le: bool) -> Vec<[f64;
 
 fn parse_lsm_application_tags_is_sim(file_bytes: &[u8], offset: u32, le: bool) -> bool {
     let mut p = offset as usize;
-    if p == 0 || p + 8 > file_bytes.len() {
+    if p + 8 > file_bytes.len() {
         return false;
     }
 
@@ -1175,7 +1177,7 @@ fn parse_lsm_overlays(
     use crate::common::ome_metadata::{OmeROI, OmeShape};
     let mut rois = Vec::new();
     let start = offset as usize;
-    if offset == 0 || start.checked_add(196).is_none_or(|end| end > file.len()) {
+    if start.checked_add(196).is_none_or(|end| end > file.len()) {
         return rois;
     }
     let count = read_i32_lsm(file, start, le).max(0) as usize;
@@ -1361,13 +1363,15 @@ fn parse_lsm_overlays(
 
 /// Java parseApplicationTags and event-list original metadata projection.
 fn parse_lsm_original_metadata(
-    file: &[u8],
-    info: &LsmInfo,
+    event_list: Option<(&[u8], u32)>,
+    application_tags: Option<(&[u8], u32)>,
     le: bool,
 ) -> HashMap<String, MetadataValue> {
     let mut metadata = HashMap::new();
-    let mut p = info.event_list_offset as usize;
-    if p > 0 && p + 8 <= file.len() {
+    if let Some((file, offset)) =
+        event_list.filter(|&(file, offset)| offset as usize + 8 <= file.len())
+    {
+        let mut p = offset as usize;
         let count = read_i32_lsm(file, p + 4, le);
         let swapped = read_i32_lsm(file, p + 4, !le);
         let count = if count < 0 {
@@ -1417,8 +1421,10 @@ fn parse_lsm_original_metadata(
             };
         }
     }
-    p = info.application_tag_offset as usize;
-    if p > 0 && p + 8 <= file.len() {
+    if let Some((file, offset)) =
+        application_tags.filter(|&(file, offset)| offset as usize + 8 <= file.len())
+    {
+        let mut p = offset as usize;
         let entries = read_i32_lsm(file, p + 4, le).max(0) as usize;
         p += 8;
         for _ in 0..entries.min(file.len() / 16) {
@@ -1581,21 +1587,17 @@ fn lsm_dimension_order(scan_type: i16, is_rgb: bool) -> DimensionOrder {
     }
 }
 
-fn lsm_pixel_type(data_type: i32, tiff_pixel_type: PixelType) -> PixelType {
-    // Java derives pixelType from the TIFF IFD before reading CZ-LSMInfo
-    // (ZeissLSMReader.java:724-738). CZ-LSMInfo DataType is mostly descriptive:
-    // 2 marks 12-bit data stored in 16-bit samples, 5 marks float data, and
-    // 0/"varying" or unknown values do not make the file unsupported.
-    match data_type {
-        2 => PixelType::Uint16,
-        5 => PixelType::Float32,
-        _ => {
-            if tiff_pixel_type == PixelType::Uint32 {
-                PixelType::Float32
-            } else {
-                tiff_pixel_type
-            }
-        }
+fn lsm_pixel_type(_data_type: i32, tiff_pixel_type: PixelType) -> PixelType {
+    // ZeissLSMReader.java:735-744 takes pixelType from the TIFF IFD only; the
+    // CZ-LSMInfo DataType (2 = 12-bit, 5 = float, 0 = varying) is recorded as
+    // original metadata but never changes the pixel type. Overriding it here
+    // would disagree with the samples the TIFF reader actually decodes.
+    // Known DataType values suggest uint32 is impossible, so Java treats a
+    // uint32 IFD (missing SampleFormat) as float.
+    if tiff_pixel_type == PixelType::Uint32 {
+        PixelType::Float32
+    } else {
+        tiff_pixel_type
     }
 }
 
@@ -1939,6 +1941,47 @@ fn enrich_lsm_ome_from_scan_info(
 }
 
 // ── Minimal TIFF IFD reader for fetching CZ_LSMInfo bytes ────────────────────
+/// Upper bound on the bytes loaded for one CZ-LSMInfo sub-block whose extent
+/// is only known by walking it (scan information, overlays, event list,
+/// application tags, channel colours/names). Real blocks are a few KiB.
+const LSM_MAX_BLOCK_LEN: u64 = 16 << 20;
+
+/// Adapter for Java's `in.seek(offset)` + sequential reads on the LSM file:
+/// returns the bytes from `offset` (at most `max_len`, clamped to EOF), so the
+/// sub-block parsers can index them from 0. `None` when the offset is unset.
+fn read_lsm_block(file: &mut File, offset: u32, max_len: u64) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if offset == 0 {
+        return None;
+    }
+    let file_len = file.metadata().ok()?.len();
+    let len = file_len.checked_sub(u64::from(offset))?.min(max_len);
+    file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+    let mut block = Vec::new();
+    file.take(len).read_to_end(&mut block).ok()?;
+    Some(block)
+}
+
+/// Like [`read_lsm_block`] for tables laid out as `header_len` bytes holding
+/// an i32 element count at `count_at`, followed by `count` fixed-size
+/// elements: loads exactly the table Java iterates.
+fn read_lsm_counted_block(
+    file: &mut File,
+    offset: u32,
+    count_at: usize,
+    header_len: usize,
+    element_len: u64,
+    le: bool,
+) -> Option<Vec<u8>> {
+    let header = read_lsm_block(file, offset, header_len as u64)?;
+    let count = if header.len() >= count_at + 4 {
+        read_i32_lsm(&header, count_at, le).max(0) as u64
+    } else {
+        0
+    };
+    read_lsm_block(file, offset, header_len as u64 + count * element_len)
+}
+
 fn read_lsm_info_from_file(path: &Path) -> Result<(LsmInfo, bool)> {
     let f = File::open(path).map_err(BioFormatsError::Io)?;
     let buf = BufReader::new(f);
@@ -1960,8 +2003,9 @@ fn read_lsm_info_from_file(path: &Path) -> Result<(LsmInfo, bool)> {
     let mut info = parse_lsm_info(&lsm_bytes, le)?;
 
     // Referenced LSM sub-structures are addressed by absolute file offsets.
-    // Read the whole file once to resolve the Java-populated channel, scan,
-    // timestamp, and position tables.
+    // Java seeks the file stream to each one (ZeissLSMReader.initMetadata);
+    // load only the bytes each sub-block parser can reach instead of reading
+    // the whole (often multi-gigabyte) file into memory.
     if info.channel_colors_offset != 0
         || info.scan_information_offset != 0
         || info.application_tag_offset != 0
@@ -1971,28 +2015,49 @@ fn read_lsm_info_from_file(path: &Path) -> Result<(LsmInfo, bool)> {
         || info.event_list_offset != 0
         || info.overlay_offsets.iter().any(|&offset| offset != 0)
     {
-        if let Ok(file_bytes) = std::fs::read(path) {
-            info.original_metadata = parse_lsm_original_metadata(&file_bytes, &info, le);
-            for offset in info.overlay_offsets {
-                info.overlays
-                    .extend(parse_lsm_overlays(&file_bytes, offset, le));
+        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
+        let event_list = read_lsm_block(&mut file, info.event_list_offset, LSM_MAX_BLOCK_LEN);
+        let application_tags =
+            read_lsm_block(&mut file, info.application_tag_offset, LSM_MAX_BLOCK_LEN);
+        info.original_metadata = parse_lsm_original_metadata(
+            event_list.as_deref().map(|b| (b, 0)),
+            application_tags.as_deref().map(|b| (b, 0)),
+            le,
+        );
+        for offset in info.overlay_offsets {
+            if let Some(block) = read_lsm_block(&mut file, offset, LSM_MAX_BLOCK_LEN) {
+                info.overlays.extend(parse_lsm_overlays(&block, 0, le));
             }
-            info.timestamps = parse_lsm_timestamps(&file_bytes, info.timestamp_offset, le);
-            info.positions = parse_lsm_positions(&file_bytes, &info, le);
-            info.is_sim =
-                parse_lsm_application_tags_is_sim(&file_bytes, info.application_tag_offset, le);
-            info.channel_colors = parse_channel_colors(
-                &file_bytes,
-                info.channel_colors_offset,
-                info.dim_c,
-                info.is_sim,
-                le,
-            );
-            info.channel_names =
-                parse_channel_names(&file_bytes, info.channel_colors_offset, info.dim_c, le);
-            if info.scan_information_offset != 0 {
-                info.scan_info = parse_lsm_scan_info(&file_bytes, info.scan_information_offset, le);
-            }
+        }
+        // Timestamp table: int size, int count, count doubles (java:1193).
+        let timestamps = read_lsm_counted_block(&mut file, info.timestamp_offset, 4, 8, 8, le);
+        info.timestamps = timestamps
+            .as_deref()
+            .map(|b| parse_lsm_timestamps(b, 0, le))
+            .unwrap_or_default();
+        // Position tables: int count, count * 3 doubles (java:1063-1098).
+        let positions = read_lsm_counted_block(&mut file, info.position_offset, 0, 4, 24, le);
+        let tile_positions =
+            read_lsm_counted_block(&mut file, info.tile_position_offset, 0, 4, 24, le);
+        info.positions = parse_lsm_positions(
+            positions.as_deref().map(|b| (b, 0)),
+            tile_positions.as_deref().map(|b| (b, 0)),
+            info.origin_um,
+            le,
+        );
+        info.is_sim = application_tags
+            .as_deref()
+            .is_some_and(|b| parse_lsm_application_tags_is_sim(b, 0, le));
+        if let Some(block) =
+            read_lsm_block(&mut file, info.channel_colors_offset, LSM_MAX_BLOCK_LEN)
+        {
+            info.channel_colors = parse_channel_colors(&block, 0, info.dim_c, info.is_sim, le);
+            info.channel_names = parse_channel_names(&block, 0, info.dim_c, le);
+        }
+        if let Some(block) =
+            read_lsm_block(&mut file, info.scan_information_offset, LSM_MAX_BLOCK_LEN)
+        {
+            info.scan_info = parse_lsm_scan_info(&block, 0, le);
         }
     }
 
@@ -3037,10 +3102,11 @@ mod tests {
         push_application_tag(&mut bytes, "Title", TYPE_ASCII, b"scan");
         push_application_tag(&mut bytes, "Counter", TYPE_LONG, &17i32.to_le_bytes());
         push_application_tag(&mut bytes, "Flag", 7, &0i32.to_le_bytes());
-        let mut info = LsmInfo::default();
-        info.event_list_offset = event_offset;
-        info.application_tag_offset = application_offset;
-        let meta = parse_lsm_original_metadata(&bytes, &info, true);
+        let meta = parse_lsm_original_metadata(
+            Some((&bytes, event_offset)),
+            Some((&bytes, application_offset)),
+            true,
+        );
         assert!(matches!(meta.get("Event Time"),Some(MetadataValue::Float(v)) if *v==2.5));
         assert!(matches!(
             meta.get("Event Type"),
@@ -3110,8 +3176,11 @@ mod tests {
         assert_eq!(lsm_pixel_type(0, PixelType::Uint8), PixelType::Uint8);
         assert_eq!(lsm_pixel_type(99, PixelType::Int16), PixelType::Int16);
         assert_eq!(lsm_pixel_type(0, PixelType::Uint32), PixelType::Float32);
-        assert_eq!(lsm_pixel_type(2, PixelType::Uint8), PixelType::Uint16);
-        assert_eq!(lsm_pixel_type(5, PixelType::Uint16), PixelType::Float32);
+        // DataType never overrides the decoded TIFF sample type.
+        assert_eq!(lsm_pixel_type(2, PixelType::Uint8), PixelType::Uint8);
+        assert_eq!(lsm_pixel_type(2, PixelType::Uint16), PixelType::Uint16);
+        assert_eq!(lsm_pixel_type(5, PixelType::Uint16), PixelType::Uint16);
+        assert_eq!(lsm_pixel_type(5, PixelType::Uint32), PixelType::Float32);
     }
 
     #[test]
@@ -3275,6 +3344,42 @@ mod tests {
     }
 
     #[test]
+    fn lsm_subblock_reads_are_windowed_not_whole_file() {
+        use std::io::{Seek, SeekFrom, Write};
+        // A large (sparse) file with a 3-entry timestamp table far from the
+        // start: only the table Java iterates is loaded, not the file.
+        let path = std::env::temp_dir().join(format!(
+            "bioformats_lsm_windowed_{}.lsm",
+            std::process::id()
+        ));
+        let mut file = File::create(&path).unwrap();
+        file.set_len(64 << 20).unwrap();
+        let offset = 40u32 << 20;
+        file.seek(SeekFrom::Start(u64::from(offset))).unwrap();
+        file.write_all(&32i32.to_le_bytes()).unwrap();
+        file.write_all(&3i32.to_le_bytes()).unwrap();
+        for stamp in [1.0f64, 2.5, 4.0] {
+            file.write_all(&stamp.to_le_bytes()).unwrap();
+        }
+        drop(file);
+
+        let mut file = File::open(&path).unwrap();
+        let table = read_lsm_counted_block(&mut file, offset, 4, 8, 8, true).unwrap();
+        assert_eq!(table.len(), 8 + 3 * 8);
+        assert_eq!(parse_lsm_timestamps(&table, 0, true), vec![1.0, 2.5, 4.0]);
+        // Walked blocks are capped, and clamped at EOF.
+        assert_eq!(read_lsm_block(&mut file, offset, 1024).unwrap().len(), 1024);
+        assert_eq!(
+            read_lsm_block(&mut file, (64 << 20) - 10, LSM_MAX_BLOCK_LEN)
+                .unwrap()
+                .len(),
+            10
+        );
+        assert!(read_lsm_block(&mut file, 0, 1024).is_none());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn lsm_parses_java_timestamp_and_position_tables() {
         let le = true;
         let mut buf = vec![0u8; 260];
@@ -3311,7 +3416,12 @@ mod tests {
             vec![12.0, 13.5, 20.0]
         );
         assert_eq!(
-            parse_lsm_positions(&buf, &info, le),
+            parse_lsm_positions(
+                Some((&buf, info.position_offset)),
+                Some((&buf, info.tile_position_offset)),
+                info.origin_um,
+                le
+            ),
             vec![[1120.0, 2240.0, 3360.0]]
         );
     }

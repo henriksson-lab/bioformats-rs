@@ -16,6 +16,379 @@ use crate::common::writer::FormatWriter;
 
 // ---- header parsing ---------------------------------------------------------
 
+// Key token value matching regexes per category, copied verbatim from
+// ICSReader.java (DOCUMENT_KEYS ... OTHER_KEYS). The most qualified regex list
+// must precede less qualified ones, e.g. { "a", "b" } before { "a" }.
+//
+// Deliberate deviation: PARAMETER_KEYS also lists { "t" }. Java's table lacks
+// it, so Java's `key.equalsIgnoreCase("parameter t")` timestamp branch is dead
+// code; listing it lets the intended explicit timestamps be parsed.
+const DOCUMENT_KEYS: &[&[&str]] = &[
+    &[r"date"],
+    &[r"document", r"average"],
+    &[r"document"],
+    &[r"gmtdate"],
+    &[r"label"],
+];
+
+const HISTORY_KEYS: &[&[&str]] = &[
+    &[r"a\d"],
+    &[r"acquisition", r"acquire\..*."],
+    &[r"acquisition", r"laserbox\..*."],
+    &[r"acquisition", r"modules\(.*."],
+    &[r"acquisition", r"objective", r"position"],
+    &[r"adc", r"resolution"],
+    &[r"atd_hardware", r"ver"],
+    &[r"atd_libraries", r"ver"],
+    &[r"atd_microscopy", r"ver"],
+    &[r"author"],
+    &[r"averagecount"],
+    &[r"averagequality"],
+    &[r"beam", r"zoom"],
+    &[r"binning"],
+    &[r"bits/pixel"],
+    &[r"black", r"level"],
+    &[r"black", r"level\*"],
+    &[r"black_level"],
+    &[r"camera", r"manufacturer"],
+    &[r"camera", r"model"],
+    &[r"camera"],
+    &[r"cfd", r"holdoff"],
+    &[r"cfd", r"limit", r"high"],
+    &[r"cfd", r"limit", r"low"],
+    &[r"cfd", r"zc", r"level"],
+    &[r"channel\*"],
+    &[r"collection", r"time"],
+    &[r"cols"],
+    &[r"company"],
+    &[r"count", r"increment"],
+    &[r"created", r"on"],
+    &[r"creation", r"date"],
+    &[r"cube", r"descriptio"],
+    &[r"cube", r"description"],
+    &[r"cube", r"emm", r"nm"],
+    &[r"cube", r"exc", r"nm"],
+    &[r"cube"],
+    &[r"date"],
+    &[r"dategmt"],
+    &[r"dead", r"time", r"comp"],
+    &[r"desc", r"exc", r"turret"],
+    &[r"desc", r"emm", r"turret"],
+    &[r"detector", r"type"],
+    &[r"detector"],
+    &[r"dimensions"],
+    &[r"direct", r"turret"],
+    &[r"dither", r"range"],
+    &[r"dwell"],
+    &[r"excitationfwhm"],
+    &[r"experiment"],
+    &[r"experimenter"],
+    &[r"expon.", r"order"],
+    &[r"exposure"],
+    &[r"exposure_time"],
+    &[r"ext", r"latch", r"delay"],
+    &[r"extents"],
+    &[r"filterset", r"dichroic", r"name"],
+    &[r"filterset", r"dichroic", r"nm"],
+    &[r"filterset", r"emm", r"name"],
+    &[r"filterset", r"emm", r"nm"],
+    &[r"filterset", r"exc", r"name"],
+    &[r"filterset", r"exc", r"nm"],
+    &[r"filterset"],
+    &[r"filter\*"],
+    &[r"firmware"],
+    &[r"fret", r"backgr\d"],
+    &[r"frametime"],
+    &[r"gain"],
+    &[r"gain\d"],
+    &[r"gain\*"],
+    &[r"gamma"],
+    &[r"icsviewer", r"ver"],
+    &[r"ht\*"],
+    &[r"id"],
+    &[r"illumination", r"mode", r"laser"],
+    &[r"illumination", r"mode"],
+    &[r"image", r"bigendian"],
+    &[r"image", r"bpp"],
+    &[r"image", r"form"],
+    &[r"image", r"physical_sizex"],
+    &[r"image", r"physical_sizey"],
+    &[r"image", r"sizex"],
+    &[r"image", r"sizey"],
+    &[r"labels"],
+    &[r"lamp", r"manufacturer"],
+    &[r"lamp", r"model"],
+    &[r"laser", r"firmware"],
+    &[r"laser", r"manufacturer"],
+    &[r"laser", r"model"],
+    &[r"laser", r"power"],
+    &[r"laser", r"rep", r"rate"],
+    &[r"laser", r"type"],
+    &[r"laser\d", r"intensity"],
+    &[r"laser\d", r"name"],
+    &[r"laser\d", r"wavelength"],
+    &[r"left"],
+    &[r"length"],
+    &[r"line", r"compressio"],
+    &[r"line", r"compression"],
+    &[r"linetime"],
+    &[r"magnification"],
+    &[r"manufacturer"],
+    &[r"max", r"photon", r"coun"],
+    &[r"max", r"photon", r"count"],
+    &[r"memory", r"bank"],
+    &[r"metadata", r"format", r"ver"],
+    &[r"microscope", r"built", r"on"],
+    &[r"microscope", r"name"],
+    &[r"microscope"],
+    &[r"mirror", r"\d"],
+    &[r"mode"],
+    &[r"noiseval"],
+    &[r"no.", r"frames"],
+    &[r"objective", r"detail"],
+    &[r"objective", r"immersion"],
+    &[r"objective", r"mag"],
+    &[r"objective", r"magnification"],
+    &[r"objective", r"na"],
+    &[r"objective", r"type"],
+    &[r"objective", r"workingdistance"],
+    &[r"objective"],
+    &[r"offsets"],
+    &[r"other", r"text"],
+    &[r"passcount"],
+    &[r"pinhole"],
+    &[r"pixel", r"clock"],
+    &[r"pixel", r"time"],
+    &[r"pmt"],
+    &[r"polarity"],
+    &[r"region"],
+    &[r"rep", r"period"],
+    &[r"repeat", r"time"],
+    &[r"revision"],
+    &[r"routing", r"chan", r"x"],
+    &[r"routing", r"chan", r"y"],
+    &[r"rows"],
+    &[r"scan", r"borders"],
+    &[r"scan", r"flyback"],
+    &[r"scan", r"pattern"],
+    &[r"scan", r"pixels", r"x"],
+    &[r"scan", r"pixels", r"y"],
+    &[r"scan", r"pos", r"x"],
+    &[r"scan", r"pos", r"y"],
+    &[r"scan", r"resolution"],
+    &[r"scan", r"speed"],
+    &[r"scan", r"zoom"],
+    &[r"scanner", r"lag"],
+    &[r"scanner", r"pixel", r"time"],
+    &[r"scanner", r"resolution"],
+    &[r"scanner", r"speed"],
+    &[r"scanner", r"xshift"],
+    &[r"scanner", r"yshift"],
+    &[r"scanner", r"zoom"],
+    &[r"shutter\d"],
+    &[r"shutter", r"type"],
+    &[r"software"],
+    &[r"spectral", r"bin_definition"],
+    &[r"spectral", r"calibration", r"gain", r"data"],
+    &[r"spectral", r"calibration", r"gain", r"mode"],
+    &[r"spectral", r"calibration", r"offset", r"data"],
+    &[r"spectral", r"calibration", r"offset", r"mode"],
+    &[r"spectral", r"calibration", r"sensitivity", r"mode"],
+    &[r"spectral", r"central_wavelength"],
+    &[r"spectral", r"laser_shield"],
+    &[r"spectral", r"laser_shield_width"],
+    &[r"spectral", r"resolution"],
+    &[r"stage", r"controller"],
+    &[r"stage", r"firmware"],
+    &[r"stage", r"manufacturer"],
+    &[r"stage", r"model"],
+    &[r"stage", r"pos"],
+    &[r"stage", r"positionx"],
+    &[r"stage", r"positiony"],
+    &[r"stage", r"positionz"],
+    &[r"stage_xyzum"],
+    &[r"step\d", r"channel", r"\d"],
+    &[r"step\d", r"gain", r"\d"],
+    &[r"step\d", r"laser"],
+    &[r"step\d", r"name"],
+    &[r"step\d", r"pinhole"],
+    &[r"step\d", r"pmt", r"ch", r"\d"],
+    &[r"step\d", r"shutter", r"\d"],
+    &[r"step\d"],
+    &[r"stop", r"on", r"o'flow"],
+    &[r"stop", r"on", r"time"],
+    &[r"study"],
+    &[r"sync", r"freq", r"div"],
+    &[r"sync", r"holdoff"],
+    &[r"sync"],
+    &[r"tac", r"gain"],
+    &[r"tac", r"limit", r"low"],
+    &[r"tac", r"offset"],
+    &[r"tac", r"range"],
+    &[r"tau\d"],
+    &[r"tcspc", r"adc", r"res"],
+    &[r"tcspc", r"adc", r"resolution"],
+    &[r"tcspc", r"approx", r"adc", r"rate"],
+    &[r"tcspc", r"approx", r"cfd", r"rate"],
+    &[r"tcspc", r"approx", r"tac", r"rate"],
+    &[r"tcspc", r"bh"],
+    &[r"tcspc", r"cfd", r"holdoff"],
+    &[r"tcspc", r"cfd", r"limit", r"high"],
+    &[r"tcspc", r"cfd", r"limit", r"low"],
+    &[r"tcspc", r"cfd", r"zc", r"level"],
+    &[r"tcspc", r"clock", r"polarity"],
+    &[r"tcspc", r"collection", r"time"],
+    &[r"tcspc", r"count", r"increment"],
+    &[r"tcspc", r"dead", r"time", r"enabled"],
+    &[r"tcspc", r"delay"],
+    &[r"tcspc", r"dither", r"range"],
+    &[r"tcspc", r"left", r"border"],
+    &[r"tcspc", r"line", r"compression"],
+    &[r"tcspc", r"mem", r"offset"],
+    &[r"tcspc", r"operation", r"mode"],
+    &[r"tcspc", r"overflow"],
+    &[r"tcspc", r"pixel", r"clk", r"divider"],
+    &[r"tcspc", r"pixel", r"clock"],
+    &[r"tcspc", r"routing", r"x"],
+    &[r"tcspc", r"routing", r"y"],
+    &[r"tcspc", r"scan", r"x"],
+    &[r"tcspc", r"scan", r"y"],
+    &[r"tcspc", r"sync", r"divider"],
+    &[r"tcspc", r"sync", r"holdoff"],
+    &[r"tcspc", r"sync", r"rate"],
+    &[r"tcspc", r"sync", r"threshold"],
+    &[r"tcspc", r"sync", r"zc", r"level"],
+    &[r"tcspc", r"tac", r"gain"],
+    &[r"tcspc", r"tac", r"limit", r"high"],
+    &[r"tcspc", r"tac", r"limit", r"low"],
+    &[r"tcspc", r"tac", r"offset"],
+    &[r"tcspc", r"tac", r"range"],
+    &[r"tcspc", r"time", r"window"],
+    &[r"tcspc", r"top", r"border"],
+    &[r"tcspc", r"total", r"frames"],
+    &[r"tcspc", r"total", r"time"],
+    &[r"tcspc", r"trigger"],
+    &[r"tcspc", r"x", r"sync", r"polarity"],
+    &[r"tcspc", r"y", r"sync", r"polarity"],
+    &[r"text"],
+    &[r"time"],
+    &[r"title"],
+    &[r"top"],
+    &[r"transmission"],
+    &[r"trigger"],
+    &[r"type"],
+    &[r"units"],
+    &[r"version"],
+    &[r"wavelength\*"],
+    &[r"x", r"amplitude"],
+    &[r"y", r"amplitude"],
+    &[r"x", r"delay"],
+    &[r"y", r"delay"],
+    &[r"x", r"offset"],
+    &[r"y", r"offset"],
+    &[r"z", r"\(background\)"],
+];
+
+const LAYOUT_KEYS: &[&[&str]] = &[
+    &[r"coordinates"],
+    &[r"order"],
+    &[r"parameters"],
+    &[r"real_significant_bits"],
+    &[r"significant_bits"],
+    &[r"significant_channels"],
+    &[r"sizes"],
+];
+
+const PARAMETER_KEYS: &[&[&str]] = &[
+    &[r"allowedlinemodes"],
+    &[r"ch"],
+    &[r"higher_limit"],
+    &[r"labels"],
+    &[r"lower_limit"],
+    &[r"origin"],
+    &[r"range"],
+    &[r"sample_width", r"ch"],
+    &[r"sample_width"],
+    &[r"scale"],
+    &[r"t"],
+    &[r"units", r"adc-units", r"channels"],
+    &[r"units", r"adc-units", r"nm"],
+    &[r"units"],
+];
+
+const REPRESENTATION_KEYS: &[&[&str]] = &[
+    &[r"byte_order"],
+    &[r"compression"],
+    &[r"format"],
+    &[r"sign"],
+];
+
+const SENSOR_KEYS: &[&[&str]] = &[
+    &[r"model"],
+    &[r"s_params", r"channels"],
+    &[r"s_params", r"exphotoncnt"],
+    &[r"s_params", r"lambdaem"],
+    &[r"s_params", r"lambdaex"],
+    &[r"s_params", r"numaperture"],
+    &[r"s_params", r"pinholeradius"],
+    &[r"s_params", r"pinholespacing"],
+    &[r"s_params", r"refinxlensmedium"],
+    &[r"s_params", r"refinxmedium"],
+    &[r"s_params", r"refrinxlensmedium"],
+    &[r"s_params", r"refrinxmedium"],
+    &[r"type"],
+];
+
+const VIEW_KEYS: &[&[&str]] = &[
+    &[r"view", r"color", r"lib", r"lut"],
+    &[r"view", r"color", r"count"],
+    &[r"view", r"color", r"doc", r"scale"],
+    &[r"view", r"color", r"mode", r"rgb", r"set"],
+    &[r"view", r"color", r"mode", r"rgb"],
+    &[r"view", r"color", r"schemes"],
+    &[r"view", r"color", r"view", r"active"],
+    &[r"view", r"color"],
+    &[r"view\d", r"alpha"],
+    &[r"view\d", r"alphastate"],
+    &[r"view\d", r"annotation", r"annellipse"],
+    &[r"view\d", r"annotation", r"annpoint"],
+    &[r"view\d", r"autoresize"],
+    &[r"view\d", r"axis"],
+    &[r"view\d", r"blacklevel"],
+    &[r"view\d", r"color"],
+    &[r"view\d", r"cursor"],
+    &[r"view\d", r"dimviewoption"],
+    &[r"view\d", r"gamma"],
+    &[r"view\d", r"ignoreaspect"],
+    &[r"view\d", r"intzoom"],
+    &[r"view\d", r"live"],
+    &[r"view\d", r"order"],
+    &[r"view\d", r"port"],
+    &[r"view\d", r"position"],
+    &[r"view\d", r"saturation"],
+    &[r"view\d", r"scale"],
+    &[r"view\d", r"showall"],
+    &[r"view\d", r"showcursor"],
+    &[r"view\d", r"showindex"],
+    &[r"view\d", r"size"],
+    &[r"view\d", r"synchronize"],
+    &[r"view\d", r"tile"],
+    &[r"view\d", r"useunits"],
+    &[r"view\d", r"zoom"],
+    &[r"view\d"],
+    &[r"view"],
+];
+
+const OTHER_KEYS: &[&[&str]] = &[
+    &[r"cube", r"descriptio"],
+    &[r"cube", r"description"],
+    &[r"image", r"form"],
+    &[r"refinxlensmedium"],
+    &[r"refinxmedium"],
+    &[r"scil_type"],
+    &[r"source"],
+];
+
 #[derive(Debug, Default)]
 struct IcsHeader {
     version: f32,
@@ -35,25 +408,55 @@ struct IcsHeader {
     invert_y: bool,
     /// Image name (from the `filename` header token, basename only).
     image_name: Option<String>,
-    /// Per-axis physical scales (from `parameter scale`), aligned with `scale_axes`.
+    /// Per-axis physical scales (from `parameter scale`); NaN where unparsable.
     scales: Vec<f64>,
-    /// Axis labels (from `parameter labels`), aligned with `scales`.
-    scale_axes: Vec<String>,
     /// Per-axis units (from `parameter units`), aligned with `scales`.
     scale_units: Vec<String>,
     /// Per-timepoint timestamps in seconds (from `parameter t`).
     timestamps: Vec<Option<f64>>,
-    /// Channel names (from `parameter ch`).
-    channel_names: Vec<Option<String>>,
+    /// Java `sizes`: physical extents from `history extents`.
+    extents: Option<Vec<f64>>,
+    /// Java `channelNames` (Hashtable<Integer, String>).
+    channel_names: HashMap<usize, String>,
     /// Gray Institute lifetime-data marker from `history type`.
     lifetime: bool,
     /// Gray Institute lifetime dimension labels from `history labels`.
     lifetime_labels: Option<String>,
-    /// Emission wavelengths (from `sensor s_params LambdaEm`).
-    em_waves: Vec<f64>,
-    /// Excitation wavelengths (from `sensor s_params LambdaEx`).
-    ex_waves: Vec<f64>,
+    /// Java `emWaves` / `exWaves` (Double[] with null entries for bad tokens).
+    em_waves: Option<Vec<Option<f64>>>,
+    ex_waves: Option<Vec<Option<f64>>>,
+    /// Java `pinholes`, `gains`, `wavelengths` hashtables.
+    pinholes: HashMap<usize, f64>,
+    gains: HashMap<usize, f64>,
+    wavelengths: std::collections::BTreeMap<i64, f64>,
+    /// Java `stagePos` (Length[] in reference-frame units).
+    stage_pos: Option<Vec<Option<f64>>>,
+    /// Java `exposureTime` in seconds.
+    exposure_time: Option<f64>,
+    description: Option<String>,
+    magnification: Option<f64>,
+    lens_na: Option<f64>,
+    working_distance: Option<f64>,
+    objective_model: Option<String>,
+    immersion: Option<String>,
+    last_name: Option<String>,
+    laser_model: Option<String>,
+    laser_manufacturer: Option<String>,
+    laser_power: Option<f64>,
+    detector_manufacturer: Option<String>,
+    detector_model: Option<String>,
+    microscope_model: Option<String>,
+    microscope_manufacturer: Option<String>,
+    filter_set_model: Option<String>,
+    dichroic_model: Option<String>,
+    excitation_model: Option<String>,
+    emission_model: Option<String>,
     extra: HashMap<String, String>,
+}
+
+/// Java `DataTools.parseDouble`: `null` (here `None`) instead of an exception.
+fn parse_double(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok()
 }
 
 impl IcsHeader {
@@ -61,156 +464,447 @@ impl IcsHeader {
         let f = File::open(path).map_err(BioFormatsError::Io)?;
         let mut reader = BufReader::new(f);
         let mut hdr = IcsHeader::default();
+        let mut text_block = String::new();
 
         let mut data_offset = 0u64;
 
         loop {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).map_err(BioFormatsError::Io)?;
-            if n == 0 {
+            // Java readString(NL) with NL = "\r\n": a line ends at either
+            // character. A CRLF pair is consumed as one terminator so ICS2
+            // pixel data written after "end\r\n" starts at the right byte.
+            let mut raw = Vec::new();
+            loop {
+                let buf = reader.fill_buf().map_err(BioFormatsError::Io)?;
+                let Some(&b) = buf.first() else { break };
+                reader.consume(1);
+                if b == b'\n' {
+                    break;
+                }
+                if b == b'\r' {
+                    if reader.fill_buf().map_err(BioFormatsError::Io)?.first() == Some(&b'\n') {
+                        reader.consume(1);
+                    }
+                    break;
+                }
+                raw.push(b);
+            }
+            if raw.is_empty() && reader.fill_buf().map_err(BioFormatsError::Io)?.is_empty() {
                 break;
             }
 
-            let line = line.trim_end_matches(['\r', '\n']);
-            if line.eq_ignore_ascii_case("end") {
+            let line = String::from_utf8_lossy(&raw);
+            let line = line.trim();
+            if line == "end" {
                 // For ICS2, data immediately follows
                 data_offset = reader.stream_position().map_err(BioFormatsError::Io)?;
                 break;
             }
+            if line.is_empty() {
+                continue;
+            }
 
+            // split the line into tokens
             let tokens = tokenize_ics_line(line);
             if tokens.is_empty() {
                 continue;
             }
+            let token0 = tokens[0].to_lowercase();
 
-            match tokens[0].to_ascii_lowercase().as_str() {
-                "ics_version" if tokens.len() >= 2 => {
+            // version category
+            if token0 == "ics_version" {
+                let value = concatenate_tokens(&tokens, 1, tokens.len());
+                hdr.extra.insert(token0.clone(), value);
+                if tokens.len() >= 2 {
                     hdr.version = parse_ics_scalar(&tokens[1], "ics_version")?;
                 }
-                "filename" if tokens.len() >= 2 => {
-                    let joined = tokens[1..].join(" ");
-                    // Image name is the basename (Java strips path separators).
-                    let base = joined
-                        .rsplit(['/', '\\'])
-                        .next()
-                        .unwrap_or(&joined)
-                        .to_string();
-                    hdr.image_name = Some(base);
-                    hdr.filename = Some(PathBuf::from(joined));
+            }
+            // filename category
+            else if token0 == "filename" {
+                let joined = concatenate_tokens(&tokens, 1, tokens.len());
+                hdr.extra.insert(token0.clone(), joined.clone());
+                // Image name is the basename (Java strips path separators).
+                let base = joined
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(&joined)
+                    .to_string();
+                hdr.image_name = Some(base);
+                hdr.filename = Some(PathBuf::from(joined));
+            }
+            // layout category
+            else if token0 == "layout" {
+                let (key, value) = find_key_value(&tokens, LAYOUT_KEYS);
+                hdr.extra.insert(key.clone(), value.clone());
+
+                if key.eq_ignore_ascii_case("layout sizes") {
+                    let values: Vec<String> =
+                        value.split_whitespace().map(str::to_string).collect();
+                    hdr.sizes = parse_ics_list(&values, "layout sizes")?;
+                } else if key.eq_ignore_ascii_case("layout order") {
+                    hdr.order = value.split_whitespace().map(|s| s.to_lowercase()).collect();
+                } else if key.eq_ignore_ascii_case("layout significant_bits") {
+                    hdr.significant_bits = parse_ics_scalar(&value, "layout significant_bits")?;
                 }
-                "parameter" if tokens.len() >= 2 => match tokens[1].to_ascii_lowercase().as_str() {
-                    "scale" => {
-                        hdr.scales = tokens[2..]
-                            .iter()
-                            .map(|s| s.parse::<f64>().unwrap_or(f64::NAN))
-                            .collect();
-                    }
-                    "labels" => {
-                        hdr.scale_axes =
-                            tokens[2..].iter().map(|s| s.to_ascii_lowercase()).collect();
-                    }
-                    "units" => {
-                        hdr.scale_units =
-                            tokens[2..].iter().map(|s| s.to_ascii_lowercase()).collect();
-                    }
-                    "t" => {
-                        hdr.timestamps = parse_ics_optional_doubles(&tokens[2..]);
-                    }
-                    "ch" => {
-                        let value = tokens[2..].join(" ");
-                        hdr.channel_names = value
-                            .split(' ')
-                            .map(|name| Some(name.trim().to_string()))
-                            .collect();
-                    }
-                    _ => {
-                        hdr.extra
-                            .insert(format!("history\t{}", tokens[1]), tokens[2..].join(" "));
-                    }
-                },
-                "sensor" if tokens.len() >= 4 && tokens[1].eq_ignore_ascii_case("s_params") => {
-                    hdr.extra.insert(
-                        format!("sensor\ts_params\t{}", tokens[2]),
-                        tokens[3..].join(" "),
-                    );
-                    match tokens[2].as_str() {
-                        "LambdaEm" => {
-                            hdr.em_waves = tokens[3..]
-                                .iter()
-                                .filter_map(|s| s.parse::<f64>().ok())
-                                .collect();
-                        }
-                        "LambdaEx" => {
-                            hdr.ex_waves = tokens[3..]
-                                .iter()
-                                .filter_map(|s| s.parse::<f64>().ok())
-                                .collect();
-                        }
-                        _ => {}
-                    }
+            }
+            // representation category
+            else if token0 == "representation" {
+                let (key, value) = find_key_value(&tokens, REPRESENTATION_KEYS);
+                hdr.extra.insert(key.clone(), value.clone());
+
+                if key.eq_ignore_ascii_case("representation byte_order") {
+                    let values: Vec<String> =
+                        value.split_whitespace().map(str::to_string).collect();
+                    hdr.byte_order = parse_ics_list(&values, "representation byte_order")?;
+                } else if key.eq_ignore_ascii_case("representation format") {
+                    hdr.format = value.to_lowercase();
+                } else if key.eq_ignore_ascii_case("representation compression") {
+                    hdr.gzip_compressed = value.contains("gzip") || value.contains("gz");
+                } else if key.eq_ignore_ascii_case("representation sign") {
+                    hdr.sign = value.to_lowercase();
                 }
-                "history" if tokens.len() >= 3 => match tokens[1].to_ascii_lowercase().as_str() {
-                    "software" => {
-                        if tokens[2..].join(" ").contains("SVI") {
-                            hdr.invert_y = true;
-                        }
-                    }
-                    "type" => {
-                        let value = tokens[2..].join(" ");
-                        if value.eq_ignore_ascii_case("lifetime") {
-                            hdr.lifetime = true;
-                        }
-                        hdr.extra.insert("history\ttype".into(), value);
-                    }
-                    "labels" => {
-                        let value = tokens[2..].join(" ");
-                        hdr.lifetime_labels = Some(value.clone());
-                        hdr.extra.insert("history\tlabels".into(), value);
-                    }
-                    _ => {}
-                },
-                "layout" if tokens.len() >= 3 => match tokens[1].to_ascii_lowercase().as_str() {
-                    "order" => {
-                        hdr.order = tokens[2..].iter().map(|s| s.to_ascii_lowercase()).collect();
-                    }
-                    "sizes" => {
-                        hdr.sizes = parse_ics_list(&tokens[2..], "layout sizes")?;
-                    }
-                    "significant_bits" | "significant bits" if tokens.len() >= 3 => {
-                        hdr.significant_bits =
-                            parse_ics_scalar(&tokens[2], "layout significant_bits")?;
-                    }
-                    _ => {}
-                },
-                "representation" if tokens.len() >= 3 => {
-                    match tokens[1].to_ascii_lowercase().as_str() {
-                        "format" => hdr.format = tokens[2].to_ascii_lowercase(),
-                        "sign" => hdr.sign = tokens[2].to_ascii_lowercase(),
-                        "byte_order" | "byteorder" => {
-                            hdr.byte_order =
-                                parse_ics_list(&tokens[2..], "representation byte_order")?;
-                        }
-                        "compression" if tokens.len() >= 3 => {
-                            hdr.gzip_compressed =
-                                tokens[2].contains("gzip") || tokens[2].contains("gz");
-                        }
-                        _ => {}
-                    }
+            }
+            // parameter category
+            else if token0 == "parameter" {
+                let (key, value) = find_key_value(&tokens, PARAMETER_KEYS);
+                hdr.extra.insert(key.clone(), value.clone());
+
+                if key.eq_ignore_ascii_case("parameter scale") {
+                    // parse physical pixel sizes and time increment
+                    hdr.scales = value
+                        .split_whitespace()
+                        .map(|s| parse_double(s).unwrap_or(f64::NAN))
+                        .collect();
+                } else if key.eq_ignore_ascii_case("parameter t") {
+                    // parse explicit timestamps
+                    hdr.timestamps = value.split_whitespace().map(parse_double).collect();
+                } else if key.eq_ignore_ascii_case("parameter units") {
+                    // parse units for scale
+                    hdr.scale_units = value.split_whitespace().map(|s| s.to_lowercase()).collect();
                 }
-                _ => {
-                    // Store all other metadata as key-value
-                    if tokens.len() >= 3 {
-                        let key = format!("{}\t{}", tokens[0], tokens[1]);
-                        let val = tokens[2..].join(" ");
-                        hdr.extra.insert(key, val);
+                if key.eq_ignore_ascii_case("parameter ch") {
+                    for (n, name) in value.split(' ').enumerate() {
+                        hdr.channel_names.insert(n, name.trim().to_string());
                     }
                 }
             }
+            // history category
+            else if token0 == "history" {
+                let (key, mut value) = find_key_value(&tokens, HISTORY_KEYS);
+                hdr.extra.insert(key.clone(), value.clone());
+
+                let double_value = parse_double(&value);
+                let lower = key.to_lowercase();
+
+                if lower == "history software" && value.contains("SVI") {
+                    // ICS files written by SVI Huygens are inverted on the Y axis
+                    hdr.invert_y = true;
+                } else if lower == "history date"
+                    || lower == "history created on"
+                    || lower == "history creation date"
+                {
+                    // Java formats these with DateTools.formatDate(DATE_FORMATS);
+                    // the acquisition date is not populated here.
+                } else if lower == "history type" {
+                    // HACK - support for Gray Institute at Oxford's ICS lifetime data
+                    if value.eq_ignore_ascii_case("time resolved")
+                        || value.eq_ignore_ascii_case("FluorescenceLifetime")
+                    {
+                        hdr.lifetime = true;
+                    }
+                } else if lower == "history labels" {
+                    // HACK - support for Gray Institute at Oxford's ICS lifetime data
+                    hdr.lifetime_labels = Some(value);
+                } else if lower == "history" || lower == "history text" {
+                    text_block.push_str(&value);
+                    text_block.push('\n');
+                    hdr.extra.remove(&key);
+                } else if key.starts_with("history gain") {
+                    let mut n = 0i64;
+                    if let Ok(v) = key[12..].trim().parse::<i64>() {
+                        n = v - 1;
+                    }
+                    if let (Some(v), Ok(n)) = (double_value, usize::try_from(n)) {
+                        hdr.gains.insert(n, v);
+                    }
+                } else if key.starts_with("history laser") && key.ends_with("wavelength") {
+                    let laser = key[13..]
+                        .find(' ')
+                        .and_then(|end| key[13..13 + end].parse::<i64>().ok())
+                        .map(|v| v - 1);
+                    if let (Some(laser), Some(w)) =
+                        (laser, parse_double(value.replace("nm", "").trim()))
+                    {
+                        hdr.wavelengths.insert(laser, w);
+                    }
+                } else if lower == "history wavelength*" {
+                    for (i, wave) in value.split(' ').enumerate() {
+                        if let Some(w) = parse_double(wave) {
+                            hdr.wavelengths.insert(i as i64, w);
+                        }
+                    }
+                } else if lower == "history laser manufacturer" {
+                    hdr.laser_manufacturer = Some(value);
+                } else if lower == "history laser model" {
+                    hdr.laser_model = Some(value);
+                } else if lower == "history laser power" {
+                    hdr.laser_power = parse_double(&value);
+                } else if lower == "history objective type" || lower == "history objective" {
+                    hdr.objective_model = Some(value);
+                } else if lower == "history objective immersion" {
+                    hdr.immersion = Some(value);
+                } else if lower == "history objective na" {
+                    hdr.lens_na = double_value;
+                } else if lower == "history objective workingdistance" {
+                    hdr.working_distance = double_value;
+                } else if lower == "history objective magnification"
+                    || lower == "history objective mag"
+                {
+                    hdr.magnification = double_value;
+                } else if lower == "history camera manufacturer" {
+                    hdr.detector_manufacturer = Some(value);
+                } else if lower == "history camera model" {
+                    hdr.detector_model = Some(value);
+                } else if lower == "history author" || lower == "history experimenter" {
+                    hdr.last_name = Some(value);
+                } else if lower == "history extents" {
+                    hdr.extents = Some(
+                        value
+                            .split(' ')
+                            .map(|v| v.trim().parse::<f64>().unwrap_or(0.0))
+                            .collect(),
+                    );
+                } else if lower == "history stage_xyzum" {
+                    hdr.stage_pos = Some(
+                        value
+                            .split(' ')
+                            .map(|p| p.parse::<f64>().ok())
+                            .collect(),
+                    );
+                } else if let Some(axis) = ["history stage positionx", "history stage positiony", "history stage positionz"]
+                    .iter()
+                    .position(|k| lower == *k)
+                {
+                    let pos = hdr.stage_pos.get_or_insert_with(|| vec![None; 3]);
+                    // Java throws NumberFormatException on a malformed value;
+                    // the position is simply left unset here.
+                    if let Some(slot) = pos.get_mut(axis) {
+                        *slot = value.trim().parse::<f64>().ok();
+                    }
+                } else if lower == "history other text" {
+                    hdr.description = Some(value);
+                } else if key.starts_with("history step") && key.ends_with("name") {
+                    if let Some(n) = key[12..]
+                        .find(' ')
+                        .and_then(|end| key[12..12 + end].parse::<usize>().ok())
+                    {
+                        hdr.channel_names.insert(n, value);
+                    }
+                } else if lower == "history cube" {
+                    hdr.channel_names.insert(hdr.channel_names.len(), value);
+                } else if lower == "history cube emm nm" || lower == "history cube exc nm" {
+                    let wave = value.split(' ').nth(1).and_then(parse_double);
+                    let waves = if lower == "history cube emm nm" {
+                        &mut hdr.em_waves
+                    } else {
+                        &mut hdr.ex_waves
+                    };
+                    waves.get_or_insert_with(|| vec![None])[0] = wave;
+                } else if lower == "history microscope" {
+                    hdr.microscope_model = Some(value);
+                } else if lower == "history manufacturer" {
+                    hdr.microscope_manufacturer = Some(value);
+                } else if lower == "history exposure" {
+                    if let Some(space) = value.find(' ') {
+                        value.truncate(space);
+                    }
+                    hdr.exposure_time = parse_double(&value);
+                } else if lower == "history filterset" {
+                    hdr.filter_set_model = Some(value);
+                } else if lower == "history filterset dichroic name" {
+                    hdr.dichroic_model = Some(value);
+                } else if lower == "history filterset exc name" {
+                    hdr.excitation_model = Some(value);
+                } else if lower == "history filterset emm name" {
+                    hdr.emission_model = Some(value);
+                }
+            }
+            // document category
+            else if token0 == "document" {
+                let (key, value) = find_key_value(&tokens, DOCUMENT_KEYS);
+                hdr.extra.insert(key, value);
+            }
+            // sensor category
+            else if token0 == "sensor" {
+                let (key, value) = find_key_value(&tokens, SENSOR_KEYS);
+                hdr.extra.insert(key.clone(), value.clone());
+                let lower = key.to_lowercase();
+
+                if lower == "sensor s_params lambdaem" || lower == "sensor s_params lambdaex" {
+                    let waves = value.split(' ').map(parse_double).collect();
+                    if lower == "sensor s_params lambdaem" {
+                        hdr.em_waves = Some(waves);
+                    } else {
+                        hdr.ex_waves = Some(waves);
+                    }
+                } else if lower == "sensor s_params pinholeradius" {
+                    let mut channel = 0;
+                    for pin in value.split(' ') {
+                        if pin.trim().is_empty() {
+                            continue;
+                        }
+                        if let Some(v) = parse_double(pin) {
+                            hdr.pinholes.insert(channel, v);
+                        }
+                        channel += 1;
+                    }
+                }
+            }
+            // view category
+            else if token0 == "view" {
+                let (key, value) = find_key_value(&tokens, VIEW_KEYS);
+                hdr.extra.insert(key, value);
+            }
         }
 
+        hdr.extra.insert("history text".into(), text_block);
         hdr.data_offset = data_offset;
         Ok(hdr)
     }
+}
+
+/// Java `findKeyValue`: category table, then OTHER_KEYS, then the first token.
+fn find_key_value(tokens: &[String], regexes_array: &[&[&str]]) -> (String, String) {
+    find_key_value_for_category(tokens, regexes_array)
+        .or_else(|| find_key_value_other(tokens, OTHER_KEYS))
+        .unwrap_or_else(|| {
+            (
+                tokens[0].clone(),
+                concatenate_tokens(tokens, 1, tokens.len()),
+            )
+        })
+}
+
+/// Java `concatenateTokens`.
+fn concatenate_tokens(tokens: &[String], start: usize, stop: usize) -> String {
+    let mut value = String::new();
+    let mut i = start;
+    while i < tokens.len() && i < stop {
+        value.push_str(&tokens[i]);
+        if i + 1 < stop {
+            value.push(' ');
+        }
+        i += 1;
+    }
+    value
+}
+
+/// Java `findKeyValueForCategory`.
+fn find_key_value_for_category(
+    tokens: &[String],
+    regexes_array: &[&[&str]],
+) -> Option<(String, String)> {
+    for regexes in regexes_array {
+        if compare_tokens(tokens, 1, regexes, 0) {
+            let split_index = 1 + regexes.len(); // add one for the category
+            let key = concatenate_tokens(tokens, 0, split_index);
+            let value = concatenate_tokens(tokens, split_index, tokens.len());
+            return Some((key, value));
+        }
+    }
+    None
+}
+
+/// Java `findKeyValueOther`.
+fn find_key_value_other(tokens: &[String], regexes_array: &[&[&str]]) -> Option<(String, String)> {
+    for regexes in regexes_array {
+        let mut i = 1;
+        while i + regexes.len() < tokens.len() {
+            // does token match first regex?
+            if regex_matches(&tokens[i].to_lowercase(), regexes[0])
+                && (regexes.len() == 1 || compare_tokens(tokens, i + 1, regexes, 1))
+            {
+                let split_index = i + regexes.len();
+                let key = concatenate_tokens(tokens, 0, split_index);
+                let value = concatenate_tokens(tokens, split_index, tokens.len());
+                return Some((key, value));
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Java `compareTokens`.
+fn compare_tokens(tokens: &[String], token_index: usize, regexes: &[&str], regexes_index: usize) -> bool {
+    let mut i = token_index;
+    for regex in &regexes[regexes_index..] {
+        if i >= tokens.len() || !regex_matches(&tokens[i].to_lowercase(), regex) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Adapter for Java `String.matches(regex)` restricted to the constructs used
+/// by the ICS key tables: literals, `.`, `\d`, `\<char>` escapes and `*`.
+fn regex_matches(text: &str, regex: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Atom {
+        Any,
+        Digit,
+        Char(char),
+    }
+    let mut atoms: Vec<(Atom, bool)> = Vec::new();
+    let mut chars = regex.chars();
+    while let Some(c) = chars.next() {
+        let atom = match c {
+            '.' => Atom::Any,
+            '\\' => match chars.next() {
+                Some('d') => Atom::Digit,
+                Some(other) => Atom::Char(other),
+                None => Atom::Char('\\'),
+            },
+            '*' => {
+                if let Some(last) = atoms.last_mut() {
+                    last.1 = true;
+                }
+                continue;
+            }
+            other => Atom::Char(other),
+        };
+        atoms.push((atom, false));
+    }
+    fn hit(atom: Atom, c: char) -> bool {
+        match atom {
+            Atom::Any => c != '\n' && c != '\r',
+            Atom::Digit => c.is_ascii_digit(),
+            Atom::Char(a) => a == c,
+        }
+    }
+    fn go(atoms: &[(Atom, bool)], text: &[char]) -> bool {
+        match atoms.split_first() {
+            None => text.is_empty(),
+            Some((&(atom, true), rest)) => {
+                let mut i = 0;
+                loop {
+                    if go(rest, &text[i..]) {
+                        return true;
+                    }
+                    if i < text.len() && hit(atom, text[i]) {
+                        i += 1;
+                    } else {
+                        return false;
+                    }
+                }
+            }
+            Some((&(atom, false), rest)) => {
+                !text.is_empty() && hit(atom, text[0]) && go(rest, &text[1..])
+            }
+        }
+    }
+    let text: Vec<char> = text.chars().collect();
+    go(&atoms, &text)
 }
 
 fn parse_ics_scalar<T>(value: &str, field: &str) -> Result<T>
@@ -232,13 +926,8 @@ where
         .collect()
 }
 
-fn parse_ics_optional_doubles(values: &[String]) -> Vec<Option<f64>> {
-    values
-        .iter()
-        .map(|value| value.parse::<f64>().ok())
-        .collect()
-}
-
+/// Java `tokenize`: whitespace / 0x04 separated tokens; double quotes keep
+/// enclosed white space in the token.
 fn tokenize_ics_line(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut token = String::new();
@@ -263,24 +952,27 @@ fn tokenize_ics_line(line: &str) -> Vec<String> {
     tokens
 }
 
-/// Port of MetadataTools.makeSaneDimensionOrder: ensure all of X,Y,Z,C,T are
-/// present (appending any missing in canonical order), then map to the enum.
+/// Port of MetadataTools.makeSaneDimensionOrder: keep X/Y/Z/C/T, append any
+/// missing axis in the fixed precedence X, Y, C, Z, T, then map to the enum.
 fn make_sane_dimension_order(order: &str) -> DimensionOrder {
-    let mut s: String = order.to_uppercase();
-    for c in ['X', 'Y', 'Z', 'C', 'T'] {
+    let mut s = String::new();
+    for c in order.to_uppercase().chars() {
+        if matches!(c, 'X' | 'Y' | 'Z' | 'C' | 'T') && !s.contains(c) {
+            s.push(c);
+        }
+    }
+    for c in ['X', 'Y', 'C', 'Z', 'T'] {
         if !s.contains(c) {
             s.push(c);
         }
     }
-    // Drop the leading XY (always present) and inspect the trailing ZCT order.
-    let tail: String = s.chars().filter(|c| matches!(c, 'Z' | 'C' | 'T')).collect();
-    match tail.as_str() {
-        "CTZ" => DimensionOrder::XYCTZ,
-        "CZT" => DimensionOrder::XYCZT,
-        "TCZ" => DimensionOrder::XYTCZ,
-        "TZC" => DimensionOrder::XYTZC,
-        "ZCT" => DimensionOrder::XYZCT,
-        "ZTC" => DimensionOrder::XYZTC,
+    match s.as_str() {
+        "XYCTZ" => DimensionOrder::XYCTZ,
+        "XYCZT" => DimensionOrder::XYCZT,
+        "XYTCZ" => DimensionOrder::XYTCZ,
+        "XYTZC" => DimensionOrder::XYTZC,
+        "XYZCT" => DimensionOrder::XYZCT,
+        "XYZTC" => DimensionOrder::XYZTC,
         _ => DimensionOrder::XYCZT,
     }
 }
@@ -389,7 +1081,7 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
 
     // Java ICSReader treats stored RGB as separate channel planes when each
     // stored channel has an emission wavelength annotation.
-    if is_rgb && hdr.em_waves.len() == size_c as usize {
+    if is_rgb && hdr.em_waves.as_ref().is_some_and(|w| w.len() == size_c as usize) {
         is_rgb = false;
         stored_rgb = true;
     }
@@ -634,34 +1326,38 @@ impl IcsReader {
         }
     }
 
+    /// Java initFile: "convert D to C regardless of case" by decrementing the
+    /// second-to-last character of an `.ids` path (`.Ids` -> `.Ics`).
     fn header_path(path: &Path) -> PathBuf {
         match path.extension().and_then(|e| e.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("ids") => {
-                // Java ICSReader accepts either side of an ICS1 pair. Given
-                // .ids, it derives the .ics path by converting D/d to C/c in
-                // the extension, preserving the common all-uppercase case.
-                let ics_ext = if ext.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                    "ICS"
-                } else {
-                    "ics"
-                };
-                path.with_extension(ics_ext)
-            }
+            Some(ext) if ext.eq_ignore_ascii_case("ids") => match path.to_str() {
+                Some(s) => {
+                    let mut c: Vec<char> = s.chars().collect();
+                    let i = c.len() - 2;
+                    c[i] = char::from_u32(c[i] as u32 - 1).unwrap_or(c[i]);
+                    PathBuf::from(c.into_iter().collect::<String>())
+                }
+                None => path.with_extension("ics"),
+            },
             _ => path.to_path_buf(),
         }
     }
 
+    /// Java initFile: "convert C to D regardless of case" by incrementing the
+    /// second-to-last character of the `.ics` path. ICS2 keeps pixels inline.
     fn data_path(ics_path: &Path, hdr: &IcsHeader) -> Result<PathBuf> {
         if hdr.version < 2.0 {
-            // ICS1: the companion .ids lives next to the .ics on disk with the
-            // same stem (Bio-Formats derives it from the actual file path, not
-            // from the `filename` recorded inside the header). Match the .ics
-            // extension case so .ICS -> .IDS, .ics -> .ids.
             Ok(match ics_path.extension().and_then(|e| e.to_str()) {
-                Some(ext) if ext.chars().next().is_some_and(|c| c.is_ascii_uppercase()) => {
-                    ics_path.with_extension("IDS")
-                }
-                _ => ics_path.with_extension("ids"),
+                Some(ext) if ext.eq_ignore_ascii_case("ics") => match ics_path.to_str() {
+                    Some(s) => {
+                        let mut c: Vec<char> = s.chars().collect();
+                        let i = c.len() - 2;
+                        c[i] = char::from_u32(c[i] as u32 + 1).unwrap_or(c[i]);
+                        PathBuf::from(c.into_iter().collect::<String>())
+                    }
+                    None => ics_path.with_extension("ids"),
+                },
+                _ => ics_path.to_path_buf(),
             })
         } else {
             Ok(ics_path.to_path_buf())
@@ -1018,105 +1714,132 @@ impl FormatReader for IcsReader {
     }
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        use crate::common::ome_metadata::{
+            create_lsid, OmeDetector, OmeExperimenter, OmeFilter, OmeDichroic, OmeFilterSet,
+            OmeInstrument, OmeLightSource, OmeObjective, OmePlane,
+        };
         let meta = self.meta.as_ref()?;
         let hdr = self.header.as_ref()?;
         let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
-        if ome.instruments.is_empty() {
-            ome.instruments
-                .push(crate::common::ome_metadata::OmeInstrument {
-                    id: Some(crate::common::ome_metadata::create_lsid("Instrument", &[0])),
-                    objectives: vec![crate::common::ome_metadata::OmeObjective::default()],
-                    detectors: vec![crate::common::ome_metadata::OmeDetector::default()],
-                    ..Default::default()
-                });
-        }
-        let sensor_value = |name: &str| {
-            hdr.extra
-                .get(&format!("sensor\ts_params\t{name}"))
-                .map(String::as_str)
-        };
-        let sensor_f64 =
-            |name: &str| sensor_value(name).and_then(|value| value.parse::<f64>().ok());
-        if let Some(instrument) = ome.instruments.get_mut(0) {
-            if instrument.microscope_model.is_none() {
-                instrument.microscope_model = hdr.extra.get("sensor\ttype").cloned();
-            }
-            if instrument.objectives.is_empty() {
-                instrument
-                    .objectives
-                    .push(crate::common::ome_metadata::OmeObjective::default());
-            }
-            if let Some(objective) = instrument.objectives.get_mut(0) {
-                if objective.id.is_none() {
-                    objective.id = Some(crate::common::ome_metadata::create_lsid(
-                        "Objective",
-                        &[0, 0],
-                    ));
-                }
-                if objective.lens_na.is_none() {
-                    objective.lens_na = sensor_f64("NumAperture").filter(|v| *v > 0.0);
-                }
-                if objective.immersion.is_none() {
-                    objective.immersion = sensor_f64("RefrInxMedium")
-                        .map(|ri| if ri > 1.1 { "Oil" } else { "Air" }.to_string());
-                }
-            }
-            if instrument.detectors.is_empty() {
-                instrument
-                    .detectors
-                    .push(crate::common::ome_metadata::OmeDetector::default());
-            }
-            if let Some(detector) = instrument.detectors.get_mut(0) {
-                if detector.id.is_none() {
-                    detector.id = Some(crate::common::ome_metadata::create_lsid(
-                        "Detector",
-                        &[0, 0],
-                    ));
-                }
-                if detector.offset.is_none() {
-                    detector.offset = sensor_f64("DetectorBaseline").filter(|v| v.is_finite());
-                }
-                if detector.gain.is_none() {
-                    detector.gain = sensor_f64("DetectorSensitivity[0]").filter(|v| *v > 0.0);
-                }
-            }
-        }
-        let img = ome.images.get_mut(0)?;
+        let effective_c = if meta.is_rgb { 1 } else { meta.size_c.max(1) };
 
-        img.name = hdr.image_name.clone();
-        img.instrument_ref = Some(0);
-        img.objective_ref = Some(0);
-        if img.planes.is_empty() {
-            let effective_c = if meta.is_rgb { 1 } else { meta.size_c.max(1) };
-            for t in 0..meta.size_t.max(1) {
-                for c in 0..effective_c {
-                    for z in 0..meta.size_z.max(1) {
-                        img.planes.push(crate::common::ome_metadata::OmePlane {
-                            the_z: z,
-                            the_c: c,
-                            the_t: t,
-                            delta_t: None,
-                            exposure_time: None,
-                            position_x: None,
-                            position_y: None,
-                            position_z: None,
-                            position_x_unit: None,
-                            position_y_unit: None,
-                            position_z_unit: None,
-                        });
+        // populate Image data
+        {
+            let img = ome.images.get_mut(0)?;
+            img.name = hdr.image_name.clone();
+            img.description = hdr.description.clone();
+            if img.planes.is_empty() {
+                for t in 0..meta.size_t.max(1) {
+                    for c in 0..effective_c {
+                        for z in 0..meta.size_z.max(1) {
+                            img.planes.push(OmePlane {
+                                the_z: z,
+                                the_c: c,
+                                the_t: t,
+                                ..Default::default()
+                            });
+                        }
                     }
                 }
             }
         }
-        for ch in &mut img.channels {
-            ch.detector_ref = Some("Detector:0".into());
-            if ch.pinhole_size.is_none() {
-                ch.pinhole_size = sensor_f64("PinholeRadius").filter(|v| *v > 0.0);
-            }
+
+        // link Instrument and Image
+        let mut instrument = OmeInstrument {
+            id: Some(create_lsid("Instrument", &[0])),
+            microscope_model: hdr.microscope_model.clone(),
+            microscope_manufacturer: hdr.microscope_manufacturer.clone(),
+            ..Default::default()
+        };
+
+        // populate Laser data
+        let laser = |i: usize, wavelength: Option<f64>| OmeLightSource {
+            id: Some(create_lsid("LightSource", &[0, i])),
+            light_source_type: Some("Laser".into()),
+            laser_type: Some("Other".into()),
+            laser_medium: Some("Other".into()),
+            manufacturer: hdr.laser_manufacturer.clone(),
+            model: hdr.laser_model.clone(),
+            power: hdr.laser_power,
+            wavelength: wavelength.filter(|w| *w > 0.0 && w.is_finite()),
+            ..Default::default()
+        };
+        for (i, wave) in hdr.wavelengths.values().enumerate() {
+            instrument.light_sources.push(laser(i, Some(*wave)));
+        }
+        if hdr.wavelengths.is_empty() && hdr.laser_manufacturer.is_some() {
+            instrument.light_sources.push(laser(0, None));
         }
 
-        // Physical sizes from `parameter scale`, gated on micrometre units, with
-        // axis labels taken from `layout order` (Java ICSReader uses `axes`).
+        // populate FilterSet data
+        if hdr.filter_set_model.is_some() {
+            let dichroic_id = create_lsid("Dichroic", &[0, 0]);
+            let em_filter_id = create_lsid("Filter", &[0, 0]);
+            let ex_filter_id = create_lsid("Filter", &[0, 1]);
+            instrument.dichroics.push(OmeDichroic {
+                id: Some(dichroic_id.clone()),
+                model: hdr.dichroic_model.clone(),
+                ..Default::default()
+            });
+            instrument.filters.push(OmeFilter {
+                id: Some(em_filter_id.clone()),
+                model: hdr.emission_model.clone(),
+                ..Default::default()
+            });
+            instrument.filters.push(OmeFilter {
+                id: Some(ex_filter_id.clone()),
+                model: hdr.excitation_model.clone(),
+                ..Default::default()
+            });
+            instrument.filter_sets.push(OmeFilterSet {
+                id: Some(create_lsid("FilterSet", &[0, 0])),
+                model: hdr.filter_set_model.clone(),
+                dichroic_ref: Some(dichroic_id),
+                emission_filter_ids: vec![em_filter_id],
+                excitation_filter_ids: vec![ex_filter_id],
+                ..Default::default()
+            });
+        }
+
+        // populate Objective data
+        instrument.objectives.push(OmeObjective {
+            id: Some(create_lsid("Objective", &[0, 0])),
+            model: hdr.objective_model.clone(),
+            immersion: Some(hdr.immersion.clone().unwrap_or_else(|| "Other".into())),
+            lens_na: hdr.lens_na,
+            working_distance: hdr.working_distance,
+            calibrated_magnification: hdr.magnification,
+            correction: Some("Other".into()),
+            ..Default::default()
+        });
+
+        // populate Detector data
+        let detector_id = create_lsid("Detector", &[0, 0]);
+        instrument.detectors.push(OmeDetector {
+            id: Some(detector_id.clone()),
+            manufacturer: hdr.detector_manufacturer.clone(),
+            model: hdr.detector_model.clone(),
+            detector_type: Some("Other".into()),
+            ..Default::default()
+        });
+        ome.instruments = vec![instrument];
+
+        // populate Experimenter data
+        if let Some(last_name) = &hdr.last_name {
+            ome.experimenters.push(OmeExperimenter {
+                id: Some(create_lsid("Experimenter", &[0])),
+                last_name: Some(last_name.clone()),
+                ..Default::default()
+            });
+        }
+
+        let img = ome.images.get_mut(0)?;
+        img.instrument_ref = Some(0);
+        img.objective_ref = Some(0);
+
+        // populate Dimensions data
+        // FormatTools.getPhysicalSize{X,Y,Z} drop non-positive values.
+        let physical = |v: f64| (v > 0.0 && v.is_finite()).then_some(v);
         let is_micron = |u: Option<&String>| {
             matches!(
                 u.map_or("", String::as_str),
@@ -1135,56 +1858,70 @@ impl FormatReader for IcsReader {
             "seconds" | "second" | "s" => Some(scale),
             _ => None,
         };
-        let scale_units = if hdr.scale_units.len() + 1 == hdr.scales.len() {
-            let mut units = Vec::with_capacity(hdr.scales.len());
-            let mut unit_index = 0usize;
-            for axis in &hdr.order {
-                if axis.eq_ignore_ascii_case("ch") || unit_index >= hdr.scale_units.len() {
-                    units.push("nm".to_string());
-                } else {
-                    units.push(hdr.scale_units[unit_index].clone());
-                    unit_index += 1;
+        if !hdr.scales.is_empty() {
+            // correct for missing units
+            // sometimes, the units for the C axis are missing entirely
+            let scale_units = if hdr.scale_units.len() + 1 == hdr.scales.len() {
+                let mut units = Vec::with_capacity(hdr.scales.len());
+                let mut unit_index = 0usize;
+                for axis in &hdr.order {
+                    if axis.eq_ignore_ascii_case("ch") || unit_index >= hdr.scale_units.len() {
+                        units.push("nm".to_string());
+                    } else {
+                        units.push(hdr.scale_units[unit_index].clone());
+                        unit_index += 1;
+                    }
                 }
-            }
-            units
-        } else {
-            hdr.scale_units.clone()
-        };
+                units
+            } else {
+                hdr.scale_units.clone()
+            };
 
-        for (i, &scale) in hdr.scales.iter().enumerate() {
-            if scale.is_nan() {
-                continue;
-            }
-            let axis = hdr.order.get(i).map(String::as_str).unwrap_or("");
-            let unit = scale_units.get(i);
-            match axis {
-                "x" if is_micron(unit) => img.physical_size_x = Some(scale),
-                "y" if is_micron(unit) => img.physical_size_y = Some(scale),
-                "z" | "depth" if is_micron(unit) => img.physical_size_z = Some(scale),
-                "t" | "time" => {
-                    img.time_increment = time_scale_seconds(scale, unit);
+            for (i, &scale) in hdr.scales.iter().enumerate() {
+                if scale.is_nan() {
+                    continue;
                 }
-                _ => {}
+                let axis = hdr.order.get(i).map(String::as_str).unwrap_or("");
+                let unit = scale_units.get(i);
+                match axis {
+                    "x" if is_micron(unit) => {
+                        if let Some(v) = physical(scale) {
+                            img.physical_size_x = Some(v);
+                        }
+                    }
+                    "y" if is_micron(unit) => {
+                        if let Some(v) = physical(scale) {
+                            img.physical_size_y = Some(v);
+                        }
+                    }
+                    "z" | "depth" if is_micron(unit) => {
+                        if let Some(v) = physical(scale) {
+                            img.physical_size_z = Some(v);
+                        }
+                    }
+                    "t" | "time" => {
+                        if let Some(v) = time_scale_seconds(scale, unit) {
+                            img.time_increment = Some(v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        } else if let Some(sizes) = &hdr.extents {
+            if let Some(x) = sizes.first().copied().and_then(physical) {
+                img.physical_size_x = Some(x);
+            }
+            if let Some(y) = sizes
+                .get(1)
+                .map(|y| y / meta.size_y as f64)
+                .and_then(physical)
+            {
+                img.physical_size_y = Some(y);
             }
         }
 
-        // Per-channel emission/excitation wavelengths.
-        for (ci, ch) in img.channels.iter_mut().enumerate() {
-            if let Some(Some(name)) = hdr.channel_names.get(ci) {
-                ch.name = Some(name.clone());
-            }
-            if let Some(&w) = hdr.em_waves.get(ci) {
-                if w > 0.0 {
-                    ch.emission_wavelength = Some(w);
-                }
-            }
-            if let Some(&w) = hdr.ex_waves.get(ci) {
-                if w > 0.0 {
-                    ch.excitation_wavelength = Some(w);
-                }
-            }
-        }
-
+        // populate Plane data
+        // `parameter t` timestamps (see PARAMETER_KEYS note).
         for (t, timestamp) in hdr.timestamps.iter().enumerate() {
             if t >= meta.size_t as usize {
                 break;
@@ -1192,33 +1929,56 @@ impl FormatReader for IcsReader {
             let Some(delta_t) = timestamp.filter(|v| v.is_finite()) else {
                 continue;
             };
-            let effective_c = if meta.is_rgb { 1 } else { meta.size_c.max(1) };
-            for z in 0..meta.size_z.max(1) {
-                for c in 0..effective_c {
-                    let plane_index = Self::plane_index_for_coords(meta, z, c, t as u32);
-                    if let Some(plane) = img
-                        .planes
-                        .iter_mut()
-                        .find(|p| p.the_z == z && p.the_c == c && p.the_t == t as u32)
-                    {
-                        plane.delta_t = Some(delta_t);
-                    } else {
-                        img.planes.push(crate::common::ome_metadata::OmePlane {
-                            the_z: z,
-                            the_c: c,
-                            the_t: t as u32,
-                            delta_t: Some(delta_t),
-                            exposure_time: None,
-                            position_x: None,
-                            position_y: None,
-                            position_z: None,
-                            position_x_unit: None,
-                            position_y_unit: None,
-                            position_z_unit: None,
-                        });
-                    }
-                    debug_assert!(plane_index < meta.image_count);
+            for plane in img.planes.iter_mut().filter(|p| p.the_t == t as u32) {
+                plane.delta_t = Some(delta_t);
+            }
+        }
+
+        // populate LogicalChannel data
+        let wavelength = |waves: &Option<Vec<Option<f64>>>, i: usize| {
+            waves
+                .as_ref()
+                .and_then(|w| w.get(i).copied().flatten())
+                .filter(|w| *w > 0.0 && w.is_finite())
+        };
+        for (i, ch) in img.channels.iter_mut().enumerate() {
+            if let Some(name) = hdr.channel_names.get(&i) {
+                ch.name = Some(name.clone());
+            }
+            if let Some(&pinhole) = hdr.pinholes.get(&i) {
+                ch.pinhole_size = Some(pinhole);
+            }
+            if let Some(w) = wavelength(&hdr.em_waves, i) {
+                ch.emission_wavelength = Some(w);
+            }
+            if let Some(w) = wavelength(&hdr.ex_waves, i) {
+                ch.excitation_wavelength = Some(w);
+            }
+            if let Some(&gain) = hdr.gains.get(&i) {
+                ch.detector_settings_gain = Some(gain);
+                ch.detector_ref = Some(detector_id.clone());
+            }
+        }
+
+        // populate StagePosition and exposure data
+        for plane in img.planes.iter_mut() {
+            if let Some(pos) = &hdr.stage_pos {
+                let unit = || Some("reference frame".to_string());
+                if let Some(&Some(x)) = pos.first() {
+                    plane.position_x = Some(x);
+                    plane.position_x_unit = unit();
                 }
+                if let Some(&Some(y)) = pos.get(1) {
+                    plane.position_y = Some(y);
+                    plane.position_y_unit = unit();
+                }
+                if let Some(&Some(z)) = pos.get(2) {
+                    plane.position_z = Some(z);
+                    plane.position_z_unit = unit();
+                }
+            }
+            if hdr.exposure_time.is_some() {
+                plane.exposure_time = hdr.exposure_time;
             }
         }
         img.planes.sort_by_key(|plane| {
@@ -1546,7 +2306,7 @@ mod tests {
         let companion = dir.join("lifetime_xyt.ids");
 
         let header = format!(
-            "ics_version\t1.0\nfilename\t{}\nlayout\torder\tbits x y z\nlayout\tsizes\t8 2 2 3\nlayout\tsignificant_bits\t8\nrepresentation\tformat\tinteger\nrepresentation\tsign\tunsigned\nrepresentation\tbyte_order\t1 2 3 4\nrepresentation\tcompression\tuncompressed\nhistory\ttype\tlifetime\nhistory\tlabels\tx y t\n",
+            "ics_version\t1.0\nfilename\t{}\nlayout\torder\tbits x y z\nlayout\tsizes\t8 2 2 3\nlayout\tsignificant_bits\t8\nrepresentation\tformat\tinteger\nrepresentation\tsign\tunsigned\nrepresentation\tbyte_order\t1 2 3 4\nrepresentation\tcompression\tuncompressed\nhistory\ttype\tFluorescenceLifetime\nhistory\tlabels\tx y t\n",
             companion.file_name().unwrap().to_string_lossy()
         );
         std::fs::write(&ics, header).unwrap();
@@ -1579,7 +2339,7 @@ mod tests {
         let companion = dir.join("lifetime_txy.ids");
 
         let header = format!(
-            "ics_version\t1.0\nfilename\t{}\nlayout\torder\tbits x y z\nlayout\tsizes\t8 3 2 2\nlayout\tsignificant_bits\t8\nrepresentation\tformat\tinteger\nrepresentation\tsign\tunsigned\nrepresentation\tbyte_order\t1 2 3 4\nrepresentation\tcompression\tuncompressed\nhistory\ttype\tlifetime\nhistory\tlabels\tt x y\n",
+            "ics_version\t1.0\nfilename\t{}\nlayout\torder\tbits x y z\nlayout\tsizes\t8 3 2 2\nlayout\tsignificant_bits\t8\nrepresentation\tformat\tinteger\nrepresentation\tsign\tunsigned\nrepresentation\tbyte_order\t1 2 3 4\nrepresentation\tcompression\tuncompressed\nhistory\ttype\ttime resolved\nhistory\tlabels\tt x y\n",
             companion.file_name().unwrap().to_string_lossy()
         );
         std::fs::write(&ics, header).unwrap();
@@ -1603,6 +2363,109 @@ mod tests {
         assert_eq!(reader.open_bytes(1).unwrap(), vec![11, 12, 13, 14]);
         assert_eq!(reader.open_bytes_region(0, 1, 1, 1, 1).unwrap(), vec![4]);
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java only enables the Gray Institute lifetime remap for
+    /// `history type` "time resolved" / "FluorescenceLifetime".
+    #[test]
+    fn lifetime_remap_requires_java_history_type_values() {
+        let dir = tmp_dir("lifetime_type");
+        let ics = dir.join("plain_type.ics");
+        let mut bytes = b"\t\nics_version\t2.0\nlayout\torder\tbits x y z\nlayout\tsizes\t8 2 2 3\nrepresentation\tformat\tinteger\nhistory\ttype\tlifetime\nhistory\tlabels\tx y t\nend\n".to_vec();
+        bytes.extend(0u8..12);
+        std::fs::write(&ics, bytes).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&ics).unwrap();
+        let meta = reader.metadata();
+        assert_eq!((meta.size_z, meta.size_c), (3, 1));
+        assert!(meta.modulo_c.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// MetadataTools.makeSaneDimensionOrder appends missing axes as X, Y, C, Z, T.
+    #[test]
+    fn dimension_order_appends_missing_axes_in_java_precedence() {
+        assert_eq!(make_sane_dimension_order("XYT"), DimensionOrder::XYTCZ);
+        assert_eq!(make_sane_dimension_order("XY"), DimensionOrder::XYCZT);
+        assert_eq!(make_sane_dimension_order("XYZ"), DimensionOrder::XYZCT);
+        assert_eq!(make_sane_dimension_order("XYTZ"), DimensionOrder::XYTZC);
+    }
+
+    #[test]
+    fn key_tables_split_like_java_find_key_value() {
+        let t = |s: &str| tokenize_ics_line(s);
+        assert_eq!(
+            find_key_value(&t("history objective NA 1.4"), HISTORY_KEYS),
+            ("history objective NA".to_string(), "1.4".to_string())
+        );
+        assert_eq!(
+            find_key_value(&t("history step1 name GFP"), HISTORY_KEYS),
+            ("history step1 name".to_string(), "GFP".to_string())
+        );
+        assert_eq!(
+            find_key_value(&t("history acquisition acquire.foo 3"), HISTORY_KEYS),
+            ("history acquisition acquire.foo".to_string(), "3".to_string())
+        );
+        // Unknown keys fall back to the category token.
+        assert_eq!(
+            find_key_value(&t("history zzz 1 2"), HISTORY_KEYS),
+            ("history".to_string(), "zzz 1 2".to_string())
+        );
+        assert!(regex_matches("view3", r"view\d"));
+        assert!(!regex_matches("view", r"view\d"));
+        assert!(regex_matches("(background)", r"\(background\)"));
+    }
+
+    /// Java ICSReader populates plane positions/exposure, case-insensitive
+    /// sensor wavelengths, objective/experimenter/gain metadata, and drops
+    /// non-positive physical sizes (FormatTools.getPhysicalSize*).
+    #[test]
+    fn history_and_sensor_metadata_populate_ome_like_java() {
+        let dir = tmp_dir("history_meta");
+        let ics = dir.join("meta.ics");
+        let mut bytes = b"\t\nics_version\t2.0\nfilename\tfoo\nlayout\torder\tbits\tx\ty\tz\nlayout\tsizes\t8\t3\t2\t4\nrepresentation\tformat\tinteger\nrepresentation\tsign\tunsigned\nhistory\tstage_xyzum\t1.5 2.5 3.5\nhistory\tExposure\t0.25 s\nhistory\tauthor\tSmith\nhistory\tobjective\tPlanApo\nhistory\tobjective NA\t1.4\nhistory\tobjective mag\t63\nhistory\tother text\thello\nhistory\tgain1\t2.5\nsensor\ts_params\tlambdaem\t500\nsensor\ts_params\tPinholeRadius\t100\nsensor\ts_params\tNumAperture\t1.2\nparameter\tscale\t1 -0.5 0.6 0.7\nparameter\tunits\tbits um um um\nend\n".to_vec();
+        bytes.extend(0u8..24);
+        std::fs::write(&ics, bytes).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&ics).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.physical_size_x, None);
+        assert_eq!(image.physical_size_y, Some(0.6));
+        assert_eq!(image.physical_size_z, Some(0.7));
+        assert_eq!(image.description.as_deref(), Some("hello"));
+        assert_eq!(image.channels[0].emission_wavelength, Some(500.0));
+        assert_eq!(image.channels[0].pinhole_size, Some(100.0));
+        assert_eq!(image.channels[0].detector_settings_gain, Some(2.5));
+        assert_eq!(image.planes.len(), 4);
+        for plane in &image.planes {
+            assert_eq!((plane.position_x, plane.position_y, plane.position_z), (Some(1.5), Some(2.5), Some(3.5)));
+            assert_eq!(plane.position_x_unit.as_deref(), Some("reference frame"));
+            assert_eq!(plane.exposure_time, Some(0.25));
+        }
+        let objective = &ome.instruments[0].objectives[0];
+        assert_eq!(objective.model.as_deref(), Some("PlanApo"));
+        assert_eq!(objective.lens_na, Some(1.4));
+        assert_eq!(objective.calibrated_magnification, Some(63.0));
+        assert_eq!(objective.immersion.as_deref(), Some("Other"));
+        assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Smith"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Java derives the .ids companion by incrementing the second-to-last
+    /// path character, so `.Ics` pairs with `.Ids`.
+    #[test]
+    fn ics1_companion_keeps_mixed_case_extension_like_java() {
+        let dir = tmp_dir("mixed_case");
+        let ics = dir.join("Mixed.Ics");
+        std::fs::write(&ics, "\t\nics_version\t1.0\nlayout\torder\tbits\tx\ty\nlayout\tsizes\t8\t2\t2\nrepresentation\tformat\tinteger\nend\n").unwrap();
+        std::fs::write(dir.join("Mixed.Ids"), [1, 2, 3, 4]).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&ics).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4]);
+        reader.set_id(&dir.join("Mixed.Ids")).unwrap();
+        assert_eq!(reader.metadata().size_x, 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

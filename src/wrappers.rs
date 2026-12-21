@@ -533,6 +533,8 @@ impl ChannelMerger {
             // Java isRGB() returns true and isInterleaved() returns false when merging.
             adjusted.is_rgb = true;
             adjusted.is_interleaved = false;
+            // Java isIndexed(): !canMerge() && reader.isIndexed().
+            adjusted.is_indexed = false;
             self.adjusted_meta = Some(adjusted);
         } else {
             self.adjusted_meta = None;
@@ -951,8 +953,12 @@ impl FormatReader for DimensionSwapper {
 /// been read contribute to the statistics.
 pub struct MinMaxCalculator {
     inner: Box<dyn FormatReader>,
-    /// Per-channel (min, max) as f64. Updated on each `open_bytes` call.
+    /// Per-channel (min, max) as f64 for the active (series, resolution).
+    /// Updated on each `open_bytes` call.
     channel_stats: Vec<(f64, f64)>,
+    /// Java keeps `chanMin/chanMax[coreIndex]` for every core while reading;
+    /// statistics of inactive (series, resolution) pairs are parked here.
+    other_stats: std::collections::HashMap<(usize, usize), Vec<(f64, f64)>>,
 }
 
 impl MinMaxCalculator {
@@ -960,6 +966,7 @@ impl MinMaxCalculator {
         MinMaxCalculator {
             inner,
             channel_stats: Vec::new(),
+            other_stats: std::collections::HashMap::new(),
         }
     }
 
@@ -1129,11 +1136,13 @@ impl FormatReader for MinMaxCalculator {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.channel_stats.clear();
+        self.other_stats.clear();
         self.inner.set_id(path)
     }
 
     fn close(&mut self) -> Result<()> {
         self.channel_stats.clear();
+        self.other_stats.clear();
         self.inner.close()
     }
 
@@ -1142,8 +1151,15 @@ impl FormatReader for MinMaxCalculator {
     }
 
     fn set_series(&mut self, series: usize) -> Result<()> {
-        self.channel_stats.clear();
-        self.inner.set_series(series)
+        let old = (self.inner.series(), self.inner.resolution());
+        self.inner.set_series(series)?;
+        let new = (self.inner.series(), self.inner.resolution());
+        if old != new {
+            let stats = std::mem::take(&mut self.channel_stats);
+            self.other_stats.insert(old, stats);
+            self.channel_stats = self.other_stats.remove(&new).unwrap_or_default();
+        }
+        Ok(())
     }
 
     fn series(&self) -> usize {
@@ -1180,8 +1196,14 @@ impl FormatReader for MinMaxCalculator {
         self.inner.resolution_count()
     }
     fn set_resolution(&mut self, level: usize) -> Result<()> {
+        let old = (self.inner.series(), self.inner.resolution());
         self.inner.set_resolution(level)?;
-        self.channel_stats.clear();
+        let new = (self.inner.series(), self.inner.resolution());
+        if old != new {
+            let stats = std::mem::take(&mut self.channel_stats);
+            self.other_stats.insert(old, stats);
+            self.channel_stats = self.other_stats.remove(&new).unwrap_or_default();
+        }
         Ok(())
     }
     fn resolution(&self) -> usize {
@@ -1864,6 +1886,11 @@ mod tests {
 
         calc.open_bytes(0).expect("read level 1");
         assert_eq!(calc.channel_min_max(), &[(10.0, 11.0)]);
+
+        // Java keeps chanMin/chanMax per core index: returning to level 0
+        // restores its statistics instead of discarding them.
+        calc.set_resolution(0).expect("switch back");
+        assert_eq!(calc.channel_min_max(), &[(1.0, 2.0)]);
     }
 
     #[test]
@@ -1946,6 +1973,37 @@ mod tests {
             Err(BioFormatsError::UnsupportedFormat(_))
         ));
         assert_eq!(filler.open_bytes(0).unwrap(), vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn channel_filler_narrows_16bit_colormap_for_uint8_like_java() {
+        // Oracle: Java ChannelFiller(setFilled=true) on a PIL palette TIFF
+        // whose ColorMap holds 16-bit entries (value * 256).
+        let mut meta = ImageMetadata::default();
+        meta.size_x = 4;
+        meta.size_y = 2;
+        meta.size_c = 1;
+        meta.image_count = 1;
+        meta.pixel_type = PixelType::Uint8;
+        meta.bits_per_pixel = 8;
+        meta.is_indexed = true;
+        let lut = LookupTable {
+            red: (0..256u16).map(|i| i * 256).collect(),
+            green: (0..256u16).map(|i| ((i * 2) % 256) * 256).collect(),
+            blue: (0..256u16).map(|i| (255 - i) * 256).collect(),
+        };
+        meta.lookup_table = Some(lut.clone());
+        let pixels = vec![0, 1, 2, 3, 100, 128, 200, 255];
+        let inner = Box::new(MockReader::new(meta, vec![pixels]).with_luts(vec![lut]));
+        let mut filler = ChannelFiller::new(inner);
+        filler.rebuild_meta().expect("filler metadata");
+        assert_eq!(
+            filler.open_bytes(0).unwrap(),
+            vec![
+                0, 1, 2, 3, 100, 128, 200, 255, 0, 2, 4, 6, 200, 0, 144, 254, 255, 254, 253, 252,
+                155, 127, 55, 0
+            ]
+        );
     }
 
     #[test]
@@ -2149,7 +2207,9 @@ fn lut_value(lut: &LookupTable, channel: usize, index: usize) -> u16 {
 
 fn write_lut_sample(dst: &mut [u8], value: u16, bps: usize, little_endian: bool) {
     if bps == 1 {
-        dst[0] = value.min(u8::MAX as u16) as u8;
+        // Java ChannelFiller reads UINT8 data through get8BitLookupTable(),
+        // which narrows 16-bit ColorMap entries (> 255) to their high byte.
+        dst[0] = if value > 255 { (value >> 8) as u8 } else { value as u8 };
     } else {
         let bytes = if little_endian {
             value.to_le_bytes()

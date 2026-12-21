@@ -342,7 +342,7 @@ fn filepattern_reader_preserves_explicit_pattern_metadata_slice() {
 }
 
 #[test]
-fn filepattern_reader_names_size_aware_numeric_channel_axis() {
+fn filepattern_reader_size_aware_unknown_axis_matches_java() {
     let dir = tmp_dir("size_aware_channel");
     std::fs::create_dir_all(&dir).unwrap();
     for z in 0..2 {
@@ -357,33 +357,22 @@ fn filepattern_reader_names_size_aware_numeric_channel_axis() {
     let pattern = dir.join("stack.pattern");
     std::fs::write(&pattern, "img_z<0-1>_<0-1>&sizeX=2&sizeY=1&sizeZ=2.fake").unwrap();
 
+    // Oracle: Java ImageInfo on this .pattern gives Z=4 C=1 T=2. FakeReader's
+    // order is certain, so AxisGuesser does not swap Z/T and the unknown
+    // block back-fills the free T axis (sizeT == 1), not C.
     let mut reader = FilePatternReader::new();
     reader.set_id(&pattern).unwrap();
     let meta = reader.metadata();
     assert_eq!(meta.size_z, 4);
-    assert_eq!(meta.size_c, 2);
-    assert_eq!(meta.size_t, 1);
+    assert_eq!(meta.size_c, 1);
+    assert_eq!(meta.size_t, 2);
     assert_eq!(meta.image_count, 8);
     assert_eq!(
         meta.series_metadata
             .get("FilePattern axes")
             .unwrap()
             .to_string(),
-        "Z,C"
-    );
-    assert_eq!(
-        meta.series_metadata
-            .get("FilePattern channel 1 name")
-            .unwrap()
-            .to_string(),
-        "1"
-    );
-    assert_eq!(
-        meta.series_metadata
-            .get("Channel 1 Name")
-            .unwrap()
-            .to_string(),
-        "1"
+        "Z,T"
     );
 
     let _ = std::fs::remove_dir_all(dir);

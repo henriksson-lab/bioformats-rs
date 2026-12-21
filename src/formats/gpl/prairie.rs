@@ -48,6 +48,8 @@ struct PFrame {
     pos_x: Option<f64>,
     pos_y: Option<f64>,
     pos_z: Option<f64>,
+    /// `relativeTime` attribute of the `<Frame>` (Java `Frame.getRelativeTime`).
+    relative_time: Option<f64>,
 }
 
 impl PFrame {
@@ -339,6 +341,7 @@ fn parse_prairie_xml(path: &Path) -> Result<PrairieParse> {
                 pos_x: extract_attr(line, "positionX").and_then(|v| v.parse().ok()),
                 pos_y: extract_attr(line, "positionY").and_then(|v| v.parse().ok()),
                 pos_z: extract_attr(line, "positionZ").and_then(|v| v.parse().ok()),
+                relative_time: extract_attr(line, "relativeTime").and_then(|v| v.parse().ok()),
             });
         }
 
@@ -468,6 +471,7 @@ fn parse_prairie_xml(path: &Path) -> Result<PrairieParse> {
                         pos_x: None,
                         pos_y: None,
                         pos_z: None,
+                        relative_time: None,
                     });
                     next_frame_index += 1;
                 }
@@ -526,18 +530,10 @@ fn parse_prairie_xml(path: &Path) -> Result<PrairieParse> {
     let size_t = compute_size_t(&sequences, sequence_count);
     let size_p = sequence_count / size_t.max(1); // seriesCount
 
-    // Derive pixel type / dimensions from the first available TIFF.
-    let mut pixel_type = match bits {
-        0 => PixelType::Uint16,
-        8 => PixelType::Uint8,
-        16 => PixelType::Uint16,
-        32 => PixelType::Float32,
-        _ => {
-            return Err(BioFormatsError::Format(format!(
-                "Prairie: unsupported bitDepth {bits}"
-            )))
-        }
-    };
+    // Derive pixel type / dimensions from the first available TIFF (Java
+    // populateCoreMetadata: cm.pixelType = tiff.getPixelType(); the XML
+    // bitDepth, e.g. 12 or 13, only sets bitsPerPixel).
+    let mut pixel_type = PixelType::Uint16;
     let mut is_little_endian = true;
     let first_file = sequences
         .iter()
@@ -899,6 +895,125 @@ impl FormatReader for PrairieReader {
         let tx = (meta.size_x - tw) / 2;
         let ty = (meta.size_y - th) / 2;
         self.open_bytes_region(plane_index, tx, ty, tw, th)
+    }
+
+    /// Java `populateOMEMetadata` (plus the image names `populatePixels`
+    /// assigns): AcquisitionDate from the PVScan date, PhysicalSizeX/Y from
+    /// micronsPerPixel, channel names/emission, and per-plane stage position
+    /// and DeltaT from each frame.
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        use crate::common::ome_metadata::{OmeMetadata, OmePlane};
+        let first = self.metas.first()?;
+        let mut ome = OmeMetadata::default();
+        let series_count = self.metas.len();
+        let file_name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+
+        // DateTools.formatDate(meta.getDate(), "MM/dd/yyyy h:mm:ss a") adapter.
+        let date = match first.series_metadata.get("date") {
+            Some(MetadataValue::String(d)) => (|| {
+                let mut parts = d.split_whitespace();
+                let (day, time, ampm) = (parts.next()?, parts.next()?, parts.next());
+                let mut dp = day.split('/');
+                let (mo, da, yr): (u32, u32, u32) =
+                    (dp.next()?.parse().ok()?, dp.next()?.parse().ok()?, dp.next()?.parse().ok()?);
+                let mut tp = time.split(':');
+                let (mut h, mi, se): (u32, u32, u32) =
+                    (tp.next()?.parse().ok()?, tp.next()?.parse().ok()?, tp.next()?.parse().ok()?);
+                match ampm.map(|a| a.to_ascii_uppercase()) {
+                    Some(a) if a == "PM" && h < 12 => h += 12,
+                    Some(a) if a == "AM" && h == 12 => h = 0,
+                    Some(a) if a != "AM" && a != "PM" => return None,
+                    None => return None,
+                    _ => {}
+                }
+                if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || se > 59 {
+                    return None;
+                }
+                Some(format!("{yr:04}-{mo:02}-{da:02}T{h:02}:{mi:02}:{se:02}"))
+            })(),
+            _ => None,
+        };
+        let positive = |key: &str| match first.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) if *v > 0.0 && v.is_finite() => Some(*v),
+            _ => None,
+        };
+        let (physical_x, physical_y) = (positive("physicalSizeX"), positive("physicalSizeY"));
+
+        for (s, meta) in self.metas.iter().enumerate() {
+            let mut image_ome = OmeMetadata::from_image_metadata(meta);
+            let Some(mut image) = image_ome.images.pop() else {
+                continue;
+            };
+            image.name = Some(if series_count > 1 {
+                format!("{file_name} #{}", s + 1)
+            } else {
+                file_name.clone()
+            });
+            image.acquisition_date = date.clone();
+            image.physical_size_x = physical_x;
+            image.physical_size_y = physical_y;
+
+            // Stage position coordinates and DeltaT, per (t, z) frame.
+            let frames_are_time = *self.frames_are_time.get(s).unwrap_or(&false);
+            let (size_z, size_c, size_t) = (meta.size_z, meta.size_c.max(1), meta.size_t);
+            for plane in image.planes.iter_mut() {
+                plane.position_x = None;
+                plane.position_y = None;
+                plane.position_z = None;
+                plane.delta_t = None;
+            }
+            if image.planes.len() < meta.image_count as usize {
+                image.planes = (0..meta.image_count)
+                    .map(|i| {
+                        let (z, c, t) = zct_xyczt(i, size_z, size_c, size_t);
+                        OmePlane { the_z: z, the_c: c, the_t: t, ..Default::default() }
+                    })
+                    .collect();
+            }
+            for t in 0..size_t {
+                // sequence(t, s)
+                let actual_t = if frames_are_time { 0 } else { t as usize };
+                let Some(t_sequence) = self.sequences.get(self.size_p * actual_t + s) else {
+                    continue;
+                };
+                for z in 0..size_z {
+                    // frameIndex(tSequence, z, t, s)
+                    let index = (if frames_are_time { t } else { z }) as i32 + t_sequence.index_min();
+                    let Some(z_frame) = t_sequence.frame(index) else {
+                        continue;
+                    };
+                    for c in 0..size_c {
+                        let i = (z * size_c + c + t * size_c * size_z) as usize;
+                        let Some(plane) = image.planes.get_mut(i) else {
+                            continue;
+                        };
+                        let unit = || Some("reference frame".to_string());
+                        if let Some(x) = z_frame.pos_x {
+                            plane.position_x = Some(x);
+                            plane.position_x_unit = unit();
+                        }
+                        if let Some(y) = z_frame.pos_y {
+                            plane.position_y = Some(y);
+                            plane.position_y_unit = unit();
+                        }
+                        if let Some(zp) = z_frame.pos_z {
+                            plane.position_z = Some(zp);
+                            plane.position_z_unit = unit();
+                        }
+                        if let Some(dt) = z_frame.relative_time {
+                            plane.delta_t = Some(dt);
+                        }
+                    }
+                }
+            }
+            ome.images.push(image);
+        }
+        Some(ome)
     }
 }
 
@@ -1390,6 +1505,7 @@ mod prairie_tests {
                 pos_x: Some(x),
                 pos_y: Some(y),
                 pos_z: Some(z),
+                relative_time: None,
             }],
         }
     }
@@ -1453,6 +1569,7 @@ mod prairie_tests {
             pos_x: None,
             pos_y: None,
             pos_z: None,
+            relative_time: None,
         };
 
         assert!(frame.file_for_channel(2).is_none());

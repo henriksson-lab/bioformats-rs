@@ -44,12 +44,21 @@ impl ParsedOmeSeries {
             return Err(BioFormatsError::PlaneOutOfRange(index));
         }
         let bytes = self.plane_bytes()?;
-        let source = if let [packed] = self.planes.as_slice() {
-            (index as usize)
-                .checked_mul(bytes)
-                .and_then(|offset| packed.get(offset..))
-        } else {
-            self.planes.get(index as usize).map(Vec::as_slice)
+        let source = match self.planes.as_slice() {
+            [packed]
+                if (meta.image_count as usize)
+                    .checked_mul(bytes)
+                    .is_some_and(|total| packed.len() >= total) =>
+            {
+                (index as usize)
+                    .checked_mul(bytes)
+                    .and_then(|offset| packed.get(offset..))
+            }
+            // Java: `if (index >= binDataOffsets.size()) index = size - 1`.
+            planes if !meta.is_rgb && !planes.is_empty() => {
+                planes.get((index as usize).min(planes.len() - 1)).map(Vec::as_slice)
+            }
+            planes => planes.get(index as usize).map(Vec::as_slice),
         };
         Ok(source.and_then(|block| block.get(..bytes)))
     }
@@ -757,23 +766,33 @@ fn parse_ome_xml_series_with_base(
             .or_else(|| xml_attr(pixels_tag, "dimensionorder"))
             .ok_or_else(|| BioFormatsError::Format("OME-XML missing DimensionOrder".into()))?;
         let dim_order = dimension_order_from_attr(&dim_order_str)?;
-        let samples = channel_samples_per_pixel(pixels_xml)?;
-        let max_spp = samples.first().copied().unwrap_or(1);
-        let is_rgb = max_spp > 1;
-        // Some older files declare SizeC=1 for a single packed RGB channel.
-        let exposed_c = if logical_c == 1 { max_spp } else { logical_c };
-        if samples.iter().any(|&n| n != max_spp) || exposed_c % max_spp != 0 {
-            return Err(BioFormatsError::UnsupportedFormat(
-                "OME-XML requires a uniform SamplesPerPixel dividing SizeC".into(),
-            ));
-        }
+        let (planes, inline_big_endian) = parse_bindata_blocks(pixels_xml, pixels_tag)?;
+        // Java OMEXMLReader.initFile: sizeC = Pixels/@SizeC, imageCount =
+        // Z*C*T, rgb = interleaved = false; every BinData is one sample plane
+        // (OMEXMLWriter splits RGB samples into separate BinData blocks).
+        // Only TiffData-backed pixels (Java's OMETiffReader companion case)
+        // keep the companion TIFF's RGB samples per plane.
+        let tiff_backed = planes.is_empty() && !parse_tiff_data(pixels_xml).is_empty();
+        let (is_rgb, max_spp, exposed_c) = if tiff_backed {
+            let samples = channel_samples_per_pixel(pixels_xml)?;
+            let max_spp = samples.first().copied().unwrap_or(1);
+            // Some older files declare SizeC=1 for a single packed RGB channel.
+            let exposed_c = if logical_c == 1 { max_spp } else { logical_c };
+            if samples.iter().any(|&n| n != max_spp) || exposed_c % max_spp != 0 {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "OME-XML requires a uniform SamplesPerPixel dividing SizeC".into(),
+                ));
+            }
+            (max_spp > 1, max_spp, exposed_c)
+        } else {
+            (false, 1, logical_c)
+        };
         let effective_c = exposed_c / max_spp;
         let image_count = size_z
             .checked_mul(effective_c)
             .and_then(|v| v.checked_mul(size_t))
             .ok_or_else(|| BioFormatsError::Format("OME-XML plane count overflow".into()))?;
 
-        let (planes, inline_big_endian) = parse_bindata_blocks(pixels_xml, pixels_tag)?;
         if !planes.is_empty() {
             let samples_per_plane = max_spp as usize;
             let pixels_per_plane =
@@ -801,7 +820,9 @@ fn parse_ome_xml_series_with_base(
                         BioFormatsError::Format("OME-XML pixel byte count overflow".into())
                     })?;
             if planes.len() == 1 {
-                if planes[0].len() < expected_total && !(planes[0].is_empty() && image_count == 1) {
+                // One block holding every plane is read as packed planes. Java
+                // otherwise clamps each plane index to that single block.
+                if planes[0].len() < expected_total.min(plane_bytes) && !planes[0].is_empty() {
                     return Err(BioFormatsError::Format(format!(
                         "OME-XML BinData pixel payload is shorter than expected: {} < {expected_total}",
                         planes[0].len()
@@ -815,12 +836,8 @@ fn parse_ome_xml_series_with_base(
                         .take(image_count as usize * samples_per_plane)
                         .all(|plane| plane.len() >= channel_bytes && plane.len() < plane_bytes);
                 if !split_rgb_blocks {
-                    if planes.len() < image_count as usize {
-                        return Err(BioFormatsError::Format(format!(
-                            "OME-XML has {} BinData planes but expected {image_count}",
-                            planes.len()
-                        )));
-                    }
+                    // Java OMEXMLReader.openBytes clamps a plane index beyond
+                    // the last BinData to that last block instead of failing.
                     for (index, plane) in planes.iter().take(image_count as usize).enumerate() {
                         if !plane.is_empty() && plane.len() < plane_bytes {
                             return Err(BioFormatsError::Format(format!(
@@ -1038,11 +1055,12 @@ impl FormatReader for OmeXmlReader {
             }
             return crop_full_plane("OME-XML", plane, meta, samples, x, y, w, h);
         }
-        if series.planes.is_empty()
-            || series
-                .planes
-                .get(plane_index as usize)
-                .is_some_and(Vec::is_empty)
+        let clamped = if meta.is_rgb {
+            plane_index as usize
+        } else {
+            (plane_index as usize).min(series.planes.len().saturating_sub(1))
+        };
+        if series.planes.is_empty() || series.planes.get(clamped).is_some_and(Vec::is_empty)
         {
             return Ok(vec![0; len]);
         }
@@ -1545,34 +1563,35 @@ mod tests {
     }
 
     #[test]
-    fn multiple_rgb_channels_round_trip() {
+    fn rgb_samples_per_pixel_are_separate_planes_like_java_and_round_trip() {
+        // Java OMEXMLReader: rgb=false, imageCount = Z*C*T, one BinData per
+        // sample plane, regardless of Channel/@SamplesPerPixel.
         use crate::common::writer::FormatWriter;
         let path = temp_path("multi.ome");
-        fs::write(&path, r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="6" SizeT="1"><Channel SamplesPerPixel="3"/><Channel SamplesPerPixel="3"/><BinData>AQIDBAUG</BinData><BinData>BwgJCgsM</BinData></Pixels></Image></OME>"#).unwrap();
+        fs::write(&path, r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="1" SizeZ="1" SizeC="3" SizeT="1"><Channel SamplesPerPixel="3"/><BinData>AQI=</BinData><BinData>AwQ=</BinData><BinData>BQY=</BinData></Pixels></Image></OME>"#).unwrap();
         let mut reader = OmeXmlReader::new();
         reader.set_id(&path).unwrap();
-        assert_eq!(reader.metadata().size_c, 6);
-        assert_eq!(reader.metadata().image_count, 2);
-        assert_eq!(
-            reader.open_bytes_region(1, 1, 0, 1, 1).unwrap(),
-            [10, 11, 12]
-        );
+        let meta = reader.metadata().clone();
+        assert_eq!((meta.size_c, meta.image_count), (3, 3));
+        assert!(!meta.is_rgb && !meta.is_interleaved);
+        assert_eq!(reader.open_bytes(1).unwrap(), [3, 4]);
+        assert_eq!(reader.open_bytes_region(2, 1, 0, 1, 1).unwrap(), [6]);
+        let planes: Vec<_> = (0..3).map(|i| reader.open_bytes(i).unwrap()).collect();
         let mut writer = OmeXmlWriter::new();
-        writer.set_metadata(reader.metadata()).unwrap();
+        writer.set_metadata(&meta).unwrap();
         writer.set_id(&path).unwrap();
-        for i in 0..2 {
-            writer
-                .save_bytes(i, &reader.open_bytes(i).unwrap())
-                .unwrap();
+        for (i, plane) in planes.iter().enumerate() {
+            writer.save_bytes(i as u32, plane).unwrap();
         }
         writer.close().unwrap();
         reader.set_id(&path).unwrap();
-        assert_eq!(reader.open_bytes(1).unwrap(), [7, 8, 9, 10, 11, 12]);
+        assert_eq!(reader.metadata().image_count, 3);
+        assert_eq!(reader.open_bytes(2).unwrap(), [5, 6]);
         let _ = fs::remove_file(path);
     }
 
     #[test]
-    fn split_rgb_region_interleaves_requested_columns() {
+    fn split_rgb_blocks_are_channel_planes_like_java() {
         let path = temp_path("split.ome");
         let xml = r#"<OME><Image><Pixels DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="2" SizeZ="1" SizeC="3" SizeT="1"><Channel SamplesPerPixel="3"/><BinData>AQIDBA==</BinData><BinData>BQYHCA==</BinData><BinData>CQoLDA==</BinData></Pixels></Image></OME>"#;
         fs::write(&path, xml).unwrap();
@@ -1580,8 +1599,9 @@ mod tests {
         reader.set_id(&path).unwrap();
         assert_eq!(
             reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
-            [2, 6, 10, 4, 8, 12]
+            [2, 4]
         );
+        assert_eq!(reader.open_bytes_region(2, 1, 0, 1, 2).unwrap(), [10, 12]);
         let _ = fs::remove_file(path);
     }
 
@@ -1621,7 +1641,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_rgb_region_uses_rgb_stride() {
+    fn inline_single_block_rgb_is_read_as_packed_channel_planes() {
         let path = temp_path("rgb.ome");
         let xml = r#"<OME><Image ID="Image:0"><Pixels ID="Pixels:0" Name="quoted > delimiter" DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="2" SizeZ="1" SizeC="3" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="3"/><BinData BigEndian="false">AQIDBAUGBwgJCgsM</BinData></Pixels></Image></OME>"#;
         std::fs::write(&path, xml).unwrap();
@@ -1631,8 +1651,11 @@ mod tests {
 
         assert_eq!(
             reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
-            vec![4, 5, 6, 10, 11, 12]
+            vec![2, 4]
         );
+        // Java clamps every plane to the single block; Rust reads it as
+        // packed consecutive planes (kept improvement).
+        assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), vec![6, 8]);
         let _ = std::fs::remove_file(path);
     }
 

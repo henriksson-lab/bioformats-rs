@@ -2536,12 +2536,14 @@ fn ome_xml_writer_splits_rgb_bindata_per_channel_like_java() {
     assert!(xml.contains(">AgU=</BinData>"));
     assert!(xml.contains(">AwY=</BinData>"));
 
+    // Java OMEXMLReader reads each BinData as its own non-RGB plane.
     let mut reader = OmeXmlReader::new();
     reader.set_id(&path).unwrap();
-    assert!(reader.metadata().is_rgb);
-    assert!(reader.metadata().is_interleaved);
-    assert_eq!(reader.metadata().image_count, 1);
-    assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+    assert!(!reader.metadata().is_rgb);
+    assert!(!reader.metadata().is_interleaved);
+    assert_eq!(reader.metadata().image_count, 3);
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 4]);
+    assert_eq!(reader.open_bytes(2).unwrap(), vec![3, 6]);
 }
 
 #[test]

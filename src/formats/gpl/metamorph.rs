@@ -32,6 +32,74 @@ const UIC3_TAG: u16 = 33630;
 #[allow(dead_code)]
 const UIC4_TAG: u16 = 33631;
 
+/// Adapter for Java's random-access `in` stream over the UIC tables: the UIC
+/// parsers below index absolute file offsets, so this returns a buffer the size
+/// of the file in which every byte outside the image data is loaded. The image
+/// data (every IFD's strips/tiles, plus the planes a single-IFD STK stores
+/// contiguously after the first plane's strips) is never read; that part of the
+/// zero-initialised allocation is never touched, so it is not backed by memory.
+/// Java only ever seeks to the UIC tables and never reads the pixel data here.
+fn read_uic_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
+    use crate::tiff::ifd::tag;
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut pixels: Vec<(u64, u64)> = Vec::new();
+    if let Ok(mut parser) = TiffParser::new(BufReader::new(File::open(path)?)) {
+        if let Ok(ifds) = parser.read_ifds() {
+            let ifd_count = ifds.len();
+            for (i, ifd) in ifds.iter().enumerate() {
+                let (offsets, counts) = if ifd.get(tag::TILE_OFFSETS).is_some() {
+                    (
+                        ifd.get_vec_u64(tag::TILE_OFFSETS),
+                        ifd.get_vec_u64(tag::TILE_BYTE_COUNTS),
+                    )
+                } else {
+                    (
+                        ifd.get_vec_u64(tag::STRIP_OFFSETS),
+                        ifd.get_vec_u64(tag::STRIP_BYTE_COUNTS),
+                    )
+                };
+                for (o, c) in offsets.iter().zip(counts.iter()) {
+                    pixels.push((*o, o.saturating_add(*c)));
+                }
+                // Single-IFD STK: planes 1.. follow plane 0 contiguously
+                // (Java initStandardMetadata rebuilds their strip offsets as
+                // `oldOffsets[q] + i * image`).
+                let uic2_planes = match ifd.get(UIC2_TAG) {
+                    Some(IfdValue::Rational(v)) => v.len() as u64,
+                    Some(IfdValue::Long(v)) => v.len() as u64,
+                    _ => 0,
+                };
+                if i == 0 && ifd_count == 1 && uic2_planes > 1 && ifd.get_u32(tag::COMPRESSION).unwrap_or(1) == 1 {
+                    if let Some(&first) = offsets.first() {
+                        let height = u64::from(ifd.get_u32(tag::IMAGE_LENGTH).unwrap_or(0));
+                        let rows_per_strip =
+                            u64::from(ifd.get_u32(tag::ROWS_PER_STRIP).unwrap_or(0)).max(1);
+                        let strips_per_image = height.div_ceil(rows_per_strip).max(1) as usize;
+                        let plane: u64 = counts.iter().take(strips_per_image).sum();
+                        pixels.push((first, first.saturating_add(plane.saturating_mul(uic2_planes))));
+                    }
+                }
+            }
+        }
+    }
+    let size = usize::try_from(len)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "file too large"))?;
+    let mut data = vec![0u8; size];
+    pixels.retain(|(start, end)| start < end && *start < len);
+    pixels.sort_unstable();
+    let mut pos = 0u64;
+    for (start, end) in pixels.into_iter().chain(std::iter::once((len, len))) {
+        if start > pos {
+            file.seek(SeekFrom::Start(pos))?;
+            file.read_exact(&mut data[pos as usize..start as usize])?;
+        }
+        pos = pos.max(end.min(len));
+    }
+    Ok(data)
+}
+
 /// Read the plane count (`mmPlanes`) from the UIC TIFF entries.
 ///
 /// Java `MetamorphReader.java:1337-1342`: `mmPlanes = uic4tagEntry.getValueCount()`
@@ -42,16 +110,15 @@ const UIC4_TAG: u16 = 33631;
 ///
 /// Here we return the UIC4 entry's `count`, falling back to UIC2's `count`.
 /// The final `ifds.size()` fallback is applied by the caller.
-fn read_uic_plane_count(path: &Path) -> Result<Option<u32>> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+fn read_uic_plane_count(data: &[u8]) -> Result<Option<u32>> {
     // Prefer the UIC4 TIFF entry's value count (Java mmPlanes source).
-    if let Some((_, _, count)) = read_tag_value_offset(&data, UIC4_TAG) {
+    if let Some((_, _, count)) = read_tag_value_offset(data, UIC4_TAG) {
         if count > 0 {
             return Ok(Some(count));
         }
     }
     // Fall back to the UIC2 entry's value count.
-    if let Some((_, _, count)) = read_tag_value_offset(&data, UIC2_TAG) {
+    if let Some((_, _, count)) = read_tag_value_offset(data, UIC2_TAG) {
         if count > 0 {
             return Ok(Some(count));
         }
@@ -121,40 +188,20 @@ fn read_tag_value_offset(data: &[u8], tag: u16) -> Option<(bool, u64, u32)> {
 
 /// Parse UIC2 (z-distances + timestamps) and UIC3 (wavelengths) to recover the
 /// Z/C/T structure of a single-file STK, following Java MetamorphReader logic.
-fn read_uic_dims(path: &Path, ifd: &Ifd, mm_planes: u32) -> Option<UicDims> {
-    let data = std::fs::read(path).ok()?;
-
+fn read_uic_dims(data: &[u8], ifd: &Ifd, mm_planes: u32, uic_size_z: u32) -> Option<UicDims> {
     // UIC2: 24 bytes per plane: z-distance (rational, 8B), date (4B), time (4B),
     // mod-date (4B), mod-time (4B). Count non-zero z-distances -> sizeZ.
-    let (le, uic2_offset, _count) = read_tag_value_offset(&data, UIC2_TAG)?;
+    let (_le, uic2_offset, _count) = read_tag_value_offset(data, UIC2_TAG)?;
     // Java MetamorphReader.java:1316 seeds sizeZ = 1 before parseUIC2Tags
-    // (line 1740) increments it once per non-zero z-distance. Mirror that base
-    // of 1 so the downstream Z/T reconciliation matches Java bitwise.
-    let mut size_z = 1u32;
+    // (line 1740) increments it once per non-zero z-distance; parseUIC4Tags and
+    // parseUIC1Tags may replace it. `uic_size_z` is that value (read_metamorph_data).
     let mut image_count = mm_planes.max(1);
     {
         let mut z_planes = 0u32;
         let mut off = uic2_offset as usize;
-        let rd_u32 = |o: usize| -> u32 {
-            if le {
-                u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
-            } else {
-                u32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
-            }
-        };
         for _ in 0..mm_planes {
             if off + 8 > data.len() {
                 break;
-            }
-            let num = rd_u32(off);
-            let den = rd_u32(off + 4);
-            let z = if den != 0 {
-                num as f64 / den as f64
-            } else {
-                0.0
-            };
-            if z != 0.0 {
-                size_z += 1;
             }
             z_planes += 1;
             off += 24;
@@ -163,6 +210,7 @@ fn read_uic_dims(path: &Path, ifd: &Ifd, mm_planes: u32) -> Option<UicDims> {
             image_count = z_planes;
         }
     }
+    let mut size_z = uic_size_z;
     if size_z == 0 {
         size_z = 1;
     }
@@ -176,7 +224,7 @@ fn read_uic_dims(path: &Path, ifd: &Ifd, mm_planes: u32) -> Option<UicDims> {
             let v = if *d != 0 {
                 *n as f64 / *d as f64
             } else {
-                *n as f64
+                f64::MAX // Java TiffRational.doubleValue() for a zero denominator
             };
             if !unique.iter().any(|u| (*u - v).abs() < f64::EPSILON) {
                 unique.push(v);
@@ -214,15 +262,15 @@ fn rd_i32_at(data: &[u8], off: usize, le: bool) -> Option<i32> {
     })
 }
 
-/// Read a TIFF rational (num/den i32 pair) at `off`. Returns `num` when the
-/// denominator is zero, matching Java `TiffRational.doubleValue`.
+/// Read a TIFF rational (num/den i32 pair) at `off`. Returns `Double.MAX_VALUE`
+/// when the denominator is zero, matching Java `TiffRational.doubleValue`.
 fn read_rational_at(data: &[u8], off: usize, le: bool) -> Option<f64> {
     let num = rd_i32_at(data, off, le)?;
     let den = rd_i32_at(data, off + 4, le)?;
     Some(if den != 0 {
         num as f64 / den as f64
     } else {
-        num as f64
+        f64::MAX // Java TiffRational.doubleValue() for a zero denominator
     })
 }
 
@@ -241,7 +289,7 @@ fn physical_size(value: f64) -> Option<f64> {
 /// MetamorphReader's XCalibration/YCalibration handling and `stepSize =
 /// zDistances[0]`.
 fn read_metamorph_physical_sizes(path: &Path) -> (Option<f64>, Option<f64>, Option<f64>) {
-    let Ok(data) = std::fs::read(path) else {
+    let Ok(data) = read_uic_bytes(path) else {
         return (None, None, None);
     };
     let mut phys_x = None;
@@ -312,6 +360,26 @@ struct MetamorphData {
     temp_z: f64,
     /// Whether the first plane's absolute-Z is valid (Java `validZ`).
     valid_z: bool,
+    /// Whether UIC field 41 (absolute-Z valid flags) was present (Java
+    /// `hasAbsoluteZValid`).
+    has_absolute_z_valid: bool,
+    /// Plane-position Z origin (Java `zStart`).
+    z_start: f64,
+    /// Channel names from UIC1 PlaneProperty `_IllumSetting_` entries (Java
+    /// `readPlaneData` adds them to `waveNames`).
+    wave_names: Vec<String>,
+    /// UIC1 PlaneProperty (key, value) pairs, in file order (Java
+    /// `readPlaneData` global "Channel #<n> <key>" entries).
+    plane_properties: Vec<(String, MetadataValue)>,
+    /// Exposure time in seconds from the "Exposure" comment line (Java
+    /// `exposureTime`).
+    exposure_time: Option<f64>,
+    /// Detector gain from the "Gain" comment line (Java `gain`).
+    gain: Option<f64>,
+    /// `core.sizeZ` as Java's UIC parsers leave it: 1, plus one per non-zero
+    /// UIC2 z-distance, set to `mmPlanes` when every absolute Z is distinct
+    /// (`readRationals`), reset to 1 by a zero UIC1 AbsoluteZValid entry.
+    size_z: u32,
 }
 
 /// Read a UIC1/UIC4 stage-position table (`mmPlanes` pairs of rationals) at
@@ -460,11 +528,18 @@ fn parse_uic4_data_fields(
             40 => {
                 let zs = read_absolute_z(data, o, le, mm_planes);
                 let n = zs.len();
+                // Java readRationals: sizeZ = mmPlanes when every value differs.
+                let mut unique: Vec<u64> = zs.iter().map(|z| z.to_bits()).collect();
+                unique.sort_unstable();
+                unique.dedup();
+                if unique.len() == mm_planes as usize {
+                    out.size_z = mm_planes;
+                }
+                if let Some(first) = zs.first() {
+                    out.temp_z = *first;
+                }
+                out.has_absolute_z = true;
                 if !zs.is_empty() {
-                    out.has_absolute_z = true;
-                    if let Some(first) = zs.first() {
-                        out.temp_z = *first;
-                    }
                     out.absolute_z = zs;
                 }
                 o += n * 8;
@@ -474,6 +549,7 @@ fn parse_uic4_data_fields(
                 if let Some(v) = rd_i32_at(data, o, le) {
                     out.valid_z = v == 1;
                 }
+                out.has_absolute_z_valid = true;
                 o += mm_planes as usize * 4;
             }
             46 => {
@@ -489,6 +565,7 @@ fn parse_uic4_data_fields(
     }
     if out.valid_z {
         // zStart = tempZ (Java parseUIC4Tags tail).
+        out.z_start = out.temp_z;
     }
 }
 
@@ -504,6 +581,9 @@ fn parse_uic1_data_fields(
     out: &mut MetamorphData,
 ) {
     let mut o = off;
+    // Java parseUIC1Tags resets tempZ/validZ before the table.
+    out.temp_z = 0.0;
+    out.valid_z = false;
     for _ in 0..count {
         let (Some(id), Some(val)) = (rd_i32_at(data, o, le), rd_i32_at(data, o + 4, le)) else {
             break;
@@ -535,13 +615,30 @@ fn parse_uic1_data_fields(
             40 => {
                 if val != 0 && val_off < data.len() && !out.has_absolute_z {
                     let zs = read_absolute_z(data, val_off, le, mm_planes);
+                    // Java readRationals: sizeZ = mmPlanes when every value differs.
+                    let mut unique: Vec<u64> = zs.iter().map(|z| z.to_bits()).collect();
+                    unique.sort_unstable();
+                    unique.dedup();
+                    if unique.len() == mm_planes as usize {
+                        out.size_z = mm_planes;
+                    }
+                    if let Some(first) = zs.first() {
+                        out.temp_z = *first;
+                    }
                     if !zs.is_empty() {
-                        out.has_absolute_z = true;
-                        if let Some(first) = zs.first() {
-                            out.temp_z = *first;
-                        }
                         out.absolute_z = zs;
                     }
+                }
+            }
+            41 => {
+                if val != 0 && val_off < data.len() {
+                    if !out.has_absolute_z_valid {
+                        if let Some(v) = rd_i32_at(data, val_off, le) {
+                            out.valid_z = v == 1;
+                        }
+                    }
+                } else if val == 0 && out.size_z < mm_planes {
+                    out.size_z = 1;
                 }
             }
             46 => {
@@ -554,38 +651,83 @@ fn parse_uic1_data_fields(
                     }
                 }
             }
+            49 => {
+                // Java readPlaneData: one PlaneProperty (key, typed value).
+                let mut p = val_off + 4;
+                let Some(&key_length) = data.get(p) else {
+                    o += 8;
+                    continue;
+                };
+                p += 1;
+                let key_length = key_length as usize;
+                if p < data.len() && key_length < data.len() - p {
+                    let key = String::from_utf8_lossy(&data[p..p + key_length]).into_owned();
+                    p += key_length + 4;
+                    match data.get(p) {
+                        Some(1) => {
+                            if let Some(v) = read_rational_at(data, p + 1, le) {
+                                out.plane_properties.push((key, MetadataValue::Float(v)));
+                            }
+                        }
+                        Some(2) => {
+                            p += 1;
+                            let read_string = |p: usize| -> Option<(String, usize)> {
+                                let n = *data.get(p)? as usize;
+                                let bytes = data.get(p + 1..p + 1 + n)?;
+                                Some((String::from_utf8_lossy(bytes).into_owned(), n))
+                            };
+                            let mut value = read_string(p);
+                            if let Some((_, 0)) = value {
+                                value = read_string(p + 1 + 4);
+                            }
+                            if let Some((value, _)) = value {
+                                if key == "_IllumSetting_" {
+                                    out.wave_names.push(value.clone());
+                                }
+                                out.plane_properties.push((key, MetadataValue::String(value)));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
             _ => {}
         }
         o += 8;
+    }
+    if out.valid_z {
+        out.z_start = out.temp_z;
     }
 }
 
 /// Parse all per-file UIC data fields (UIC1 + UIC4 + UIC2/UIC3) into a
 /// [`MetamorphData`], mirroring Java `initStandardMetadata`'s
 /// `parseUIC2Tags`/`parseUIC4Tags`/`parseUIC1Tags` sequence.
-fn read_metamorph_data(path: &Path, ifd: &Ifd, mm_planes: u32) -> MetamorphData {
+fn read_metamorph_data(data: &[u8], ifd: &Ifd, mm_planes: u32) -> MetamorphData {
     let mut out = MetamorphData::default();
-    let Ok(data) = std::fs::read(path) else {
-        return out;
-    };
+    // Java initStandardMetadata: `ms0.sizeZ = 1` before the UIC parsers.
+    out.size_z = 1;
 
     // UIC2: z-distances + internal timestamps (Java parseUIC2Tags).
-    if let Some((le, uic2_offset, _)) = read_tag_value_offset(&data, UIC2_TAG) {
+    if let Some((le, uic2_offset, _)) = read_tag_value_offset(data, UIC2_TAG) {
         let mut o = uic2_offset as usize;
         for _ in 0..mm_planes {
-            let (Some(num), Some(den)) = (rd_i32_at(&data, o, le), rd_i32_at(&data, o + 4, le))
+            let (Some(num), Some(den)) = (rd_i32_at(data, o, le), rd_i32_at(data, o + 4, le))
             else {
                 break;
             };
             let z = if den != 0 {
                 num as f64 / den as f64
             } else {
-                num as f64
+                f64::MAX // Java TiffRational.doubleValue() for a zero denominator
             };
             out.z_distances.push(z);
+            if z != 0.0 {
+                out.size_z += 1;
+            }
             // creation date (4B) + time (4B) -> ms timestamp.
             if let (Some(d_raw), Some(t_raw)) =
-                (rd_i32_at(&data, o + 8, le), rd_i32_at(&data, o + 12, le))
+                (rd_i32_at(data, o + 8, le), rd_i32_at(data, o + 12, le))
             {
                 out.internal_stamps.push(julian_ms_timestamp(d_raw, t_raw));
             }
@@ -602,20 +744,20 @@ fn read_metamorph_data(path: &Path, ifd: &Ifd, mm_planes: u32) -> MetamorphData 
             let v = if *d != 0 {
                 *n as f64 / *d as f64
             } else {
-                *n as f64
+                f64::MAX // Java TiffRational.doubleValue() for a zero denominator
             };
             out.em_wavelength.push(v);
         }
     }
 
     // UIC4 binary table (stage positions, absolute Z, stage labels).
-    if let Some((le, uic4_offset, _)) = read_tag_value_offset(&data, UIC4_TAG) {
-        parse_uic4_data_fields(&data, uic4_offset as usize, le, mm_planes, &mut out);
+    if let Some((le, uic4_offset, _)) = read_tag_value_offset(data, UIC4_TAG) {
+        parse_uic4_data_fields(data, uic4_offset as usize, le, mm_planes, &mut out);
     }
 
     // UIC1 (id, value) table (image name/date, binning, stage positions, abs Z).
-    if let Some((le, uic1_offset, count)) = read_tag_value_offset(&data, UIC1_TAG) {
-        parse_uic1_data_fields(&data, uic1_offset as usize, le, count, mm_planes, &mut out);
+    if let Some((le, uic1_offset, count)) = read_tag_value_offset(data, UIC1_TAG) {
+        parse_uic1_data_fields(data, uic1_offset as usize, le, count, mm_planes, &mut out);
     }
 
     out
@@ -680,8 +822,7 @@ fn emit_metamorph_data_metadata(
     // zDistances accumulation: distance starts at zStart (validZ ? tempZ : 0),
     // then adds zDistances[p] (or zDistances[0] when 0) for p>0.
     if !mm.z_distances.is_empty() {
-        let z_start = if mm.valid_z { mm.temp_z } else { 0.0 };
-        let mut distance = z_start;
+        let mut distance = mm.z_start;
         for p in 0..image_count.min(mm.z_distances.len() as u32) {
             let pi = p as usize;
             if p > 0 {
@@ -693,11 +834,44 @@ fn emit_metamorph_data_metadata(
                 MetadataValue::Float(distance),
             );
         }
-    } else if !mm.absolute_z.is_empty() {
-        for (i, z) in mm.absolute_z.iter().enumerate() {
-            if (i as u32) < image_count {
-                out.insert(format!("plane.{i}.position_z"), MetadataValue::Float(*z));
-            }
+    }
+    // Java never uses the absolute Z table for plane positions (only the
+    // accumulated UIC2 z-distances above, or an XML comment z-position).
+
+    // Java readPlaneData: "Channel #<index> <key>" with the first free index.
+    for (key, value) in &mm.plane_properties {
+        let mut index = 0;
+        while out.contains_key(&format!("Channel #{index} {key}")) {
+            index += 1;
+        }
+        out.insert(format!("Channel #{index} {key}"), value.clone());
+    }
+    // Java initFile: setChannelName(waveNames.get(c).trim()) (single file:
+    // waveIndex == c).
+    for c in 0..size_c as usize {
+        if let Some(name) = mm.wave_names.get(c) {
+            out.insert(
+                format!("channel.{c}.name"),
+                MetadataValue::String(name.trim().to_string()),
+            );
+        }
+    }
+
+    // Plane DeltaT / ExposureTime (Java initFile per-plane loop, single file):
+    // deltaT is relative to the first UIC2 creation stamp (0 without stamps),
+    // and every plane gets the comment's exposure time.
+    for p in 0..image_count as usize {
+        let delta_t = if p < mm.internal_stamps.len() {
+            (mm.internal_stamps[p] - mm.internal_stamps[0]) as f64 / 1000.0
+        } else {
+            0.0
+        };
+        out.insert(format!("plane.{p}.delta_t"), MetadataValue::Float(delta_t));
+        if let Some(exposure) = mm.exposure_time {
+            out.insert(
+                format!("plane.{p}.exposure_time"),
+                MetadataValue::Float(exposure),
+            );
         }
     }
 
@@ -741,6 +915,63 @@ fn emit_metamorph_data_metadata(
 }
 
 // ── Per-plane UIC metadata (UIC1/UIC2/UIC3), ported from Java MetamorphReader ──
+
+/// Java `getWellCoords`: the first `\b([a-z])(\d+)` match (case-insensitive)
+/// of the label (after a ':' and before a ','), as (row, column).
+fn get_well_coords(label: &str) -> Option<(u32, u32)> {
+    let mut label = label;
+    if let Some(comma) = label.find(',') {
+        label = &label[..comma];
+    }
+    if let Some(colon) = label.find(':') {
+        label = &label[colon + 1..];
+    }
+    let chars: Vec<char> = label.chars().collect();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    for i in 0..chars.len() {
+        if !chars[i].is_ascii_alphabetic() || (i > 0 && is_word(chars[i - 1])) {
+            continue;
+        }
+        let digits: String = chars[i + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let row = chars[i].to_ascii_uppercase() as i64 - 'A' as i64;
+        let column = digits.parse::<i64>().ok()? - 1;
+        return Some((u32::try_from(row).ok()?, u32::try_from(column).ok()?));
+    }
+    None
+}
+
+/// Adapter for Java `DateTools.formatDate(date, format, ".")` with the
+/// all-numeric patterns this reader uses (BaseTiffReader.DATE_FORMATS and
+/// SHORT_DATE_FORMAT): parses `date` against `format` (fractional seconds after
+/// '.' are ignored) and returns ISO 8601 `yyyy-MM-ddTHH:mm:ss`.
+fn format_date(date: &str, format: &str) -> Option<String> {
+    let date = date.trim();
+    let date = date.split('.').next()?;
+    if date.len() != format.len() {
+        return None;
+    }
+    let (mut year, mut month, mut day, mut hour, mut minute, mut second) = (0, 0, 0, 0, 0, 0);
+    for (f, c) in format.chars().zip(date.chars()) {
+        let field = match f {
+            'y' => &mut year,
+            'M' => &mut month,
+            'd' => &mut day,
+            'H' => &mut hour,
+            'm' => &mut minute,
+            's' => &mut second,
+            _ if f == c => continue,
+            _ => return None,
+        };
+        *field = *field * 10 + c.to_digit(10)?;
+    }
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"))
+}
 
 /// Convert a Julian date int into a `dd/mm/yyyy` string (Java `decodeDate`).
 fn decode_date(julian: i32) -> String {
@@ -815,7 +1046,7 @@ fn parse_uic_per_plane_metadata(
             let z = if den != 0 {
                 num as f64 / den as f64
             } else {
-                0.0
+                f64::MAX // Java TiffRational.doubleValue() for a zero denominator
             };
             out.insert(format!("zDistance[{label}]"), MetadataValue::Float(z));
             // creation date (4B) and time (4B)
@@ -840,7 +1071,7 @@ fn parse_uic_per_plane_metadata(
             let v = if *d != 0 {
                 *n as f64 / *d as f64
             } else {
-                *n as f64
+                f64::MAX // Java TiffRational.doubleValue() for a zero denominator
             };
             let label = int_format_max(i as u32, mm_planes);
             out.insert(format!("Wavelength [{label}]"), MetadataValue::Float(v));
@@ -925,8 +1156,27 @@ pub struct MetamorphReader {
     /// OME image name for a standalone STK (Java `makeImageName`, which is the
     /// empty string for a single-file STK). `None` for `.nd` series.
     image_name: Option<String>,
-    /// Stage labels from a companion `.nd` file, parallel to grid series.
+    /// Stage names from a companion `.nd` file, raw (Java `stageNames`).
     nd_stage_names: Vec<String>,
+    /// Wave names from a companion `.nd` file (Java `waveNames`).
+    nd_wave_names: Vec<String>,
+    /// Java `firstSeriesChannels` for an `.nd` grid.
+    first_series_channels: Vec<bool>,
+    /// `.nd` StartTime value (Java `creationTime`).
+    nd_creation_time: Option<String>,
+    /// `.nd` ZStepSize (Java `stepSize` before the UIC2 z-distances).
+    nd_step_size: Option<f64>,
+    /// Stage X/Y of each series' first file (Java `perSeriesStageX/Y`).
+    per_series_stage: Vec<(Vec<f64>, Vec<f64>)>,
+    /// Java `seriesToIFD`: one series per plane of an HCS STK whose UIC4
+    /// stage labels name distinct wells.
+    series_to_ifd: bool,
+    /// Java `stageLabels` when the dataset is HCS (`isHCS`), else empty.
+    stage_labels: Vec<String>,
+    /// Well (row, column) per series when the dataset is HCS.
+    wells: Vec<(u32, u32)>,
+    /// Plate (rows, columns) when the dataset is HCS.
+    plate_size: (u32, u32),
     /// Physical pixel sizes (µm) from the UIC1 X/Y calibration rationals and
     /// the first UIC2 z-distance (Java XCalibration/YCalibration/stepSize).
     phys_x: Option<f64>,
@@ -936,6 +1186,12 @@ pub struct MetamorphReader {
     /// selected (first) STK, mirroring Java `MetamorphReader`'s data fields
     /// (stage X/Y/Z, binning, image name/date, emission wavelengths, …).
     data: MetamorphData,
+    /// Constituent readers for the `.nd` grid, parallel to `stks` (Java
+    /// `stkReaders`). Kept open between `open_bytes` calls like Java, so each
+    /// constituent file is initialised once rather than once per plane.
+    stk_readers: Vec<Vec<Option<Box<MetamorphReader>>>>,
+    /// Number of constituent readers currently open (Java `openFiles`).
+    open_files: usize,
 }
 
 impl MetamorphReader {
@@ -952,10 +1208,21 @@ impl MetamorphReader {
             bizarre_multichannel: false,
             image_name: None,
             nd_stage_names: Vec::new(),
+            nd_wave_names: Vec::new(),
+            first_series_channels: Vec::new(),
+            nd_creation_time: None,
+            nd_step_size: None,
+            per_series_stage: Vec::new(),
+            series_to_ifd: false,
+            stage_labels: Vec::new(),
+            wells: Vec::new(),
+            plate_size: (0, 0),
             phys_x: None,
             phys_y: None,
             phys_z: None,
             data: MetamorphData::default(),
+            stk_readers: Vec::new(),
+            open_files: 0,
         }
     }
 }
@@ -982,6 +1249,8 @@ struct NdInfo {
     wave_names: Vec<String>,    // WaveName<n>
     wave_do_z: Vec<bool>,       // WaveDoZ<n>
     bizarre_multichannel: bool, // "Both lasers" / "DUAL" wave name
+    creation_time: Option<String>, // StartTime<n>
+    z_step_size: Option<f64>,      // ZStepSize
 }
 
 /// Read a `.nd` file as windows-1252 (each byte maps directly to a char),
@@ -1037,15 +1306,10 @@ fn parse_nd(text: &str) -> NdInfo {
                 info.wave_names.push(wave_name);
             }
             "NStagePositions" => info.n_stage_positions = value.trim().parse().unwrap_or(0),
-            k if k.starts_with("Stage") => {
-                let trimmed = value.trim();
-                let stage_name = if trimmed.len() >= 2 && trimmed.starts_with('"') {
-                    trimmed[1..trimmed.len() - 1].to_string()
-                } else {
-                    trimmed.to_string()
-                };
-                info.stage_names.push(stage_name);
-            }
+            // Java keeps the raw value, including its quotes.
+            k if k.starts_with("Stage") => info.stage_names.push(value.clone()),
+            k if k.starts_with("StartTime") => info.creation_time = Some(value.clone()),
+            "ZStepSize" => info.z_step_size = value.replace(',', ".").trim().parse().ok(),
             "WaveInFileName" => info.use_wave_names = parse_bool(&value),
             "DoZSeries" => {
                 global_do_z = parse_bool(&value);
@@ -1221,6 +1485,9 @@ struct NdGrid {
     zc: i32,
     /// Per-wavelength "do Z" flags (Java `hasZ`).
     wave_do_z: Vec<bool>,
+    /// Channels that belong to the first series of each pair (Java
+    /// `firstSeriesChannels`).
+    first_series_channels: Vec<bool>,
 }
 
 /// Build the `stks[series][file]` grid from a parsed `.nd` file, porting Java
@@ -1280,6 +1547,7 @@ fn build_nd_grid(nd_path: &Path, info: &NdInfo, base: (u32, u32, u32)) -> NdGrid
         }
     }
 
+    let mut first_series_channels = vec![true; cc.max(0) as usize];
     let mut channels_in_first_series = cc;
     if different_zs {
         channels_in_first_series = 0;
@@ -1287,6 +1555,8 @@ fn build_nd_grid(nd_path: &Path, info: &NdInfo, base: (u32, u32, u32)) -> NdGrid
             let z0 = has_z.first().copied().unwrap_or(false);
             if (!z0 && i == 0) || (z0 && i < has_z.len() && has_z[i]) {
                 channels_in_first_series += 1;
+            } else {
+                first_series_channels[i] = false;
             }
         }
     }
@@ -1377,6 +1647,7 @@ fn build_nd_grid(nd_path: &Path, info: &NdInfo, base: (u32, u32, u32)) -> NdGrid
         stages_count,
         zc,
         wave_do_z: has_z.clone(),
+        first_series_channels,
     }
 }
 
@@ -1568,27 +1839,77 @@ impl FormatReader for MetamorphReader {
                     (base_meta.size_z, base_meta.size_c, base_meta.size_t),
                 );
                 if grid.stks.iter().any(|s| s.iter().any(|f| f.is_some())) {
-                    self.build_series_from_grid(nd, base_meta, grid, &info)?;
-                    self.path = Some(stk_path);
-                    return Ok(());
+                    self.build_series_from_grid(nd, base_meta.clone(), grid, &info)?;
                 }
             }
         }
 
-        // Single-file STK path: one series.
-        // OME image name for a standalone STK is the empty string (Java
-        // makeImageName returns "" with no stage names / channel grid).
-        self.image_name = Some(String::new());
-        let (px, py, pz) = read_metamorph_physical_sizes(&stk_path);
-        self.phys_x = px;
-        self.phys_y = py;
-        self.phys_z = pz;
-        self.metas = vec![base_meta.clone()];
-        self.series = 0;
-        self.stks = None;
-        self.nd_filename = None;
-        self.meta = Some(base_meta);
+        if self.stks.is_none() {
+            // Single-file STK path: one series.
+            // OME image name for a standalone STK is the empty string (Java
+            // makeImageName returns "" with no stage names / channel grid).
+            self.image_name = Some(String::new());
+            let (px, py, pz) = read_metamorph_physical_sizes(&stk_path);
+            self.phys_x = px;
+            self.phys_y = py;
+            self.phys_z = pz;
+            self.metas = vec![base_meta.clone()];
+            self.series = 0;
+            self.nd_filename = None;
+            self.meta = Some(base_meta);
+        }
         self.path = Some(stk_path);
+
+        // Java initFile "check stage labels for plate data": stage labels (this
+        // file's UIC4 labels, else the .nd stage names) that each name a
+        // distinct well make the dataset HCS.
+        let stage_labels = if self.data.stage_labels.is_empty() {
+            self.nd_stage_names.clone()
+        } else {
+            self.data.stage_labels.clone()
+        };
+        let mut wells: Vec<(u32, u32)> = Vec::new();
+        let mut is_hcs = !stage_labels.is_empty()
+            && self
+                .stks
+                .as_ref()
+                .is_none_or(|stks| stage_labels.len() == stks.len());
+        if is_hcs {
+            for label in &stage_labels {
+                match get_well_coords(label) {
+                    Some(coords) if !wells.contains(&coords) => wells.push(coords),
+                    _ => {
+                        is_hcs = false;
+                        break;
+                    }
+                }
+            }
+        }
+        let rows = wells.iter().map(|w| w.0 + 1).max().unwrap_or(0);
+        let cols = wells.iter().map(|w| w.1 + 1).max().unwrap_or(0);
+        if is_hcs && rows > 0 && cols > 0 && self.metas.len() != wells.len() {
+            // One single-plane series per well; series s is plane s.
+            let mut c = self.metas[0].clone();
+            c.size_z = 1;
+            c.size_t = 1;
+            c.image_count = 1;
+            self.metas = (0..wells.len())
+                .map(|s| {
+                    let mut to_add = c.clone();
+                    if s > 0 {
+                        to_add.series_metadata.clear();
+                    }
+                    to_add
+                })
+                .collect();
+            self.meta = Some(c);
+            self.series_to_ifd = true;
+        }
+        if is_hcs && rows > 0 && cols > 0 {
+            self.stage_labels = stage_labels;
+            self.wells = wells;
+            self.plate_size = (rows, cols);
+        }
         Ok(())
     }
 
@@ -1602,10 +1923,21 @@ impl FormatReader for MetamorphReader {
         self.bizarre_multichannel = false;
         self.image_name = None;
         self.nd_stage_names.clear();
+        self.nd_wave_names.clear();
+        self.first_series_channels.clear();
+        self.nd_creation_time = None;
+        self.nd_step_size = None;
+        self.per_series_stage.clear();
+        self.series_to_ifd = false;
+        self.stage_labels.clear();
+        self.wells.clear();
+        self.plate_size = (0, 0);
         self.phys_x = None;
         self.phys_y = None;
         self.phys_z = None;
         self.data = MetamorphData::default();
+        self.stk_readers.clear();
+        self.open_files = 0;
         let _ = self.inner.close();
         Ok(())
     }
@@ -1653,6 +1985,12 @@ impl FormatReader for MetamorphReader {
         if let Some(bytes) = self.open_grid_plane(plane_index)? {
             return Ok(bytes);
         }
+        // Java seriesToIFD: series s of an HCS STK is plane s of the file.
+        let (plane_index, count) = if self.series_to_ifd {
+            (self.series as u32, self.metas.len() as u32)
+        } else {
+            (plane_index, count)
+        };
         let inner_count = self.inner.metadata().image_count;
         // Planes map 1:1 to the inner TIFF reader only when it exposes a
         // distinct IFD for every plane (true multi-IFD STK). When the STK packs
@@ -1688,6 +2026,12 @@ impl FormatReader for MetamorphReader {
             let meta = self.metas.get(self.series).unwrap();
             return crop_full_plane("MetaMorph STK", &full, meta, 1, x, y, w, h);
         }
+        // Java seriesToIFD: series s of an HCS STK is plane s of the file.
+        let (plane_index, count) = if self.series_to_ifd {
+            (self.series as u32, self.metas.len() as u32)
+        } else {
+            (plane_index, count)
+        };
         let inner_count = self.inner.metadata().image_count;
         if inner_count >= count {
             return self.inner.open_bytes_region(plane_index, x, y, w, h);
@@ -1715,111 +2059,200 @@ impl FormatReader for MetamorphReader {
             return None;
         }
         if self.stks.is_some() {
+            use crate::common::ome_metadata::{create_lsid, OmePlane};
+            let detector_id = create_lsid("Detector", &[0, 0]);
             let mut ome = crate::common::ome_metadata::OmeMetadata::default();
             ome.instruments
                 .push(crate::common::ome_metadata::OmeInstrument {
-                    id: Some(crate::common::ome_metadata::create_lsid("Instrument", &[0])),
-                    objectives: (0..self.metas.len())
-                        .map(|index| crate::common::ome_metadata::OmeObjective {
-                            id: Some(crate::common::ome_metadata::create_lsid(
-                                "Objective",
-                                &[0, index],
-                            )),
-                            ..Default::default()
-                        })
-                        .collect(),
+                    id: Some(create_lsid("Instrument", &[0])),
                     detectors: vec![crate::common::ome_metadata::OmeDetector {
-                        id: Some(crate::common::ome_metadata::create_lsid(
-                            "Detector",
-                            &[0, 0],
-                        )),
+                        id: Some(detector_id.clone()),
+                        detector_type: Some("Other".to_string()),
                         ..Default::default()
                     }],
                     ..Default::default()
                 });
+            let series_count = self.metas.len();
 
+            let is_hcs = !self.wells.is_empty();
+            let stage_labels = &self.stage_labels;
             for (series_index, series_meta) in self.metas.iter().enumerate() {
                 let mut image_ome =
                     crate::common::ome_metadata::OmeMetadata::from_image_metadata(series_meta);
                 if let Some(image) = image_ome.images.first_mut() {
-                    let stage_name = self
-                        .nd_stage_names
-                        .get(series_index)
-                        .cloned()
-                        .unwrap_or_else(|| (series_index + 1).to_string());
-                    image.name = Some(format!("Stage{} \"{}\"", series_index + 1, stage_name));
-                    if let Some(v) = self.phys_x.or(Some(0.65)) {
-                        image.physical_size_x = Some(v);
-                    }
-                    if let Some(v) = self.phys_y.or(Some(0.65)) {
-                        image.physical_size_y = Some(v);
-                    }
-                    if let Some(v) = self.phys_z {
-                        image.physical_size_z = Some(v);
-                    }
-                    image.instrument_ref = Some(0);
-                    image.objective_ref = Some(series_index);
-                    for channel in &mut image.channels {
-                        if channel.detector_ref.is_none() {
-                            channel.detector_ref = Some(crate::common::ome_metadata::create_lsid(
-                                "Detector",
-                                &[0, 0],
-                            ));
+                    // Java makeImageName(i).trim().
+                    let mut name = String::new();
+                    let stage_names = &self.nd_stage_names;
+                    if !stage_names.is_empty() && series_count >= stage_names.len() {
+                        let stage_position = series_index / (series_count / stage_names.len());
+                        if let Some(stage) = stage_names.get(stage_position) {
+                            name = format!("Stage{} {}", stage_position + 1, stage);
                         }
                     }
-                    if image.planes.is_empty() {
-                        for t in 0..series_meta.size_t {
-                            for c in 0..series_meta.size_c {
-                                for z in 0..series_meta.size_z {
-                                    image.planes.push(crate::common::ome_metadata::OmePlane {
-                                        the_z: z,
-                                        the_c: c,
-                                        the_t: t,
-                                        ..Default::default()
-                                    });
-                                }
+                    let mut image_name = None;
+                    if stage_names.is_empty() || stage_names.len() != series_count {
+                        if !name.is_empty() {
+                            name.push_str("; ");
+                        }
+                        for (c, first) in self.first_series_channels.iter().enumerate() {
+                            if *first == (series_index % 2 == 0) && c < self.nd_wave_names.len() {
+                                name.push_str(&self.nd_wave_names[c]);
+                                name.push('/');
                             }
                         }
+                        if !name.is_empty() {
+                            name.pop();
+                            image_name = Some(name.clone());
+                        }
                     }
-                    // MetamorphReader.java:1291/1295/1828-1829, MetamorphHandler.java:252/258:
-                    // every plane position is new Length(.., UNITS.REFERENCEFRAME)
-                    for plane in &mut image.planes {
-                        plane.position_x_unit =
-                            plane.position_x.map(|_| "reference frame".to_string());
-                        plane.position_y_unit =
-                            plane.position_y.map(|_| "reference frame".to_string());
-                        plane.position_z_unit =
-                            plane.position_z.map(|_| "reference frame".to_string());
+                    let image_name = image_name.unwrap_or_else(|| {
+                        if name.is_empty() && is_hcs {
+                            stage_labels[series_index].clone()
+                        } else {
+                            name
+                        }
+                    });
+                    image.name = Some(image_name.trim().to_string());
+
+                    // BaseTiffReader's DateTime, replaced by the .nd StartTime,
+                    // is set on image 0 only.
+                    image.acquisition_date = if series_index == 0 {
+                        self.nd_creation_time
+                            .as_deref()
+                            .and_then(|t| format_date(t, "yyyyMMdd HH:mm:ss"))
+                            .or_else(|| image.acquisition_date.take())
+                    } else {
+                        None
+                    };
+                    image.physical_size_x = self.phys_x;
+                    image.physical_size_y = self.phys_y;
+                    image.physical_size_z = if self.data.z_distances.is_empty() {
+                        self.nd_step_size.and_then(physical_size)
+                    } else {
+                        self.phys_z
+                    };
+                    image.instrument_ref = Some(0);
+
+                    // Java initFile channel loop (waveIndex selection).
+                    let mut wave_index = 0usize;
+                    for (c, channel) in image.channels.iter_mut().enumerate() {
+                        if stage_names.len() == series_count {
+                            wave_index = c;
+                        } else {
+                            let s = series_index % 2;
+                            while wave_index < self.first_series_channels.len()
+                                && self.first_series_channels[wave_index] == (s == 1)
+                            {
+                                wave_index += 1;
+                            }
+                        }
+                        channel.name = self
+                            .nd_wave_names
+                            .get(wave_index)
+                            .map(|n| n.trim().to_string());
+                        channel.emission_wavelength = self
+                            .data
+                            .em_wavelength
+                            .get(wave_index)
+                            .copied()
+                            .filter(|w| *w as i64 >= 1);
+                        channel.detector_settings_binning = self.data.binning.clone();
+                        channel.detector_settings_gain = self.data.gain;
+                        channel.detector_ref = Some(detector_id.clone());
+                        wave_index += 1;
                     }
+
+                    // Java initFile per-plane loop (XYZCT).
+                    let size_z = series_meta.size_z.max(1);
+                    let effective_c = if series_meta.is_rgb {
+                        (series_meta.size_c / 3).max(1)
+                    } else {
+                        series_meta.size_c.max(1)
+                    };
+                    let (stage_x, stage_y) = self
+                        .per_series_stage
+                        .get(series_index)
+                        .cloned()
+                        .unwrap_or_default();
+                    let pick = |values: &[f64], fallback: &[f64], p: usize| -> Option<f64> {
+                        if !values.is_empty() {
+                            Some(*values.get(p).unwrap_or(&values[0]))
+                        } else {
+                            fallback.get(p).copied()
+                        }
+                    };
+                    let stamps = &self.data.internal_stamps;
+                    let z_distances = &self.data.z_distances;
+                    let mut distance = self.data.z_start;
+                    image.planes = (0..series_meta.image_count as usize)
+                        .map(|p| {
+                            let position_z = if p < z_distances.len() {
+                                if p > 0 {
+                                    distance += if z_distances[p] != 0.0 {
+                                        z_distances[p]
+                                    } else {
+                                        z_distances[0]
+                                    };
+                                }
+                                Some(distance)
+                            } else {
+                                None
+                            };
+                            let position_x = pick(&stage_x, &self.data.stage_x, p);
+                            let position_y = pick(&stage_y, &self.data.stage_y, p);
+                            let p32 = p as u32;
+                            OmePlane {
+                                the_z: p32 % size_z,
+                                the_c: (p32 / size_z) % effective_c,
+                                the_t: p32 / (size_z * effective_c),
+                                delta_t: Some(if p < stamps.len() {
+                                    (stamps[p] - stamps[0]) as f64 / 1000.0
+                                } else {
+                                    0.0
+                                }),
+                                exposure_time: self.data.exposure_time,
+                                position_x,
+                                position_y,
+                                position_z,
+                                // MetamorphReader.java:1291/1295/1828-1829:
+                                // every plane position is in REFERENCEFRAME.
+                                position_x_unit: position_x.map(|_| "reference frame".into()),
+                                position_y_unit: position_y.map(|_| "reference frame".into()),
+                                position_z_unit: position_z.map(|_| "reference frame".into()),
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
                 }
                 ome.images.extend(image_ome.images);
             }
-            ome.plates.push(crate::common::ome_metadata::OmePlate {
-                id: Some(crate::common::ome_metadata::create_lsid("Plate", &[0])),
-                name: None,
-                rows: 0,
-                columns: 0,
-                wells: (0..self.metas.len())
-                    .map(|series_index| crate::common::ome_metadata::OmeWell {
-                        id: Some(crate::common::ome_metadata::create_lsid(
-                            "Well",
-                            &[0, series_index],
-                        )),
-                        row: series_index as u32,
-                        column: 0,
-                        well_samples: vec![crate::common::ome_metadata::OmeWellSample {
-                            id: Some(crate::common::ome_metadata::create_lsid(
-                                "WellSample",
-                                &[0, series_index, 0],
-                            )),
-                            index: 0,
-                            image_ref: Some(series_index),
-                            position_x: None,
-                            position_y: None,
-                        }],
-                    })
-                    .collect(),
-            });
+            if is_hcs {
+                ome.plates.push(crate::common::ome_metadata::OmePlate {
+                    id: Some(create_lsid("Plate", &[0])),
+                    name: None,
+                    rows: self.plate_size.0,
+                    columns: self.plate_size.1,
+                    wells: self
+                        .wells
+                        .iter()
+                        .enumerate()
+                        .map(|(series_index, (row, column))| {
+                            crate::common::ome_metadata::OmeWell {
+                                id: Some(create_lsid("Well", &[0, series_index])),
+                                row: *row,
+                                column: *column,
+                                well_samples: vec![crate::common::ome_metadata::OmeWellSample {
+                                    id: Some(create_lsid("WellSample", &[0, series_index, 0])),
+                                    index: series_index as u32,
+                                    image_ref: Some(series_index),
+                                    position_x: None,
+                                    position_y: None,
+                                }],
+                            }
+                        })
+                        .collect(),
+                });
+            }
             return Some(ome);
         }
         let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
@@ -1864,6 +2297,9 @@ impl FormatReader for MetamorphReader {
                         ch.detector_settings_binning = Some(binning.clone());
                     }
                 }
+                if ch.detector_settings_gain.is_none() {
+                    ch.detector_settings_gain = self.data.gain;
+                }
             }
             // MetamorphReader.java:1291/1295/1828-1829, MetamorphHandler.java:252/258:
             // every plane position is new Length(.., UNITS.REFERENCEFRAME)
@@ -1872,6 +2308,64 @@ impl FormatReader for MetamorphReader {
                 plane.position_y_unit = plane.position_y.map(|_| "reference frame".to_string());
                 plane.position_z_unit = plane.position_z.map(|_| "reference frame".to_string());
             }
+        }
+        if !self.wells.is_empty() {
+            // Java isHCS: image i is named by stageLabels[i] and sits in well i.
+            if self.series_to_ifd {
+                let first = ome.images[0].clone();
+                ome.images = (0..self.metas.len())
+                    .map(|s| {
+                        let mut image = first.clone();
+                        let position_x = self.data.stage_x.get(s).copied();
+                        let position_y = self.data.stage_y.get(s).copied();
+                        let position_z = (!self.data.z_distances.is_empty()).then_some(self.data.z_start);
+                        image.planes = vec![crate::common::ome_metadata::OmePlane {
+                            delta_t: Some(0.0),
+                            exposure_time: self.data.exposure_time,
+                            position_x,
+                            position_y,
+                            position_z,
+                            position_x_unit: position_x.map(|_| "reference frame".into()),
+                            position_y_unit: position_y.map(|_| "reference frame".into()),
+                            position_z_unit: position_z.map(|_| "reference frame".into()),
+                            ..Default::default()
+                        }];
+                        if s > 0 {
+                            image.acquisition_date = None;
+                        }
+                        image
+                    })
+                    .collect();
+            }
+            for (s, image) in ome.images.iter_mut().enumerate() {
+                image.name = self.stage_labels.get(s).cloned();
+            }
+            ome.plates.push(crate::common::ome_metadata::OmePlate {
+                id: Some(crate::common::ome_metadata::create_lsid("Plate", &[0])),
+                name: None,
+                rows: self.plate_size.0,
+                columns: self.plate_size.1,
+                wells: self
+                    .wells
+                    .iter()
+                    .enumerate()
+                    .map(|(s, (row, column))| crate::common::ome_metadata::OmeWell {
+                        id: Some(crate::common::ome_metadata::create_lsid("Well", &[0, s])),
+                        row: *row,
+                        column: *column,
+                        well_samples: vec![crate::common::ome_metadata::OmeWellSample {
+                            id: Some(crate::common::ome_metadata::create_lsid(
+                                "WellSample",
+                                &[0, s, 0],
+                            )),
+                            index: s as u32,
+                            image_ref: Some(s),
+                            position_x: None,
+                            position_y: None,
+                        }],
+                    })
+                    .collect(),
+            });
         }
         Some(ome)
     }
@@ -2015,9 +2509,40 @@ impl MetamorphReader {
         }
 
         self.bizarre_multichannel = grid.bizarre_multichannel;
+        self.stk_readers = grid.stks.iter().map(|row| (0..row.len()).map(|_| None).collect()).collect();
+        self.open_files = 0;
         self.stks = Some(grid.stks);
         self.metas = metas;
         self.nd_stage_names = info.stage_names.clone();
+        self.nd_wave_names = info.wave_names.clone();
+        self.first_series_channels = grid.first_series_channels.clone();
+        self.nd_creation_time = info.creation_time.clone();
+        self.nd_step_size = info.z_step_size;
+        // Java initFile: perSeriesStageX/Y[i] = stage positions of stks[i][0].
+        self.per_series_stage = self
+            .stks
+            .iter()
+            .flatten()
+            .map(|row| {
+                let Some(Some(file)) = row.first() else {
+                    return (Vec::new(), Vec::new());
+                };
+                let Ok(data) = read_uic_bytes(file) else {
+                    return (Vec::new(), Vec::new());
+                };
+                let ifd = File::open(file).ok().and_then(|f| {
+                    TiffParser::new(BufReader::new(f))
+                        .ok()
+                        .and_then(|mut p| p.read_ifd(p.first_ifd_offset).ok())
+                });
+                let Some((ifd, _)) = ifd else {
+                    return (Vec::new(), Vec::new());
+                };
+                let planes = read_uic_plane_count(&data).ok().flatten().unwrap_or(1);
+                let mm = read_metamorph_data(&data, &ifd, planes);
+                (mm.stage_x, mm.stage_y)
+            })
+            .collect();
         self.series = 0;
         self.nd_filename = Some(nd);
         self.meta = self.metas.first().cloned();
@@ -2028,7 +2553,9 @@ impl MetamorphReader {
     /// it along with the `mmPlanes` count.
     fn init_single_stk(&mut self, path: &Path) -> Result<(ImageMetadata, u32)> {
         // Try to read plane count from UIC1Tag
-        let uic_planes = read_uic_plane_count(path).unwrap_or(None);
+        // The UIC tables, read once (without the pixel data) for every parser.
+        let data = read_uic_bytes(path)?;
+        let uic_planes = read_uic_plane_count(&data).unwrap_or(None);
 
         // Open with inner TIFF reader
         self.inner.set_id(path)?;
@@ -2052,19 +2579,24 @@ impl MetamorphReader {
         // mmPlanes: UIC1 plane count if present, else the TIFF IFD count.
         let mm_planes = uic_planes.unwrap_or(tiff_meta.image_count).max(1);
 
+        let first_ifd = File::open(path).ok().and_then(|f| {
+            let buf = BufReader::new(f);
+            TiffParser::new(buf)
+                .ok()
+                .and_then(|mut p| p.read_ifd(p.first_ifd_offset).ok())
+                .map(|(ifd, _)| ifd)
+        });
+        // Java initStandardMetadata: parseUIC2Tags, parseUIC4Tags and
+        // parseUIC1Tags, which also leave core sizeZ behind.
+        let mut mm = first_ifd
+            .as_ref()
+            .map(|ifd| read_metamorph_data(&data, ifd, mm_planes))
+            .unwrap_or_default();
+
         // Parse UIC2/UIC3 for the Z/C/T structure (Java MetamorphReader).
-        let uic_dims = {
-            let f = File::open(path).ok();
-            f.and_then(|file| {
-                let buf = BufReader::new(file);
-                TiffParser::new(buf).ok().and_then(|mut parser| {
-                    parser
-                        .read_ifd(parser.first_ifd_offset)
-                        .ok()
-                        .and_then(|(ifd, _)| read_uic_dims(path, &ifd, mm_planes))
-                })
-            })
-        };
+        let uic_dims = first_ifd
+            .as_ref()
+            .and_then(|ifd| read_uic_dims(&data, ifd, mm_planes, mm.size_z));
 
         let rgb_channels = if tiff_meta.is_rgb { 3 } else { 1 };
         let tiff_c = tiff_meta.size_c.max(1);
@@ -2118,24 +2650,116 @@ impl MetamorphReader {
         meta_map.extend(read_metamorph_original_metadata(path).unwrap_or_default());
         // Per-plane UIC2/UIC3 metadata (z-distances, creation timestamps,
         // wavelengths), mirroring Java parseUIC2Tags / UIC3 handling.
-        if let (Ok(data), Some(file)) = (
-            std::fs::read(path),
-            File::open(path).ok().and_then(|f| {
-                let buf = BufReader::new(f);
-                TiffParser::new(buf)
-                    .ok()
-                    .and_then(|mut p| p.read_ifd(p.first_ifd_offset).ok())
-            }),
-        ) {
-            let (ifd, _) = file;
-            meta_map.extend(parse_uic_per_plane_metadata(&data, &ifd, mm_planes));
+        // Java BaseTiffReader.initMetadataStore: the DateTime tag, formatted
+        // with DATE_FORMATS, is image 0's acquisition date.
+        let creation_date = first_ifd
+            .as_ref()
+            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::DATE_TIME))
+            .and_then(|d| {
+                ["yyyy:MM:dd HH:mm:ss", "dd/MM/yyyy HH:mm:ss", "yyyyMMdd HH:mm:ss", "yyyy/MM/dd HH:mm:ss"]
+                    .iter()
+                    .find_map(|f| format_date(d.trim_end_matches('\0'), f))
+            });
+        if let Some(date) = creation_date {
+            meta_map.insert("acquisition_date".into(), MetadataValue::String(date));
+        }
+
+        // Java initStandardMetadata: parse (mangle) the TIFF comment into
+        // key/value series metadata; "Exposure", "Bit Depth", "Gain" and
+        // "wavelength" also feed the reader state.
+        let mut bits_per_pixel = tiff_meta.bits_per_pixel;
+        let descr = first_ifd
+            .as_ref()
+            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+            .map(|d| d.to_string());
+        if let Some(descr) = descr {
+            let lines: Vec<&str> = descr.split('\n').collect();
+            let mut sb = String::new();
+            for (i, raw_line) in lines.iter().enumerate() {
+                let mut line = raw_line.trim();
+                if line.starts_with('<') && line.ends_with('>') {
+                    // XML comment; this will have already been parsed.
+                    break;
+                }
+                let Some(mut colon) = line.find(':') else {
+                    if !line.is_empty() {
+                        sb.push_str(line);
+                        sb.push_str("  ");
+                    }
+                    continue;
+                };
+                let mut descr_value = None;
+                if i == 0 {
+                    // first line could be mangled; make a reasonable guess
+                    let dot = line[..colon].rfind('.');
+                    if let Some(dot) = dot {
+                        descr_value = Some(&line[..dot + 1]);
+                    }
+                    let skip = dot.map(|d| d + 1).unwrap_or(0);
+                    line = &line[skip..];
+                    colon -= skip;
+                }
+                if let Some(v) = descr_value {
+                    sb.push_str(v);
+                    if !v.ends_with('.') {
+                        sb.push('.');
+                    }
+                    sb.push_str("  ");
+                }
+                let key = &line[..colon];
+                let mut value = line[colon + 1..].trim().to_string();
+                meta_map.insert(key.to_string(), MetadataValue::String(value.clone()));
+                if key == "Exposure" {
+                    if let Some(eq) = value.find('=') {
+                        value = value[eq + 1..].trim().to_string();
+                    }
+                    if let Some(sp) = value.find(' ') {
+                        value.truncate(sp);
+                    }
+                    if let Ok(exposure) = value.replace(',', ".").parse::<f64>() {
+                        mm.exposure_time = Some(exposure / 1000.0);
+                    }
+                } else if key == "Bit Depth" {
+                    if let Some(dash) = value.find('-') {
+                        value.truncate(dash);
+                    }
+                    if let Ok(bits) = value.parse::<u16>() {
+                        bits_per_pixel = bits;
+                    }
+                } else if key == "Gain" {
+                    if let Some(space) = value.find(' ') {
+                        let next = value[space + 1..]
+                            .find(' ')
+                            .map(|n| n + space + 1)
+                            .unwrap_or(value.len());
+                        if let Ok(gain) = value[space..next].trim().parse::<f64>() {
+                            mm.gain = Some(gain);
+                        }
+                    }
+                } else if key.eq_ignore_ascii_case("wavelength") {
+                    if let Ok(wave) = value.trim().parse::<f64>() {
+                        if mm.em_wavelength.is_empty() {
+                            mm.em_wavelength.push(wave);
+                        } else {
+                            mm.em_wavelength[0] = wave;
+                        }
+                    }
+                }
+            }
+            let comment = sb.trim();
+            if !comment.is_empty() {
+                meta_map.insert("Comment".into(), MetadataValue::String(comment.to_string()));
+            }
+        }
+
+        if let Some(ifd) = first_ifd.as_ref() {
+            meta_map.extend(parse_uic_per_plane_metadata(&data, ifd, mm_planes));
             // Parse the per-file UIC1/UIC4 data fields (image name/date, binning,
             // stage positions, absolute Z, stage labels, emission wavelengths),
             // mirroring Java parseUIC1Tags / parseUIC4Tags. Surface them both as
             // Java's named series-metadata keys and as the generic OME keys the
             // OmeMetadata builder consumes (plane positions/exposure, channel
             // emission/detector settings).
-            let mut mm = read_metamorph_data(path, &ifd, mm_planes);
             emit_metamorph_data_metadata(&mm, mm_planes, image_count, size_c, &mut meta_map);
             self.data = std::mem::take(&mut mm);
         }
@@ -2152,6 +2776,7 @@ impl MetamorphReader {
             // (XYCZT). Only the multi-file .nd path uses XYZCT (Java
             // MetamorphReader.java:755 vs the inherited TIFF default).
             dimension_order: DimensionOrder::XYCZT,
+            bits_per_pixel,
             series_metadata: meta_map,
             ..tiff_meta
         };
@@ -2215,13 +2840,19 @@ impl MetamorphReader {
             }
         };
         // Constituent STK reader: do not re-resolve the .nd (Java
-        // setCanLookForND(false), MetamorphReader.java:801,811).
-        let mut reader = MetamorphReader::new();
-        reader.can_look_for_nd = false;
-        reader.set_id(&file)?;
+        // setCanLookForND(false), MetamorphReader.java:801,811). Java keeps
+        // stkReaders[series][ndx] and setId is a no-op for the current file.
+        let reader = self.stk_readers[series][ndx].get_or_insert_with(|| {
+            let mut reader = Box::new(MetamorphReader::new());
+            reader.can_look_for_nd = false;
+            reader
+        });
+        if reader.path.as_deref() != Some(file.as_path()) {
+            self.open_files += 1;
+            reader.set_id(&file)?;
+        }
         let inner = reader.metadata().image_count.max(1);
-
-        if bizarre {
+        let result = if bizarre {
             // The constituent file is 2*sizeX wide; channel 0 is the left half
             // (x), channel 1 is the right half (x + sizeX). Read the full
             // constituent plane and crop the appropriate sizeX-wide half.
@@ -2230,7 +2861,7 @@ impl MetamorphReader {
             let real_x = if channel == 0 { 0 } else { crop_w };
             let full = reader.open_bytes(plane % inner)?;
             let full_meta = reader.metadata();
-            let half = crop_full_plane(
+            crop_full_plane(
                 "MetaMorph STK",
                 &full,
                 full_meta,
@@ -2239,11 +2870,18 @@ impl MetamorphReader {
                 0,
                 crop_w,
                 crop_h,
-            )?;
-            return Ok(Some(half));
-        }
+            )
+        } else {
+            reader.open_bytes(plane % inner)
+        };
 
-        Ok(Some(reader.open_bytes(plane % inner)?))
+        // Java openBytes `finally`: close after the file's last plane, or when
+        // too many constituent files are open.
+        if plane % inner == inner - 1 || self.open_files > 128 {
+            let _ = reader.close();
+            self.open_files = self.open_files.saturating_sub(1);
+        }
+        result.map(Some)
     }
 }
 
@@ -2534,6 +3172,229 @@ mod tests {
             out.image_creation_date.as_deref(),
             Some("01/01/2000 00:00:00:000")
         );
+    }
+
+    /// Minimal MetaMorph STK writer for regression tests: one uncompressed
+    /// 8-bit strip holding `planes` contiguous 4x3 planes, then UIC2/UIC3/UIC4
+    /// (optional absolute Z and stage labels), UIC1 and an optional
+    /// ImageDescription, with the IFD last.
+    fn build_stk(
+        path: &Path,
+        planes: usize,
+        absz: Option<&[f64]>,
+        labels: Option<&[&str]>,
+        stamps: Option<&[(i32, i32)]>,
+        desc: Option<&str>,
+    ) {
+        let (w, h) = (4usize, 3usize);
+        let rat = |v: f64| {
+            let mut b = ((v * 1000.0).round() as i32).to_le_bytes().to_vec();
+            b.extend_from_slice(&1000i32.to_le_bytes());
+            b
+        };
+        let pix: Vec<u8> = (0..planes * w * h).map(|i| (i * 7 + 3) as u8).collect();
+        let blob_off = 8 + pix.len();
+        let mut blobs: Vec<u8> = Vec::new();
+        let mut add = |blobs: &mut Vec<u8>, b: &[u8]| {
+            if blobs.len() % 2 == 1 {
+                blobs.push(0);
+            }
+            let off = blob_off + blobs.len();
+            blobs.extend_from_slice(b);
+            off as u32
+        };
+        let mut uic2 = Vec::new();
+        for p in 0..planes {
+            uic2.extend(rat(0.0));
+            let (d, t) = stamps.map(|s| s[p]).unwrap_or((2456000, 1000 * p as i32));
+            for v in [d, t, 0, 0] {
+                uic2.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let uic2_off = add(&mut blobs, &uic2);
+        let uic3: Vec<u8> = (0..planes).flat_map(|_| [0u8, 0, 0, 0, 1, 0, 0, 0]).collect();
+        let uic3_off = add(&mut blobs, &uic3);
+        let mut uic4 = Vec::new();
+        if let Some(labels) = labels {
+            uic4.extend_from_slice(&37i16.to_le_bytes());
+            for l in labels {
+                uic4.extend_from_slice(&(l.len() as i32).to_le_bytes());
+                uic4.extend_from_slice(l.as_bytes());
+            }
+        }
+        if let Some(absz) = absz {
+            uic4.extend_from_slice(&40i16.to_le_bytes());
+            for z in absz {
+                uic4.extend(rat(*z));
+            }
+        }
+        uic4.extend_from_slice(&0i16.to_le_bytes());
+        let uic4_off = add(&mut blobs, &uic4);
+        let uic1: Vec<u8> = [1i32, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let uic1_off = add(&mut blobs, &uic1);
+        let sw = b"MetaMorph 7.8\0";
+        let sw_off = add(&mut blobs, sw);
+        let desc_bytes = desc.map(|d| format!("{d}\0").into_bytes());
+        let desc_off = desc_bytes.as_ref().map(|d| add(&mut blobs, d));
+        if blobs.len() % 2 == 1 {
+            blobs.push(0);
+        }
+        let ifd_off = (blob_off + blobs.len()) as u32;
+        let mut entries: Vec<(u16, u16, u32, u32)> = vec![
+            (256, 3, 1, w as u32),
+            (257, 3, 1, h as u32),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+        ];
+        if let (Some(d), Some(o)) = (&desc_bytes, desc_off) {
+            entries.push((270, 2, d.len() as u32, o));
+        }
+        entries.extend([
+            (273, 4, 1, 8),
+            (277, 3, 1, 1),
+            (278, 3, 1, h as u32),
+            (279, 4, 1, (w * h) as u32),
+            (305, 2, sw.len() as u32, sw_off),
+            (33628, 4, 1, uic1_off),
+            (33629, 5, planes as u32, uic2_off),
+            (33630, 5, planes as u32, uic3_off),
+            (33631, 4, planes as u32, uic4_off),
+        ]);
+        let mut out = b"II*\0".to_vec();
+        out.extend_from_slice(&ifd_off.to_le_bytes());
+        out.extend_from_slice(&pix);
+        out.extend_from_slice(&blobs);
+        out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, value) in entries {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&ty.to_le_bytes());
+            out.extend_from_slice(&count.to_le_bytes());
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(path, out).unwrap();
+    }
+
+    fn stk_test_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("bf_mm_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn metamorph_unique_absolute_z_makes_planes_focal_planes() {
+        // Java readRationals(UIC4 40): all-distinct absolute Z -> sizeZ = mmPlanes.
+        let dir = stk_test_dir("absz");
+        let path = dir.join("a.stk");
+        build_stk(&path, 4, Some(&[1.0, 2.0, 3.0, 4.0]), None, None, None);
+        let mut r = MetamorphReader::new();
+        r.set_id(&path).unwrap();
+        let m = r.metadata();
+        assert_eq!((m.size_z, m.size_c, m.size_t), (4, 1, 1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metamorph_plane_delta_t_and_comment_exposure() {
+        // Java: deltaT = (stamp[p] - stamp[0]) / 1000 from UIC2 julian/ms, and
+        // "Exposure: 150 ms" in the comment -> exposure 0.15 s on each plane.
+        let dir = stk_test_dir("deltat");
+        let path = dir.join("b.stk");
+        let stamps = [(2456000, 1000), (2456000, 2500), (2456000, 4000), (2456001, 100)];
+        build_stk(&path, 4, None, None, Some(&stamps), Some("Exposure: 150 ms\r\nsome text"));
+        let mut r = MetamorphReader::new();
+        r.set_id(&path).unwrap();
+        let ome = r.ome_metadata().unwrap();
+        let planes = &ome.images[0].planes;
+        assert_eq!(planes[1].delta_t, Some(1.5));
+        assert!((planes[3].delta_t.unwrap() - 86399.1).abs() < 1e-6);
+        assert_eq!(planes[2].exposure_time, Some(0.15));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metamorph_uic_bytes_skip_pixel_data() {
+        // The UIC/IFD parse must not read the pixel strips (Java reads tags via
+        // a random-access stream); the contiguous STK planes stay zeroed.
+        let dir = stk_test_dir("uicbytes");
+        let path = dir.join("c.stk");
+        build_stk(&path, 3, None, None, None, None);
+        let data = read_uic_bytes(&path).unwrap();
+        let full = std::fs::read(&path).unwrap();
+        assert_eq!(data.len(), full.len());
+        assert!(data[8..8 + 3 * 12].iter().all(|&b| b == 0));
+        assert_eq!(&data[8 + 3 * 12..], &full[8 + 3 * 12..]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metamorph_well_stage_labels_split_stk_into_plate_series() {
+        // Java initFile "check stage labels for plate data": one series per
+        // plane/well, plus a Plate with real rows/columns.
+        let dir = stk_test_dir("hcs");
+        let path = dir.join("g.stk");
+        let labels = ["Scan 1: A1, Site 1", "Scan 1: A2, Site 1", "Scan 1: B1, Site 1", "Scan 1: B2, Site 1"];
+        build_stk(&path, 4, None, Some(&labels), None, None);
+        let mut r = MetamorphReader::new();
+        r.set_id(&path).unwrap();
+        assert_eq!(r.series_count(), 4);
+        assert_eq!(r.metadata().image_count, 1);
+        r.set_series(3).unwrap();
+        let px = r.open_bytes(0).unwrap();
+        assert_eq!(px, (36..48).map(|i: usize| (i * 7 + 3) as u8).collect::<Vec<_>>());
+        let ome = r.ome_metadata().unwrap();
+        assert_eq!(ome.plates.len(), 1);
+        assert_eq!(ome.plates[0].rows, 2);
+        assert_eq!(ome.plates[0].columns, 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metamorph_nd_series_use_real_metadata_and_cached_readers() {
+        // Java .nd: no fabricated physical size/objective, channel names from
+        // WaveName, no Plate for non-well stage names, and constituent STK
+        // readers are reused across planes (stkReaders) instead of re-opened.
+        let dir = stk_test_dir("nd");
+        let nd = "\"NDInfoFile\", Version 1.0\r\n\"DoTimelapse\", TRUE\r\n\"NTimePoints\", 2\r\n\
+            \"DoStage\", TRUE\r\n\"NStagePositions\", 2\r\n\"Stage1\", \"left\"\r\n\"Stage2\", \"right\"\r\n\
+            \"DoWave\", TRUE\r\n\"NWavelengths\", 2\r\n\"WaveName1\", \"GFP\"\r\n\"WaveDoZ1\", TRUE\r\n\
+            \"WaveName2\", \"RFP\"\r\n\"WaveDoZ2\", TRUE\r\n\"DoZSeries\", TRUE\r\n\"NZSteps\", 3\r\n\
+            \"WaveInFileName\", TRUE\r\n\"EndFile\"\r\n";
+        std::fs::write(dir.join("exp.nd"), nd).unwrap();
+        for t in 1..=2 {
+            for s in 1..=2 {
+                for (w, wn) in [(1, "GFP"), (2, "RFP")] {
+                    build_stk(&dir.join(format!("exp_w{w}{wn}_s{s}_t{t}.STK")), 3, None, None, None, None);
+                }
+            }
+        }
+        let mut r = MetamorphReader::new();
+        r.set_id(&dir.join("exp.nd")).unwrap();
+        assert_eq!(r.series_count(), 2);
+        let m = r.metadata();
+        assert_eq!((m.size_z, m.size_c, m.size_t), (3, 2, 2));
+        for p in 0..m.image_count {
+            r.open_bytes(p).unwrap();
+        }
+        assert!(r.open_files <= 1, "constituent readers must be cached/closed");
+        let ome = r.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.physical_size_x, None);
+        assert_eq!(img.channels[0].name.as_deref(), Some("GFP"));
+        assert_eq!(img.channels[1].name.as_deref(), Some("RFP"));
+        assert!(ome.plates.is_empty());
+        assert!(ome.instruments.iter().all(|i| i.objectives.is_empty()));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metamorph_rational_zero_denominator_is_double_max() {
+        // TiffRational.doubleValue(): denominator 0 -> Double.MAX_VALUE.
+        let mut buf = 5i32.to_le_bytes().to_vec();
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        assert_eq!(read_rational_at(&buf, 0, true), Some(f64::MAX));
     }
 
     #[test]

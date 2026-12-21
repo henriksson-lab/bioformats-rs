@@ -272,6 +272,9 @@ impl LifReader {
             .filter(|n| *n >= 0)
             .ok_or_else(|| BioFormatsError::Format("Invalid LIF XML length".into()))?
             as usize;
+        if xml_bytes as u64 > self.file_len - 13 {
+            return Err(BioFormatsError::Format("LIF XML extends past EOF".into()));
+        }
         let mut xml_buf = vec![0; xml_bytes];
         file.read_exact(&mut xml_buf).map_err(BioFormatsError::Io)?;
         let xml = decode_utf16le(&xml_buf);
@@ -2033,6 +2036,7 @@ fn translate_image(dom: &Dom, img: usize) -> Result<SeriesInfo> {
     let mut tile_count: u32 = 1;
     let mut tile_bytes_inc: u64 = 0;
     let mut extras: u64 = 1;
+    let mut extras_stride: Option<u64> = None;
     let mut size_z: u32 = 0;
     let mut size_t: u32 = 0;
     let mut size_x: u32 = 0;
@@ -2132,17 +2136,31 @@ fn translate_image(dom: &Dom, img: usize) -> Result<SeriesInfo> {
             }
             _ => {
                 extras = extras.saturating_mul(len.max(1) as u64);
+                // Java reads plane `no` at `no * planeSize`, so the folded
+                // extra axis is addressed by its own (first) BytesInc.
+                if len > 1 && extras_stride.is_none() {
+                    extras_stride = Some(n_bytes);
+                }
             }
         }
     }
 
+    // Java: `if (ms.sizeZ == 1) sizeZ = extras; else if (ms.sizeT == 0)
+    // sizeT = extras; else sizeT *= extras;` -- CoreMetadata sizes start at 0,
+    // so with no Z dimension the extra axis (e.g. lambda) becomes T.
     if extras > 1 {
-        if size_z <= 1 {
+        if size_z == 1 {
             size_z = extras as u32;
+            z_stride = extras_stride;
         } else if size_t == 0 {
             size_t = extras as u32;
+            t_stride = extras_stride;
         } else {
             size_t = size_t.saturating_mul(extras as u32);
+            if size_t == extras as u32 {
+                // sizeT was 1: the extra axis alone spans T.
+                t_stride = extras_stride;
+            }
         }
     }
 
@@ -4539,6 +4557,46 @@ mod tests {
         let mut reader = LifReader::new();
         assert!(reader.set_id(&path).is_err());
         let _ = std::fs::remove_file(path);
+    }
+
+    fn synthetic_extra_dim_lif_bytes(dims: &str, payload_len: usize) -> Vec<u8> {
+        let xml = format!(r#"<LMSDataContainerHeader><Element Name="Experiment"><Element Name="Scan"><Memory MemoryBlockID="Mem1"/><Data><Image Name="Image A"><ImageDescription><Channels><ChannelDescription BytesInc="0" LUTName="Gray"/></Channels><Dimensions>{dims}</Dimensions></ImageDescription></Image></Data></Element></Element></LMSDataContainerHeader>"#);
+        let xml = utf16le(&xml);
+        let mut bytes = vec![0x70, 0, 0, 0x70, 0, 0, 0, 0, 0x2a];
+        bytes.extend_from_slice(&((xml.len() / 2) as i32).to_le_bytes());
+        bytes.extend_from_slice(&xml);
+        let payload: Vec<u8> = (0..payload_len).map(|v| v as u8).collect();
+        append_lif_memory_block(&mut bytes, "Mem1", &payload);
+        bytes
+    }
+
+    #[test]
+    fn extra_dimension_folds_into_t_without_z_and_is_readable_like_java() {
+        // Java LIFReader (sizeZ starts at 0): XY + lambda(3) -> Z=1, T=3,
+        // XYZCT; XY + Z(2) + lambda(3) -> Z=2, T=3; XY + T(2) + lambda(3) -> T=6.
+        let cases = [
+            (r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="12"/>"#, 36usize, 1u32, 3u32),
+            (r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="3" NumberOfElements="2" BytesInc="12"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="24"/>"#, 72, 2, 3),
+            (r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="4" NumberOfElements="2" BytesInc="12"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="24"/>"#, 72, 1, 6),
+        ];
+        for (i, (dims, len, z, t)) in cases.into_iter().enumerate() {
+            let path = temp_lif_path(&format!("extra_dim_{i}"));
+            std::fs::write(&path, synthetic_extra_dim_lif_bytes(dims, len)).unwrap();
+            let mut reader = LifReader::new();
+            reader.set_id(&path).unwrap();
+            let meta = reader.metadata().clone();
+            assert_eq!((meta.size_z, meta.size_t), (z, t), "case {i}");
+            assert_eq!(meta.image_count as usize, len / 12, "case {i}");
+            // Java reads plane `no` at `no * planeSize`.
+            for plane in 0..meta.image_count {
+                let px = reader.open_bytes(plane).unwrap();
+                let expected: Vec<u8> = (plane as usize * 12..plane as usize * 12 + 12)
+                    .map(|v| v as u8)
+                    .collect();
+                assert_eq!(px, expected, "case {i} plane {plane}");
+            }
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

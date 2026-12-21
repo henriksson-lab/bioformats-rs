@@ -732,11 +732,10 @@ impl Fv1000Reader {
             }
         }
 
+        // Java: `if (tiffs.size() != getImageCount()) ms0.imageCount = tiffs.size();`
+        // (a .pty whose DataName is a preview contributes no TIFF).
         if tiffs.len() != image_count {
-            return Err(BioFormatsError::Format(format!(
-                "OIF/OIB: referenced {image_count} PTY plane(s) but resolved {} TIFF plane(s)",
-                tiffs.len()
-            )));
+            image_count = tiffs.len();
         }
         if tiffs.is_empty() {
             return Err(BioFormatsError::UnsupportedFormat(
@@ -1016,9 +1015,10 @@ impl Fv1000Reader {
                 };
                 let mut tmp = std::env::temp_dir();
                 tmp.push(format!(
-                    "bioformats_oib_{}_{}.tif",
+                    "bioformats_oib_{}_{}_{}.tif",
                     std::process::id(),
-                    plane_index
+                    plane_index,
+                    rand_suffix(&bytes)
                 ));
                 std::fs::write(&tmp, &bytes).map_err(BioFormatsError::Io)?;
                 let mut reader = TiffReader::new();
@@ -1183,7 +1183,7 @@ fn find_oif_for_entry(path: &Path) -> Option<PathBuf> {
 /// Probe a TIFF held in memory: returns (pixel_type, little_endian, rgb, bits).
 fn probe_tiff(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16)> {
     let mut tmp = std::env::temp_dir();
-    tmp.push(format!("bioformats_oib_probe_{}.tif", rand_suffix(bytes)));
+    tmp.push(format!("bioformats_oib_probe_{}_{}.tif", std::process::id(), rand_suffix(bytes)));
     std::fs::write(&tmp, bytes).ok()?;
     let mut r = TiffReader::new();
     let res = r.set_id(&tmp).ok().map(|_| {
@@ -1202,7 +1202,7 @@ fn probe_tiff(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16)> {
 /// Probe a TIFF for dimensions only: (pt, le, rgb, bits, width, height).
 fn probe_tiff_dims(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16, u32, u32)> {
     let mut tmp = std::env::temp_dir();
-    tmp.push(format!("bioformats_oib_dims_{}.tif", rand_suffix(bytes)));
+    tmp.push(format!("bioformats_oib_dims_{}_{}.tif", std::process::id(), rand_suffix(bytes)));
     std::fs::write(&tmp, bytes).ok()?;
     let mut r = TiffReader::new();
     let res = r.set_id(&tmp).ok().map(|_| {
@@ -1220,15 +1220,14 @@ fn probe_tiff_dims(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16, u32, u32
     res
 }
 
-fn rand_suffix(bytes: &[u8]) -> u64 {
-    // cheap, deterministic-ish unique suffix
-    let pid = std::process::id() as u64;
-    let len = bytes.len() as u64;
-    let h = bytes
-        .iter()
-        .take(16)
-        .fold(0u64, |a, &b| a.wrapping_mul(31).wrapping_add(b as u64));
-    pid ^ (len << 16) ^ h
+/// Unique temp-file suffix for the OIB stream -> `TiffReader` path adapter
+/// (Java parses the POI document stream in memory). A per-process counter keeps
+/// concurrent readers (other threads, other OIB files) from overwriting or
+/// deleting each other's temp TIFFs; a content hash did not, because the TIFF
+/// streams of one OIB usually share identical headers and lengths.
+fn rand_suffix(_bytes: &[u8]) -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn fv1000_plane_channel(meta: &ImageMetadata, plane_index: u32) -> u32 {
@@ -1710,6 +1709,10 @@ impl TileHelper {
 pub struct OlympusTileReader {
     current_id: Option<PathBuf>,
     helper_reader: Option<TileHelper>,
+    /// The helper's Java `currentId`: `FormatReader.setId` is a no-op when the
+    /// id is unchanged, so repeated `openBytes` on one tile does not re-run the
+    /// helper's `initFile`.
+    helper_current_id: Option<String>,
     tiles: Vec<Tile>,
     all_pixels_files: Option<Vec<String>>,
     extra_files: Vec<String>,
@@ -1726,6 +1729,7 @@ impl OlympusTileReader {
         OlympusTileReader {
             current_id: None,
             helper_reader: None,
+            helper_current_id: None,
             tiles: Vec::new(),
             all_pixels_files: None,
             extra_files: Vec::new(),
@@ -1764,7 +1768,11 @@ impl OlympusTileReader {
             .helper_reader
             .as_mut()
             .ok_or_else(|| BioFormatsError::Format("Olympus .omp2info: no helper reader".into()))?;
-        helper.set_id(&first_file)?;
+        if self.helper_current_id.as_deref() != Some(first_file.as_str()) {
+            self.helper_current_id = None;
+            helper.set_id(&first_file)?;
+            self.helper_current_id = Some(first_file.clone());
+        }
 
         // CoreMetadata copied from helper, with sizeX/sizeY grown to cover tiles.
         let mut ms = helper.metadata().clone();
@@ -1887,7 +1895,9 @@ impl OlympusTileReader {
                 }
 
                 let helper = self.helper_reader.as_mut().unwrap();
+                self.helper_current_id = None;
                 helper.set_id(&tile_file)?;
+                self.helper_current_id = Some(tile_file.clone());
 
                 let helper_meta = helper.metadata().clone();
                 let width_with_overlaps = helper_meta.size_x as i64 * cols;
@@ -1927,7 +1937,11 @@ impl OlympusTileReader {
                     adjust_height -= diff_y / (rows - 1);
                 }
             } else if let Some(helper) = self.helper_reader.as_mut() {
-                helper.set_id(&tile_file)?;
+                if self.helper_current_id.as_deref() != Some(tile_file.as_str()) {
+                    self.helper_current_id = None;
+                    helper.set_id(&tile_file)?;
+                    self.helper_current_id = Some(tile_file.clone());
+                }
             }
 
             let helper = self.helper_reader.as_mut().unwrap();
@@ -1968,6 +1982,7 @@ impl OlympusTileReader {
         }
         if let Some(helper) = self.helper_reader.as_mut() {
             helper.close()?;
+            self.helper_current_id = None;
         }
 
         if let Some(stage) = &stage {
@@ -2202,6 +2217,7 @@ impl FormatReader for OlympusTileReader {
             helper.close()?;
         }
         self.helper_reader = None;
+        self.helper_current_id = None;
         self.tiles.clear();
         self.all_pixels_files = None;
         self.extra_files.clear();
@@ -2262,9 +2278,13 @@ impl FormatReader for OlympusTileReader {
                         break;
                     }
                 };
-                if let Err(e) = helper.set_id(&t.file) {
-                    result = Err(e);
-                    break;
+                if self.helper_current_id.as_deref() != Some(t.file.as_str()) {
+                    self.helper_current_id = None;
+                    if let Err(e) = helper.set_id(&t.file) {
+                        result = Err(e);
+                        break;
+                    }
+                    self.helper_current_id = Some(t.file.clone());
                 }
 
                 let intersection = t.region.intersection(&image_region);
@@ -2581,6 +2601,44 @@ mod tests {
     }
 
     #[test]
+    fn oib_concurrent_readers_do_not_share_temp_tiffs() {
+        // The OIB stream -> TiffReader adapter writes each plane to a temp
+        // file. Names keyed only by (pid, plane) let concurrent readers clobber
+        // and delete each other's files.
+        let oib = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/oib/cry11_colocalization.oib");
+        if !oib.exists() {
+            eprintln!("SKIP {} (not downloaded)", oib.display());
+            return;
+        }
+        let mut reference = Fv1000Reader::new();
+        reference.set_id(&oib).unwrap();
+        let expected: Vec<Vec<u8>> = (0..reference.metadata().image_count)
+            .map(|p| reference.open_bytes(p).unwrap())
+            .collect();
+        let expected = std::sync::Arc::new(expected);
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let oib = oib.clone();
+                let expected = expected.clone();
+                std::thread::spawn(move || {
+                    let mut reader = Fv1000Reader::new();
+                    reader.set_id(&oib).unwrap();
+                    for _ in 0..3 {
+                        for (p, want) in expected.iter().enumerate() {
+                            let got = reader.open_bytes(p as u32).unwrap();
+                            assert!(got == *want, "plane {p} differs");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
     fn oif_missing_physical_tiff_page_returns_blank_like_java() {
         let root = temp_path("repeat_plane.oif");
         let companion = root.with_file_name(format!(
@@ -2619,6 +2677,45 @@ mod tests {
         let _ = std::fs::remove_file(root);
         let _ = std::fs::remove_file(pty);
         let _ = std::fs::remove_file(tiff);
+        let _ = std::fs::remove_dir(companion);
+    }
+
+    #[test]
+    fn oif_preview_data_name_reduces_image_count_like_java() {
+        // Java: a .pty whose DataName is a preview ("-R" + 7 chars) adds no
+        // TIFF, then `imageCount = tiffs.size()`. Java 8.5 ImageInfo opens this
+        // layout with Image count = 1; Rust used to reject it.
+        let root = temp_path("preview_dataname.oif");
+        let companion = root.with_file_name(format!(
+            "{}.files",
+            root.file_stem().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&companion).unwrap();
+        let tiff = companion.join("plane0.tif");
+        let mut tiff_meta = ImageMetadata::default();
+        tiff_meta.size_x = 2;
+        tiff_meta.size_y = 2;
+        tiff_meta.pixel_type = PixelType::Uint8;
+        tiff_meta.image_count = 1;
+        ImageWriter::save(&tiff, &tiff_meta, &[vec![1, 2, 3, 4]]).unwrap();
+        let pty0 = companion.join("plane0.pty");
+        let pty1 = companion.join("plane1.pty");
+        std::fs::write(&pty0, "[File Info]\nDataName=plane0.tif\n").unwrap();
+        std::fs::write(&pty1, "[File Info]\nDataName=img-R001.tif\n").unwrap();
+        std::fs::write(
+            &root,
+            "[ProfileSaveInfo]\nIniFileName0=plane0.pty\nIniFileName1=plane1.pty\n[Axis 0 Parameters Common]\nAxisCode=X\nMaxSize=2\n[Axis 1 Parameters Common]\nAxisCode=Y\nMaxSize=2\n[Axis 2 Parameters Common]\nAxisCode=C\nMaxSize=1\n[Axis 3 Parameters Common]\nAxisCode=Z\nMaxSize=1\n[Reference Image Parameter]\nImageDepth=1\nValidBitCounts=8\n",
+        )
+        .unwrap();
+
+        let mut reader = Fv1000Reader::new();
+        reader.set_id(&root).unwrap();
+        assert_eq!(reader.metadata().image_count, 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
+
+        for f in [&root, &pty0, &pty1, &tiff] {
+            let _ = std::fs::remove_file(f);
+        }
         let _ = std::fs::remove_dir(companion);
     }
 
@@ -2827,6 +2924,17 @@ mod tests {
                 assert_eq!(buf[row * 8 + col], expected, "pixel ({col},{row}) mismatch");
             }
         }
+
+        // Java FormatReader.setId is a no-op for an unchanged id: repeated reads
+        // inside one tile must not re-initialise the helper. Prove it by
+        // removing the tile file; the already-open helper still serves it.
+        let tile1_name = tile1.to_string_lossy().to_string();
+        assert_eq!(reader.helper_current_id.as_deref(), Some(tile1_name.as_str()));
+        let tile1_bytes = std::fs::read(&tile1).unwrap();
+        std::fs::remove_file(&tile1).unwrap();
+        let crop = reader.open_bytes_region(0, 5, 1, 2, 2);
+        std::fs::write(&tile1, &tile1_bytes).unwrap();
+        assert_eq!(crop.unwrap(), vec![20; 4]);
 
         let _ = std::fs::remove_file(&root);
         let _ = std::fs::remove_file(&tile0);

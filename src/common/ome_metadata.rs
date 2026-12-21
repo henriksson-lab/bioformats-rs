@@ -4665,11 +4665,16 @@ pub fn get_physical_size(value: f64, unit: Option<&str>) -> Option<(f64, Option<
         return None;
     }
     match unit {
-        Some(unit @ ("pixel" | "reference frame")) => Some((value, Some(unit.to_string()))),
+        // Java FormatTools.getPhysicalSize returns null for any non-positive
+        // value once a unit is given; only the unit-less form (used for stage
+        // coordinates here) may be negative.
+        Some(unit @ ("pixel" | "reference frame")) => {
+            (value > 0.0).then(|| (value, Some(unit.to_string())))
+        }
         Some(unit) => {
             // Conversion itself can overflow or underflow a finite input.
             let size = microns_per_unit(unit).map_or(value, |m| value * m);
-            (size != 0.0 && size.is_finite()).then_some((size, None))
+            (size > 0.0 && size.is_finite()).then_some((size, None))
         }
         None => Some((value, None)),
     }
@@ -5330,6 +5335,9 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         assert_eq!(get_physical_size(f64::from_bits(1), Some("nm")), None);
         // Stage coordinates also use this helper and may be negative.
         assert_eq!(get_physical_size(-2.0, None), Some((-2.0, None)));
+        // With a unit, Java returns null for non-positive sizes.
+        assert_eq!(get_physical_size(-0.5, Some("µm")), None);
+        assert_eq!(get_physical_size(-0.5, Some("pixel")), None);
     }
 
     #[test]

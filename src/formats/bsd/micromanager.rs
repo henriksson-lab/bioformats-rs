@@ -1306,6 +1306,10 @@ pub struct MicromanagerReader {
     meta_path: Option<PathBuf>,
     positions: Vec<Position>,
     series: usize,
+    /// Java `tiffReader`: kept open between planes. Java's `setId` is a no-op
+    /// when the file is already current, so multi-page MMStack files are not
+    /// re-parsed for every plane.
+    tiff_reader: Option<(PathBuf, TiffReader)>,
 }
 
 impl MicromanagerReader {
@@ -1314,6 +1318,7 @@ impl MicromanagerReader {
             meta_path: None,
             positions: Vec::new(),
             series: 0,
+            tiff_reader: None,
         }
     }
 }
@@ -1367,6 +1372,7 @@ impl FormatReader for MicromanagerReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        self.close()?;
         let metadata_entry = micro_manager_metadata_entry(path);
         let position_files = discover_positions(&metadata_entry);
         let mut positions = Vec::with_capacity(position_files.len());
@@ -1388,6 +1394,7 @@ impl FormatReader for MicromanagerReader {
         self.meta_path = None;
         self.positions.clear();
         self.series = 0;
+        self.tiff_reader = None;
         Ok(())
     }
 
@@ -1440,8 +1447,13 @@ impl FormatReader for MicromanagerReader {
                 pos.plane_byte_count(pos.meta.size_x, pos.meta.size_y)?
             ]);
         }
-        let mut r = TiffReader::new();
-        r.set_id(&file)?;
+        if self.tiff_reader.as_ref().is_none_or(|(current, _)| *current != file) {
+            self.tiff_reader = None;
+            let mut r = TiffReader::new();
+            r.set_id(&file)?;
+            self.tiff_reader = Some((file, r));
+        }
+        let r = &mut self.tiff_reader.as_mut().ok_or(BioFormatsError::NotInitialized)?.1;
         let inner_count = r.metadata().image_count.max(1);
         let inner_idx = plane_index % inner_count;
         r.open_bytes(inner_idx)
@@ -1468,8 +1480,13 @@ impl FormatReader for MicromanagerReader {
         if !file.exists() {
             return Ok(vec![0; pos.plane_byte_count(w, h)?]);
         }
-        let mut r = TiffReader::new();
-        r.set_id(&file)?;
+        if self.tiff_reader.as_ref().is_none_or(|(current, _)| *current != file) {
+            self.tiff_reader = None;
+            let mut r = TiffReader::new();
+            r.set_id(&file)?;
+            self.tiff_reader = Some((file, r));
+        }
+        let r = &mut self.tiff_reader.as_mut().ok_or(BioFormatsError::NotInitialized)?.1;
         let inner_count = r.metadata().image_count.max(1);
         let inner_idx = plane_index % inner_count;
         r.open_bytes_region(inner_idx, x, y, w, h)

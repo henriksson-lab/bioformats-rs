@@ -117,6 +117,10 @@ pub struct PerkinElmerReader {
     /// Channel wavelengths parsed from HTML Exposure entries. Java `emWaves`/`exWaves`.
     em_waves: Vec<f64>,
     ex_waves: Vec<f64>,
+    /// HTML exposure times in seconds (Java `exposureTimes`).
+    exposure_times: Vec<f64>,
+    /// HTML slice Z positions (Java `zPositions`).
+    z_positions: Vec<f64>,
 }
 
 impl PerkinElmerReader {
@@ -140,6 +144,8 @@ impl PerkinElmerReader {
             origin_z: 0.0,
             em_waves: Vec::new(),
             ex_waves: Vec::new(),
+            exposure_times: Vec::new(),
+            z_positions: Vec::new(),
         }
     }
 }
@@ -217,6 +223,10 @@ struct PeMeta {
     origin_z: f64,
     em_waves: Vec<f64>,
     ex_waves: Vec<f64>,
+    /// HTML "Exposure" values in seconds (Java `exposureTimes`).
+    exposure_times: Vec<f64>,
+    /// HTML "Slice Z positions" (Java `zPositions`).
+    z_positions: Vec<f64>,
     metadata: HashMap<String, MetadataValue>,
 }
 
@@ -240,6 +250,8 @@ impl Default for PeMeta {
             origin_z: 0.0,
             em_waves: Vec::new(),
             ex_waves: Vec::new(),
+            exposure_times: Vec::new(),
+            z_positions: Vec::new(),
             metadata: HashMap::new(),
         }
     }
@@ -347,24 +359,77 @@ fn pe_parse_tim(m: &mut PeMeta, content: &str) {
     }
 }
 
-/// Parse the `.htm` header, which defines the Experiment details (Wavelengths,
-/// Frames, Slices). Tokens are split on tags/whitespace.
+/// The `.htm` pass of Java `initFile`: split on HTML_REGEX, blank tokens that
+/// still contain a tag, then walk (key, value) pairs; "Exposure" tokens carry
+/// the per-channel exposure and wavelengths, and "Slice Z positions" is
+/// followed by the Z positions.
 fn pe_parse_htm(m: &mut PeMeta, content: &str) {
-    // Split on HTML tags and surrounding whitespace, similar to Java's
-    // HTML_REGEX. Tokens containing '<' are blanked.
+    const HTML_REGEX: [&str; 14] = [
+        "<p>", "</p>", "<br>", "<hr>", "<b>", "</b>", "<HTML>", "<HEAD>", "</HTML>",
+        "</HEAD>", "<h1>", "</h1>", "<HR>", "</body>",
+    ];
+    // Adapter for Java String.split(HTML_REGEX): split at every alternative,
+    // dropping trailing empty strings.
     let mut tokens: Vec<String> = Vec::new();
-    for part in content.split(['<', '>']) {
-        let trimmed = part.trim();
-        tokens.push(trimmed.to_string());
-    }
-    let mut j = 0;
-    while j + 1 < tokens.len() {
-        let key = tokens[j].trim().to_string();
-        let value = tokens[j + 1].trim().to_string();
-        if key.contains("Exposure") {
-            pe_parse_exposure_wavelengths(m, &key);
+    let mut rest = content;
+    loop {
+        let next = HTML_REGEX
+            .iter()
+            .filter_map(|d| rest.find(d).map(|i| (i, d.len())))
+            .min_by_key(|(i, _)| *i);
+        match next {
+            Some((i, len)) => {
+                tokens.push(rest[..i].to_string());
+                rest = &rest[i + len..];
+            }
+            None => {
+                tokens.push(rest.to_string());
+                break;
+            }
         }
-        if !key.is_empty() {
+    }
+    while tokens.last().is_some_and(|t| t.is_empty()) {
+        tokens.pop();
+    }
+
+    for token in tokens.iter_mut() {
+        if token.contains('<') {
+            token.clear();
+        }
+    }
+
+    let mut j: isize = 0;
+    while (j as usize) + 1 < tokens.len() {
+        let ju = j as usize;
+        if tokens[ju].contains("Exposure") {
+            let token = tokens[ju].clone();
+            if let Some(c) = token.chars().nth(13) {
+                m.metadata
+                    .insert(format!("Camera Data {c}"), MetadataValue::String(token.clone()));
+            }
+            let ndx = token.find("Exposure").unwrap() + 9;
+            if let Some(end) = token.get(ndx..).and_then(|t| t.find(' ')) {
+                let mut exposure = token[ndx..ndx + end].trim();
+                if let Some(stripped) = exposure.strip_suffix(',') {
+                    exposure = stripped;
+                }
+                if let Ok(v) = exposure.parse::<f64>() {
+                    m.exposure_times.push(v / 1000.0);
+                }
+            }
+            pe_parse_exposure_wavelengths(m, &token);
+            j -= 1;
+        } else if tokens[ju + 1].trim() == "Slice Z positions" {
+            for token in &tokens[ju + 2..] {
+                if !token.trim().is_empty() {
+                    if let Ok(z) = token.trim().replace(',', ".").parse::<f64>() {
+                        m.z_positions.push(z);
+                    }
+                }
+            }
+        } else if !tokens[ju].trim().is_empty() {
+            let key = tokens[ju].trim().to_string();
+            let value = tokens[ju + 1].trim().to_string();
             pe_parse_key_value(m, &key, &value);
         }
         j += 2;
@@ -881,6 +946,8 @@ impl FormatReader for PerkinElmerReader {
         self.origin_z = m.origin_z;
         self.em_waves = m.em_waves.clone();
         self.ex_waves = m.ex_waves.clone();
+        self.exposure_times = m.exposure_times.clone();
+        self.z_positions = m.z_positions.clone();
 
         let meta = ImageMetadata {
             size_x,
@@ -931,6 +998,8 @@ impl FormatReader for PerkinElmerReader {
         self.origin_z = 0.0;
         self.em_waves.clear();
         self.ex_waves.clear();
+        self.exposure_times.clear();
+        self.z_positions.clear();
         if self.tiff_loaded {
             let _ = self.tiff_reader.close();
             self.tiff_loaded = false;
@@ -1085,37 +1154,33 @@ impl FormatReader for PerkinElmerReader {
             _ => None,
         };
 
-        // originX/Y/Z -> per-plane StagePosition (Java initFile, line 665-677).
-        // Java writes the same origin onto every plane.
-        let has_origin = self.origin_x != 0.0 || self.origin_y != 0.0 || self.origin_z != 0.0;
-        if has_origin || seconds_per_plane.is_some() {
-            let c_size = meta.size_c.max(1);
-            let z_size = meta.size_z.max(1);
-            if img.planes.is_empty() {
-                for i in 0..meta.image_count {
-                    img.planes.push(OmePlane {
-                        the_z: (i / c_size) % z_size,
-                        the_c: i % c_size,
-                        the_t: i / (c_size * z_size),
-                        ..Default::default()
-                    });
-                }
-            }
-            for (i, plane) in img.planes.iter_mut().enumerate() {
-                if has_origin {
-                    plane.position_x = Some(self.origin_x);
-                    plane.position_y = Some(self.origin_y);
-                    plane.position_z = Some(self.origin_z);
+        // Java initFile plane loop (XYCTZ): DeltaT i * secondsPerPlane, the
+        // channel's HTML exposure, and the slice's HTML Z position (X/Y 0).
+        let c_size = meta.size_c.max(1);
+        let c_size = if meta.is_rgb { 1 } else { c_size };
+        let t_size = meta.size_t.max(1);
+        img.planes = (0..meta.image_count)
+            .map(|i| {
+                let (z, c, t) = (i / (c_size * t_size), i % c_size, (i / c_size) % t_size);
+                let position_z = self.z_positions.get(z as usize).copied();
+                let position = position_z.map(|_| 0.0);
+                OmePlane {
+                    the_z: z,
+                    the_c: c,
+                    the_t: t,
+                    delta_t: Some(i as f64 * seconds_per_plane.unwrap_or(0.0)),
+                    exposure_time: self.exposure_times.get(c as usize).copied(),
+                    position_x: position,
+                    position_y: position,
+                    position_z,
                     // PerkinElmerReader: new Length(..., UNITS.REFERENCEFRAME)
-                    plane.position_x_unit = Some("reference frame".to_string());
-                    plane.position_y_unit = Some("reference frame".to_string());
-                    plane.position_z_unit = Some("reference frame".to_string());
+                    position_x_unit: position.map(|_| "reference frame".to_string()),
+                    position_y_unit: position.map(|_| "reference frame".to_string()),
+                    position_z_unit: position.map(|_| "reference frame".to_string()),
+                    ..Default::default()
                 }
-                if let Some(spp) = seconds_per_plane {
-                    plane.delta_t = Some(i as f64 * spp);
-                }
-            }
-        }
+            })
+            .collect();
 
         Some(ome)
     }
@@ -2213,8 +2278,9 @@ mod perkinelmer_metadata_tests {
         let mut parsed = PeMeta::default();
         pe_parse_htm(
             &mut parsed,
-            "<td>Camera Data 0 Exposure 100 ms (520/35 nm 488/20nm)</td><td>x</td>\
-             <td>Camera Data 1 Exposure 100 ms (610/40 nm 561/20nm)</td><td>x</td>",
+            // Java visits consecutive "Exposure" tokens one by one (j--).
+            "Camera Data 0 Exposure 100 ms (520/35 nm 488/20nm)<p>\
+             Camera Data 1 Exposure 100 ms (610/40 nm 561/20nm)<p>x<p>y",
         );
         assert_eq!(parsed.em_waves, vec![520.0, 610.0]);
         assert_eq!(parsed.ex_waves, vec![488.0, 561.0]);
@@ -2403,8 +2469,14 @@ mod perkinelmer_metadata_tests {
         assert_eq!(img.physical_size_y, Some(0.30));
         assert_eq!(img.acquisition_date.as_deref(), Some("2020-01-02T09:31:00"));
         assert_eq!(img.planes.len(), 1);
-        assert_eq!(img.planes[0].position_x, Some(11.0));
-        assert_eq!(img.planes[0].position_y, Some(22.0));
+        // Java writes plane positions only from the .htm "Slice Z positions"
+        // (X/Y 0, reference frame); Origin X/Y/Z stay original metadata.
+        assert_eq!(img.planes[0].position_x, None);
+        assert_eq!(img.planes[0].position_z, None);
+        pe.z_positions = vec![3.0];
+        let ome = pe.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.planes[0].position_x, Some(0.0));
         assert_eq!(img.planes[0].position_z, Some(3.0));
         assert_eq!(
             img.planes[0].position_z_unit.as_deref(),
