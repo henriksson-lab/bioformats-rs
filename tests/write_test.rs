@@ -1686,9 +1686,15 @@ fn direct_non_tiff_stack_writers_reject_zero_sized_images() {
         meta.size_x = 0;
         let path = temp_path(&format!("direct_zero_size_{name}.{ext}"));
         writer.set_metadata(&meta).unwrap();
-        writer.set_id(&path).unwrap();
-
-        let err = writer.save_bytes(0, &[]).unwrap_err();
+        // Streaming writers (which emit their header in set_id, as Java
+        // does) reject the layout there; buffering writers on first plane.
+        let err = match writer.set_id(&path) {
+            Err(err) => {
+                assert!(!path.exists(), "{name}: created output before validation");
+                err
+            }
+            Ok(()) => writer.save_bytes(0, &[]).unwrap_err(),
+        };
 
         assert!(
             err.to_string()
@@ -2692,4 +2698,109 @@ fn pnm_writer_emits_raw_p5_p6_readable_by_pnm_reader() {
     assert_eq!(rgb_reader.metadata().size_c, 3);
     assert!(rgb_reader.metadata().is_rgb);
     assert_eq!(rgb_reader.open_bytes(0).unwrap(), rgb);
+}
+
+/// Java ICSWriter/AVIWriter/OMEXMLWriter/QTWriter write each plane to disk in
+/// saveBytes; the Rust ports used to buffer every plane until close, holding
+/// the whole dataset in memory. Each plane must reach the file before close.
+#[test]
+fn streaming_stack_writers_write_planes_before_close() {
+    let cases: Vec<(&str, &str, Box<dyn bioformats::FormatWriter>)> = vec![
+        (
+            "ICS",
+            "ics",
+            Box::new(bioformats::formats::bsd::ics::IcsWriter::new()),
+        ),
+        (
+            "AVI",
+            "avi",
+            Box::new(bioformats::formats::bsd::avi::AviWriter::new()),
+        ),
+        (
+            "OME-XML",
+            "ome",
+            Box::new(bioformats::formats::bsd::ome_xml::OmeXmlWriter::new()),
+        ),
+        (
+            "QuickTime",
+            "mov",
+            Box::new(bioformats::formats::misc::QtWriter::new()),
+        ),
+    ];
+    let mut meta = stack_writer_meta();
+    meta.size_x = 256;
+    meta.size_y = 256;
+    let plane_len = 256 * 256;
+    for (name, ext, mut writer) in cases {
+        let path = temp_path(&format!("streaming_{name}.{ext}"));
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        writer.save_bytes(0, &vec![7u8; plane_len]).unwrap();
+        // BufWriter-backed writers may hold back up to one buffer (8 KiB).
+        let len0 = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        assert!(
+            len0 + 8192 >= plane_len as u64,
+            "{name}: plane 0 not on disk before close ({len0} bytes)"
+        );
+        writer.save_bytes(1, &vec![9u8; plane_len]).unwrap();
+        writer.close().unwrap();
+
+        // The bundled QtReader reads "raw " as RGB, so grayscale QuickTime
+        // read-back is covered by the Java parity harness instead.
+        if name != "QuickTime" {
+            let mut reader = ImageReader::open(&path).unwrap();
+            assert_eq!(reader.metadata().size_x, 256, "{name}");
+            let p1 = reader.open_bytes(reader.metadata().image_count - 1).unwrap();
+            assert!(p1.iter().all(|&b| b == 9), "{name}: last plane mismatch");
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// Java OMEXMLWriter serializes the whole metadata store (physical sizes,
+/// channel metadata, ...); the Rust writer used to emit a minimal header that
+/// dropped physical sizes even when OME metadata was supplied.
+#[test]
+fn ome_xml_writer_keeps_supplied_and_series_physical_sizes() {
+    use bioformats::formats::bsd::ome_xml::OmeXmlWriter;
+    use bioformats::OmeMetadata;
+
+    let meta = stack_writer_meta();
+    let mut ome = OmeMetadata::from_image_metadata(&meta);
+    ome.images[0].physical_size_x = Some(0.5);
+    ome.images[0].physical_size_y = Some(0.25);
+    ome.images[0].time_increment = Some(2.0);
+    ome.images[0].channels[0].name = Some("DAPI".into());
+
+    let path = temp_path("ome_physical_sizes.ome");
+    let mut writer = OmeXmlWriter::new();
+    writer.set_metadata(&meta).unwrap();
+    writer.set_ome_metadata(ome);
+    writer.set_id(&path).unwrap();
+    writer.save_bytes(0, &[1; 16]).unwrap();
+    writer.save_bytes(1, &[2; 16]).unwrap();
+    writer.close().unwrap();
+    let xml = std::fs::read_to_string(&path).unwrap();
+    assert!(xml.contains(r#"PhysicalSizeX="0.5""#), "{xml}");
+    assert!(xml.contains(r#"PhysicalSizeY="0.25""#), "{xml}");
+    assert!(xml.contains(r#"TimeIncrement="2""#), "{xml}");
+    assert!(xml.contains(r#"Name="DAPI""#), "{xml}");
+    assert!(!xml.contains("<MetadataOnly/>"), "{xml}");
+    assert_eq!(xml.matches("<BinData ").count(), 2);
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(1).unwrap(), vec![2; 16]);
+    let _ = std::fs::remove_file(&path);
+
+    // Generic ImageWriter path: calibration from series metadata, as for
+    // the automatic OME-TIFF path.
+    let mut meta = stack_writer_meta();
+    meta.series_metadata.insert(
+        "PhysicalSizeX".into(),
+        MetadataValue::Float(0.75),
+    );
+    let path = temp_path("ome_series_physical_sizes.ome");
+    ImageWriter::save(&path, &meta, &[vec![1; 16], vec![2; 16]]).unwrap();
+    let xml = std::fs::read_to_string(&path).unwrap();
+    assert!(xml.contains(r#"PhysicalSizeX="0.75""#), "{xml}");
+    let _ = std::fs::remove_file(&path);
 }

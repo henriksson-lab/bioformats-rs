@@ -1,7 +1,7 @@
 //! Extended format readers for Bio-Formats Rust.
 //!
 //! Group A: TIFF-based wrappers (DNG, QPTIFF, GEL).
-//! Group B: Binary readers with structure (Imspector OBF, Hamamatsu VMS, Cellomics).
+//! Group B: Binary readers with structure (Imspector MSR, Hamamatsu VMS, Cellomics).
 //! Group C: Extension-only unsupported detectors and small native readers.
 
 use std::collections::HashMap;
@@ -22,18 +22,300 @@ use crate::common::metadata::{MetadataLevel, MetadataOptions, MetadataValue};
 #[cfg(feature = "gpl")]
 use crate::common::ome_metadata::{
     create_lsid, OmeChannel, OmeDetector, OmeImage, OmeInstrument, OmeMetadata, OmeObjective,
-    OmePlane, OmePlate, OmeROI, OmeShape, OmeWell, OmeWellSample,
+    OmePlane, OmePlate, OmePlateAcquisition, OmeROI, OmeShape, OmeWell, OmeWellSample,
 };
 #[cfg(feature = "gpl")]
 use crate::tiff::jpeg_restart;
 #[cfg(feature = "gpl")]
 use std::fs::File;
-#[cfg(feature = "gpl")]
 use std::io::{Seek, SeekFrom};
 
 // ---------------------------------------------------------------------------
 // Shared helpers
 // ---------------------------------------------------------------------------
+
+/// Read-buffer size of [`RandomAccessInputStream`].
+const RAIS_BUFFER_SIZE: usize = 1 << 16;
+
+/// Adapter for ome-common `loci.common.RandomAccessInputStream` opened on a
+/// file (`NIOFileHandle` semantics), used by the Imspector, NAF, MRW and APNG
+/// readers. Reads go through a small window buffer, so the file is never held
+/// in memory; `seek` only moves the file pointer. Like Java, a read that runs
+/// past the end of the file fails (`EOFException`), `skipBytes` advances by at
+/// most `length()`, and `readString` is clamped to the bytes available.
+struct RandomAccessInputStream {
+    file: std::fs::File,
+    length: u64,
+    fp: u64,
+    buf: Vec<u8>,
+    buf_start: u64,
+    little_endian: bool,
+}
+
+#[allow(dead_code)]
+impl RandomAccessInputStream {
+    /// `new RandomAccessInputStream(String file)`: big-endian by default.
+    fn new(path: &Path) -> Result<Self> {
+        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let length = file.metadata().map_err(BioFormatsError::Io)?.len();
+        Ok(RandomAccessInputStream {
+            file,
+            length,
+            fp: 0,
+            buf: Vec::new(),
+            buf_start: 0,
+            little_endian: false,
+        })
+    }
+
+    /// `order(boolean little)`.
+    fn order(&mut self, little: bool) {
+        self.little_endian = little;
+    }
+
+    /// `length()`.
+    fn length(&self) -> i64 {
+        self.length as i64
+    }
+
+    /// `getFilePointer()`.
+    fn get_file_pointer(&self) -> i64 {
+        self.fp as i64
+    }
+
+    /// `seek(long pos)`; seeking past the end is allowed, as in Java.
+    fn seek(&mut self, pos: i64) -> Result<()> {
+        if pos < 0 {
+            return Err(BioFormatsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Attempting to seek to negative position {pos}"),
+            )));
+        }
+        self.fp = pos as u64;
+        Ok(())
+    }
+
+    /// `skipBytes(long n)` (`NIOFileHandle.skipBytes`): nothing for `n < 1`,
+    /// otherwise advance by `min(n, length())`.
+    fn skip_bytes(&mut self, n: i64) -> i64 {
+        if n < 1 {
+            return 0;
+        }
+        let old = self.fp;
+        self.fp = old.saturating_add((n as u64).min(self.length));
+        (self.fp - old) as i64
+    }
+
+    /// `available()`.
+    fn available(&self) -> i64 {
+        (self.length as i64 - self.fp as i64).min(i32::MAX as i64)
+    }
+
+    /// `read(byte[] b, int off, int len)` without the `-1` end-of-file
+    /// sentinel: reads up to `b.len()` bytes and returns how many were read.
+    fn read_bytes(&mut self, b: &mut [u8]) -> Result<usize> {
+        let mut done = 0usize;
+        while done < b.len() && self.fp < self.length {
+            let buf_end = self.buf_start + self.buf.len() as u64;
+            if self.fp < self.buf_start || self.fp >= buf_end {
+                let remaining = (self.length - self.fp) as usize;
+                let wanted = (b.len() - done).min(remaining);
+                if wanted >= RAIS_BUFFER_SIZE {
+                    // Large reads (pixel planes) bypass the window buffer.
+                    self.file
+                        .seek(SeekFrom::Start(self.fp))
+                        .map_err(BioFormatsError::Io)?;
+                    self.file
+                        .read_exact(&mut b[done..done + wanted])
+                        .map_err(BioFormatsError::Io)?;
+                    done += wanted;
+                    self.fp += wanted as u64;
+                    continue;
+                }
+                let fill = RAIS_BUFFER_SIZE.min(remaining);
+                self.buf.resize(fill, 0);
+                self.buf_start = self.fp;
+                self.file
+                    .seek(SeekFrom::Start(self.fp))
+                    .map_err(BioFormatsError::Io)?;
+                self.file
+                    .read_exact(&mut self.buf)
+                    .map_err(BioFormatsError::Io)?;
+            }
+            let off = (self.fp - self.buf_start) as usize;
+            let n = (b.len() - done).min(self.buf.len() - off);
+            b[done..done + n].copy_from_slice(&self.buf[off..off + n]);
+            done += n;
+            self.fp += n as u64;
+        }
+        Ok(done)
+    }
+
+    /// `readFully(byte[] b)`.
+    fn read_fully(&mut self, b: &mut [u8]) -> Result<()> {
+        if self.read_bytes(b)? < b.len() {
+            return Err(BioFormatsError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Attempting to read beyond end of file.",
+            )));
+        }
+        Ok(())
+    }
+
+    /// `readByte()`.
+    fn read_byte(&mut self) -> Result<i8> {
+        let mut b = [0u8; 1];
+        self.read_fully(&mut b)?;
+        Ok(b[0] as i8)
+    }
+
+    /// `read()`: Java returns `readByte()` (signed), except that a final
+    /// `0xFF` byte at the end of the file reads as 0.
+    fn read(&mut self) -> Result<i32> {
+        let b = self.read_byte()? as i32;
+        if b == -1 && self.fp >= self.length {
+            return Ok(0);
+        }
+        Ok(b)
+    }
+
+    /// `readShort()`.
+    fn read_short(&mut self) -> Result<i16> {
+        let mut b = [0u8; 2];
+        self.read_fully(&mut b)?;
+        Ok(if self.little_endian {
+            i16::from_le_bytes(b)
+        } else {
+            i16::from_be_bytes(b)
+        })
+    }
+
+    /// `readInt()`.
+    fn read_int(&mut self) -> Result<i32> {
+        let mut b = [0u8; 4];
+        self.read_fully(&mut b)?;
+        Ok(if self.little_endian {
+            i32::from_le_bytes(b)
+        } else {
+            i32::from_be_bytes(b)
+        })
+    }
+
+    /// `readLong()`.
+    fn read_long(&mut self) -> Result<i64> {
+        let mut b = [0u8; 8];
+        self.read_fully(&mut b)?;
+        Ok(if self.little_endian {
+            i64::from_le_bytes(b)
+        } else {
+            i64::from_be_bytes(b)
+        })
+    }
+
+    /// `readFloat()`.
+    fn read_float(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.read_int()? as u32))
+    }
+
+    /// `readDouble()`.
+    fn read_double(&mut self) -> Result<f64> {
+        Ok(f64::from_bits(self.read_long()? as u64))
+    }
+
+    /// `readString(int n)`: clamped to `available()`; a negative length fails
+    /// like Java's `NegativeArraySizeException`.
+    fn read_string(&mut self, n: i64) -> Result<String> {
+        let avail = self.available();
+        let n = if n > avail { avail } else { n };
+        if n < 0 {
+            return Err(BioFormatsError::Format(format!(
+                "Cannot read a string of negative length {n}"
+            )));
+        }
+        let mut b = vec![0u8; n as usize];
+        self.read_fully(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+
+    /// `readCString()`: `findString("\0")`, i.e. the bytes up to and including
+    /// the NUL terminator (or to the end of the file); `None` when empty.
+    fn read_c_string(&mut self) -> Result<Option<String>> {
+        let mut out = Vec::new();
+        while self.fp < self.length {
+            let b = self.read_byte()? as u8;
+            out.push(b);
+            if b == 0 {
+                break;
+            }
+        }
+        if out.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&out).into_owned()))
+    }
+}
+
+/// Java `FormatReader.readPlane(RandomAccessInputStream s, int x, int y,
+/// int w, int h, byte[] buf)` for `pixel_bytes = bpp * getRGBChannelCount()`
+/// and interleaved samples. Like Java's `s.read(buf)`, a plane truncated by
+/// the end of the file leaves the remaining bytes zero.
+#[cfg_attr(not(feature = "gpl"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn read_plane(
+    s: &mut RandomAccessInputStream,
+    size_x: u32,
+    size_y: u32,
+    pixel_bytes: usize,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    buf: &mut [u8],
+) -> Result<()> {
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    let scanline_width = size_x as usize;
+    if x == 0 && y == 0 && w == scanline_width && h == size_y as usize {
+        s.read_bytes(buf)?;
+    } else if x == 0 && w == scanline_width {
+        s.skip_bytes((y * w * pixel_bytes) as i64);
+        s.read_bytes(&mut buf[..h * w * pixel_bytes])?;
+    } else {
+        s.skip_bytes((y * scanline_width * pixel_bytes) as i64);
+        for row in 0..h {
+            s.skip_bytes((x * pixel_bytes) as i64);
+            s.read_bytes(&mut buf[row * w * pixel_bytes..(row + 1) * w * pixel_bytes])?;
+            s.skip_bytes((pixel_bytes * (scanline_width - w - x)) as i64);
+        }
+    }
+    Ok(())
+}
+
+/// Adapter for Java `Double.toString(double)` / `Float.toString(float)`
+/// (`String.valueOf`): `plain` and `sci` are Rust's shortest `{}` and `{:e}`
+/// renderings of the same value, `magnitude` the value widened to `f64`.
+#[cfg(feature = "gpl")]
+fn java_fp_to_string(magnitude: f64, plain: String, sci: String) -> String {
+    if magnitude.is_nan() {
+        return "NaN".into();
+    }
+    if magnitude.is_infinite() {
+        return if magnitude < 0.0 { "-Infinity" } else { "Infinity" }.into();
+    }
+    if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude.abs()) {
+        if plain.contains('.') {
+            plain
+        } else {
+            format!("{plain}.0")
+        }
+    } else {
+        let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+        if mantissa.contains('.') {
+            format!("{mantissa}E{exponent}")
+        } else {
+            format!("{mantissa}.0E{exponent}")
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Macro: thin TIFF wrapper
@@ -266,7 +548,7 @@ macro_rules! placeholder_reader {
 /// the maker-note is absent, scaling is a no-op (identical to Java's
 /// `whiteBalance == null` case).
 #[cfg(feature = "gpl")]
-pub struct DngReader {
+pub struct DNGReader {
     inner: crate::tiff::TiffReader,
     /// CFA decode state, populated only for Bayer-CFA DNGs.
     cfa: Option<DngCfa>,
@@ -332,12 +614,12 @@ fn dng_cfa_color_map(ifd: &crate::tiff::ifd::Ifd) -> [i32; 4] {
 }
 
 #[cfg(feature = "gpl")]
-impl DngReader {
+impl DNGReader {
     const CANON_TAG: u16 = 34665;
     const TIFF_EPS_STANDARD: u16 = 37398;
 
     pub fn new() -> Self {
-        DngReader {
+        DNGReader {
             inner: crate::tiff::TiffReader::new(),
             cfa: None,
         }
@@ -460,7 +742,7 @@ impl DngReader {
 #[cfg(feature = "gpl")]
 #[cfg(test)]
 mod dng_wb_tests {
-    use super::{adjust_for_white_balance, dng_cfa_color_map, DngReader, DNG_CFA_COLOR_MAP};
+    use super::{adjust_for_white_balance, dng_cfa_color_map, DNGReader, DNG_CFA_COLOR_MAP};
     use crate::common::reader::FormatReader;
     use crate::tiff::ifd::{tag, Ifd, IfdValue};
 
@@ -474,7 +756,7 @@ mod dng_wb_tests {
         }
 
         let mut entries = vec![Entry {
-            tag: DngReader::TIFF_EPS_STANDARD,
+            tag: DNGReader::TIFF_EPS_STANDARD,
             ty: 3,
             count: 1,
             inline: Some(1),
@@ -559,7 +841,7 @@ mod dng_wb_tests {
 
     #[test]
     fn dng_stream_detection_matches_java_canon_tiff_predicate() {
-        let reader = DngReader::new();
+        let reader = DNGReader::new();
         let good = canon_tiff_header("Canon", Some("EOS 5D"), Some("Canon Digital"));
         assert!(reader.is_this_type_by_bytes(&good));
 
@@ -592,14 +874,14 @@ mod dng_wb_tests {
 }
 
 #[cfg(feature = "gpl")]
-impl Default for DngReader {
+impl Default for DNGReader {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[cfg(feature = "gpl")]
-impl FormatReader for DngReader {
+impl FormatReader for DNGReader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -2529,1898 +2811,685 @@ impl FormatReader for GelReader {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Imspector OBF STED microscopy
+// 4. Imspector MSR
 // ---------------------------------------------------------------------------
 
+/// Java `ImspectorReader.MAGIC_STRING`: the header for each file contains
+/// this string.
 #[cfg(feature = "gpl")]
-const IMSPECTOR_FILE_MAGIC: &[u8; 8] = b"OMAS_BF\n";
-#[cfg(feature = "gpl")]
-const IMSPECTOR_SYNTHETIC_STACK_MAGIC: &[u8; 14] = b"OMAS_BF_STACK\n";
-#[cfg(feature = "gpl")]
-const IMSPECTOR_MSR_MAGIC: &[u8; 10] = b"CDataStack";
-#[cfg(feature = "gpl")]
-const IMSPECTOR_MAGIC_NUMBER: u16 = 0xffff;
-#[cfg(feature = "gpl")]
-const IMSPECTOR_MAX_DIMS: usize = 15;
-#[cfg(feature = "gpl")]
-const IMSPECTOR_MIN_HEADER_LEN: usize = 14;
-#[cfg(feature = "gpl")]
-const IMSPECTOR_STACK_OFFSET_POS: usize = IMSPECTOR_MIN_HEADER_LEN;
-#[cfg(feature = "gpl")]
-const IMSPECTOR_SYNTHETIC_STACK_HEADER_LEN: usize = IMSPECTOR_SYNTHETIC_STACK_MAGIC.len() + 44;
+const IMSPECTOR_MAGIC_STRING: &[u8] = b"CDataStack";
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg(feature = "gpl")]
-struct ImspectorHeader {
-    version: i32,
-}
-
-#[derive(Debug, Clone)]
-#[cfg(feature = "gpl")]
-struct ImspectorStack {
-    meta: ImageMetadata,
-    payload_offset: usize,
-    plane_len: usize,
-    decoded_payload: Option<Vec<u8>>,
-    is_flim: bool,
-}
-
-#[derive(Clone, Debug)]
-#[cfg(feature = "gpl")]
-struct ImspectorMsrBlock {
-    payload_offset: usize,
-    planes: u32,
-}
-
-#[cfg(feature = "gpl")]
-fn parse_imspector_header(bytes: &[u8]) -> Result<ImspectorHeader> {
-    if bytes.len() < IMSPECTOR_MIN_HEADER_LEN {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR header is truncated".to_string(),
-        ));
-    }
-    if &bytes[..IMSPECTOR_FILE_MAGIC.len()] != IMSPECTOR_FILE_MAGIC {
-        return Err(BioFormatsError::Format(
-            "Not an Imspector OBF/MSR file".to_string(),
-        ));
-    }
-    let magic_offset = IMSPECTOR_FILE_MAGIC.len();
-    let magic = u16::from_le_bytes([bytes[magic_offset], bytes[magic_offset + 1]]);
-    if magic != IMSPECTOR_MAGIC_NUMBER {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR header has invalid magic number".to_string(),
-        ));
-    }
-    let version_offset = magic_offset + 2;
-    let version = i32::from_le_bytes([
-        bytes[version_offset],
-        bytes[version_offset + 1],
-        bytes[version_offset + 2],
-        bytes[version_offset + 3],
-    ]);
-    Ok(ImspectorHeader { version })
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_is_java_msr(bytes: &[u8]) -> bool {
-    bytes.get(..bytes.len().min(32)).is_some_and(|header| {
-        header
-            .windows(IMSPECTOR_MSR_MAGIC.len())
-            .any(|w| w == IMSPECTOR_MSR_MAGIC)
-    })
-}
-
-#[allow(dead_code)]
-#[cfg(feature = "gpl")]
-fn imspector_pixel_type(type_code: i32) -> Result<PixelType> {
-    match type_code {
-        0x01 => Ok(PixelType::Uint8),
-        0x02 => Ok(PixelType::Int8),
-        0x04 => Ok(PixelType::Uint16),
-        0x08 => Ok(PixelType::Int16),
-        0x10 => Ok(PixelType::Uint32),
-        0x20 => Ok(PixelType::Int32),
-        0x40 => Ok(PixelType::Float32),
-        0x80 => Ok(PixelType::Float64),
-        _ => Err(BioFormatsError::Format(format!(
-            "Unsupported Imspector OBF/MSR data type {type_code}"
-        ))),
-    }
-}
-
-#[allow(dead_code)]
-#[cfg(feature = "gpl")]
-fn imspector_bits_per_pixel(type_code: i32) -> Result<u8> {
-    Ok(match type_code {
-        0x01 | 0x02 => 8,
-        0x04 | 0x08 => 16,
-        0x10 | 0x20 | 0x40 => 32,
-        0x80 => 64,
-        _ => {
-            return Err(BioFormatsError::Format(format!(
-                "Unsupported Imspector OBF/MSR data type {type_code}"
-            )));
-        }
-    })
-}
-
-#[allow(dead_code)]
-#[cfg(feature = "gpl")]
-fn imspector_stack_length(length: i64) -> Result<u64> {
-    if length >= 0 {
-        Ok(length as u64)
-    } else {
-        Err(BioFormatsError::Format(
-            "Negative Imspector OBF/MSR stack length on disk".to_string(),
-        ))
-    }
-}
-
-#[allow(dead_code)]
-#[cfg(feature = "gpl")]
-fn imspector_compression_flag(compression: i32) -> Result<bool> {
-    match compression {
-        0 => Ok(false),
-        1 => Ok(true),
-        _ => Err(BioFormatsError::Format(format!(
-            "Unsupported Imspector OBF/MSR compression {compression}"
-        ))),
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_read_len_string(bytes: &[u8], offset: &mut usize) -> Result<String> {
-    if bytes.len().saturating_sub(*offset) < 4 {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR length-prefixed string is truncated".to_string(),
-        ));
-    }
-    let len = i32::from_le_bytes([
-        bytes[*offset],
-        bytes[*offset + 1],
-        bytes[*offset + 2],
-        bytes[*offset + 3],
-    ]);
-    *offset += 4;
-    if len <= 0 {
-        return Ok(String::new());
-    }
-    let len = len as usize;
-    if bytes.len().saturating_sub(*offset) < len {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR length-prefixed string overruns input".to_string(),
-        ));
-    }
-    let value = std::str::from_utf8(&bytes[*offset..*offset + len])
-        .map_err(|e| {
-            BioFormatsError::Format(format!("Imspector OBF/MSR string is not UTF-8: {e}"))
-        })?
-        .to_string();
-    *offset += len;
-    Ok(value)
-}
-
-/// Read a fixed-length string of `len` bytes at `offset` (the OBF stack `Name`
-/// and `Description` are stored as plain byte runs whose length is given by a
-/// separate header field). Mirrors `RandomAccessInputStream.readString(length)`;
-/// decoded lossily because descriptions can carry non-UTF-8 bytes.
-#[cfg(feature = "gpl")]
-fn imspector_read_fixed_string(
-    bytes: &[u8],
-    offset: usize,
-    len: i32,
-    field: &str,
-) -> Result<String> {
-    if len <= 0 {
-        return Ok(String::new());
-    }
-    let len = len as usize;
-    if bytes.len().saturating_sub(offset) < len {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector OBF/MSR {field} overruns input"
-        )));
-    }
-    Ok(String::from_utf8_lossy(&bytes[offset..offset + len]).into_owned())
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_read_i32(bytes: &[u8], offset: &mut usize, field: &str) -> Result<i32> {
-    if bytes.len().saturating_sub(*offset) < 4 {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector OBF/MSR {field} is truncated"
-        )));
-    }
-    let value = i32::from_le_bytes([
-        bytes[*offset],
-        bytes[*offset + 1],
-        bytes[*offset + 2],
-        bytes[*offset + 3],
-    ]);
-    *offset += 4;
-    Ok(value)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_read_i64(bytes: &[u8], offset: &mut usize, field: &str) -> Result<i64> {
-    if bytes.len().saturating_sub(*offset) < 8 {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector OBF/MSR {field} is truncated"
-        )));
-    }
-    let value = i64::from_le_bytes([
-        bytes[*offset],
-        bytes[*offset + 1],
-        bytes[*offset + 2],
-        bytes[*offset + 3],
-        bytes[*offset + 4],
-        bytes[*offset + 5],
-        bytes[*offset + 6],
-        bytes[*offset + 7],
-    ]);
-    *offset += 8;
-    Ok(value)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_read_f64(bytes: &[u8], offset: &mut usize, field: &str) -> Result<f64> {
-    if bytes.len().saturating_sub(*offset) < 8 {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector OBF/MSR {field} is truncated"
-        )));
-    }
-    let value = f64::from_le_bytes([
-        bytes[*offset],
-        bytes[*offset + 1],
-        bytes[*offset + 2],
-        bytes[*offset + 3],
-        bytes[*offset + 4],
-        bytes[*offset + 5],
-        bytes[*offset + 6],
-        bytes[*offset + 7],
-    ]);
-    *offset += 8;
-    Ok(value)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_positive_dim(value: i32, field: &str) -> Result<u32> {
-    u32::try_from(value)
-        .map_err(|_| {
-            BioFormatsError::Format(format!(
-                "Imspector OBF/MSR {field} must be positive, got {value}"
-            ))
-        })
-        .and_then(|value| {
-            if value == 0 {
-                Err(BioFormatsError::Format(format!(
-                    "Imspector OBF/MSR {field} must be positive"
-                )))
-            } else {
-                Ok(value)
-            }
-        })
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_checked_plane_len(width: u32, height: u32, bytes_per_sample: usize) -> Result<usize> {
-    (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|px| px.checked_mul(bytes_per_sample))
-        .ok_or_else(|| BioFormatsError::Format("Imspector OBF/MSR plane size overflows".into()))
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_stack_offset(bytes: &[u8]) -> Result<Option<usize>> {
-    if bytes.len() < IMSPECTOR_STACK_OFFSET_POS + 8 {
-        return Ok(None);
-    }
-    let stack_offset = u64::from_le_bytes([
-        bytes[IMSPECTOR_STACK_OFFSET_POS],
-        bytes[IMSPECTOR_STACK_OFFSET_POS + 1],
-        bytes[IMSPECTOR_STACK_OFFSET_POS + 2],
-        bytes[IMSPECTOR_STACK_OFFSET_POS + 3],
-        bytes[IMSPECTOR_STACK_OFFSET_POS + 4],
-        bytes[IMSPECTOR_STACK_OFFSET_POS + 5],
-        bytes[IMSPECTOR_STACK_OFFSET_POS + 6],
-        bytes[IMSPECTOR_STACK_OFFSET_POS + 7],
-    ]);
-    if stack_offset == 0 {
-        return Ok(None);
-    }
-    usize::try_from(stack_offset).map(Some).map_err(|_| {
-        BioFormatsError::Format("Imspector OBF/MSR stack offset overflows usize".into())
-    })
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_skip_len_bytes(bytes: &[u8], offset: &mut usize, len: i32, field: &str) -> Result<()> {
-    let len = len.max(0) as usize;
-    if bytes.len().saturating_sub(*offset) < len {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector OBF/MSR {field} overruns input"
-        )));
-    }
-    *offset += len;
-    Ok(())
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_hex_preview(bytes: &[u8], limit: usize) -> String {
-    bytes
-        .iter()
-        .take(limit)
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_ascii_preview(bytes: &[u8], limit: usize) -> String {
-    bytes
-        .iter()
-        .take(limit)
-        .map(|byte| {
-            if byte.is_ascii_graphic() || *byte == b' ' {
-                *byte as char
-            } else {
-                '.'
-            }
-        })
-        .collect()
-}
-
-/// Faithful translation of the `Description` XML handling in
-/// `OBFReader.initStack`. Java sanitizes the XML, renames the whitespace-laden
-/// `<Time Lapse ...>` element to `<TimeLapse ...>`, then walks the DOM: the
-/// document element's first child element is the root, each of its child
-/// elements is `nodeName`, and each grandchild contributes
-/// `addSeriesMeta(nodeName + " " + key, value)` — except `doc`/`hwr`
-/// grandchildren, whose own children are added one level deeper.
+/// Lavision Imspector `.msr` reader: a translation of upstream Java
+/// `ImspectorReader` (one Rust function per Java method). Pixel data is
+/// stored uncompressed in blocks of one or more planes; planes are read from
+/// the file on demand (`in.seek` + `readPlane`), as in Java.
 ///
-/// Returns the extracted `(key, value)` pairs (empty when the string did not
-/// parse as XML, in which case the caller stores the raw `Description`).
-#[cfg(feature = "gpl")]
-fn imspector_parse_description(description: &str) -> Vec<(String, String)> {
-    use quick_xml::events::Event;
-
-    // some XML node names contain white space, which prevents parsing
-    let sanitized = description
-        .replace("<Time Lapse ", "<TimeLapse ")
-        .replace("</Time Lapse", "</TimeLapse");
-
-    let mut reader = quick_xml::Reader::from_str(&sanitized);
-    reader.config_mut().trim_text(false);
-
-    // Element-depth stack of node names. Depth 1 = document element,
-    // depth 2 = the chosen root, depth 3 = `nodeName`, depth 4 = grandchild
-    // (`key`), depth 5 = doc/hwr children.
-    let mut name_stack: Vec<String> = Vec::new();
-    let mut text = String::new();
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    let mut ok = true;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Err(_) => {
-                ok = false;
-                break;
-            }
-            Ok(Event::Start(ref e)) => {
-                let local = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
-                name_stack.push(local);
-                text.clear();
-            }
-            Ok(Event::Text(t)) => {
-                text.push_str(&crate::common::xml::decode_xml_text(&t).unwrap_or_default());
-            }
-            Ok(Event::GeneralRef(r)) => {
-                text.push_str(&crate::common::xml::decode_xml_ref(&r).unwrap_or_default());
-            }
-            Ok(Event::End(_)) => {
-                let depth = name_stack.len();
-                // Depth 4: a grandchild whose parent (depth 3) is `nodeName`.
-                // Java emits `nodeName + " " + key` unless key is doc/hwr.
-                if depth == 4 {
-                    let key = &name_stack[3];
-                    let node_name = &name_stack[2];
-                    if key != "doc" && key != "hwr" {
-                        pairs.push((format!("{node_name} {key}"), text.trim().to_string()));
-                    }
-                } else if depth == 5 {
-                    // Depth 5: child of a doc/hwr grandchild. Java keys these as
-                    // `nodeName + " " + <this element's name>`.
-                    let parent = &name_stack[3];
-                    if parent == "doc" || parent == "hwr" {
-                        let node_name = &name_stack[2];
-                        let key = &name_stack[4];
-                        pairs.push((format!("{node_name} {key}"), text.trim().to_string()));
-                    }
-                }
-                text.clear();
-                name_stack.pop();
-            }
-            _ => {}
-        }
-    }
-
-    if !ok {
-        pairs.clear();
-    }
-    pairs
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_read_u8(bytes: &[u8], offset: &mut usize, field: &str) -> Result<u8> {
-    if bytes.len().saturating_sub(*offset) < 1 {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector MSR {field} is truncated"
-        )));
-    }
-    let value = bytes[*offset];
-    *offset += 1;
-    Ok(value)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_read_u16(bytes: &[u8], offset: &mut usize, field: &str) -> Result<u16> {
-    if bytes.len().saturating_sub(*offset) < 2 {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector MSR {field} is truncated"
-        )));
-    }
-    let value = u16::from_le_bytes([bytes[*offset], bytes[*offset + 1]]);
-    *offset += 2;
-    Ok(value)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_read_i32(bytes: &[u8], offset: &mut usize, field: &str) -> Result<i32> {
-    if bytes.len().saturating_sub(*offset) < 4 {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector MSR {field} is truncated"
-        )));
-    }
-    let value = i32::from_le_bytes([
-        bytes[*offset],
-        bytes[*offset + 1],
-        bytes[*offset + 2],
-        bytes[*offset + 3],
-    ]);
-    *offset += 4;
-    Ok(value)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_read_string(
-    bytes: &[u8],
-    offset: &mut usize,
-    len: usize,
-    field: &str,
-) -> Result<String> {
-    if bytes.len().saturating_sub(*offset) < len {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector MSR {field} overruns input"
-        )));
-    }
-    let value = String::from_utf8_lossy(&bytes[*offset..*offset + len]).into_owned();
-    *offset += len;
-    Ok(value)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_skip(bytes: &[u8], offset: &mut usize, len: usize, field: &str) -> Result<()> {
-    if bytes.len().saturating_sub(*offset) < len {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector MSR {field} overruns input"
-        )));
-    }
-    *offset += len;
-    Ok(())
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_skip_tags(bytes: &[u8], offset: &mut usize, count: i32) -> Result<()> {
-    let mut seen = 0i32;
-    while seen < count {
-        let len = imspector_msr_read_u8(bytes, offset, "tag length")?;
-        if len == 0 {
-            continue;
-        }
-        imspector_msr_skip(bytes, offset, len as usize, "tag")?;
-        seen += 1;
-    }
-    Ok(())
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_skip_tag_block(bytes: &[u8], offset: &mut usize) -> Result<usize> {
-    imspector_msr_skip(bytes, offset, 1, "tag block marker")?;
-    let len = imspector_msr_read_u16(bytes, offset, "tag block length")? as usize;
-    imspector_msr_skip(bytes, offset, len, "tag block")?;
-    Ok(len)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_read_stack_header(bytes: &[u8], offset: &mut usize) -> Result<()> {
-    let mut count = imspector_msr_read_i32(bytes, offset, "stack tag count")?;
-    if count > 0xffff {
-        *offset = offset.saturating_sub(2);
-        let len = imspector_msr_read_u16(bytes, offset, "stack tag length")? as usize;
-        imspector_msr_skip(bytes, offset, len, "stack tag")?;
-        count = imspector_msr_read_i32(bytes, offset, "stack tag count")? + 1;
-    }
-    if count < 0 {
-        return Err(BioFormatsError::Format(
-            "Imspector MSR stack tag count is negative".into(),
-        ));
-    }
-    imspector_msr_skip_tags(bytes, offset, count)?;
-    imspector_msr_skip_tag_block(bytes, offset)?;
-    Ok(())
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_parse_pmt_block(
-    bytes: &[u8],
-    offset: &mut usize,
-    plane_len: usize,
-    base_size_z: u32,
-    base_size_t: u32,
-    unique_pmts: &mut Vec<String>,
-    blocks: &mut Vec<ImspectorMsrBlock>,
-) -> Result<()> {
-    imspector_msr_read_stack_header(bytes, offset)?;
-
-    let mut pmt_check = imspector_msr_read_u16(bytes, offset, "PMT marker search")?;
-    while pmt_check != 3 && pmt_check != 2 {
-        *offset = offset.saturating_sub(1);
-        pmt_check = imspector_msr_read_u16(bytes, offset, "PMT marker search")?;
-        if pmt_check == 2 {
-            let probe = imspector_msr_read_u16(bytes, offset, "PMT marker probe")?;
-            if probe == 0 {
-                *offset = offset.saturating_sub(2);
-            } else {
-                pmt_check = 0;
-            }
-        }
-    }
-
-    imspector_msr_skip(bytes, offset, 26, "PMT header")?;
-    let len = imspector_msr_read_u8(bytes, offset, "PMT name length")? as usize;
-    let pmt = imspector_msr_read_string(bytes, offset, len, "PMT name")?;
-    if !unique_pmts.contains(&pmt) && (pmt.starts_with("PMT") || pmt.contains("TCSPC")) {
-        unique_pmts.push(pmt);
-    }
-    let no_pmt = len == 0;
-
-    imspector_msr_skip(bytes, offset, 14, "dimension preamble")?;
-    let new_t = imspector_positive_dim(
-        imspector_msr_read_i32(bytes, offset, "block size T")?,
-        "block size T",
-    )?;
-    let new_z = imspector_positive_dim(
-        imspector_msr_read_i32(bytes, offset, "block size Z")?,
-        "block size Z",
-    )?;
-    let planes = new_z.checked_mul(new_t).ok_or_else(|| {
-        BioFormatsError::Format("Imspector MSR block image count overflows".into())
-    })?;
-
-    imspector_msr_skip(
-        bytes,
-        offset,
-        if no_pmt { 12 } else { 16 },
-        "PMT settings header",
-    )?;
-    for _ in 0..4 {
-        let len = imspector_msr_read_u8(bytes, offset, "PMT setting length")? as usize;
-        imspector_msr_skip(bytes, offset, len, "PMT setting")?;
-    }
-    if no_pmt {
-        return Ok(());
-    }
-
-    let payload_offset = *offset;
-    let payload_len = plane_len.checked_mul(planes as usize).ok_or_else(|| {
-        BioFormatsError::Format("Imspector MSR block payload size overflows".into())
-    })?;
-    let payload_end = payload_offset.checked_add(payload_len).ok_or_else(|| {
-        BioFormatsError::Format("Imspector MSR block payload end overflows".into())
-    })?;
-    if payload_end > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector MSR block pixel data overruns input".into(),
-        ));
-    }
-    if new_z >= base_size_z || new_t >= base_size_t {
-        blocks.push(ImspectorMsrBlock {
-            payload_offset,
-            planes,
-        });
-    }
-    *offset = payload_end.saturating_add(2).min(bytes.len());
-    Ok(())
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_scan_blocks(
-    bytes: &[u8],
-    mut offset: usize,
-    plane_len: usize,
-    base_size_z: u32,
-    base_size_t: u32,
-    unique_pmts: &mut Vec<String>,
-    blocks: &mut Vec<ImspectorMsrBlock>,
-) -> Result<()> {
-    while bytes.len().saturating_sub(offset) >= 6 {
-        let check = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
-        offset += 2;
-        let length = if check != 0x8003 {
-            offset = offset.saturating_add(2);
-            if bytes.len().saturating_sub(offset) < 2 {
-                break;
-            }
-            let value = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) as usize;
-            offset += 2;
-            value
-        } else {
-            if offset >= bytes.len() {
-                break;
-            }
-            let value = bytes[offset] as usize;
-            offset += 1;
-            value
-        };
-
-        if length == 0 && check == 0xffff {
-            if bytes.len().saturating_sub(offset) < 46 {
-                break;
-            }
-            offset += 46;
-            let tag_block_size = imspector_msr_skip_tag_block(bytes, &mut offset)?;
-            let extra = if tag_block_size == 0 { 26 } else { 50 };
-            if bytes.len().saturating_sub(offset) < extra {
-                break;
-            }
-            offset += extra;
-            imspector_msr_parse_pmt_block(
-                bytes,
-                &mut offset,
-                plane_len,
-                base_size_z,
-                base_size_t,
-                unique_pmts,
-                blocks,
-            )?;
-            continue;
-        }
-
-        if length == 3 && check == 0xffff {
-            offset = offset.saturating_sub(2);
-            imspector_msr_parse_pmt_block(
-                bytes,
-                &mut offset,
-                plane_len,
-                base_size_z,
-                base_size_t,
-                unique_pmts,
-                blocks,
-            )?;
-            continue;
-        }
-
-        offset = offset.saturating_add(length).min(bytes.len());
-    }
-    Ok(())
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_java_integer_metadata_equals(
-    bytes: &[u8],
-    start: usize,
-    key: &[u8],
-    expected: i32,
-) -> bool {
-    let mut offset = start;
-    while bytes.len().saturating_sub(offset) >= key.len() + 8 {
-        let Some(rel) = bytes[offset..]
-            .windows(key.len())
-            .position(|window| window == key)
-        else {
-            return false;
-        };
-        offset += rel + key.len();
-        if bytes.len().saturating_sub(offset) < 8 {
-            return false;
-        }
-        let value_type = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
-        let value_len = u16::from_le_bytes([bytes[offset + 2], bytes[offset + 3]]);
-        let value = i32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]);
-        if matches!(value_type, 0 | 1 | 4 | 5 | 6 | 8 | 9) && value_len == 8 {
-            return value == expected;
-        }
-        offset += 1;
-    }
-    false
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_tile_count(metadata: &str) -> u32 {
-    let mut tile_x = 1u32;
-    let mut tile_y = 1u32;
-    let values: Vec<&str> = metadata.split("::").collect();
-    for pair in values.as_chunks::<2>().0 {
-        match pair[0] {
-            "Stitching X" | "StitchingX" => {
-                if let Ok(value) = pair[1].parse::<u32>() {
-                    tile_x = value;
-                }
-            }
-            "Stitching Y" | "StitchingY" => {
-                if let Ok(value) = pair[1].parse::<u32>() {
-                    tile_y = value;
-                }
-            }
-            _ => {}
-        }
-    }
-    tile_x.saturating_mul(tile_y)
-}
-
-#[cfg(feature = "gpl")]
-fn imspector_msr_logical_plane_index(
-    no: u32,
-    size_z: u32,
-    size_c: u32,
-    size_t: u32,
-) -> (u32, u32, u32) {
-    let z = no % size_z;
-    let rem = no / size_z;
-    let c = rem % size_c;
-    let t = (rem / size_c) % size_t;
-    (z, c, t)
-}
-
-#[cfg(feature = "gpl")]
-fn parse_imspector_msr_stack(bytes: &[u8]) -> Result<Option<Vec<ImspectorStack>>> {
-    if !imspector_is_java_msr(bytes) {
-        return Ok(None);
-    }
-    if bytes.len() < 32 {
-        return Err(BioFormatsError::Format(
-            "Imspector MSR header is truncated".into(),
-        ));
-    }
-
-    let mut offset = 20usize;
-    let length = imspector_msr_read_u16(bytes, &mut offset, "root tag length")? as usize;
-    let root_tag = imspector_msr_read_string(bytes, &mut offset, length, "root tag")?;
-    let count = imspector_msr_read_i32(bytes, &mut offset, "root tag count")?;
-    if count < 0 {
-        return Err(BioFormatsError::Format(
-            "Imspector MSR root tag count is negative".into(),
-        ));
-    }
-    imspector_msr_skip_tags(bytes, &mut offset, count)?;
-
-    if offset % 2 == 1 {
-        imspector_msr_skip(bytes, &mut offset, 1, "alignment byte")?;
-    } else if offset < bytes.len() {
-        let check = bytes[offset];
-        if check == 0xff {
-            offset += 1;
-        }
-    }
-
-    let metadata_len = imspector_msr_read_u16(bytes, &mut offset, "metadata length")? as usize;
-    let metadata = imspector_msr_read_string(bytes, &mut offset, metadata_len, "metadata")?;
-    if metadata_len % 2 == 0 && offset < bytes.len() && bytes[offset] == 13 {
-        offset += 1;
-    }
-
-    let mut check = imspector_msr_read_u16(bytes, &mut offset, "PMT marker search")?;
-    while check != 3 && check != 2 {
-        offset = offset.saturating_sub(1);
-        check = imspector_msr_read_u16(bytes, &mut offset, "PMT marker search")?;
-    }
-
-    imspector_msr_skip(bytes, &mut offset, 26, "PMT header")?;
-    let pmt_len = imspector_msr_read_u8(bytes, &mut offset, "PMT name length")? as usize;
-    let pmt = imspector_msr_read_string(bytes, &mut offset, pmt_len, "PMT name")?;
-    imspector_msr_skip(bytes, &mut offset, 6, "dimension header")?;
-    let size_x = imspector_positive_dim(
-        imspector_msr_read_i32(bytes, &mut offset, "size X")?,
-        "size X",
-    )?;
-    let size_y = imspector_positive_dim(
-        imspector_msr_read_i32(bytes, &mut offset, "size Y")?,
-        "size Y",
-    )?;
-    let size_z = imspector_positive_dim(
-        imspector_msr_read_i32(bytes, &mut offset, "size Z")?,
-        "size Z",
-    )?;
-    let size_t = imspector_positive_dim(
-        imspector_msr_read_i32(bytes, &mut offset, "size T")?,
-        "size T",
-    )?;
-    let planes = size_z
-        .checked_mul(size_t)
-        .ok_or_else(|| BioFormatsError::Format("Imspector MSR image count overflows".into()))?;
-
-    imspector_msr_skip(bytes, &mut offset, 16, "PMT settings header")?;
-    let mut pmt_settings = Vec::new();
-    for _ in 0..4 {
-        let len = imspector_msr_read_u8(bytes, &mut offset, "PMT setting length")? as usize;
-        pmt_settings.push(imspector_msr_read_string(
-            bytes,
-            &mut offset,
-            len,
-            "PMT setting",
-        )?);
-    }
-
-    let payload_offset = offset;
-    let plane_len =
-        imspector_checked_plane_len(size_x, size_y, PixelType::Uint16.bytes_per_sample())?;
-    let payload_len = plane_len
-        .checked_mul(planes as usize)
-        .ok_or_else(|| BioFormatsError::Format("Imspector MSR payload size overflows".into()))?;
-    let payload_end = payload_offset
-        .checked_add(payload_len)
-        .ok_or_else(|| BioFormatsError::Format("Imspector MSR payload end overflows".into()))?;
-    if payload_end > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector MSR pixel data overruns input".into(),
-        ));
-    }
-
-    let mut unique_pmts = Vec::new();
-    if !pmt.is_empty() {
-        unique_pmts.push(pmt.clone());
-    }
-    let mut blocks = vec![ImspectorMsrBlock {
-        payload_offset,
-        planes,
-    }];
-    imspector_msr_scan_blocks(
-        bytes,
-        payload_end.saturating_add(2).min(bytes.len()),
-        plane_len,
-        size_z,
-        size_t,
-        &mut unique_pmts,
-        &mut blocks,
-    )?;
-
-    let z_resolution_is_one = imspector_msr_java_integer_metadata_equals(
-        bytes,
-        payload_end.saturating_add(2).min(bytes.len()),
-        b"xyz-Table Z Resolution",
-        1,
-    );
-
-    let mut logical_size_z = size_z;
-    let mut logical_size_t = size_t;
-    if z_resolution_is_one && logical_size_z > 1 {
-        logical_size_t = logical_size_t
-            .checked_mul(logical_size_z)
-            .ok_or_else(|| BioFormatsError::Format("Imspector MSR size T overflows".into()))?;
-        logical_size_z = 1;
-    }
-    let mut logical_size_c = if unique_pmts.len() <= blocks.len() {
-        unique_pmts.len().max(1) as u32
-    } else {
-        1
-    };
-    let mut logical_image_count = blocks.iter().try_fold(0u32, |acc, block| {
-        acc.checked_add(block.planes)
-            .ok_or_else(|| BioFormatsError::Format("Imspector MSR image count overflows".into()))
-    })?;
-    let expected_count = logical_size_z
-        .checked_mul(logical_size_c)
-        .and_then(|n| n.checked_mul(logical_size_t))
-        .ok_or_else(|| BioFormatsError::Format("Imspector MSR image count overflows".into()))?;
-    if logical_image_count != expected_count {
-        if blocks.len() > 1 {
-            logical_size_z = blocks.iter().map(|block| block.planes).max().unwrap_or(1);
-            logical_image_count = logical_size_z
-                .checked_mul(logical_size_c)
-                .and_then(|n| n.checked_mul(logical_size_t))
-                .ok_or_else(|| {
-                    BioFormatsError::Format("Imspector MSR image count overflows".into())
-                })?;
-        } else {
-            logical_size_z = logical_image_count / logical_size_c;
-            logical_size_t = logical_image_count / (logical_size_z * logical_size_c);
-        }
-    }
-
-    let mut tile_count = imspector_msr_tile_count(&metadata);
-    if tile_count == 0 || logical_image_count % tile_count != 0 {
-        tile_count = 1;
-    }
-    if tile_count > 1 {
-        logical_image_count /= tile_count;
-        if logical_size_t >= tile_count {
-            logical_size_t /= tile_count;
-        } else if logical_size_c >= tile_count {
-            logical_size_c /= tile_count;
-        } else {
-            logical_size_z /= tile_count;
-        }
-    }
-
-    let mut stacks = Vec::new();
-    let series_count = tile_count as usize;
-    let series_payload_len = plane_len
-        .checked_mul(logical_image_count as usize)
-        .ok_or_else(|| BioFormatsError::Format("Imspector MSR payload size overflows".into()))?;
-    for series in 0..series_count {
-        let mut decoded = vec![0u8; series_payload_len];
-        for no in 0..logical_image_count {
-            let (z, c, t) = imspector_msr_logical_plane_index(
-                no,
-                logical_size_z,
-                logical_size_c,
-                logical_size_t,
-            );
-            let block_index = series
-                .checked_mul(logical_size_c as usize)
-                .and_then(|n| n.checked_add(c as usize))
-                .ok_or_else(|| {
-                    BioFormatsError::Format("Imspector MSR block index overflows".into())
-                })?;
-            let plane = z
-                .checked_add(t.checked_mul(logical_size_z).ok_or_else(|| {
-                    BioFormatsError::Format("Imspector MSR plane index overflows".into())
-                })?)
-                .ok_or_else(|| {
-                    BioFormatsError::Format("Imspector MSR plane index overflows".into())
-                })?;
-            if let Some(block) = blocks.get(block_index) {
-                if plane < block.planes {
-                    let src = block
-                        .payload_offset
-                        .checked_add(plane_len.checked_mul(plane as usize).ok_or_else(|| {
-                            BioFormatsError::Format(
-                                "Imspector MSR source plane offset overflows".into(),
-                            )
-                        })?)
-                        .ok_or_else(|| {
-                            BioFormatsError::Format(
-                                "Imspector MSR source plane offset overflows".into(),
-                            )
-                        })?;
-                    let src_end = src.checked_add(plane_len).ok_or_else(|| {
-                        BioFormatsError::Format("Imspector MSR source plane end overflows".into())
-                    })?;
-                    let dst = plane_len.checked_mul(no as usize).ok_or_else(|| {
-                        BioFormatsError::Format(
-                            "Imspector MSR destination plane offset overflows".into(),
-                        )
-                    })?;
-                    decoded[dst..dst + plane_len].copy_from_slice(&bytes[src..src_end]);
-                }
-            }
-        }
-
-        let mut meta = ImageMetadata {
-            size_x,
-            size_y,
-            size_z: logical_size_z,
-            size_c: logical_size_c,
-            size_t: logical_size_t,
-            pixel_type: PixelType::Uint16,
-            bits_per_pixel: 16,
-            image_count: logical_image_count,
-            dimension_order: if logical_size_c > 1 && logical_size_t != 1 {
-                DimensionOrder::XYZTC
-            } else {
-                DimensionOrder::XYZCT
-            },
-            is_rgb: false,
-            is_interleaved: false,
-            is_indexed: false,
-            is_little_endian: true,
-            resolution_count: 1,
-            ..ImageMetadata::default()
-        };
-        meta.series_metadata.insert(
-            "imspector_version_subset".into(),
-            MetadataValue::String("java-msr-cdatastack-bounded-blocks".into()),
-        );
-        meta.series_metadata.insert(
-            "imspector_msr_root_tag".into(),
-            MetadataValue::String(root_tag.clone()),
-        );
-        meta.series_metadata.insert(
-            "imspector_msr_block_count".into(),
-            MetadataValue::Int(blocks.len() as i64),
-        );
-        meta.series_metadata.insert(
-            "imspector_msr_tile_count".into(),
-            MetadataValue::Int(tile_count as i64),
-        );
-        if tile_count > 1 {
-            meta.series_metadata.insert(
-                "imspector_msr_tile_index".into(),
-                MetadataValue::Int(series as i64),
-            );
-        }
-        if !unique_pmts.is_empty() {
-            meta.series_metadata.insert(
-                "imspector_msr_pmts".into(),
-                MetadataValue::String(unique_pmts.join(",")),
-            );
-        }
-        if !pmt.is_empty() {
-            meta.series_metadata.insert(
-                "imspector_msr_pmt".into(),
-                MetadataValue::String(pmt.clone()),
-            );
-        }
-        for (i, value) in pmt_settings.iter().enumerate() {
-            if !value.is_empty() {
-                meta.series_metadata.insert(
-                    format!("imspector_msr_pmt_setting_{i}"),
-                    MetadataValue::String(value.clone()),
-                );
-            }
-        }
-        let values: Vec<&str> = metadata.split("::").collect();
-        for pair in values.as_chunks::<2>().0 {
-            meta.series_metadata.insert(
-                pair[0].to_string(),
-                MetadataValue::String(pair[1].to_string()),
-            );
-        }
-
-        stacks.push(ImspectorStack {
-            meta,
-            payload_offset: 0,
-            plane_len,
-            decoded_payload: Some(decoded),
-            is_flim: false,
-        });
-    }
-
-    Ok(Some(stacks))
-}
-
-#[cfg(feature = "gpl")]
-fn parse_imspector_native_stack(
-    bytes: &[u8],
-    stack_offset: usize,
-) -> Result<Option<(ImspectorStack, u64)>> {
-    if bytes.len().saturating_sub(stack_offset) < IMSPECTOR_SYNTHETIC_STACK_MAGIC.len() + 6 {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR native stack header is truncated".to_string(),
-        ));
-    }
-    if &bytes[stack_offset..stack_offset + IMSPECTOR_SYNTHETIC_STACK_MAGIC.len()]
-        != IMSPECTOR_SYNTHETIC_STACK_MAGIC
-    {
-        return Ok(None);
-    }
-
-    let magic_offset = stack_offset + IMSPECTOR_SYNTHETIC_STACK_MAGIC.len();
-    let magic = u16::from_le_bytes([bytes[magic_offset], bytes[magic_offset + 1]]);
-    if magic != IMSPECTOR_MAGIC_NUMBER {
-        return Ok(None);
-    }
-
-    let mut offset = magic_offset + 2;
-    let stack_version = imspector_read_i32(bytes, &mut offset, "native stack version")?;
-    if !(1..=6).contains(&stack_version) {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "Imspector OBF/MSR native stack version {stack_version} is unsupported by the bounded v1-v6 reader"
-        )));
-    }
-    let num_dims = imspector_read_i32(bytes, &mut offset, "dimension count")?;
-    if !(1..=5).contains(&num_dims) {
-        return Err(BioFormatsError::UnsupportedFormat(format!(
-            "Imspector OBF/MSR native stack dimension count {num_dims} is unsupported"
-        )));
-    }
-    let num_dims = num_dims as usize;
-
-    let mut sizes = [1i32; IMSPECTOR_MAX_DIMS];
-    let mut sample_count = 1usize;
-    for (d, slot) in sizes.iter_mut().enumerate() {
-        let size = imspector_read_i32(bytes, &mut offset, "dimension size")?;
-        if d < num_dims {
-            let positive = imspector_positive_dim(size, "dimension size")? as usize;
-            sample_count = sample_count.checked_mul(positive).ok_or_else(|| {
-                BioFormatsError::Format("Imspector OBF/MSR sample count overflows".into())
-            })?;
-            *slot = size;
-        }
-    }
-    // Faithful translation of OBFReader.initStack: read the 15 physical
-    // `Lengths` doubles (keeping the first numberOfDimensions) then the 15
-    // `Offsets` doubles. Java stores both arrays in the series metadata.
-    let mut lengths = Vec::with_capacity(num_dims);
-    for d in 0..IMSPECTOR_MAX_DIMS {
-        let length = imspector_read_f64(bytes, &mut offset, "dimension length")?;
-        if d < num_dims {
-            lengths.push(length);
-        }
-    }
-    let mut offsets = Vec::with_capacity(num_dims);
-    for d in 0..IMSPECTOR_MAX_DIMS {
-        let dim_offset = imspector_read_f64(bytes, &mut offset, "dimension offset")?;
-        if d < num_dims {
-            offsets.push(dim_offset);
-        }
-    }
-    if offset > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR native dimension metadata is truncated".to_string(),
-        ));
-    }
-
-    let type_code = imspector_read_i32(bytes, &mut offset, "data type")?;
-    let pixel_type = imspector_pixel_type(type_code)?;
-    let bits_per_pixel = imspector_bits_per_pixel(type_code)?;
-    let compression = imspector_read_i32(bytes, &mut offset, "compression")?;
-    let compressed = imspector_compression_flag(compression)?;
-    offset = offset.checked_add(4).ok_or_else(|| {
-        BioFormatsError::Format("Imspector OBF/MSR native header offset overflows".into())
-    })?;
-    let name_len = imspector_read_i32(bytes, &mut offset, "name length")?;
-    let description_len = imspector_read_i32(bytes, &mut offset, "description length")?;
-    offset = offset.checked_add(8).ok_or_else(|| {
-        BioFormatsError::Format("Imspector OBF/MSR native header offset overflows".into())
-    })?;
-    if offset > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR native stack header is truncated".to_string(),
-        ));
-    }
-    let payload_len =
-        imspector_stack_length(imspector_read_i64(bytes, &mut offset, "payload length")?)?;
-    let next_stack = imspector_read_i64(bytes, &mut offset, "next stack offset")?;
-    let next_stack_offset = if next_stack < 0 {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR negative next stack offset on disk".into(),
-        ));
-    } else {
-        next_stack as u64
-    };
-    // OBFReader.initStack reads the stack `Name` and stores it under the
-    // "Name" series-metadata key, then parses the `Description` (see below).
-    let name_offset = offset;
-    let name = imspector_read_fixed_string(bytes, name_offset, name_len, "stack name")?;
-    imspector_skip_len_bytes(bytes, &mut offset, name_len, "stack name")?;
-    let description_offset = offset;
-    let description = imspector_read_fixed_string(
-        bytes,
-        description_offset,
-        description_len,
-        "stack description",
-    )?;
-    imspector_skip_len_bytes(bytes, &mut offset, description_len, "stack description")?;
-
-    let payload_offset = offset;
-    let payload_len = usize::try_from(payload_len).map_err(|_| {
-        BioFormatsError::Format("Imspector OBF/MSR payload length overflows usize".into())
-    })?;
-    let payload_end = payload_offset.checked_add(payload_len).ok_or_else(|| {
-        BioFormatsError::Format("Imspector OBF/MSR payload end offset overflows".into())
-    })?;
-    if payload_end > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR native payload overruns input".to_string(),
-        ));
-    }
-
-    let expected_len = sample_count
-        .checked_mul(pixel_type.bytes_per_sample())
-        .ok_or_else(|| {
-            BioFormatsError::Format("Imspector OBF/MSR native payload size overflows".into())
-        })?;
-    let mut footer_offset = payload_end;
-    let footer_skip = imspector_read_i32(bytes, &mut footer_offset, "native footer offset")?;
-    let mut steps_present = [false; IMSPECTOR_MAX_DIMS];
-    for (d, slot) in steps_present.iter_mut().enumerate() {
-        let present = imspector_read_i32(bytes, &mut footer_offset, "step presence")? != 0;
-        if d < num_dims {
-            *slot = present;
-        }
-    }
-    let mut step_labels_present = [false; IMSPECTOR_MAX_DIMS];
-    for (d, slot) in step_labels_present.iter_mut().enumerate() {
-        let present = imspector_read_i32(bytes, &mut footer_offset, "step-label presence")? != 0;
-        if d < num_dims {
-            *slot = present;
-        }
-    }
-    let mut obsolete_metadata_length = 0usize;
-    let mut num_flush_points = 0usize;
-    let mut flush_block_size = 0i64;
-    if stack_version >= 3 {
-        obsolete_metadata_length = usize::try_from(imspector_stack_length(imspector_read_i32(
-            bytes,
-            &mut footer_offset,
-            "obsolete metadata length",
-        )? as i64)?)
-        .map_err(|_| {
-            BioFormatsError::Format(
-                "Imspector OBF/MSR obsolete metadata length overflows usize".into(),
-            )
-        })?;
-        footer_offset = footer_offset
-            .checked_add(80 * (IMSPECTOR_MAX_DIMS + 1))
-            .ok_or_else(|| {
-                BioFormatsError::Format("Imspector OBF/MSR native footer offset overflows".into())
-            })?;
-        if footer_offset > bytes.len() {
-            return Err(BioFormatsError::Format(
-                "Imspector OBF/MSR native footer is truncated".to_string(),
-            ));
-        }
-        num_flush_points = usize::try_from(imspector_stack_length(imspector_read_i64(
-            bytes,
-            &mut footer_offset,
-            "flush point count",
-        )?)?)
-        .map_err(|_| {
-            BioFormatsError::Format("Imspector OBF/MSR flush point count overflows usize".into())
-        })?;
-        flush_block_size = imspector_read_i64(bytes, &mut footer_offset, "flush block size")?;
-    }
-
-    let mut tag_dictionary_length = 0usize;
-    let mut stack_end_disk = None;
-    let mut minimum_format_version = None;
-    if stack_version >= 4 {
-        tag_dictionary_length = usize::try_from(imspector_stack_length(imspector_read_i64(
-            bytes,
-            &mut footer_offset,
-            "tag dictionary length",
-        )?)?)
-        .map_err(|_| {
-            BioFormatsError::Format(
-                "Imspector OBF/MSR tag dictionary length overflows usize".into(),
-            )
-        })?;
-        stack_end_disk = Some(imspector_read_i64(bytes, &mut footer_offset, "stack end")?);
-        minimum_format_version = Some(imspector_read_i32(
-            bytes,
-            &mut footer_offset,
-            "minimum format version",
-        )?);
-    }
-
-    let mut samples_written = sample_count;
-    let mut num_chunk_positions = 0usize;
-    let mut stack_end_used_disk = None;
-    if stack_version >= 6 {
-        stack_end_used_disk = Some(imspector_read_i64(
-            bytes,
-            &mut footer_offset,
-            "stack end used",
-        )?);
-        samples_written = usize::try_from(imspector_stack_length(imspector_read_i64(
-            bytes,
-            &mut footer_offset,
-            "samples written",
-        )?)?)
-        .map_err(|_| {
-            BioFormatsError::Format("Imspector OBF/MSR samples written overflows usize".into())
-        })?;
-        num_chunk_positions = usize::try_from(imspector_stack_length(imspector_read_i64(
-            bytes,
-            &mut footer_offset,
-            "chunk position count",
-        )?)?)
-        .map_err(|_| {
-            BioFormatsError::Format("Imspector OBF/MSR chunk position count overflows usize".into())
-        })?;
-    }
-
-    let mut label_offset = payload_end
-        .checked_add(footer_skip.max(0) as usize)
-        .ok_or_else(|| {
-            BioFormatsError::Format("Imspector OBF/MSR native footer offset overflows".into())
-        })?;
-    let mut dimension_labels = Vec::new();
-    let mut raw_labels = Vec::with_capacity(num_dims);
-    let mut flim_axis = None;
-    for d in 0..num_dims {
-        let label = imspector_read_len_string(bytes, &mut label_offset)?;
-        if label.starts_with("SPCM") {
-            flim_axis = Some(d);
-        }
-        if !label.is_empty() {
-            dimension_labels.push(format!("{d}:{label}"));
-        }
-        raw_labels.push(label);
-    }
-    let mut step_axes = Vec::new();
-    let mut step_previews = Vec::new();
-    for d in 0..num_dims {
-        if steps_present[d] {
-            step_axes.push(d.to_string());
-            let count = sizes[d] as usize;
-            let mut values = Vec::new();
-            for i in 0..count {
-                let value = imspector_read_f64(bytes, &mut label_offset, "step table value")?;
-                if i < 8 {
-                    values.push(value.to_string());
-                }
-            }
-            step_previews.push(format!("{d}:{}", values.join(",")));
-        }
-    }
-    let mut step_label_axes = Vec::new();
-    let mut step_label_previews = Vec::new();
-    for d in 0..num_dims {
-        if step_labels_present[d] {
-            step_label_axes.push(d.to_string());
-            let mut labels = Vec::new();
-            for _ in 0..sizes[d] {
-                let label = imspector_read_len_string(bytes, &mut label_offset)?;
-                if labels.len() < 8 && !label.is_empty() {
-                    labels.push(label);
-                }
-            }
-            if !labels.is_empty() {
-                step_label_previews.push(format!("{d}:{}", labels.join(",")));
-            }
-        }
-    }
-    label_offset = label_offset
-        .checked_add(obsolete_metadata_length)
-        .ok_or_else(|| {
-            BioFormatsError::Format("Imspector OBF/MSR native footer offset overflows".into())
-        })?;
-    let mut flush_point_previews = Vec::new();
-    for i in 0..num_flush_points {
-        let point = imspector_read_i64(bytes, &mut label_offset, "flush point")?;
-        if i < 8 {
-            flush_point_previews.push(point.to_string());
-        }
-    }
-    let tag_dictionary_offset = label_offset;
-    let tag_dictionary_end = tag_dictionary_offset
-        .checked_add(tag_dictionary_length)
-        .ok_or_else(|| {
-            BioFormatsError::Format("Imspector OBF/MSR native footer offset overflows".into())
-        })?;
-    if tag_dictionary_end > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR native footer is truncated".to_string(),
-        ));
-    }
-    let tag_dictionary_preview = if tag_dictionary_length > 0 {
-        Some((
-            imspector_ascii_preview(&bytes[tag_dictionary_offset..tag_dictionary_end], 128),
-            imspector_hex_preview(&bytes[tag_dictionary_offset..tag_dictionary_end], 32),
-        ))
-    } else {
-        None
-    };
-    label_offset = label_offset
-        .checked_add(tag_dictionary_length)
-        .ok_or_else(|| {
-            BioFormatsError::Format("Imspector OBF/MSR native footer offset overflows".into())
-        })?;
-    if label_offset > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR native footer is truncated".to_string(),
-        ));
-    }
-
-    let decoded_payload = if num_chunk_positions > 0 {
-        if !compressed {
-            let expected_written_len = samples_written
-                .checked_mul(pixel_type.bytes_per_sample())
-                .ok_or_else(|| {
-                BioFormatsError::Format("Imspector OBF/MSR native payload size overflows".into())
-            })?;
-            if expected_written_len != expected_len {
-                return Err(BioFormatsError::UnsupportedFormat(format!(
-                    "Imspector OBF/MSR chunked native stack declares {samples_written} written samples but {sample_count} logical samples are required"
-                )));
-            }
-        }
-        let mut logical_positions = Vec::with_capacity(num_chunk_positions + 1);
-        let mut file_positions = Vec::with_capacity(num_chunk_positions + 1);
-        logical_positions.push(0usize);
-        file_positions.push(0usize);
-        for _ in 0..num_chunk_positions {
-            logical_positions.push(
-                usize::try_from(imspector_stack_length(imspector_read_i64(
-                    bytes,
-                    &mut label_offset,
-                    "chunk logical position",
-                )?)?)
-                .map_err(|_| {
-                    BioFormatsError::Format(
-                        "Imspector OBF/MSR chunk logical position overflows usize".into(),
-                    )
-                })?,
-            );
-            file_positions.push(
-                usize::try_from(imspector_stack_length(imspector_read_i64(
-                    bytes,
-                    &mut label_offset,
-                    "chunk file position",
-                )?)?)
-                .map_err(|_| {
-                    BioFormatsError::Format(
-                        "Imspector OBF/MSR chunk file position overflows usize".into(),
-                    )
-                })?,
-            );
-        }
-        let assembled_len = if compressed {
-            let last_logical = logical_positions.last().copied().unwrap_or(0);
-            let last_file = file_positions.last().copied().unwrap_or(0);
-            let last_file_len = payload_len.checked_sub(last_file).ok_or_else(|| {
-                BioFormatsError::Format("Imspector OBF/MSR chunk file positions are invalid".into())
-            })?;
-            last_logical.checked_add(last_file_len).ok_or_else(|| {
-                BioFormatsError::Format("Imspector OBF/MSR compressed chunk size overflows".into())
-            })?
-        } else {
-            expected_len
-        };
-        let mut assembled = vec![0u8; assembled_len];
-        for idx in 0..logical_positions.len() {
-            let logical_start = logical_positions[idx];
-            let logical_end = logical_positions
-                .get(idx + 1)
-                .copied()
-                .unwrap_or(assembled_len);
-            if logical_start > logical_end || logical_end > assembled_len {
-                return Err(BioFormatsError::Format(
-                    "Imspector OBF/MSR chunk logical positions are invalid".into(),
-                ));
-            }
-            let file_start = payload_offset
-                .checked_add(file_positions[idx])
-                .ok_or_else(|| {
-                    BioFormatsError::Format("Imspector OBF/MSR chunk file offset overflows".into())
-                })?;
-            let chunk_len = logical_end - logical_start;
-            let file_end = file_start.checked_add(chunk_len).ok_or_else(|| {
-                BioFormatsError::Format("Imspector OBF/MSR chunk file end overflows".into())
-            })?;
-            if file_end > payload_end {
-                return Err(BioFormatsError::Format(
-                    "Imspector OBF/MSR chunk payload overruns native data block".into(),
-                ));
-            }
-            assembled[logical_start..logical_end].copy_from_slice(&bytes[file_start..file_end]);
-        }
-        if compressed {
-            let decoded = crate::common::codec::decompress_deflate(&assembled).map_err(|e| {
-                BioFormatsError::Codec(format!(
-                    "Imspector OBF/MSR compressed chunked native stack payload could not be decompressed: {e}"
-                ))
-            })?;
-            if decoded.len() != expected_len {
-                return Err(BioFormatsError::Format(format!(
-                    "Imspector OBF/MSR native chunked decompressed payload length {} does not match declared stack size {expected_len}",
-                    decoded.len()
-                )));
-            }
-            Some(decoded)
-        } else {
-            Some(assembled)
-        }
-    } else if compressed {
-        let decoded = crate::common::codec::decompress_deflate(&bytes[payload_offset..payload_end])
-            .map_err(|e| {
-                BioFormatsError::Codec(format!(
-                    "Imspector OBF/MSR compressed native stack payload could not be decompressed: {e}"
-                ))
-            })?;
-        if decoded.len() != expected_len {
-            return Err(BioFormatsError::Format(format!(
-                "Imspector OBF/MSR native decompressed payload length {} does not match declared stack size {expected_len}",
-                decoded.len()
-            )));
-        }
-        Some(decoded)
-    } else if payload_len != expected_len {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector OBF/MSR native payload length {payload_len} does not match declared stack size {expected_len}"
-        )));
-    } else {
-        None
-    };
-
-    let first_is_flim = raw_labels
-        .first()
-        .is_some_and(|label| label.starts_with("SPCM"));
-    let is_flim = flim_axis.is_some();
-    let size_x = if first_is_flim && num_dims > 1 {
-        sizes[1] as u32
-    } else {
-        sizes[0] as u32
-    };
-    let size_y = if first_is_flim && num_dims > 2 {
-        sizes[2] as u32
-    } else if num_dims > 1 {
-        sizes[1] as u32
-    } else {
-        1
-    };
-    let size_z = if let Some(axis) = flim_axis {
-        sizes[axis] as u32
-    } else if num_dims > 2 {
-        sizes[2] as u32
-    } else {
-        1
-    };
-    let size_c = if num_dims > 3 { sizes[3] as u32 } else { 1 };
-    let size_t = if num_dims > 4 { sizes[4] as u32 } else { 1 };
-    let image_count = size_z
-        .checked_mul(size_c)
-        .and_then(|n| n.checked_mul(size_t))
-        .ok_or_else(|| BioFormatsError::Format("Imspector OBF/MSR image count overflows".into()))?;
-    let plane_len = imspector_checked_plane_len(size_x, size_y, pixel_type.bytes_per_sample())?;
-
-    let mut meta = ImageMetadata {
-        size_x,
-        size_y,
-        size_z,
-        size_c,
-        size_t,
-        pixel_type,
-        bits_per_pixel: bits_per_pixel.into(),
-        image_count,
-        dimension_order: DimensionOrder::XYZCT,
-        is_rgb: false,
-        is_interleaved: false,
-        is_indexed: false,
-        is_little_endian: true,
-        resolution_count: 1,
-        ..ImageMetadata::default()
-    };
-    meta.series_metadata.insert(
-        "imspector_version_subset".into(),
-        MetadataValue::String(if num_chunk_positions > 0 {
-            if compressed {
-                format!("native-v{stack_version}-zlib-chunked")
-            } else {
-                format!("native-v{stack_version}-uncompressed-chunked")
-            }
-        } else if compressed {
-            format!("native-v{stack_version}-zlib-contiguous")
-        } else {
-            format!("native-v{stack_version}-uncompressed-contiguous")
-        }),
-    );
-
-    // OBFReader.initStack: addGlobalMeta("Stack version", stackVersion).
-    meta.series_metadata.insert(
-        "Stack version".into(),
-        MetadataValue::Int(stack_version as i64),
-    );
-    // OBFReader.initStack stores the per-dimension physical `Lengths` and
-    // `Offsets` (kept to numberOfDimensions) in the series metadata.
-    meta.series_metadata.insert(
-        "Lengths".into(),
-        MetadataValue::String(
-            lengths
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-    );
-    meta.series_metadata.insert(
-        "Offsets".into(),
-        MetadataValue::String(
-            offsets
-                .iter()
-                .map(|v| v.to_string())
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
-    );
-    if !name.is_empty() {
-        meta.series_metadata
-            .insert("Name".into(), MetadataValue::String(name));
-    }
-
-    // OBFReader.initFile derives PhysicalSize{X,Y,Z} from the first three
-    // Lengths divided by the corresponding dimension size; values below 0.01
-    // are treated as metres and scaled to micrometres. We have no dedicated
-    // physical-size field, so capture the derived micrometre values as series
-    // metadata, faithfully matching Java's scaling.
-    let physical_dims: [(usize, u32, &str); 3] = [
-        (0, size_x, "PhysicalSizeX"),
-        (1, size_y, "PhysicalSizeY"),
-        (2, size_z, "PhysicalSizeZ"),
-    ];
-    for (idx, dim_size, key) in physical_dims {
-        if let Some(length) = lengths.get(idx) {
-            let mut length = length.abs();
-            if length < 0.01 {
-                length *= 1_000_000.0;
-            }
-            if length > 0.0 && dim_size > 0 {
-                meta.series_metadata
-                    .insert(key.into(), MetadataValue::Float(length / dim_size as f64));
-            }
-        }
-    }
-
-    // OBFReader.initStack parses the stack `Description` as XML, extracting
-    // `<Time Lapse>`/`<TimeLapse>` child metadata; non-XML descriptions are
-    // kept verbatim under "Description".
-    if !description.is_empty() {
-        let pairs = imspector_parse_description(&description);
-        if pairs.is_empty() {
-            meta.series_metadata
-                .insert("Description".into(), MetadataValue::String(description));
-        } else {
-            for (key, value) in pairs {
-                meta.series_metadata
-                    .insert(key, MetadataValue::String(value));
-            }
-        }
-    }
-
-    if !dimension_labels.is_empty() {
-        meta.series_metadata.insert(
-            "imspector_dimension_labels".into(),
-            MetadataValue::String(dimension_labels.join(";")),
-        );
-    }
-    if !step_axes.is_empty() {
-        meta.series_metadata.insert(
-            "imspector_step_table_axes".into(),
-            MetadataValue::String(step_axes.join(",")),
-        );
-        meta.series_metadata.insert(
-            "imspector_step_table_previews".into(),
-            MetadataValue::String(step_previews.join(";")),
-        );
-    }
-    if !step_label_axes.is_empty() {
-        meta.series_metadata.insert(
-            "imspector_step_label_axes".into(),
-            MetadataValue::String(step_label_axes.join(",")),
-        );
-        if !step_label_previews.is_empty() {
-            meta.series_metadata.insert(
-                "imspector_step_label_previews".into(),
-                MetadataValue::String(step_label_previews.join(";")),
-            );
-        }
-    }
-    if stack_version >= 3 {
-        meta.series_metadata.insert(
-            "imspector_flush_point_count".into(),
-            MetadataValue::Int(num_flush_points as i64),
-        );
-        meta.series_metadata.insert(
-            "imspector_flush_block_size".into(),
-            MetadataValue::Int(flush_block_size),
-        );
-        if !flush_point_previews.is_empty() {
-            meta.series_metadata.insert(
-                "imspector_flush_point_previews".into(),
-                MetadataValue::String(flush_point_previews.join(",")),
-            );
-        }
-    }
-    if stack_version >= 4 {
-        meta.series_metadata.insert(
-            "imspector_tag_dictionary_length".into(),
-            MetadataValue::Int(tag_dictionary_length as i64),
-        );
-        if let Some((ascii_preview, hex_preview)) = tag_dictionary_preview {
-            meta.series_metadata.insert(
-                "imspector_tag_dictionary_offset".into(),
-                MetadataValue::Int(tag_dictionary_offset as i64),
-            );
-            meta.series_metadata.insert(
-                "imspector_tag_dictionary_ascii_preview".into(),
-                MetadataValue::String(ascii_preview),
-            );
-            meta.series_metadata.insert(
-                "imspector_tag_dictionary_hex_preview".into(),
-                MetadataValue::String(hex_preview),
-            );
-        }
-        if let Some(value) = stack_end_disk {
-            meta.series_metadata
-                .insert("imspector_stack_end".into(), MetadataValue::Int(value));
-        }
-        if let Some(value) = minimum_format_version {
-            meta.series_metadata.insert(
-                "imspector_minimum_format_version".into(),
-                MetadataValue::Int(value as i64),
-            );
-        }
-    }
-    if stack_version >= 6 {
-        if let Some(value) = stack_end_used_disk {
-            meta.series_metadata
-                .insert("imspector_stack_end_used".into(), MetadataValue::Int(value));
-        }
-        meta.series_metadata.insert(
-            "imspector_samples_written".into(),
-            MetadataValue::Int(samples_written as i64),
-        );
-        meta.series_metadata.insert(
-            "imspector_chunk_position_count".into(),
-            MetadataValue::Int(num_chunk_positions as i64),
-        );
-    }
-
-    Ok(Some((
-        ImspectorStack {
-            meta,
-            payload_offset: if compressed || num_chunk_positions > 0 {
-                0
-            } else {
-                payload_offset
-            },
-            plane_len,
-            decoded_payload,
-            is_flim,
-        },
-        next_stack_offset,
-    )))
-}
-
-#[cfg(feature = "gpl")]
-fn parse_imspector_synthetic_stack(bytes: &[u8]) -> Result<Option<ImspectorStack>> {
-    let Some(stack_offset) = imspector_stack_offset(bytes)? else {
-        return Ok(None);
-    };
-    if bytes.len().saturating_sub(stack_offset) < IMSPECTOR_SYNTHETIC_STACK_HEADER_LEN {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR stack header is truncated".to_string(),
-        ));
-    }
-    if &bytes[stack_offset..stack_offset + IMSPECTOR_SYNTHETIC_STACK_MAGIC.len()]
-        != IMSPECTOR_SYNTHETIC_STACK_MAGIC
-    {
-        return Ok(None);
-    }
-
-    let mut offset = stack_offset + IMSPECTOR_SYNTHETIC_STACK_MAGIC.len();
-    let width = imspector_positive_dim(imspector_read_i32(bytes, &mut offset, "width")?, "width")?;
-    let height =
-        imspector_positive_dim(imspector_read_i32(bytes, &mut offset, "height")?, "height")?;
-    let size_z =
-        imspector_positive_dim(imspector_read_i32(bytes, &mut offset, "size Z")?, "size Z")?;
-    let size_c =
-        imspector_positive_dim(imspector_read_i32(bytes, &mut offset, "size C")?, "size C")?;
-    let size_t =
-        imspector_positive_dim(imspector_read_i32(bytes, &mut offset, "size T")?, "size T")?;
-    let type_code = imspector_read_i32(bytes, &mut offset, "data type")?;
-    let compression = imspector_read_i32(bytes, &mut offset, "compression")?;
-    let compressed = imspector_compression_flag(compression)?;
-    let payload_offset =
-        imspector_stack_length(imspector_read_i64(bytes, &mut offset, "payload offset")?)?;
-    let payload_len =
-        imspector_stack_length(imspector_read_i64(bytes, &mut offset, "payload length")?)?;
-    let payload_offset = usize::try_from(payload_offset).map_err(|_| {
-        BioFormatsError::Format("Imspector OBF/MSR payload offset overflows usize".into())
-    })?;
-    let payload_len = usize::try_from(payload_len).map_err(|_| {
-        BioFormatsError::Format("Imspector OBF/MSR payload length overflows usize".into())
-    })?;
-    if payload_offset < offset {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR payload overlaps stack header".to_string(),
-        ));
-    }
-    let payload_end = payload_offset.checked_add(payload_len).ok_or_else(|| {
-        BioFormatsError::Format("Imspector OBF/MSR payload end offset overflows".into())
-    })?;
-    if payload_end > bytes.len() {
-        return Err(BioFormatsError::Format(
-            "Imspector OBF/MSR payload overruns input".to_string(),
-        ));
-    }
-
-    let pixel_type = imspector_pixel_type(type_code)?;
-    let bits_per_pixel = imspector_bits_per_pixel(type_code)?;
-    let plane_len = imspector_checked_plane_len(width, height, pixel_type.bytes_per_sample())?;
-    let image_count = size_z
-        .checked_mul(size_c)
-        .and_then(|n| n.checked_mul(size_t))
-        .ok_or_else(|| BioFormatsError::Format("Imspector OBF/MSR image count overflows".into()))?;
-    let expected_len = plane_len.checked_mul(image_count as usize).ok_or_else(|| {
-        BioFormatsError::Format("Imspector OBF/MSR stack payload size overflows".into())
-    })?;
-    let decoded_payload = if compressed {
-        let decoded = crate::common::codec::decompress_deflate(&bytes[payload_offset..payload_end])
-            .map_err(|e| {
-                BioFormatsError::Codec(format!(
-                    "Imspector OBF/MSR compressed synthetic stack payload could not be decompressed: {e}"
-                ))
-            })?;
-        if decoded.len() != expected_len {
-            return Err(BioFormatsError::Format(format!(
-                "Imspector OBF/MSR decompressed payload length {} does not match declared stack size {expected_len}",
-                decoded.len()
-            )));
-        }
-        Some(decoded)
-    } else if payload_len != expected_len {
-        return Err(BioFormatsError::Format(format!(
-            "Imspector OBF/MSR payload length {payload_len} does not match declared stack size {expected_len}"
-        )));
-    } else {
-        None
-    };
-
-    let mut meta = ImageMetadata {
-        size_x: width,
-        size_y: height,
-        size_z,
-        size_c,
-        size_t,
-        pixel_type,
-        bits_per_pixel: bits_per_pixel.into(),
-        image_count,
-        dimension_order: DimensionOrder::XYZCT,
-        is_rgb: false,
-        is_interleaved: false,
-        is_indexed: false,
-        is_little_endian: true,
-        resolution_count: 1,
-        ..ImageMetadata::default()
-    };
-    meta.series_metadata.insert(
-        "imspector_version_subset".into(),
-        MetadataValue::String(if compressed {
-            "synthetic-zlib-raw".into()
-        } else {
-            "synthetic-uncompressed-raw".into()
-        }),
-    );
-
-    Ok(Some(ImspectorStack {
-        meta,
-        payload_offset: if compressed { 0 } else { payload_offset },
-        plane_len,
-        decoded_payload,
-        is_flim: false,
-    }))
-}
-
-/// Imspector OBF/MSR STED microscopy format (`.obf`, `.msr`).
-///
-/// Header parsing is translated from Bio-Formats' `OBFReader`. Only a strict,
-/// raw subset with an explicit stack marker is decoded; unknown
-/// stack layouts are still intentionally rejected instead of guessed.
+/// Abberior/Imspector OBF files (`OMAS_BF` magic, `.obf`/`.msr`) are not
+/// handled here: as in Java, they go to `misc4::ObfReader` (`OBFReader`).
 #[cfg(feature = "gpl")]
 pub struct ImspectorReader {
-    path: Option<PathBuf>,
-    bytes: Vec<u8>,
-    stacks: Vec<ImspectorStack>,
-    current_series: usize,
+    // FormatReader state
+    current_id: Option<PathBuf>,
+    in_: Option<RandomAccessInputStream>,
+    core: Vec<ImageMetadata>,
+    series: usize,
+    // ImspectorReader fields
+    /// List of offsets to each block of pixel data.
+    pixels_offsets: Vec<i64>,
+    /// List of PMTs active during acquisition.
+    unique_pmts: Vec<String>,
+    /// Number of planes in each block of pixel data. The blocks will often
+    /// (though not always) be of equal size.
+    planes_per_block: Vec<i32>,
+    /// Whether or not this file contains FLIM data.
+    is_flim: bool,
+    /// The number of mosaic tiles stored in the file.
+    tile_count: i32,
 }
 
 #[cfg(feature = "gpl")]
 impl ImspectorReader {
+    /// Constructs a new Imspector reader.
     pub fn new() -> Self {
         ImspectorReader {
-            path: None,
-            bytes: Vec::new(),
-            stacks: Vec::new(),
-            current_series: 0,
+            current_id: None,
+            in_: None,
+            core: Vec::new(),
+            series: 0,
+            pixels_offsets: Vec::new(),
+            unique_pmts: Vec::new(),
+            planes_per_block: Vec::new(),
+            is_flim: false,
+            tile_count: 1,
         }
+    }
+
+    fn stream(&mut self) -> Result<&mut RandomAccessInputStream> {
+        self.in_.as_mut().ok_or(BioFormatsError::NotInitialized)
+    }
+
+    /// `initFile(String id)`.
+    fn init_file(&mut self, id: &Path) -> Result<()> {
+        self.current_id = Some(id.to_path_buf());
+        self.in_ = Some(RandomAccessInputStream::new(id)?);
+        self.core = vec![ImageMetadata::default()];
+        let mut values_meta: Vec<(String, String)> = Vec::new();
+
+        // pixel data is stored uncompressed in blocks of one or more planes
+        // as far as we know, pixels are always little-endian unsigned 16-bit
+
+        self.core[0].is_little_endian = true;
+
+        let in_ = self.stream()?;
+        in_.order(true);
+        in_.skip_bytes(20);
+
+        let mut length = in_.read_short()? as i64;
+        let _tag = in_.read_string(length)?;
+        let count = in_.read_int()?;
+
+        self.skip_tags(count)?;
+
+        let in_ = self.stream()?;
+        if in_.get_file_pointer() % 2 == 1 {
+            in_.skip_bytes(1);
+        } else {
+            let check = in_.read()? & 0xff;
+            if check != 0xff {
+                let fp = in_.get_file_pointer();
+                in_.seek(fp - 1)?;
+            }
+        }
+
+        length = in_.read_short()? as i64;
+
+        let metadata = in_.read_string(length)?;
+        // Java String.split drops trailing empty strings.
+        let mut values: Vec<String> = metadata.split("::").map(str::to_string).collect();
+        while values.len() > 1 && values.last().is_some_and(|v| v.is_empty()) {
+            values.pop();
+        }
+        // Correct alignment when length is an even number of bytes
+        if length % 2 == 0 && in_.read()? != 13 {
+            let fp = in_.get_file_pointer();
+            in_.seek(fp - 1)?;
+        }
+
+        let mut check = in_.read_short()? as i32;
+        while check != 3 && check != 2 {
+            let fp = in_.get_file_pointer();
+            in_.seek(fp - 1)?;
+            check = in_.read_short()? as i32;
+        }
+
+        in_.skip_bytes(26);
+        let pmt_marker_length = in_.read()?;
+        let pmt_marker = in_.read_string(pmt_marker_length as i64)?;
+
+        in_.skip_bytes(6);
+        let size_x = in_.read_int()?;
+        let size_y = in_.read_int()?;
+        let mut original_z = in_.read_int()?;
+        let mut original_t = in_.read_int()?;
+        // Java accepts any int here and fails later (populatePixels) on a
+        // non-positive dimension.
+        for (value, name) in [
+            (size_x, "SizeX"),
+            (size_y, "SizeY"),
+            (original_z, "SizeZ"),
+            (original_t, "SizeT"),
+        ] {
+            if value <= 0 {
+                return Err(BioFormatsError::Format(format!(
+                    "Imspector: invalid {name} {value}"
+                )));
+            }
+        }
+        self.unique_pmts.push(pmt_marker);
+        let m = &mut self.core[0];
+        m.size_x = size_x as u32;
+        m.size_y = size_y as u32;
+        m.size_z = original_z as u32;
+        m.size_t = original_t as u32;
+        self.planes_per_block
+            .push((m.size_t as i32).wrapping_mul(m.size_z as i32));
+
+        let in_ = self.in_.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        in_.skip_bytes(16);
+        for _ in 0..4 {
+            let len = in_.read()?;
+            let _pmt_setting = in_.read_string(len as i64)?;
+        }
+
+        self.pixels_offsets.push(in_.get_file_pointer());
+
+        let mut i = 0;
+        while i + 1 < values.len() {
+            values_meta.push((values[i].clone(), values[i + 1].clone()));
+
+            if values[i] == "Instrument Mode" {
+                self.is_flim =
+                    values[i + 1].starts_with("TCSPC") || values[i + 1].starts_with("FLIM");
+            }
+            i += 2;
+        }
+        for (key, value) in values_meta {
+            self.add_global_meta(&key, value);
+        }
+        self.core[0].pixel_type = PixelType::Uint16;
+        self.core[0].bits_per_pixel = 16;
+        let bpp = 2i64;
+        let skip = self.core[0].size_x as i64
+            * self.core[0].size_y as i64
+            * self.planes_per_block[0] as i64
+            * bpp
+            + 2;
+        self.stream()?.skip_bytes(skip);
+
+        let mut tile_x = 1i32;
+        let mut tile_y = 1i32;
+        let mut time_base: Option<f64> = None;
+        let mut real_timepoints = 1i32;
+
+        // read through the file looking for metadata and pixels offsets
+        // 0x8003 and 0xffff appear to be special markers for metadata sections
+        loop {
+            let in_ = self.stream()?;
+            if in_.get_file_pointer() >= in_.length() {
+                break;
+            }
+            let check = (in_.read_short()? as i32) & 0xffff;
+            let length: i64 = if check != 0x8003 {
+                in_.skip_bytes(2);
+                in_.read_short()? as i64
+            } else {
+                (in_.read()? & 0xff) as i64
+            };
+            if length == 0 && check == 65535 {
+                in_.skip_bytes(46);
+                let tag_block_size = self.skip_tag_block()?;
+                let in_ = self.stream()?;
+                if tag_block_size == 0 {
+                    in_.skip_bytes(26);
+                } else {
+                    in_.skip_bytes(50);
+                }
+                self.find_offset(true)?;
+                continue;
+            } else if length == 3 && check == 65535 {
+                let fp = in_.get_file_pointer();
+                in_.seek(fp - 2)?;
+                self.find_offset(false)?;
+                continue;
+            }
+            if length < 0 {
+                continue;
+            }
+            let tag = in_.read_string(length)?;
+
+            loop {
+                {
+                    let in_ = self.stream()?;
+                    if in_.get_file_pointer() >= in_.length() {
+                        break;
+                    }
+                }
+                if tag == "CImageStack" {
+                    self.read_stack_header()?;
+
+                    let in_ = self.stream()?;
+                    in_.skip_bytes(60);
+                    while (in_.read()? & 0xff) != 0xff {}
+                    let mut length = in_.read_short()? as i64;
+                    if length == 0 {
+                        in_.skip_bytes(1);
+                        if (in_.read()? & 0xff) == 0xff {
+                            length = in_.read_short()? as i64;
+                        } else {
+                            let fp = in_.get_file_pointer();
+                            in_.seek(fp - 1)?;
+                            length = in_.read_short()? as i64;
+                            in_.skip_bytes(length - 2);
+                            break;
+                        }
+                    }
+                    in_.skip_bytes(length + 50);
+
+                    self.find_offset(true)?;
+                    break;
+                } else if tag == "Label" {
+                    self.stream()?.skip_bytes(4);
+                }
+                let in_ = self.stream()?;
+                let length = in_.read()?;
+
+                if length < 0 {
+                    break;
+                }
+
+                let mut key = in_.read_string(length as i64)?;
+
+                let type_ = in_.read_int()?;
+                let mut value: String;
+                if type_ == 5 {
+                    let mut length = in_.read()?;
+                    if length == 0 {
+                        in_.skip_bytes(4);
+                        length = in_.read()?;
+                    }
+                    value = in_.read_string(length as i64)?;
+                } else if type_ > 0xffff && type_ != 0x80000 {
+                    let fp = in_.get_file_pointer();
+                    in_.seek(fp - 2)?;
+                    let v = in_.read_double()?;
+                    value = java_fp_to_string(v, format!("{v}"), format!("{v:e}"));
+                } else {
+                    let length = in_.read()?;
+                    value = in_.read_string(length as i64)?;
+                }
+
+                if tag == "Label" {
+                    in_.skip_bytes(350);
+                    self.find_offset(true)?;
+                    break;
+                }
+
+                let value_type = in_.read_short()?;
+                let _value_len = in_.read_short()?;
+
+                // type codes were determined by trial and error, and may not be correct
+                match value_type {
+                    10 | 11 | 12 => {
+                        key = value;
+                        value = (in_.read_int()? == 1).to_string();
+                    }
+                    2 | 3 | 13 | 14 | 17 => {
+                        key = value;
+                        let v = in_.read_float()?;
+                        value = java_fp_to_string(v as f64, format!("{v}"), format!("{v:e}"));
+                    }
+                    0 | 1 | 4 | 5 | 6 | 8 | 9 => {
+                        key = value;
+                        value = in_.read_int()?.to_string();
+                    }
+                    _ => {
+                        log::debug!("found type {value_type}");
+                    }
+                }
+
+                // parse the tile dimensions, if present
+                if key == "Stitching X" {
+                    if let Ok(v) = value.parse::<i32>() {
+                        tile_x = v;
+                    }
+                } else if key == "Stitching Y" {
+                    if let Ok(v) = value.parse::<i32>() {
+                        tile_y = v;
+                    }
+                }
+
+                let check1 = in_.read_short()? as i32;
+                let check2 = in_.read_short()? as i32;
+
+                // read the real value
+                // ends with 0x03, 0x80
+                if check1 == 0 && check2 == 8 {
+                    // Java compares the signed short with 0x8003, which never
+                    // matches, so this branch is always taken.
+                    if (in_.read_short()? as i32) != 0x8003 {
+                        let fp = in_.get_file_pointer();
+                        in_.seek(fp - 2)?;
+                        let v = in_.read_int()?;
+                        if v < 0xffff {
+                            value = v.to_string();
+
+                            if key == "StitchingX" {
+                                tile_x = v;
+                            } else if key == "StitchingY" {
+                                tile_y = v;
+                            }
+                        } else {
+                            let fp = in_.get_file_pointer();
+                            in_.seek(fp - 4)?;
+                        }
+                    } else {
+                        let fp = in_.get_file_pointer();
+                        in_.seek(fp - 2)?;
+                    }
+                } else {
+                    let fp = in_.get_file_pointer();
+                    in_.seek(fp - 4)?;
+                }
+
+                // find the end of this metadata section
+                let mut check1 = in_.read()? & 0xff;
+                let mut check2 = in_.read()? & 0xff;
+                while !(check1 == 3 && check2 == 128)
+                    && !(type_ == 5 && check1 == 255 && check2 == 255)
+                    && in_.get_file_pointer() < in_.length()
+                {
+                    check1 = check2;
+                    check2 = in_.read()? & 0xff;
+                }
+
+                self.add_global_meta(&key, value.clone());
+
+                if key == "TCSPC  Z Length"
+                    || key == "TDC  Z Length"
+                    || key == "DC-TCSPC T Length"
+                {
+                    if time_base.is_none() {
+                        if let Ok(v) = value.trim().parse::<f64>() {
+                            time_base = Some(v);
+                        }
+                    }
+                } else if key == "xyz-Table Z Resolution" {
+                    // DataTools.parseDouble
+                    if let Ok(double_value) = value.replace(',', ".").trim().parse::<f64>() {
+                        let z = double_value as i32;
+                        let m = &mut self.core[0];
+                        if z == 1 && m.size_z > 1 {
+                            original_t = m.size_t as i32;
+                            original_z = m.size_z as i32;
+                            m.size_t *= m.size_z;
+                            m.size_z = 1;
+                        }
+                    }
+                } else if key == "Time Time Resolution" {
+                    // Integer.parseInt: an unparseable value fails initFile.
+                    real_timepoints = value.parse::<i32>().map_err(|_| {
+                        BioFormatsError::Format(format!(
+                            "Imspector: invalid Time Time Resolution \"{value}\""
+                        ))
+                    })?;
+                }
+
+                if check1 == 255 && check2 == 255 {
+                    let in_ = self.stream()?;
+                    let fp = in_.get_file_pointer();
+                    in_.seek(fp - 2)?;
+                    break;
+                }
+            }
+        }
+        let _ = original_z;
+
+        let mut image_count = 0i32;
+        for block_size in &self.planes_per_block {
+            image_count = image_count.wrapping_add(*block_size);
+        }
+        let unique_pmts = self.unique_pmts.len() as i32;
+        let pixels_offsets = self.pixels_offsets.len() as i32;
+        let m = &mut self.core[0];
+        let mut size_z = m.size_z as i32;
+        let mut size_t = m.size_t as i32;
+        let mut size_c: i32;
+        let dimension_order;
+
+        if self.is_flim {
+            if size_z == 1 || size_t == 1 {
+                size_z = 1;
+                size_t = image_count;
+                if unique_pmts > 0 && image_count % unique_pmts == 0 {
+                    size_t /= unique_pmts;
+                }
+            }
+            log::debug!("m.imageCount = {image_count}");
+
+            // Java throws ArithmeticException on a zero divisor.
+            size_c = image_count
+                .checked_div(size_z.wrapping_mul(size_t))
+                .ok_or_else(|| BioFormatsError::Format("Imspector: / by zero in core sizes".into()))?;
+            dimension_order = if size_z > 1 && size_t > 1 {
+                DimensionOrder::XYTZC
+            } else {
+                DimensionOrder::XYZTC
+            };
+
+            let mut time_base = time_base.unwrap_or(1.0);
+
+            // convert time base to picoseconds
+            if time_base > 1.0 {
+                time_base *= 1000.0;
+            }
+
+            if real_timepoints > 1 {
+                original_t = size_t / real_timepoints;
+            } else if real_timepoints == 1 && original_t == 1 {
+                original_t = size_t;
+            }
+
+            let step = time_base / original_t as f64;
+            m.modulo_t = Some(crate::common::metadata::ModuloAnnotation {
+                parent_dimension: "T".into(),
+                modulo_type: "lifetime".into(),
+                start: 0.0,
+                step,
+                end: step * (original_t - 1) as f64,
+                unit: "ps".into(),
+                labels: Vec::new(),
+            });
+        } else {
+            size_c = if unique_pmts <= pixels_offsets {
+                unique_pmts
+            } else {
+                1
+            };
+            if image_count != size_z.wrapping_mul(size_c).wrapping_mul(size_t) {
+                if self.planes_per_block.len() > 1 {
+                    size_z = 1;
+                    for block in &self.planes_per_block {
+                        if *block > size_z {
+                            size_z = *block;
+                        }
+                    }
+                    image_count = size_z.wrapping_mul(size_c).wrapping_mul(size_t);
+                } else {
+                    // Java throws ArithmeticException on a zero divisor.
+                    let divide_by_zero =
+                        || BioFormatsError::Format("Imspector: / by zero in core sizes".into());
+                    size_z = image_count.checked_div(size_c).ok_or_else(divide_by_zero)?;
+                    size_t = image_count
+                        .checked_div(size_z.wrapping_mul(size_c))
+                        .ok_or_else(divide_by_zero)?;
+                }
+            }
+            dimension_order = if size_c > 1 && size_t != 1 {
+                DimensionOrder::XYZTC
+            } else {
+                DimensionOrder::XYZCT
+            };
+        }
+
+        self.tile_count = tile_x.wrapping_mul(tile_y);
+
+        // correct the tile count if it doesn't make sense
+        // the count may have been incorrectly recorded or parsed
+        if self.tile_count == 0 || image_count.wrapping_rem(self.tile_count) != 0 {
+            self.tile_count = 1;
+        }
+
+        // recalculate image counts based upon the tile count
+        // tiles are assumed to have the same dimensions
+        if self.tile_count > 1 {
+            image_count /= self.tile_count;
+            if size_t >= self.tile_count {
+                size_t /= self.tile_count;
+            } else if size_c >= self.tile_count {
+                size_c /= self.tile_count;
+            } else {
+                size_z /= self.tile_count;
+            }
+        }
+
+        if image_count <= 0 || size_z <= 0 || size_c <= 0 || size_t <= 0 {
+            return Err(BioFormatsError::Format(format!(
+                "Imspector: invalid dimensions Z={size_z} C={size_c} T={size_t} (image count {image_count})"
+            )));
+        }
+        m.image_count = image_count as u32;
+        m.size_z = size_z as u32;
+        m.size_c = size_c as u32;
+        m.size_t = size_t as u32;
+        m.dimension_order = dimension_order;
+        m.resolution_count = 1;
+
+        if self.tile_count > 1 {
+            let m = self.core[0].clone();
+            for _ in 1..self.tile_count {
+                self.core.push(m.clone());
+            }
+        }
+
+        // MetadataStore store = makeFilterMetadata();
+        // MetadataTools.populatePixels(store, this): see ome_metadata().
+        Ok(())
+    }
+
+    /// `addGlobalMeta(String key, Object value)`.
+    fn add_global_meta(&mut self, key: &str, value: String) {
+        self.core[0]
+            .series_metadata
+            .insert(key.trim().to_string(), MetadataValue::String(value));
+    }
+
+    /// Read the header for an image stack.
+    fn read_stack_header(&mut self) -> Result<()> {
+        let in_ = self.stream()?;
+        let mut count = in_.read_int()?;
+        if count > 0xffff {
+            let fp = in_.get_file_pointer();
+            in_.seek(fp - 2)?;
+            let len = in_.read_short()?;
+            in_.skip_bytes(len as i64);
+            count = in_.read_int()?.wrapping_add(1);
+        }
+        self.skip_tags(count)?;
+        self.skip_tag_block()?;
+        Ok(())
+    }
+
+    /// Skip a block of unknown string values.
+    fn skip_tags(&mut self, count: i32) -> Result<()> {
+        let in_ = self.stream()?;
+        let mut i = 0;
+        while i < count {
+            let length = in_.read()?;
+            if length == 0 {
+                i -= 1;
+            }
+            if length < 0 {
+                return Ok(());
+            }
+            let _tag = in_.read_string(length as i64)?;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    /// Skip an unknown tag.
+    fn skip_tag_block(&mut self) -> Result<i32> {
+        let in_ = self.stream()?;
+        in_.skip_bytes(1);
+        let length = in_.read_short()? as i32;
+        in_.skip_bytes(length as i64);
+        Ok(length)
+    }
+
+    /// Find the offset to the next block of pixel data (`findOffset()` is
+    /// `findOffset(true)`).
+    fn find_offset(&mut self, read_stack_header: bool) -> Result<()> {
+        if read_stack_header {
+            self.read_stack_header()?;
+        }
+
+        let in_ = self.in_.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let mut pmt_check = in_.read_short()? as i32;
+        while pmt_check != 3 && pmt_check != 2 {
+            let fp = in_.get_file_pointer();
+            in_.seek(fp - 1)?;
+            pmt_check = in_.read_short()? as i32;
+            if pmt_check == 2 {
+                if in_.read_short()? == 0 {
+                    let fp = in_.get_file_pointer();
+                    in_.seek(fp - 2)?;
+                } else {
+                    pmt_check = 0;
+                }
+            }
+        }
+
+        in_.skip_bytes(26);
+        let len = in_.read()?;
+        if len < 0 {
+            return Ok(());
+        }
+        let pmt = in_.read_string(len as i64)?;
+        // as far as we know, valid PMT names only start with "PMT" or "TCSPC",
+        // depending upon the acquisition mode
+        if !self.unique_pmts.contains(&pmt) && (pmt.starts_with("PMT") || pmt.contains("TCSPC")) {
+            self.unique_pmts.push(pmt);
+        }
+
+        let mut no_pmt = len == 0;
+
+        in_.skip_bytes(14);
+        let new_t = in_.read_int()?;
+        let new_z = in_.read_int()?;
+        let m = &mut self.core[0];
+        let plane_size = m.size_x as i64 * m.size_y as i64 * 2;
+        let new_count = new_z as i64 * new_t as i64;
+        if new_z as i64 > m.size_z as i64
+            && new_t as i64 > m.size_t as i64
+            && new_count.wrapping_mul(plane_size) < in_.length() - in_.get_file_pointer()
+            && new_count > 0
+            && new_count.wrapping_mul(plane_size) > 0
+        {
+            // ArrayList.remove throws on an empty list, failing initFile.
+            if self.unique_pmts.is_empty()
+                || self.planes_per_block.is_empty()
+                || self.pixels_offsets.is_empty()
+            {
+                return Err(BioFormatsError::Format(
+                    "Imspector: pixel block bookkeeping underflow".into(),
+                ));
+            }
+            self.unique_pmts.remove(0);
+            self.planes_per_block.pop();
+            self.pixels_offsets.pop();
+            m.size_z = new_z as u32;
+            m.size_t = new_t as u32;
+        }
+        self.planes_per_block.push(new_z.wrapping_mul(new_t));
+        in_.skip_bytes(if no_pmt { 12 } else { 16 });
+        for _ in 0..4 {
+            let len = in_.read()?;
+            if len < 0 {
+                no_pmt = true;
+                break;
+            }
+            let _pmt_setting = in_.read_string(len as i64)?;
+        }
+
+        if no_pmt {
+            while ((in_.read_short()? as i32) & 0xffff) != 0x8003 {}
+            let fp = in_.get_file_pointer();
+            in_.seek(fp - 2)?;
+            self.planes_per_block.pop();
+            return Ok(());
+        }
+
+        let plane_size = m.size_x as i64
+            * m.size_y as i64
+            * *self.planes_per_block.last().unwrap_or(&0) as i64
+            * 2;
+        if plane_size > 0 && in_.get_file_pointer() + plane_size < in_.length() {
+            self.pixels_offsets.push(in_.get_file_pointer());
+            in_.skip_bytes(plane_size + 2);
+        } else {
+            self.planes_per_block.pop();
+        }
+        Ok(())
     }
 }
 
@@ -4433,245 +3502,151 @@ impl Default for ImspectorReader {
 
 #[cfg(feature = "gpl")]
 impl FormatReader for ImspectorReader {
+    /// `isThisType(String name, boolean open)` with `suffixSufficient =
+    /// false`: a `.msr` suffix alone is not enough, the stream check decides
+    /// (OBF `.msr` files belong to OBFReader).
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
-        matches!(ext.as_deref(), Some("obf") | Some("msr"))
+        matches!(ext.as_deref(), Some("msr"))
+            && crate::common::io::peek_header(path, 32)
+                .is_ok_and(|header| self.is_this_type_by_bytes(&header))
     }
 
+    /// `isThisType(RandomAccessInputStream)`: `MAGIC_STRING` within the first
+    /// 32 bytes.
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
-        parse_imspector_header(header).is_ok() || imspector_is_java_msr(header)
+        let block_len = 32;
+        if header.len() < block_len {
+            return false;
+        }
+        header[..block_len]
+            .windows(IMSPECTOR_MAGIC_STRING.len())
+            .any(|w| w == IMSPECTOR_MAGIC_STRING)
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.path = None;
-        self.bytes.clear();
-        self.stacks.clear();
-        self.current_series = 0;
-        let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let header = match parse_imspector_header(&bytes) {
-            Ok(header) => Some(header),
-            Err(obf_error) => {
-                if let Some(stacks) = parse_imspector_msr_stack(&bytes)? {
-                    let image_name = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .map(|name| name.to_string());
-                    self.path = Some(path.to_path_buf());
-                    self.bytes = bytes;
-                    self.stacks = stacks
-                        .into_iter()
-                        .map(|mut stack| {
-                            if let Some(image_name) = &image_name {
-                                stack.meta.series_metadata.insert(
-                                    "image_name".into(),
-                                    MetadataValue::String(image_name.clone()),
-                                );
-                            }
-                            stack
-                        })
-                        .collect();
-                    return Ok(());
-                }
-                return Err(obf_error);
-            }
-        };
-        // Faithful translation of OBFReader.initFile's do/while stack loop:
-        // walk the linked list of native stacks starting at the file-header
-        // stack pointer, adding one series per stack until next == 0.
-        if let Some(first_offset) = imspector_stack_offset(&bytes)? {
-            let mut stack_offset = first_offset;
-            let mut stacks = Vec::new();
-            loop {
-                match parse_imspector_native_stack(&bytes, stack_offset)? {
-                    Some((stack, next_stack)) => {
-                        stacks.push(stack);
-                        if next_stack == 0 {
-                            break;
-                        }
-                        let next = usize::try_from(next_stack).map_err(|_| {
-                            BioFormatsError::Format(
-                                "Imspector OBF/MSR next stack offset overflows usize".into(),
-                            )
-                        })?;
-                        if next <= stack_offset || next >= bytes.len() {
-                            return Err(BioFormatsError::Format(
-                                "Imspector OBF/MSR next stack offset is out of range".into(),
-                            ));
-                        }
-                        stack_offset = next;
-                    }
-                    None => break,
-                }
-            }
-            if !stacks.is_empty() {
-                self.path = Some(path.to_path_buf());
-                self.bytes = bytes;
-                self.stacks = stacks;
-                return Ok(());
-            }
+        self.close()?;
+        let result = self.init_file(path);
+        if result.is_err() {
+            self.close()?;
         }
-        if let Some(stack) = parse_imspector_synthetic_stack(&bytes)? {
-            self.path = Some(path.to_path_buf());
-            self.bytes = bytes;
-            self.stacks = vec![stack];
-            return Ok(());
-        }
-        let mut detail = format!(
-            "Imspector OBF/MSR native stack decoding is unsupported except v1-v6 single-stack contiguous raw/zlib and uncompressed or zlib-compressed chunked stacks or explicit BFIMSPECTOR_RAW_STACK_V1 data (version {})",
-            header.expect("OBF header must exist here").version
-        );
-        if bytes.len() > IMSPECTOR_MIN_HEADER_LEN + 12 {
-            let mut offset = IMSPECTOR_MIN_HEADER_LEN + 8;
-            if let Ok(description) = imspector_read_len_string(&bytes, &mut offset) {
-                if !description.is_empty() {
-                    detail.push_str("; header description parsed");
-                }
-            }
-        }
-        Err(BioFormatsError::UnsupportedFormat(detail))
+        result
     }
 
+    /// `close(boolean fileOnly)` with `fileOnly == false`.
     fn close(&mut self) -> Result<()> {
-        self.path = None;
-        self.bytes.clear();
-        self.stacks.clear();
-        self.current_series = 0;
+        self.current_id = None;
+        self.in_ = None;
+        self.core.clear();
+        self.series = 0;
+        self.pixels_offsets.clear();
+        self.unique_pmts.clear();
+        self.planes_per_block.clear();
+        self.is_flim = false;
+        self.tile_count = 1;
         Ok(())
     }
 
     fn series_count(&self) -> usize {
-        self.stacks.len()
+        self.core.len()
     }
 
     fn set_series(&mut self, s: usize) -> Result<()> {
-        if s >= self.stacks.len() {
+        if s >= self.core.len() {
             Err(BioFormatsError::SeriesOutOfRange(s))
         } else {
-            self.current_series = s;
+            self.series = s;
             Ok(())
         }
     }
 
     fn series(&self) -> usize {
-        self.current_series
+        self.series
     }
 
     fn metadata(&self) -> &ImageMetadata {
-        match self.stacks.get(self.current_series) {
-            Some(stack) => &stack.meta,
+        match self.core.get(self.series) {
+            Some(m) => m,
             None => crate::common::reader::uninitialized_metadata(),
         }
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let stack = self
-            .stacks
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= stack.meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let rel = stack
-            .plane_len
-            .checked_mul(plane_index as usize)
-            .ok_or_else(|| {
-                BioFormatsError::Format("Imspector OBF/MSR plane offset overflows".into())
-            })?;
-        let start = stack.payload_offset.checked_add(rel).ok_or_else(|| {
-            BioFormatsError::Format("Imspector OBF/MSR plane start offset overflows".into())
-        })?;
-        let end = start.checked_add(stack.plane_len).ok_or_else(|| {
-            BioFormatsError::Format("Imspector OBF/MSR plane end offset overflows".into())
-        })?;
-        let source = stack.decoded_payload.as_deref().unwrap_or(&self.bytes);
-        if stack.is_flim {
-            let bps = stack.meta.pixel_type.bytes_per_sample();
-            let width = stack.meta.size_x as usize;
-            let height = stack.meta.size_y as usize;
-            let lifetime_count = stack.meta.size_z as usize;
-            let lifetime = plane_index as usize;
-            if lifetime >= lifetime_count {
-                return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-            }
-            let mut plane = vec![0u8; stack.plane_len];
-            for yy in 0..height {
-                for xx in 0..width {
-                    let pixel = yy
-                        .checked_mul(width)
-                        .and_then(|v| v.checked_add(xx))
-                        .ok_or_else(|| {
-                            BioFormatsError::Format(
-                                "Imspector OBF/MSR FLIM pixel offset overflows".into(),
-                            )
-                        })?;
-                    let src = stack
-                        .payload_offset
-                        .checked_add(
-                            pixel
-                                .checked_mul(lifetime_count)
-                                .and_then(|v| v.checked_add(lifetime))
-                                .and_then(|v| v.checked_mul(bps))
-                                .ok_or_else(|| {
-                                    BioFormatsError::Format(
-                                        "Imspector OBF/MSR FLIM source offset overflows".into(),
-                                    )
-                                })?,
-                        )
-                        .ok_or_else(|| {
-                            BioFormatsError::Format(
-                                "Imspector OBF/MSR FLIM source offset overflows".into(),
-                            )
-                        })?;
-                    let dst = pixel.checked_mul(bps).ok_or_else(|| {
-                        BioFormatsError::Format(
-                            "Imspector OBF/MSR FLIM destination offset overflows".into(),
-                        )
-                    })?;
-                    let src_end = src.checked_add(bps).ok_or_else(|| {
-                        BioFormatsError::Format(
-                            "Imspector OBF/MSR FLIM source end overflows".into(),
-                        )
-                    })?;
-                    if src_end > source.len() {
-                        return Err(BioFormatsError::Format(
-                            "Imspector OBF/MSR FLIM plane overruns pixel data".into(),
-                        ));
-                    }
-                    plane[dst..dst + bps].copy_from_slice(&source[src..src_end]);
-                }
-            }
-            return Ok(plane);
-        }
-        if end > source.len() {
-            return Err(BioFormatsError::Format(
-                "Imspector OBF/MSR plane overruns pixel data".into(),
-            ));
-        }
-        Ok(source[start..end].to_vec())
+        let (w, h) = {
+            let m = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+            (m.size_x, m.size_y)
+        };
+        self.open_bytes_region(plane_index, 0, 0, w, h)
     }
 
+    /// `openBytes(int no, byte[] buf, int x, int y, int w, int h)`.
     fn open_bytes_region(
         &mut self,
-        plane_index: u32,
+        no: u32,
         x: u32,
         y: u32,
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
-        let meta = &self
-            .stacks
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?
-            .meta;
-        crop_full_plane("Imspector OBF/MSR", &full, meta, 1, x, y, w, h)
+        let m = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+        // FormatTools.checkPlaneParameters
+        if no >= m.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(no));
+        }
+        crate::common::region::validate_region("Imspector", m.size_x, m.size_y, x, y, w, h)?;
+        let (size_x, size_y, size_z, size_c, size_t) =
+            (m.size_x, m.size_y, m.size_z, m.size_c, m.size_t);
+        let order = m.dimension_order;
+        let effective_size_c = m.image_count / (size_z * size_t);
+        if effective_size_c == 0 {
+            return Err(BioFormatsError::Format(
+                "Imspector: image count is smaller than SizeZ * SizeT".into(),
+            ));
+        }
+        let mut buf = vec![0u8; w as usize * h as usize * 2];
+
+        // (Java also sums the image counts of the previous series into an
+        // unused `index`.)
+        let (z, c, t) = crate::common::ome_metadata::zct_coords_from_order(
+            order,
+            size_z,
+            effective_size_c,
+            size_t,
+            no,
+        );
+        let block = self.series * size_c as usize + c as usize;
+        // getIndex(zct[0], 0, zct[2])
+        let lengths: [(u32, u32); 3] = match order {
+            DimensionOrder::XYZCT => [(z, size_z), (0, effective_size_c), (t, size_t)],
+            DimensionOrder::XYZTC => [(z, size_z), (t, size_t), (0, effective_size_c)],
+            DimensionOrder::XYCZT => [(0, effective_size_c), (z, size_z), (t, size_t)],
+            DimensionOrder::XYCTZ => [(0, effective_size_c), (t, size_t), (z, size_z)],
+            DimensionOrder::XYTCZ => [(t, size_t), (0, effective_size_c), (z, size_z)],
+            DimensionOrder::XYTZC => [(t, size_t), (z, size_z), (0, effective_size_c)],
+        };
+        let plane = lengths[0].0 + lengths[0].1 * (lengths[1].0 + lengths[1].1 * lengths[2].0);
+
+        // ArrayList.get throws IndexOutOfBoundsException for a missing block.
+        let planes_in_block = *self.planes_per_block.get(block).ok_or_else(|| {
+            BioFormatsError::Format(format!("Imspector: no pixel block {block}"))
+        })?;
+        if (plane as i64) < planes_in_block as i64 {
+            let offset = *self.pixels_offsets.get(block).ok_or_else(|| {
+                BioFormatsError::Format(format!("Imspector: no pixel offset for block {block}"))
+            })?;
+            let plane_size = size_x as i64 * size_y as i64 * 2;
+            let in_ = self.stream()?;
+            in_.seek(offset + plane_size * plane as i64)?;
+            read_plane(in_, size_x, size_y, 2, x, y, w, h, &mut buf)?;
+        }
+        Ok(buf)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        self.open_bytes(plane_index)
+        crate::common::thumbnail::open_thumb_bytes(self, plane_index, None)
     }
 
     fn resolution_count(&self) -> usize {
@@ -4688,1492 +3663,246 @@ impl FormatReader for ImspectorReader {
             Ok(())
         }
     }
+
+    /// `MetadataTools.populatePixels(store, this)`: Pixels plus the image
+    /// name (`<file name>` or `<file name> #<series+1>`).
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        if self.core.is_empty() {
+            return None;
+        }
+        let file_name = self
+            .current_id
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let mut store = OmeMetadata::default();
+        for (i, m) in self.core.iter().enumerate() {
+            let _ = store.populate_pixels(m, i);
+            store.images[i].name = file_name.as_ref().map(|name| {
+                if self.core.len() > 1 {
+                    format!("{name} #{}", i + 1)
+                } else {
+                    name.clone()
+                }
+            });
+        }
+        Some(store)
+    }
 }
 
 #[cfg(feature = "gpl")]
 #[cfg(test)]
 mod imspector_tests {
-    use super::{
-        imspector_bits_per_pixel, imspector_compression_flag, imspector_pixel_type,
-        imspector_read_len_string, imspector_stack_length, parse_imspector_header, ImspectorReader,
-        IMSPECTOR_FILE_MAGIC, IMSPECTOR_MAGIC_NUMBER, IMSPECTOR_MIN_HEADER_LEN,
-        IMSPECTOR_MSR_MAGIC, IMSPECTOR_SYNTHETIC_STACK_MAGIC,
-    };
-    use crate::common::error::BioFormatsError;
-    use crate::common::metadata::DimensionOrder;
+    use super::ImspectorReader;
+    use crate::common::metadata::{DimensionOrder, MetadataValue};
     use crate::common::pixel_type::PixelType;
     use crate::common::reader::FormatReader;
     use std::path::PathBuf;
 
-    fn imspector_header(version: i32) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(IMSPECTOR_FILE_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&version.to_le_bytes());
-        bytes
-    }
-
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bioformats_imspector_{name}"))
+        std::env::temp_dir().join(format!("bioformats_imspector_{}_{name}", std::process::id()))
     }
 
-    fn zlib_compress(bytes: &[u8]) -> Vec<u8> {
-        use flate2::write::ZlibEncoder;
-        use flate2::Compression;
-        use std::io::Write;
+    const P8: [u8; 16] = [1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0];
 
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(bytes).unwrap();
-        encoder.finish().unwrap()
-    }
-
-    fn synthetic_stack(width: i32, height: i32, z: i32, c: i32, t: i32, pixels: &[u8]) -> Vec<u8> {
-        synthetic_stack_with_compression(width, height, z, c, t, 0, pixels)
-    }
-
-    fn synthetic_stack_with_compression(
-        width: i32,
-        height: i32,
-        z: i32,
-        c: i32,
-        t: i32,
-        compression: i32,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let mut bytes = imspector_header(7);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&width.to_le_bytes());
-        bytes.extend_from_slice(&height.to_le_bytes());
-        bytes.extend_from_slice(&z.to_le_bytes());
-        bytes.extend_from_slice(&c.to_le_bytes());
-        bytes.extend_from_slice(&t.to_le_bytes());
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&compression.to_le_bytes());
-        let payload_offset =
-            (stack_offset as usize + IMSPECTOR_SYNTHETIC_STACK_MAGIC.len() + 44) as i64;
-        bytes.extend_from_slice(&payload_offset.to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(payload);
-        bytes
-    }
-
-    fn native_v1_stack_with_compression(
-        width: i32,
-        height: i32,
-        z: i32,
-        c: i32,
-        t: i32,
-        compression: i32,
-        pixels: &[u8],
-    ) -> Vec<u8> {
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [width, height, z, c, t] {
-            bytes.extend_from_slice(&size.to_le_bytes());
+    /// First `CDataStack` block: header tags, the `::` metadata string, the
+    /// first PMT block (X, Y, Z, T) and its pixels.
+    fn java_msr_stack(w: i32, h: i32, z: i32, t: i32, pixels: &[u8], metadata: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 20];
+        b[4..14].copy_from_slice(b"CDataStack");
+        b.extend_from_slice(&10u16.to_le_bytes());
+        b.extend_from_slice(b"CDataStack");
+        b.extend_from_slice(&1i32.to_le_bytes());
+        b.push(4);
+        b.extend_from_slice(b"Tag1");
+        if b.len() % 2 == 1 {
+            b.push(0);
         }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&compression.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&(pixels.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(pixels);
-
-        bytes.extend_from_slice(&124i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        for _ in 0..5 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes
-    }
-
-    fn native_v1_stack(width: i32, height: i32, z: i32, c: i32, t: i32, pixels: &[u8]) -> Vec<u8> {
-        native_v1_stack_with_compression(width, height, z, c, t, 0, pixels)
-    }
-
-    fn push_len_string(bytes: &mut Vec<u8>, value: &str) {
-        bytes.extend_from_slice(&(value.len() as i32).to_le_bytes());
-        bytes.extend_from_slice(value.as_bytes());
-    }
-
-    fn java_msr_stack(width: i32, height: i32, z: i32, t: i32, pixels: &[u8]) -> Vec<u8> {
-        let mut bytes = vec![0u8; 20];
-        bytes[4..4 + IMSPECTOR_MSR_MAGIC.len()].copy_from_slice(IMSPECTOR_MSR_MAGIC);
-        bytes.extend_from_slice(&(IMSPECTOR_MSR_MAGIC.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(IMSPECTOR_MSR_MAGIC);
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.push(4);
-        bytes.extend_from_slice(b"Tag1");
-        if bytes.len() % 2 == 1 {
-            bytes.push(0);
-        }
-        let metadata = b"Instrument Mode::Frame Imaging::Time Time Resolution::1";
-        bytes.extend_from_slice(&(metadata.len() as u16).to_le_bytes());
-        bytes.extend_from_slice(metadata);
+        b.extend_from_slice(&(metadata.len() as u16).to_le_bytes());
+        b.extend_from_slice(metadata);
         if metadata.len() % 2 == 0 {
-            bytes.push(13);
+            b.push(13);
         }
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 26]);
-        bytes.push(4);
-        bytes.extend_from_slice(b"PMT1");
-        bytes.extend_from_slice(&[0u8; 6]);
-        bytes.extend_from_slice(&width.to_le_bytes());
-        bytes.extend_from_slice(&height.to_le_bytes());
-        bytes.extend_from_slice(&z.to_le_bytes());
-        bytes.extend_from_slice(&t.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 16]);
-        for value in [
-            b"A".as_slice(),
-            b"B".as_slice(),
-            b"C".as_slice(),
-            b"D".as_slice(),
-        ] {
-            bytes.push(value.len() as u8);
-            bytes.extend_from_slice(value);
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&[0u8; 26]);
+        b.push(4);
+        b.extend_from_slice(b"PMT1");
+        b.extend_from_slice(&[0u8; 6]);
+        for v in [w, h, z, t] {
+            b.extend_from_slice(&v.to_le_bytes());
         }
-        bytes.extend_from_slice(pixels);
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes
+        b.extend_from_slice(&[0u8; 16]);
+        for v in [b"A", b"B", b"C", b"D"] {
+            b.push(1);
+            b.extend_from_slice(v);
+        }
+        b.extend_from_slice(pixels);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b
     }
 
-    fn append_java_msr_followup_block(
-        bytes: &mut Vec<u8>,
-        pmt: &str,
-        z: i32,
-        t: i32,
-        pixels: &[u8],
-    ) {
-        bytes.extend_from_slice(&0xffffu16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 46]);
-        bytes.push(0);
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 26]);
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.push(0);
-        bytes.extend_from_slice(&0u16.to_le_bytes());
-        bytes.extend_from_slice(&3u16.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 26]);
-        bytes.push(pmt.len() as u8);
-        bytes.extend_from_slice(pmt.as_bytes());
-        bytes.extend_from_slice(&[0u8; 14]);
-        bytes.extend_from_slice(&t.to_le_bytes());
-        bytes.extend_from_slice(&z.to_le_bytes());
-        bytes.extend_from_slice(&[0u8; 16]);
-        for _ in 0..4 {
-            bytes.push(0);
+    /// A following `0xffff 0 0` pixel block (Java `findOffset()`).
+    fn append_block(b: &mut Vec<u8>, pmt: &str, z: i32, t: i32, pixels: &[u8]) {
+        for v in [0xffffu16, 0, 0] {
+            b.extend_from_slice(&v.to_le_bytes());
         }
-        bytes.extend_from_slice(pixels);
-        bytes.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&[0u8; 46]);
+        b.push(0);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&[0u8; 26]);
+        b.extend_from_slice(&0i32.to_le_bytes());
+        b.push(0);
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.extend_from_slice(&3u16.to_le_bytes());
+        b.extend_from_slice(&[0u8; 26]);
+        b.push(pmt.len() as u8);
+        b.extend_from_slice(pmt.as_bytes());
+        b.extend_from_slice(&[0u8; 14]);
+        b.extend_from_slice(&t.to_le_bytes());
+        b.extend_from_slice(&z.to_le_bytes());
+        b.extend_from_slice(&[0u8; 16]);
+        b.extend_from_slice(&[0u8; 4]);
+        b.extend_from_slice(pixels);
+        b.extend_from_slice(&0u16.to_le_bytes());
     }
 
-    fn append_java_msr_integer_metadata(bytes: &mut Vec<u8>, tag: &str, key: &str, value: i32) {
-        bytes.extend_from_slice(&0x8003u16.to_le_bytes());
-        bytes.push(tag.len() as u8);
-        bytes.extend_from_slice(tag.as_bytes());
-        bytes.extend_from_slice(&2i32.to_le_bytes());
-        bytes.push(key.len() as u8);
-        bytes.extend_from_slice(key.as_bytes());
-        bytes.extend_from_slice(&5u16.to_le_bytes());
-        bytes.extend_from_slice(&8u16.to_le_bytes());
-        bytes.extend_from_slice(&value.to_le_bytes());
-    }
-
-    fn native_v1_stack_with_step_tables() -> Vec<u8> {
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [2i32, 2, 1, 1, 1] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-
-        let payload = [9u8, 8, 7, 6];
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-
-        bytes.extend_from_slice(&124i32.to_le_bytes());
-        for d in 0..15 {
-            bytes.extend_from_slice(&(if d == 0 { 1i32 } else { 0i32 }).to_le_bytes());
-        }
-        for d in 0..15 {
-            bytes.extend_from_slice(&(if d == 1 { 1i32 } else { 0i32 }).to_le_bytes());
-        }
-        push_len_string(&mut bytes, "X");
-        push_len_string(&mut bytes, "Y");
-        for _ in 2..5 {
-            push_len_string(&mut bytes, "");
-        }
-        bytes.extend_from_slice(&0.0f64.to_le_bytes());
-        bytes.extend_from_slice(&0.25f64.to_le_bytes());
-        push_len_string(&mut bytes, "top");
-        push_len_string(&mut bytes, "bottom");
-        bytes
-    }
-
-    fn native_v1_flim_stack() -> Vec<u8> {
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [3i32, 2, 2, 1, 1] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-
-        // Java OBFReader.readFlimFrame layout: all lifetime samples for an XY
-        // pixel are contiguous and requested lifetime planes are de-interleaved.
-        let payload = [10u8, 20, 30, 11, 21, 31, 12, 22, 32, 13, 23, 33];
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-
-        bytes.extend_from_slice(&124i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        for label in ["SPCM-TCSPC", "Pixel X", "Pixel Y", "C", "T"] {
-            push_len_string(&mut bytes, label);
-        }
-        bytes
-    }
-
-    fn native_v1_flim_stack_spcm_z_axis() -> Vec<u8> {
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [2i32, 2, 3, 1, 1] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-
-        let payload = [10u8, 20, 30, 11, 21, 31, 12, 22, 32, 13, 23, 33];
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-
-        bytes.extend_from_slice(&124i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        for label in ["Pixel X", "Pixel Y", "SPCM-TCSPC", "C", "T"] {
-            push_len_string(&mut bytes, label);
-        }
-        bytes
-    }
-
-    fn native_v3_stack_with_flush_points() -> Vec<u8> {
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&3i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [2i32, 2, 1, 1, 1] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-
-        let payload = [1u8, 2, 3, 4];
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-
-        bytes.extend_from_slice(&1424i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        for _ in 0..16 {
-            bytes.extend_from_slice(&[0u8; 80]);
-        }
-        bytes.extend_from_slice(&2i64.to_le_bytes());
-        bytes.extend_from_slice(&4096i64.to_le_bytes());
-        for _ in 0..5 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes.extend_from_slice(&128i64.to_le_bytes());
-        bytes.extend_from_slice(&512i64.to_le_bytes());
-        bytes
-    }
-
-    fn native_v6_chunked_stack() -> Vec<u8> {
-        let tag_dictionary = b"laser=STED\n\x01";
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&6i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [2i32, 2, 2, 1, 1] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-
-        let payload = [1u8, 2, 3, 4, 0xee, 0xee, 5, 6, 7, 8];
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-
-        bytes.extend_from_slice(&1468i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        for _ in 0..16 {
-            bytes.extend_from_slice(&[0u8; 80]);
-        }
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&(tag_dictionary.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&6i32.to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&8i64.to_le_bytes());
-        bytes.extend_from_slice(&1i64.to_le_bytes());
-        for _ in 0..5 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes.extend_from_slice(tag_dictionary);
-        bytes.extend_from_slice(&4i64.to_le_bytes());
-        bytes.extend_from_slice(&6i64.to_le_bytes());
-        bytes
-    }
-
-    fn native_v6_zlib_chunked_stack() -> Vec<u8> {
-        let pixels = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let compressed = zlib_compress(&pixels);
-        let split = compressed.len().min(5);
-        let gap = [0xee, 0xee, 0xee];
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&compressed[..split]);
-        payload.extend_from_slice(&gap);
-        payload.extend_from_slice(&compressed[split..]);
-
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&6i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [2i32, 2, 2, 1, 1] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&payload);
-
-        bytes.extend_from_slice(&1468i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        for _ in 0..16 {
-            bytes.extend_from_slice(&[0u8; 80]);
-        }
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&6i32.to_le_bytes());
-        bytes.extend_from_slice(&(payload.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&(compressed.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&1i64.to_le_bytes());
-        for _ in 0..5 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes.extend_from_slice(&(split as i64).to_le_bytes());
-        bytes.extend_from_slice(&((split + gap.len()) as i64).to_le_bytes());
-        bytes
-    }
+    const FRAME_META: &[u8] = b"Instrument Mode::Frame Imaging::Time Time Resolution::1";
 
     #[test]
-    fn imspector_header_requires_exact_java_magic_and_magic_number() {
-        let good = imspector_header(6);
-        assert_eq!(parse_imspector_header(&good).unwrap().version, 6);
-
-        let mut wrong_magic = good.clone();
-        wrong_magic[7] = b'_';
-        assert!(matches!(
-            parse_imspector_header(&wrong_magic),
-            Err(BioFormatsError::Format(message)) if message.contains("Not an Imspector")
-        ));
-
-        let mut wrong_number = good;
-        wrong_number[8..10].copy_from_slice(&0x1234u16.to_le_bytes());
-        assert!(matches!(
-            parse_imspector_header(&wrong_number),
-            Err(BioFormatsError::Format(message)) if message.contains("invalid magic number")
-        ));
-    }
-
-    #[test]
-    fn imspector_reader_detects_only_complete_obf_header() {
+    fn detects_cdatastack_magic_in_first_32_bytes_only() {
         let reader = ImspectorReader::new();
-        assert!(!reader.is_this_type_by_bytes(b"OMAS_BF_not enough"));
-        assert!(reader.is_this_type_by_bytes(&imspector_header(4)));
+        let mut header = vec![0u8; 32];
+        header[12..22].copy_from_slice(b"CDataStack");
+        assert!(reader.is_this_type_by_bytes(&header));
+        assert!(!reader.is_this_type_by_bytes(&header[..31]));
+        // OBF files (OMAS_BF) belong to OBFReader, as in Java.
+        let mut obf = b"OMAS_BF\n".to_vec();
+        obf.resize(64, 0);
+        assert!(!reader.is_this_type_by_bytes(&obf));
+        assert!(!reader.is_this_type_by_name(std::path::Path::new("a.obf")));
+        // suffixSufficient = false: a .msr name needs the CDataStack magic.
+        let msr = temp_path("name_check.msr");
+        std::fs::write(&msr, &obf).unwrap();
+        assert!(!reader.is_this_type_by_name(&msr));
+        std::fs::write(&msr, java_msr_stack(2, 2, 2, 1, &P8, FRAME_META)).unwrap();
+        assert!(reader.is_this_type_by_name(&msr));
+        let _ = std::fs::remove_file(msr);
     }
 
+    /// Verified against Bio-Formats 9.0.0: X=2 Y=2 Z=2 C=1 T=1, XYZCT, global
+    /// metadata {Instrument Mode, Time Time Resolution}.
     #[test]
-    fn imspector_reader_detects_java_msr_cdatastack_header() {
-        let reader = ImspectorReader::new();
-        let mut bytes = vec![0u8; 32];
-        bytes[12..12 + IMSPECTOR_MSR_MAGIC.len()].copy_from_slice(IMSPECTOR_MSR_MAGIC);
-        assert!(reader.is_this_type_by_bytes(&bytes));
-
-        bytes[12] = b'X';
-        assert!(!reader.is_this_type_by_bytes(&bytes));
-    }
-
-    #[test]
-    fn imspector_helpers_match_bioformats_type_contracts() {
-        assert_eq!(imspector_pixel_type(0x01).unwrap(), PixelType::Uint8);
-        assert_eq!(imspector_pixel_type(0x08).unwrap(), PixelType::Int16);
-        assert_eq!(imspector_pixel_type(0x40).unwrap(), PixelType::Float32);
-        assert_eq!(imspector_bits_per_pixel(0x80).unwrap(), 64);
-        assert!(matches!(
-            imspector_pixel_type(0x03),
-            Err(BioFormatsError::Format(message)) if message.contains("Unsupported")
-        ));
-
-        assert_eq!(imspector_stack_length(17).unwrap(), 17);
-        assert!(matches!(
-            imspector_stack_length(-1),
-            Err(BioFormatsError::Format(message)) if message.contains("Negative")
-        ));
-        assert!(!imspector_compression_flag(0).unwrap());
-        assert!(imspector_compression_flag(1).unwrap());
-        assert!(matches!(
-            imspector_compression_flag(2),
-            Err(BioFormatsError::Format(message)) if message.contains("Unsupported")
-        ));
-    }
-
-    #[test]
-    fn imspector_length_prefixed_string_tracks_offset_and_bounds() {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        bytes.extend_from_slice(b"hello");
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-
-        let mut offset = 0;
-        assert_eq!(
-            imspector_read_len_string(&bytes, &mut offset).unwrap(),
-            "hello"
-        );
-        assert_eq!(offset, 9);
-        assert_eq!(imspector_read_len_string(&bytes, &mut offset).unwrap(), "");
-        assert_eq!(offset, 13);
-
-        let mut truncated_offset = 0;
-        assert!(matches!(
-            imspector_read_len_string(&[4, 0, 0, 0, b'x'], &mut truncated_offset),
-            Err(BioFormatsError::Format(message)) if message.contains("overruns")
-        ));
-    }
-
-    #[test]
-    fn imspector_set_id_parses_header_then_refuses_unported_stack_decoder() {
-        let path = temp_path("header_only.obf");
-        let mut bytes = imspector_header(7);
-        bytes.extend_from_slice(&0u64.to_le_bytes());
-        bytes.extend_from_slice(&4i32.to_le_bytes());
-        bytes.extend_from_slice(b"desc");
-        std::fs::write(&path, bytes).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        let err = reader.set_id(&path).unwrap_err();
-        assert!(matches!(
-            err,
-            BioFormatsError::UnsupportedFormat(message)
-                if message.contains("version 7")
-                    && message.contains("native stack decoding is unsupported")
-        ));
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_synthetic_raw_stack_opens_planes_and_regions() {
-        let path = temp_path("synthetic_raw.obf");
-        let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        std::fs::write(&path, synthetic_stack(2, 2, 2, 1, 1, &pixels)).unwrap();
+    fn first_cdatastack_matches_java() {
+        let path = temp_path("first.msr");
+        std::fs::write(&path, java_msr_stack(2, 2, 2, 1, &P8, FRAME_META)).unwrap();
 
         let mut reader = ImspectorReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.size_c, 1);
-        assert_eq!(meta.size_t, 1);
-        assert_eq!(meta.image_count, 2);
-        assert_eq!(meta.pixel_type, PixelType::Uint8);
-        assert_eq!(meta.dimension_order, DimensionOrder::XYZCT);
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 6, 7, 8]);
-        assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), vec![6, 8]);
-        assert!(matches!(
-            reader.open_bytes(2),
-            Err(BioFormatsError::PlaneOutOfRange(2))
-        ));
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_v1_uncompressed_stack_opens_planes_and_regions() {
-        let path = temp_path("native_v1_raw.obf");
-        let pixels = vec![10, 11, 12, 13, 20, 21, 22, 23];
-        std::fs::write(&path, native_v1_stack(2, 2, 2, 1, 1, &pixels)).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.size_c, 1);
-        assert_eq!(meta.size_t, 1);
-        assert_eq!(meta.image_count, 2);
-        assert_eq!(meta.pixel_type, PixelType::Uint8);
-        match meta.series_metadata.get("imspector_version_subset") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "native-v1-uncompressed-contiguous")
-            }
-            other => panic!("unexpected imspector_version_subset metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![10, 11, 12, 13]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![20, 21, 22, 23]);
-        assert_eq!(
-            reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
-            vec![11, 13]
-        );
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_flim_stack_uses_spcm_lifetime_layout() {
-        let path = temp_path("native_v1_flim.obf");
-        std::fs::write(&path, native_v1_flim_stack()).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 3);
-        assert_eq!(meta.size_c, 1);
-        assert_eq!(meta.size_t, 1);
-        assert_eq!(meta.image_count, 3);
-        match meta.series_metadata.get("imspector_dimension_labels") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "0:SPCM-TCSPC;1:Pixel X;2:Pixel Y;3:C;4:T")
-            }
-            other => panic!("unexpected imspector_dimension_labels metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![10, 11, 12, 13]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![20, 21, 22, 23]);
-        assert_eq!(reader.open_bytes(2).unwrap(), vec![30, 31, 32, 33]);
-        assert_eq!(
-            reader.open_bytes_region(2, 1, 0, 1, 2).unwrap(),
-            vec![31, 33]
-        );
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_flim_stack_uses_non_first_spcm_axis_like_java() {
-        let path = temp_path("native_v1_flim_z_axis.obf");
-        std::fs::write(&path, native_v1_flim_stack_spcm_z_axis()).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 3);
-        assert_eq!(meta.size_c, 1);
-        assert_eq!(meta.size_t, 1);
-        assert_eq!(meta.image_count, 3);
-        match meta.series_metadata.get("imspector_dimension_labels") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "0:Pixel X;1:Pixel Y;2:SPCM-TCSPC;3:C;4:T")
-            }
-            other => panic!("unexpected imspector_dimension_labels metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![10, 11, 12, 13]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![20, 21, 22, 23]);
-        assert_eq!(reader.open_bytes(2).unwrap(), vec![30, 31, 32, 33]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_java_msr_first_cdatastack_matches_reference_layout() {
-        use crate::common::metadata::MetadataValue;
-
-        let path = temp_path("java_msr_first_stack.msr");
-        let pixels = vec![1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0];
-        std::fs::write(&path, java_msr_stack(2, 2, 2, 1, &pixels)).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.size_c, 1);
-        assert_eq!(meta.size_t, 1);
+        assert_eq!((meta.size_x, meta.size_y, meta.size_z, meta.size_c, meta.size_t), (2, 2, 2, 1, 1));
         assert_eq!(meta.image_count, 2);
         assert_eq!(meta.pixel_type, PixelType::Uint16);
-        assert_eq!(meta.bits_per_pixel, 16);
+        assert!(meta.is_little_endian);
         assert_eq!(meta.dimension_order, DimensionOrder::XYZCT);
-        match meta.series_metadata.get("Instrument Mode") {
-            Some(MetadataValue::String(value)) => assert_eq!(value, "Frame Imaging"),
-            other => panic!("unexpected Instrument Mode metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_msr_pmt") {
-            Some(MetadataValue::String(value)) => assert_eq!(value, "PMT1"),
-            other => panic!("unexpected PMT metadata: {other:?}"),
-        }
-        let ome = reader.ome_metadata().unwrap();
-        assert_eq!(
-            ome.images[0].name.as_deref(),
-            Some("bioformats_imspector_java_msr_first_stack.msr")
-        );
+        assert!(matches!(
+            meta.series_metadata.get("Instrument Mode"),
+            Some(MetadataValue::String(v)) if v == "Frame Imaging"
+        ));
+        assert!(matches!(
+            meta.series_metadata.get("Time Time Resolution"),
+            Some(MetadataValue::String(v)) if v == "1"
+        ));
+        let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(reader.ome_metadata().unwrap().images[0].name, Some(file_name));
 
         assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
         assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 0, 6, 0, 7, 0, 8, 0]);
-        assert_eq!(
-            reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
-            vec![6, 0, 8, 0]
-        );
-
+        assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), vec![6, 0, 8, 0]);
         let _ = std::fs::remove_file(path);
     }
 
+    /// Verified against Bio-Formats 9.0.0: a second PMT block becomes C=2.
     #[test]
-    fn imspector_java_msr_xyz_table_z_resolution_collapses_z_into_t_like_java() {
-        let path = temp_path("java_msr_z_resolution.msr");
-        let mut bytes = java_msr_stack(
-            2,
-            2,
-            2,
-            1,
-            &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0],
-        );
-        append_java_msr_integer_metadata(&mut bytes, "xyz-Table ZRes", "xyz-Table Z Resolution", 1);
-        std::fs::write(&path, bytes).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_z, 1);
-        assert_eq!(meta.size_t, 2);
-        assert_eq!(meta.image_count, 2);
-        assert_eq!(meta.dimension_order, DimensionOrder::XYZCT);
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 0, 6, 0, 7, 0, 8, 0]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_java_msr_multi_pmt_blocks_map_to_channels() {
-        use crate::common::metadata::MetadataValue;
-
-        let path = temp_path("java_msr_multi_pmt.msr");
-        let mut bytes = java_msr_stack(
-            2,
-            2,
-            2,
-            1,
-            &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0],
-        );
-        append_java_msr_followup_block(
-            &mut bytes,
-            "PMT2",
-            2,
-            1,
-            &[11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0],
-        );
+    fn second_pmt_block_is_second_channel_like_java() {
+        let path = temp_path("multi.msr");
+        let mut bytes = java_msr_stack(2, 2, 2, 1, &P8, FRAME_META);
+        append_block(&mut bytes, "PMT2", 2, 1, &[11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0]);
         std::fs::write(&path, bytes).unwrap();
 
         let mut reader = ImspectorReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
         assert_eq!(reader.series_count(), 1);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.size_c, 2);
-        assert_eq!(meta.size_t, 1);
-        assert_eq!(meta.image_count, 4);
+        assert_eq!((meta.size_z, meta.size_c, meta.size_t, meta.image_count), (2, 2, 1, 4));
         assert_eq!(meta.dimension_order, DimensionOrder::XYZCT);
-        match meta.series_metadata.get("imspector_msr_block_count") {
-            Some(MetadataValue::Int(value)) => assert_eq!(*value, 2),
-            other => panic!("unexpected block count metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_msr_pmts") {
-            Some(MetadataValue::String(value)) => assert_eq!(value, "PMT1,PMT2"),
-            other => panic!("unexpected PMT list metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 0, 6, 0, 7, 0, 8, 0]);
-        assert_eq!(
-            reader.open_bytes(2).unwrap(),
-            vec![11, 0, 12, 0, 13, 0, 14, 0]
-        );
-        assert_eq!(
-            reader.open_bytes(3).unwrap(),
-            vec![15, 0, 16, 0, 17, 0, 18, 0]
-        );
-
+        assert_eq!(reader.open_bytes(2).unwrap(), vec![11, 0, 12, 0, 13, 0, 14, 0]);
+        assert_eq!(reader.open_bytes(3).unwrap(), vec![15, 0, 16, 0, 17, 0, 18, 0]);
         let _ = std::fs::remove_file(path);
     }
 
+    /// Verified against Bio-Formats 9.0.0: `Stitching X/Y` in the header
+    /// metadata string are only global metadata (the tile count is parsed
+    /// from tagged metadata sections), so this stays one series; the old port
+    /// split it into two tile series.
     #[test]
-    fn imspector_java_msr_mosaic_blocks_expose_one_series_per_tile() {
-        use crate::common::metadata::MetadataValue;
-
-        let path = temp_path("java_msr_mosaic.msr");
+    fn header_stitching_values_do_not_create_tiles_like_java() {
+        let path = temp_path("mosaic.msr");
         let mut bytes = java_msr_stack(
             2,
             2,
             2,
             1,
-            &[1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0],
+            &P8,
+            b"Instrument Mode::Frame Imaging::Stitching X::2::Stitching Y::1",
         );
-        let old_metadata = b"Instrument Mode::Frame Imaging::Time Time Resolution::1";
-        let metadata = b"Instrument Mode::Frame Imaging::Stitching X::2::Stitching Y::1";
-        let old_start = bytes
-            .windows(old_metadata.len())
-            .position(|window| window == old_metadata)
-            .unwrap();
-        let len_offset = old_start - 2;
-        let old_len = u16::from_le_bytes([bytes[len_offset], bytes[len_offset + 1]]) as usize;
-        bytes.splice(
-            len_offset..old_start + old_len,
-            (metadata.len() as u16)
-                .to_le_bytes()
-                .into_iter()
-                .chain(metadata.iter().copied()),
-        );
-        append_java_msr_followup_block(
-            &mut bytes,
-            "PMT1",
-            2,
-            1,
-            &[21, 0, 22, 0, 23, 0, 24, 0, 25, 0, 26, 0, 27, 0, 28, 0],
-        );
-        std::fs::write(&path, bytes).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        assert_eq!(reader.series_count(), 2);
-
-        reader.set_series(0).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_z, 1);
-        assert_eq!(meta.size_c, 1);
-        assert_eq!(meta.image_count, 1);
-        match meta.series_metadata.get("imspector_msr_tile_count") {
-            Some(MetadataValue::Int(value)) => assert_eq!(*value, 2),
-            other => panic!("unexpected tile count metadata: {other:?}"),
-        }
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
-
-        reader.set_series(1).unwrap();
-        assert_eq!(reader.metadata().size_z, 1);
-        match reader
-            .metadata()
-            .series_metadata
-            .get("imspector_msr_tile_index")
-        {
-            Some(MetadataValue::Int(value)) => assert_eq!(*value, 1),
-            other => panic!("unexpected tile index metadata: {other:?}"),
-        }
-        assert_eq!(
-            reader.open_bytes(0).unwrap(),
-            vec![21, 0, 22, 0, 23, 0, 24, 0]
-        );
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_step_tables_are_preserved_as_bounded_metadata() {
-        let path = temp_path("native_v1_step_tables.obf");
-        std::fs::write(&path, native_v1_stack_with_step_tables()).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.image_count, 1);
-        match meta.series_metadata.get("imspector_dimension_labels") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "0:X;1:Y")
-            }
-            other => panic!("unexpected imspector_dimension_labels metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_step_table_axes") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => assert_eq!(value, "0"),
-            other => panic!("unexpected imspector_step_table_axes metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_step_table_previews") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "0:0,0.25")
-            }
-            other => panic!("unexpected imspector_step_table_previews metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_step_label_axes") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => assert_eq!(value, "1"),
-            other => panic!("unexpected imspector_step_label_axes metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_step_label_previews") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "1:top,bottom")
-            }
-            other => panic!("unexpected imspector_step_label_previews metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![9, 8, 7, 6]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_v3_flush_points_are_preserved_as_bounded_metadata() {
-        let path = temp_path("native_v3_flush_points.obf");
-        std::fs::write(&path, native_v3_stack_with_flush_points()).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.image_count, 1);
-        match meta.series_metadata.get("imspector_flush_point_count") {
-            Some(crate::common::metadata::MetadataValue::Int(value)) => assert_eq!(*value, 2),
-            other => panic!("unexpected imspector_flush_point_count metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_flush_block_size") {
-            Some(crate::common::metadata::MetadataValue::Int(value)) => assert_eq!(*value, 4096),
-            other => panic!("unexpected imspector_flush_block_size metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_flush_point_previews") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "128,512")
-            }
-            other => panic!("unexpected imspector_flush_point_previews metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_v6_uncompressed_chunked_stack_opens_planes() {
-        let path = temp_path("native_v6_chunked.obf");
-        std::fs::write(&path, native_v6_chunked_stack()).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.image_count, 2);
-        match meta.series_metadata.get("imspector_version_subset") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "native-v6-uncompressed-chunked")
-            }
-            other => panic!("unexpected imspector_version_subset metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_tag_dictionary_length") {
-            Some(crate::common::metadata::MetadataValue::Int(value)) => assert_eq!(*value, 12),
-            other => panic!("unexpected imspector_tag_dictionary_length metadata: {other:?}"),
-        }
-        match meta
-            .series_metadata
-            .get("imspector_tag_dictionary_ascii_preview")
-        {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "laser=STED..")
-            }
-            other => {
-                panic!("unexpected imspector_tag_dictionary_ascii_preview metadata: {other:?}")
-            }
-        }
-        match meta
-            .series_metadata
-            .get("imspector_tag_dictionary_hex_preview")
-        {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "6c 61 73 65 72 3d 53 54 45 44 0a 01")
-            }
-            other => panic!("unexpected imspector_tag_dictionary_hex_preview metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_minimum_format_version") {
-            Some(crate::common::metadata::MetadataValue::Int(value)) => assert_eq!(*value, 6),
-            other => panic!("unexpected imspector_minimum_format_version metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_stack_end_used") {
-            Some(crate::common::metadata::MetadataValue::Int(value)) => assert_eq!(*value, 10),
-            other => panic!("unexpected imspector_stack_end_used metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_samples_written") {
-            Some(crate::common::metadata::MetadataValue::Int(value)) => assert_eq!(*value, 8),
-            other => panic!("unexpected imspector_samples_written metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("imspector_chunk_position_count") {
-            Some(crate::common::metadata::MetadataValue::Int(value)) => assert_eq!(*value, 1),
-            other => panic!("unexpected imspector_chunk_position_count metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 6, 7, 8]);
-        assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), vec![6, 8]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_v6_zlib_chunked_stack_opens_planes() {
-        let path = temp_path("native_v6_zlib_chunked.obf");
-        std::fs::write(&path, native_v6_zlib_chunked_stack()).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.image_count, 2);
-        match meta.series_metadata.get("imspector_version_subset") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "native-v6-zlib-chunked")
-            }
-            other => panic!("unexpected imspector_version_subset metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 6, 7, 8]);
-        assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(), vec![2, 4]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_v1_compressed_stack_opens_planes_and_regions() {
-        let path = temp_path("native_v1_zlib.obf");
-        let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let compressed = zlib_compress(&pixels);
-        std::fs::write(
-            &path,
-            native_v1_stack_with_compression(2, 2, 2, 1, 1, 1, &compressed),
-        )
-        .unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.image_count, 2);
-        match meta.series_metadata.get("imspector_version_subset") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "native-v1-zlib-contiguous")
-            }
-            other => panic!("unexpected imspector_version_subset metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 6, 7, 8]);
-        assert_eq!(reader.open_bytes_region(1, 0, 1, 2, 1).unwrap(), vec![7, 8]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_v1_compressed_stack_rejects_wrong_decompressed_size() {
-        let path = temp_path("native_v1_zlib_wrong_size.obf");
-        let compressed = zlib_compress(&[1, 2, 3]);
-        std::fs::write(
-            &path,
-            native_v1_stack_with_compression(2, 2, 1, 1, 1, 1, &compressed),
-        )
-        .unwrap();
-
-        let mut reader = ImspectorReader::new();
-        let err = reader.set_id(&path).unwrap_err();
-        assert!(matches!(
-            err,
-            BioFormatsError::Format(message)
-                if message.contains("native decompressed payload length 3")
-                    && message.contains("declared stack size 4")
-        ));
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_synthetic_compressed_stack_opens_planes_and_regions() {
-        let path = temp_path("synthetic_zlib.obf");
-        let pixels = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let compressed = zlib_compress(&pixels);
-        std::fs::write(
-            &path,
-            synthetic_stack_with_compression(2, 2, 2, 1, 1, 1, &compressed),
-        )
-        .unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
-        assert_eq!(meta.size_z, 2);
-        assert_eq!(meta.image_count, 2);
-        match meta.series_metadata.get("imspector_version_subset") {
-            Some(crate::common::metadata::MetadataValue::String(value)) => {
-                assert_eq!(value, "synthetic-zlib-raw")
-            }
-            other => panic!("unexpected imspector_version_subset metadata: {other:?}"),
-        }
-
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 6, 7, 8]);
-        assert_eq!(reader.open_bytes_region(1, 0, 1, 2, 1).unwrap(), vec![7, 8]);
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_synthetic_stack_rejects_bad_payload_bounds_and_dimensions() {
-        let short_payload = temp_path("synthetic_short_payload.obf");
-        let mut bytes = synthetic_stack(2, 2, 1, 1, 1, &[1, 2, 3]);
-        std::fs::write(&short_payload, &bytes).unwrap();
-        let mut reader = ImspectorReader::new();
-        let err = reader.set_id(&short_payload).unwrap_err();
-        assert!(matches!(
-            err,
-            BioFormatsError::Format(message) if message.contains("does not match declared stack size")
-        ));
-        let _ = std::fs::remove_file(short_payload);
-
-        let bad_dim = temp_path("synthetic_bad_dim.obf");
-        bytes = synthetic_stack(0, 2, 1, 1, 1, &[1, 2]);
-        std::fs::write(&bad_dim, &bytes).unwrap();
-        let err = reader.set_id(&bad_dim).unwrap_err();
-        assert!(matches!(
-            err,
-            BioFormatsError::Format(message) if message.contains("width must be positive")
-        ));
-        let _ = std::fs::remove_file(bad_dim);
-
-        let truncated_stack = temp_path("synthetic_truncated_stack.obf");
-        bytes = imspector_header(7);
-        bytes.extend_from_slice(&(IMSPECTOR_MIN_HEADER_LEN as u64 + 8).to_le_bytes());
-        bytes.extend_from_slice(b"short");
-        std::fs::write(&truncated_stack, &bytes).unwrap();
-        let err = reader.set_id(&truncated_stack).unwrap_err();
-        assert!(matches!(
-            err,
-            BioFormatsError::Format(message) if message.contains("stack header is truncated")
-        ));
-        let _ = std::fs::remove_file(truncated_stack);
-    }
-
-    #[test]
-    fn imspector_synthetic_compressed_stack_rejects_wrong_decompressed_size() {
-        let path = temp_path("synthetic_zlib_wrong_size.obf");
-        let compressed = zlib_compress(&[1, 2, 3]);
-        std::fs::write(
-            &path,
-            synthetic_stack_with_compression(2, 2, 1, 1, 1, 1, &compressed),
-        )
-        .unwrap();
-
-        let mut reader = ImspectorReader::new();
-        let err = reader.set_id(&path).unwrap_err();
-        assert!(matches!(
-            err,
-            BioFormatsError::Format(message)
-                if message.contains("decompressed payload length 3")
-                    && message.contains("declared stack size 4")
-        ));
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    // Build a single self-contained native v1 stack block (magic .. footer)
-    // with no file-level header, so several can be concatenated and linked
-    // through their `next` pointers to exercise the multi-stack series loop.
-    fn native_v1_stack_block(
-        width: i32,
-        height: i32,
-        z: i32,
-        c: i32,
-        t: i32,
-        next: i64,
-        pixels: &[u8],
-    ) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [width, height, z, c, t] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0f64.to_bits().to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&(pixels.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&next.to_le_bytes());
-        bytes.extend_from_slice(pixels);
-
-        bytes.extend_from_slice(&124i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        for _ in 0..5 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes
-    }
-
-    #[test]
-    fn imspector_native_multi_stack_exposes_one_series_per_stack() {
-        // Two linked native v1 stacks with different dimensions: the file
-        // header points at the first stack, whose `next` points at the second.
-        let stack1_pixels = vec![10u8, 11, 12, 13, 14, 15, 16, 17, 18];
-        let header_len = 32usize;
-        // The encoded `next` value does not change the block length, so the
-        // second stack starts at header_len + len(first block).
-        let block_len = native_v1_stack_block(2, 2, 2, 1, 1, 0, &[1, 2, 3, 4, 5, 6, 7, 8]).len();
-        let next_offset = (header_len + block_len) as i64;
-        let stack0 = native_v1_stack_block(2, 2, 2, 1, 1, next_offset, &[1, 2, 3, 4, 5, 6, 7, 8]);
-        let stack1 = native_v1_stack_block(3, 3, 1, 1, 1, 0, &stack1_pixels);
-
-        let mut bytes = imspector_header(1);
-        bytes.extend_from_slice(&(header_len as u64).to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(header_len, 0);
-        bytes.extend_from_slice(&stack0);
-        bytes.extend_from_slice(&stack1);
-
-        let path = temp_path("native_multi_stack.obf");
-        std::fs::write(&path, bytes).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        reader.set_id(&path).unwrap();
-        assert_eq!(reader.series_count(), 2);
-
-        reader.set_series(0).unwrap();
-        assert_eq!(reader.series(), 0);
-        assert_eq!(reader.metadata().size_x, 2);
-        assert_eq!(reader.metadata().size_z, 2);
-        assert_eq!(reader.metadata().image_count, 2);
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
-        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 6, 7, 8]);
-
-        reader.set_series(1).unwrap();
-        assert_eq!(reader.series(), 1);
-        assert_eq!(reader.metadata().size_x, 3);
-        assert_eq!(reader.metadata().size_y, 3);
-        assert_eq!(reader.metadata().image_count, 1);
-        assert_eq!(reader.open_bytes(0).unwrap(), stack1_pixels);
-
-        assert!(matches!(
-            reader.set_series(2),
-            Err(BioFormatsError::SeriesOutOfRange(2))
-        ));
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn imspector_native_multi_stack_rejects_out_of_range_next_pointer() {
-        let stack0 = native_v1_stack_block(2, 2, 1, 1, 1, i64::MAX, &[1, 2, 3, 4]);
-        let header_len = 32usize;
-        let mut bytes = imspector_header(1);
-        bytes.extend_from_slice(&(header_len as u64).to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(header_len, 0);
-        bytes.extend_from_slice(&stack0);
-
-        let path = temp_path("native_multi_stack_bad_next.obf");
-        std::fs::write(&path, bytes).unwrap();
-
-        let mut reader = ImspectorReader::new();
-        let err = reader.set_id(&path).unwrap_err();
-        assert!(matches!(
-            err,
-            BioFormatsError::Format(message)
-                if message.contains("next stack offset is out of range")
-        ));
-
-        let _ = std::fs::remove_file(path);
-    }
-
-    fn native_v1_stack_with_description(
-        lengths: [f64; 5],
-        offsets: [f64; 5],
-        name: &str,
-        description: &str,
-        pixels: &[u8],
-    ) -> Vec<u8> {
-        let mut bytes = imspector_header(1);
-        let stack_offset = 32u64;
-        bytes.extend_from_slice(&stack_offset.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.resize(stack_offset as usize, 0);
-
-        bytes.extend_from_slice(IMSPECTOR_SYNTHETIC_STACK_MAGIC);
-        bytes.extend_from_slice(&IMSPECTOR_MAGIC_NUMBER.to_le_bytes());
-        bytes.extend_from_slice(&1i32.to_le_bytes());
-        bytes.extend_from_slice(&5i32.to_le_bytes());
-        for size in [2i32, 2, 1, 1, 1] {
-            bytes.extend_from_slice(&size.to_le_bytes());
-        }
-        for _ in 5..15 {
-            bytes.extend_from_slice(&1i32.to_le_bytes());
-        }
-        // 15 Lengths doubles (first 5 meaningful) then 15 Offsets doubles.
-        for d in 0..15 {
-            let value = lengths.get(d).copied().unwrap_or(0.0);
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        for d in 0..15 {
-            let value = offsets.get(d).copied().unwrap_or(0.0);
-            bytes.extend_from_slice(&value.to_le_bytes());
-        }
-        bytes.extend_from_slice(&0x01i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&0i32.to_le_bytes());
-        bytes.extend_from_slice(&(name.len() as i32).to_le_bytes());
-        bytes.extend_from_slice(&(description.len() as i32).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(&(pixels.len() as i64).to_le_bytes());
-        bytes.extend_from_slice(&0i64.to_le_bytes());
-        bytes.extend_from_slice(name.as_bytes());
-        bytes.extend_from_slice(description.as_bytes());
-        bytes.extend_from_slice(pixels);
-
-        bytes.extend_from_slice(&124i32.to_le_bytes());
-        for _ in 0..30 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        for _ in 0..5 {
-            bytes.extend_from_slice(&0i32.to_le_bytes());
-        }
-        bytes
-    }
-
-    #[test]
-    fn imspector_native_initstack_metadata_is_translated() {
-        use crate::common::metadata::MetadataValue;
-        // documentElement (doc) -> root -> TimeLapse (nodeName) -> Active/Step
-        // (grandchild keys). Java renames `<Time Lapse ` to `<TimeLapse `.
-        let description = "<doc><root><Time Lapse mode=\"on\"><Active>1</Active>\
-            <Step>0.5</Step></Time Lapse></root></doc>";
-        let bytes = native_v1_stack_with_description(
-            [2.0, 4.0, 0.0, 0.0, 0.0],
-            [1.5, 2.5, 0.0, 0.0, 0.0],
-            "stack-name",
-            description,
-            &[9u8, 8, 7, 6],
-        );
-        let path = temp_path("native_v1_initstack_meta.obf");
+        append_block(&mut bytes, "PMT1", 2, 1, &[21, 0, 22, 0, 23, 0, 24, 0, 25, 0, 26, 0, 27, 0, 28, 0]);
         std::fs::write(&path, bytes).unwrap();
 
         let mut reader = ImspectorReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
-        assert_eq!(meta.size_x, 2);
-        assert_eq!(meta.size_y, 2);
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!((meta.size_z, meta.size_c, meta.size_t, meta.image_count), (2, 1, 1, 2));
+        assert!(matches!(
+            meta.series_metadata.get("Stitching X"),
+            Some(MetadataValue::String(v)) if v == "2"
+        ));
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 0, 6, 0, 7, 0, 8, 0]);
+        let _ = std::fs::remove_file(path);
+    }
 
-        // Stack version is recorded faithfully to OBFReader.initStack.
-        match meta.series_metadata.get("Stack version") {
-            Some(MetadataValue::Int(v)) => assert_eq!(*v, 1),
-            other => panic!("unexpected Stack version metadata: {other:?}"),
-        }
-        // Lengths / Offsets arrays (first numberOfDimensions entries).
-        match meta.series_metadata.get("Lengths") {
-            Some(MetadataValue::String(v)) => assert_eq!(v, "2, 4, 0, 0, 0"),
-            other => panic!("unexpected Lengths metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("Offsets") {
-            Some(MetadataValue::String(v)) => assert_eq!(v, "1.5, 2.5, 0, 0, 0"),
-            other => panic!("unexpected Offsets metadata: {other:?}"),
-        }
-        // Stack Name.
-        match meta.series_metadata.get("Name") {
-            Some(MetadataValue::String(v)) => assert_eq!(v, "stack-name"),
-            other => panic!("unexpected Name metadata: {other:?}"),
-        }
-        // Time-Lapse XML grandchildren keyed `nodeName + " " + key`.
-        match meta.series_metadata.get("TimeLapse Active") {
-            Some(MetadataValue::String(v)) => assert_eq!(v, "1"),
-            other => panic!("unexpected TimeLapse Active metadata: {other:?}"),
-        }
-        match meta.series_metadata.get("TimeLapse Step") {
-            Some(MetadataValue::String(v)) => assert_eq!(v, "0.5"),
-            other => panic!("unexpected TimeLapse Step metadata: {other:?}"),
-        }
-        // Physical sizes derived from Lengths / dimension size (length<0.01 is
-        // treated as metres; here both are plain micrometres).
-        match meta.series_metadata.get("PhysicalSizeX") {
-            Some(MetadataValue::Float(v)) => assert!((*v - 1.0).abs() < 1e-9),
-            other => panic!("unexpected PhysicalSizeX metadata: {other:?}"),
-        }
+    /// Java reads planes from the stream; the old port held the whole file
+    /// in memory from `set_id`. Rewriting a (large, unbuffered) plane on
+    /// disk after `set_id` must be visible to `open_bytes`.
+    #[test]
+    fn planes_are_read_from_the_file_on_demand() {
+        let path = temp_path("stream.msr");
+        let plane_len = 256 * 256 * 2;
+        let pixels: Vec<u8> = (0..2 * plane_len).map(|i| (i / plane_len) as u8 + 1).collect();
+        let mut bytes = java_msr_stack(256, 256, 2, 1, &pixels, FRAME_META);
+        std::fs::write(&path, &bytes).unwrap();
 
-        assert_eq!(reader.open_bytes(0).unwrap(), vec![9, 8, 7, 6]);
+        let mut reader = ImspectorReader::new();
+        reader.set_id(&path).unwrap();
+        let plane1 = reader.open_bytes(1).unwrap();
+        assert_eq!(plane1.len(), plane_len);
+        assert!(plane1.iter().all(|&v| v == 2));
+        let plane1_start = bytes.len() - 2 - plane_len;
+        bytes[plane1_start] = 99;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(reader.open_bytes(1).unwrap()[0], 99);
+        assert_eq!(reader.open_bytes_region(1, 0, 0, 2, 1).unwrap(), vec![99, 2, 2, 2]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn truncated_header_fails_cleanly() {
+        let path = temp_path("truncated.msr");
+        let bytes = java_msr_stack(2, 2, 2, 1, &P8, FRAME_META);
+        std::fs::write(&path, &bytes[..60]).unwrap();
+        let mut reader = ImspectorReader::new();
+        assert!(reader.set_id(&path).is_err());
+        assert_eq!(reader.series_count(), 0);
         let _ = std::fs::remove_file(path);
     }
 }
@@ -6988,19 +4717,39 @@ struct HamamatsuVmsDecodedJpegBand {
     rgb: Vec<u8>,
 }
 
+/// Java `service.initialize(s, ...)` + `service.getTile(...)` with the
+/// per-file `restartMarkers` cache: the first windowed read of a tile file
+/// scans its restart markers once; later reads reuse the cached index and
+/// the open stream of the initialized file, and read only the restart
+/// intervals covering `[y, y+h)`. JPEGs without usable restart markers (and
+/// scaled pyramid levels) fall back to a full decode.
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_decode_jpeg_rows(
+    restart_markers: &mut HashMap<PathBuf, Option<jpeg_restart::JpegRestartIndex>>,
+    initialized_file: &mut Option<(PathBuf, File)>,
     path: &Path,
     scale_denom: u32,
     y: u32,
     h: u32,
 ) -> Result<HamamatsuVmsDecodedJpegBand> {
     if scale_denom == 1 && h > 0 {
-        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data).map_err(BioFormatsError::Io)?;
-        if let Some(index) = jpeg_restart::index(&data) {
-            if let Some(decoded) = index.decode_rows_default(&data, y, h) {
+        if initialized_file.as_ref().map(|(file, _)| file.as_path()) != Some(path) {
+            // service.close(); new RandomAccessInputStream(file)
+            *initialized_file = Some((
+                path.to_path_buf(),
+                File::open(path).map_err(BioFormatsError::Io)?,
+            ));
+        }
+        let (_, file) = initialized_file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        if !restart_markers.contains_key(path) {
+            // restartMarkers.put(file, service.getRestartMarkers())
+            let mut data = Vec::new();
+            file.seek(SeekFrom::Start(0)).map_err(BioFormatsError::Io)?;
+            file.read_to_end(&mut data).map_err(BioFormatsError::Io)?;
+            restart_markers.insert(path.to_path_buf(), jpeg_restart::index(&data));
+        }
+        if let Some(Some(index)) = restart_markers.get(path) {
+            if let Some(decoded) = index.decode_rows_default_from(file, y, h) {
                 let band = decoded?;
                 let rgb = hamamatsu_vms_jpeg_pixels_to_rgb(
                     band.pixels,
@@ -7288,36 +5037,43 @@ fn hamamatsu_vms_scaled_tile_layers(
 /// The text index names a grid of native JPEG tile files. Pixel dimensions are
 /// read from the tile JPEG headers because the index only stores physical sizes.
 #[cfg(feature = "gpl")]
-pub struct HamamatsuVmsReader {
+pub struct HamamatsuVMSReader {
     path: Option<PathBuf>,
     series: Vec<HamamatsuVmsSeries>,
     current_series: usize,
     current_resolution: usize,
     metadata_level: MetadataLevel,
+    /// Java `restartMarkers`: restart-marker index per tile file (`None`
+    /// when the JPEG cannot be windowed).
+    restart_markers: HashMap<PathBuf, Option<jpeg_restart::JpegRestartIndex>>,
+    /// Java `initializedFile` and the stream the JPEG service holds open.
+    initialized_file: Option<(PathBuf, File)>,
 }
 
 #[cfg(feature = "gpl")]
-impl HamamatsuVmsReader {
+impl HamamatsuVMSReader {
     pub fn new() -> Self {
-        HamamatsuVmsReader {
+        HamamatsuVMSReader {
             path: None,
             series: Vec::new(),
             current_series: 0,
             current_resolution: 0,
             metadata_level: MetadataLevel::All,
+            restart_markers: HashMap::new(),
+            initialized_file: None,
         }
     }
 }
 
 #[cfg(feature = "gpl")]
-impl Default for HamamatsuVmsReader {
+impl Default for HamamatsuVMSReader {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[cfg(feature = "gpl")]
-impl FormatReader for HamamatsuVmsReader {
+impl FormatReader for HamamatsuVMSReader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -7642,6 +5398,8 @@ impl FormatReader for HamamatsuVmsReader {
         self.series.clear();
         self.current_series = 0;
         self.current_resolution = 0;
+        self.restart_markers.clear();
+        self.initialized_file = None;
         Ok(())
     }
 
@@ -7834,6 +5592,8 @@ impl FormatReader for HamamatsuVmsReader {
                     let band_y = iy0 - tile.y;
                     let band_h = iy1 - iy0;
                     let decoded = hamamatsu_vms_decode_jpeg_rows(
+                        &mut self.restart_markers,
+                        &mut self.initialized_file,
                         &tile.path,
                         tile.scale_denom,
                         band_y,
@@ -7864,9 +5624,28 @@ impl FormatReader for HamamatsuVmsReader {
                             .copy_from_slice(&decoded.rgb[src..src + copy_w * 3]);
                     }
                 }
+                // Java reads images with sizeX or sizeY <= MAX_SIZE through
+                // JPEGReader, which returns planar RGB (interleaved == false).
+                if !meta.is_interleaved {
+                    let plane_len = w as usize * h as usize;
+                    let mut planar = vec![0u8; out.len()];
+                    for (i, px) in out.as_chunks::<3>().0.iter().enumerate() {
+                        planar[i] = px[0];
+                        planar[plane_len + i] = px[1];
+                        planar[plane_len * 2 + i] = px[2];
+                    }
+                    out = planar;
+                }
             }
             HamamatsuVmsPixels::Jpeg(path) => {
-                let decoded = hamamatsu_vms_decode_jpeg_rows(path, 1, y, h)?;
+                let decoded = hamamatsu_vms_decode_jpeg_rows(
+                    &mut self.restart_markers,
+                    &mut self.initialized_file,
+                    path,
+                    1,
+                    y,
+                    h,
+                )?;
                 if decoded.width != meta.size_x || decoded.height != meta.size_y {
                     return Err(BioFormatsError::Format(format!(
                         "Hamamatsu VMS associated image dimensions changed for {}",
@@ -7951,7 +5730,7 @@ impl FormatReader for HamamatsuVmsReader {
 #[cfg(feature = "gpl")]
 #[cfg(test)]
 mod hamamatsu_vms_tests {
-    use super::HamamatsuVmsReader;
+    use super::HamamatsuVMSReader;
     use crate::common::error::BioFormatsError;
     use crate::common::metadata::{MetadataLevel, MetadataOptions, MetadataValue};
     use crate::common::ome_metadata::OmeAnnotation;
@@ -8053,6 +5832,111 @@ mod hamamatsu_vms_tests {
         decoder.decode().unwrap()
     }
 
+    /// A baseline grayscale JPEG with a restart interval of one MCU row,
+    /// stitched from independently encoded 8-row strips (each strip's
+    /// entropy data is exactly one restart interval).
+    fn write_gray_restart_jpeg(path: &std::path::Path, width: u32, strips: &[u8]) {
+        let mut header = Vec::new();
+        let mut scans: Vec<Vec<u8>> = Vec::new();
+        for &value in strips {
+            let mut bytes = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100)
+                .encode(&vec![value; width as usize * 8], width, 8, image::ColorType::L8.into())
+                .unwrap();
+            // Walk the marker segments up to the end of SOS.
+            let mut pos = 2;
+            let mut sof_height = 0;
+            let sos_start;
+            loop {
+                assert_eq!(bytes[pos], 0xFF);
+                let marker = bytes[pos + 1];
+                let len = u16::from_be_bytes([bytes[pos + 2], bytes[pos + 3]]) as usize;
+                if marker == 0xC0 {
+                    sof_height = pos + 5;
+                }
+                if marker == 0xDA {
+                    sos_start = pos;
+                    pos += 2 + len;
+                    break;
+                }
+                pos += 2 + len;
+            }
+            if header.is_empty() {
+                let mcus_per_row = width.div_ceil(8) as u16;
+                header.extend_from_slice(&bytes[..sos_start]);
+                header.extend_from_slice(&[0xFF, 0xDD, 0, 4]);
+                header.extend_from_slice(&mcus_per_row.to_be_bytes());
+                header.extend_from_slice(&bytes[sos_start..pos]);
+                let height = (strips.len() as u16 * 8).to_be_bytes();
+                header[sof_height..sof_height + 2].copy_from_slice(&height);
+            }
+            scans.push(bytes[pos..bytes.len() - 2].to_vec());
+        }
+        let mut jpeg = header;
+        for (i, scan) in scans.iter().enumerate() {
+            if i > 0 {
+                jpeg.extend_from_slice(&[0xFF, 0xD0 | ((i - 1) as u8 & 7)]);
+            }
+            jpeg.extend_from_slice(scan);
+        }
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        std::fs::write(path, jpeg).unwrap();
+    }
+
+    /// Java caches restart markers per tile file (`restartMarkers`) and keeps
+    /// the JPEG service initialized for the current file; the old port read
+    /// the whole tile and rescanned its markers on every region read.
+    #[test]
+    fn hamamatsu_vms_caches_restart_markers_and_windows_rows() {
+        let path = temp_path("restart.vms");
+        let tile = temp_path("restart_tile.jpg");
+        write_gray_restart_jpeg(&tile, 16, &[10, 120, 240]);
+        std::fs::write(
+            &path,
+            format!(
+                "NoLayers=1\nNoJpegColumns=1\nNoJpegRows=1\nImageFile={}\nPhysicalWidth=16\nPhysicalHeight=24\n",
+                tile.file_name().unwrap().to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let mut reader = HamamatsuVMSReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (16, 24));
+        let full = reader.open_bytes(0).unwrap();
+        let region = reader.open_bytes_region(0, 2, 9, 4, 3).unwrap();
+        assert_eq!(region.len(), 4 * 3 * 3);
+        for (i, v) in region.iter().enumerate() {
+            assert!((*v as i32 - 120).abs() <= 2, "region[{i}] = {v}");
+        }
+        // Windowed band equals the same rows of a full decode (planar RGB).
+        let plane = 16 * 24;
+        for c in 0..3 {
+            for row in 0..3 {
+                for col in 0..4 {
+                    let full_px = full[c * plane + (9 + row) * 16 + 2 + col];
+                    let region_px = region[c * 12 + row * 4 + col];
+                    assert_eq!(full_px, region_px);
+                }
+            }
+        }
+        let last = reader.open_bytes_region(0, 0, 20, 16, 4).unwrap();
+        assert!((last[0] as i32 - 240).abs() <= 2, "{}", last[0]);
+
+        // One cached, windowable restart index for the tile file, reused.
+        assert_eq!(reader.restart_markers.len(), 1);
+        assert!(matches!(reader.restart_markers.get(&tile), Some(Some(_))));
+        assert_eq!(
+            reader.initialized_file.as_ref().map(|(p, _)| p.clone()),
+            Some(tile.clone())
+        );
+        reader.close().unwrap();
+        assert!(reader.restart_markers.is_empty());
+
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(tile);
+    }
+
     #[test]
     fn hamamatsu_vms_decodes_small_jpeg_tile_grid() {
         let path = temp_path("index.vms");
@@ -8070,7 +5954,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
         assert_eq!((meta.size_x, meta.size_y, meta.size_c), (2, 1, 3));
@@ -8078,12 +5962,14 @@ mod hamamatsu_vms_tests {
         assert!(!meta.thumbnail);
         assert_eq!(reader.series_count(), 1);
 
+        // Planar RGB (interleaved == false for images <= MAX_SIZE, as Java's
+        // JPEGReader path returns): [R0 R1 | G0 G1 | B0 B1].
         let plane = reader.open_bytes(0).unwrap();
         assert_eq!(plane.len(), 6);
-        assert!(plane[0] > plane[1] && plane[0] > plane[2], "{plane:?}");
-        assert!(plane[4] > plane[3] && plane[4] > plane[5], "{plane:?}");
+        assert!(plane[0] > plane[2] && plane[0] > plane[4], "{plane:?}");
+        assert!(plane[3] > plane[1] && plane[3] > plane[5], "{plane:?}");
         let region = reader.open_bytes_region(0, 1, 0, 1, 1).unwrap();
-        assert_eq!(region, plane[3..6]);
+        assert_eq!(region, [plane[1], plane[3], plane[5]]);
 
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(tile0);
@@ -8129,7 +6015,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.series_count(), 3);
         let meta = reader.metadata();
@@ -8221,7 +6107,7 @@ mod hamamatsu_vms_tests {
 
         let base_name = path.file_name().unwrap().to_string_lossy().into_owned();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
 
         // Series 0: full resolution name, physical sizes, and objective magnification.
@@ -8272,7 +6158,7 @@ mod hamamatsu_vms_tests {
 
         // MINIMUM metadata level suppresses physical sizes and the objective,
         // but the image name is still set (matching Java initFile).
-        let mut minimal = HamamatsuVmsReader::new();
+        let mut minimal = HamamatsuVMSReader::new();
         minimal.set_metadata_options(MetadataOptions {
             level: MetadataLevel::Minimal,
             original_metadata: true,
@@ -8318,7 +6204,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.metadata().image_count, 2);
         let layer0 = reader.open_bytes(0).unwrap();
@@ -8351,7 +6237,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.series_count(), 1);
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (1, 1));
@@ -8394,7 +6280,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (3, 1));
         let plane = reader.open_bytes(0).unwrap();
@@ -8432,7 +6318,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 1));
         assert!(matches!(
@@ -8476,7 +6362,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 1));
         let plane = reader.open_bytes(0).unwrap();
@@ -8512,7 +6398,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (1, 2));
         let plane = reader.open_bytes(0).unwrap();
@@ -8548,7 +6434,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 1));
         assert!(matches!(
@@ -8597,7 +6483,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.series_count(), 3);
         reader.set_series(1).unwrap();
@@ -8636,7 +6522,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         let metadata = &reader.metadata().series_metadata;
         assert!(matches!(
@@ -8720,7 +6606,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         let metadata = &reader.metadata().series_metadata;
         assert!(matches!(
@@ -8757,7 +6643,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         let ome = reader.ome_metadata().expect("OME metadata");
         assert_eq!(ome.images.len(), 1);
@@ -8802,7 +6688,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         let metadata = &reader.metadata().series_metadata;
         assert!(matches!(
@@ -8858,7 +6744,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         let metadata = &reader.metadata().series_metadata;
         assert!(matches!(
@@ -8915,7 +6801,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 1));
         assert_eq!(reader.metadata().size_c, 3);
@@ -8934,13 +6820,14 @@ mod hamamatsu_vms_tests {
                 .get("VMS tile JPEG color conversion"),
             Some(MetadataValue::String(v)) if v == "grayscale expanded to rgb"
         ));
+        // Planar RGB (interleaved == false for small images, as in Java).
         let plane = reader.open_bytes(0).unwrap();
         assert_eq!(plane.len(), 6);
-        assert_eq!(plane[0], plane[1]);
-        assert_eq!(plane[1], plane[2]);
-        assert_eq!(plane[3], plane[4]);
-        assert_eq!(plane[4], plane[5]);
-        assert!(plane[3] > plane[0], "{plane:?}");
+        assert_eq!(plane[0], plane[2]);
+        assert_eq!(plane[2], plane[4]);
+        assert_eq!(plane[1], plane[3]);
+        assert_eq!(plane[3], plane[5]);
+        assert!(plane[1] > plane[0], "{plane:?}");
 
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(tile);
@@ -9025,7 +6912,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.series_count(), 1);
         assert_eq!(reader.resolution_count(), 2);
@@ -9084,7 +6971,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.resolution_count(), 2);
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 2));
@@ -9127,7 +7014,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.resolution_count(), 1);
         assert!(matches!(
@@ -9154,7 +7041,7 @@ mod hamamatsu_vms_tests {
         )
         .unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         let err = reader.set_id(&path).unwrap_err();
         assert!(
             matches!(
@@ -9174,7 +7061,7 @@ mod hamamatsu_vms_tests {
         let path = temp_path("fake.vmu");
         std::fs::write(&path, b"not a real image").unwrap();
 
-        let mut reader = HamamatsuVmsReader::new();
+        let mut reader = HamamatsuVMSReader::new();
         let err = reader.set_id(&path).unwrap_err();
         assert!(
             matches!(err, BioFormatsError::Format(ref message) if message.contains("Not a Hamamatsu VMS/VMU")),
@@ -11359,6 +9246,7 @@ impl FormatReader for CellomicsReader {
                         rows,
                         columns: cols,
                         wells,
+                        ..Default::default()
                     });
                 }
             }
@@ -11513,7 +9401,7 @@ impl FormatReader for CellomicsReader {
 /// `ImageTools.interpolate` fills the missing components into an interleaved
 /// big-endian RGB plane.
 #[cfg(feature = "gpl")]
-pub struct MrwReader {
+pub struct MRWReader {
     meta: Option<ImageMetadata>,
     path: Option<PathBuf>,
     sensor_width: u32,
@@ -11527,13 +9415,13 @@ pub struct MrwReader {
 }
 
 #[cfg(feature = "gpl")]
-impl MrwReader {
+impl MRWReader {
     /// Bayer color maps from `MRWReader.java`.
     const COLOR_MAP_1: [i32; 4] = [0, 1, 1, 2];
     const COLOR_MAP_2: [i32; 4] = [1, 2, 0, 1];
 
     pub fn new() -> Self {
-        MrwReader {
+        MRWReader {
             meta: None,
             path: None,
             sensor_width: 0,
@@ -11552,21 +9440,27 @@ impl MrwReader {
         use crate::formats::gpl::camera2::cfa;
 
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
 
         let size_x = self.meta.as_ref().unwrap().size_x as usize;
         let size_y = self.meta.as_ref().unwrap().size_y as usize;
         let sensor_w = self.sensor_width as usize;
         let data_size = self.data_size as u32;
 
-        let offset = self.pixel_offset as usize;
-        if offset > data.len() {
+        // Java seeks to `offset` then reads a continuous bit stream of
+        // `sizeY` rows of `sensorWidth` samples: read just those bytes.
+        let mut in_ = RandomAccessInputStream::new(path)?;
+        let offset = self.pixel_offset as i64;
+        if offset > in_.length() {
             return Err(BioFormatsError::UnsupportedFormat(
                 "MRW: pixel offset past end of file".into(),
             ));
         }
-        // Java seeks to `offset` then reads a continuous bit stream.
-        let mut bits = cfa::BitReader::new(&data[offset..]);
+        let bit_count = size_y as u64 * sensor_w as u64 * data_size as u64;
+        let byte_count = bit_count.div_ceil(8).min((in_.length() - offset) as u64);
+        let mut data = vec![0u8; byte_count as usize];
+        in_.seek(offset)?;
+        in_.read_fully(&mut data)?;
+        let mut bits = cfa::BitReader::new(&data);
 
         // Planar [R|G|B] short buffer.
         let mut s = vec![0i16; size_x * size_y * 3];
@@ -11633,14 +9527,14 @@ impl MrwReader {
 }
 
 #[cfg(feature = "gpl")]
-impl Default for MrwReader {
+impl Default for MRWReader {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[cfg(feature = "gpl")]
-impl FormatReader for MrwReader {
+impl FormatReader for MRWReader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -11652,19 +9546,17 @@ impl FormatReader for MrwReader {
         header.len() >= 4 && header[..4].ends_with(b"MRM")
     }
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if data.len() < 8 || !data[..4].ends_with(b"MRM") {
+        self.close()?;
+        // initFile: the block headers are read from the stream with seeks.
+        let mut in_ = RandomAccessInputStream::new(path)?;
+        if in_.length() < 8 || !in_.read_string(4)?.as_bytes().ends_with(b"MRM") {
             return Err(BioFormatsError::UnsupportedFormat(
                 "MRW: missing 'MRM' magic string".into(),
             ));
         }
-        // Big-endian throughout. offset = readInt(@4) + 8.
-        let be_i32 = |o: usize| -> i64 {
-            i32::from_be_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]) as i64
-        };
-        let be_i16 = |o: usize| -> i16 { i16::from_be_bytes([data[o], data[o + 1]]) };
-
-        let offset = (be_i32(4) + 8) as u64;
+        in_.seek(4)?;
+        // Big-endian throughout.
+        let offset = in_.read_int()? as i64 + 8;
         let mut size_x = 0u32;
         let mut size_y = 0u32;
         let mut sensor_w = 0u32;
@@ -11673,46 +9565,40 @@ impl FormatReader for MrwReader {
         let mut bayer = 0u8;
         let mut wbg = [1.0f32; 4];
 
-        let mut fp = 8usize;
-        while (fp as u64) < offset && fp + 8 <= data.len() {
-            let block_name = &data[fp..fp + 4];
-            let len = i32::from_be_bytes([data[fp + 4], data[fp + 5], data[fp + 6], data[fp + 7]])
-                .max(0) as usize;
-            let body = fp + 8;
-            if block_name.ends_with(b"PRD") {
-                // skip 8, sensorHeight(short), sensorWidth(short),
-                // sizeY(short), sizeX(short), dataSize(byte), skip 1,
-                // storageMethod(byte), skip 4, bayerPattern(byte)
-                if body + 17 <= data.len() {
-                    sensor_h = be_i16(body + 8) as u16 as u32;
-                    sensor_w = be_i16(body + 10) as u16 as u32;
-                    size_y = be_i16(body + 12) as u16 as u32;
-                    size_x = be_i16(body + 14) as u16 as u32;
-                    data_size = data[body + 16];
-                    // body+17 skip, body+18 storageMethod, body+19..23 skip,
-                    // body+23 bayerPattern
-                    if body + 24 <= data.len() {
-                        bayer = data[body + 23];
+        while in_.get_file_pointer() < offset {
+            let block_name = in_.read_string(4)?;
+            // Rust leniency: a negative length would seek backwards forever.
+            let len = in_.read_int()?.max(0) as i64;
+            let fp = in_.get_file_pointer();
+
+            if block_name.ends_with("PRD") {
+                in_.skip_bytes(8);
+                sensor_h = in_.read_short()? as u16 as u32;
+                sensor_w = in_.read_short()? as u16 as u32;
+                size_y = in_.read_short()? as u16 as u32;
+                size_x = in_.read_short()? as u16 as u32;
+                data_size = in_.read()? as u8;
+                in_.skip_bytes(1);
+                let _storage_method = in_.read()?;
+                in_.skip_bytes(4);
+                bayer = in_.read()? as u8;
+            } else if block_name.ends_with("WBG") {
+                let mut wb_scale = [0u8; 4];
+                in_.read_bytes(&mut wb_scale)?;
+                for i in 0..wbg.len() {
+                    if wb_scale[i] >= 32 {
+                        return Err(BioFormatsError::UnsupportedFormat(
+                            "MRW: WBG scale value is too large".into(),
+                        ));
                     }
-                }
-            } else if block_name.ends_with(b"WBG") {
-                // 4-byte scale array, then 4 big-endian shorts: coeff/(64<<scale)
-                if body + 12 <= data.len() {
-                    let scale = &data[body..body + 4];
-                    for i in 0..4 {
-                        if scale[i] >= 32 {
-                            return Err(BioFormatsError::UnsupportedFormat(
-                                "MRW: WBG scale value is too large".into(),
-                            ));
-                        }
-                        let coeff = be_i16(body + 4 + i * 2) as f32;
-                        wbg[i] = coeff / ((64u32 << scale[i]) as f32);
-                    }
+                    let coeff = in_.read_short()? as f32;
+                    wbg[i] = coeff / ((64u32 << wb_scale[i]) as f32);
                 }
             }
             // TTW block (embedded TIFF metadata) is parsed by Java for global
             // metadata only; not required for pixel layout.
-            fp = body + len;
+
+            in_.seek(fp + len)?;
         }
 
         if size_x == 0 || size_y == 0 {
@@ -11735,7 +9621,7 @@ impl FormatReader for MrwReader {
         self.sensor_height = sensor_h;
         self.bayer_pattern = bayer;
         self.data_size = data_size;
-        self.pixel_offset = offset;
+        self.pixel_offset = offset as u64;
         self.wbg = wbg;
         self.path = Some(path.to_path_buf());
         self.full_image = None;
@@ -11878,10 +9764,6 @@ pub struct CV7000Reader {
     /// `addGlobalMeta` entries.
     global_meta: Vec<(String, String)>,
 }
-
-/// Backwards-compatible name used by the registry.
-#[cfg(feature = "gpl")]
-pub type YokogawaReader = CV7000Reader;
 
 #[cfg(feature = "gpl")]
 const CV7000_MEASUREMENT_FILE: &str = "MeasurementData.mlf";
@@ -12409,10 +10291,48 @@ impl CV7000Reader {
         let mut ome_plate = OmePlate {
             id: Some(create_lsid("Plate", &[0])),
             name: plate.name.clone(),
+            description: plate.description.clone(),
+            external_identifier: plate.plate_id.clone(),
             rows: plate_rows,
             columns: plate_columns,
             wells: Vec::new(),
+            ..Default::default()
         };
+
+        let plate_acq_id = create_lsid("PlateAcquisition", &[0, 0]);
+        let mut plate_acquisition = OmePlateAcquisition {
+            id: Some(plate_acq_id),
+            ..Default::default()
+        };
+
+        // FormatTools.getMaxFieldCount(fields)
+        if fields > 0 {
+            plate_acquisition.maximum_field_count = Some(fields as u32);
+        }
+
+        // `new Timestamp(startTime)`: Joda ISODateTimeFormat.dateTimeParser in
+        // UTC, printed as ISO 8601 with milliseconds only when non-zero. Java
+        // throws on an unparseable value; Rust leaves the time unset instead.
+        let timestamp_formats = [
+            "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+            "yyyy-MM-dd'T'HH:mm:ssZ",
+            "yyyy-MM-dd'T'HH:mm:ss.SSS",
+            "yyyy-MM-dd'T'HH:mm:ss",
+        ];
+        if let Some(start_time) = &self.start_time {
+            plate_acquisition.start_time = crate::common::date_tools::format_date_formats(
+                start_time.trim(),
+                &timestamp_formats,
+                None,
+            );
+        }
+        if let Some(end_time) = &self.end_time {
+            plate_acquisition.end_time = crate::common::date_tools::format_date_formats(
+                end_time.trim(),
+                &timestamp_formats,
+                None,
+            );
+        }
 
         let mut next_well = 0usize;
         let mut next_image = 0usize;
@@ -12432,8 +10352,9 @@ impl CV7000Reader {
                 }
 
                 for field in 0..fields {
+                    let well_sample_id = create_lsid("WellSample", &[0, next_well, field]);
                     let mut sample = OmeWellSample {
-                        id: Some(create_lsid("WellSample", &[0, next_well, field])),
+                        id: Some(well_sample_id.clone()),
                         index: next_image as u32,
                         image_ref: Some(next_image),
                         position_x: None,
@@ -12449,6 +10370,7 @@ impl CV7000Reader {
                         name: Some(name),
                         ..Default::default()
                     });
+                    plate_acquisition.well_sample_refs.push(well_sample_id);
 
                     self.series = next_image;
 
@@ -12646,6 +10568,7 @@ impl CV7000Reader {
             self.series = 0;
         }
 
+        ome_plate.plate_acquisitions.push(plate_acquisition);
         store.plates.push(ome_plate);
         self.store = Some(store);
         Ok(())
@@ -12758,6 +10681,8 @@ struct CV7000WPIHandler {
     plate_columns: i32,
     name: Option<String>,
     plate_id: Option<String>,
+    /// Java `description`: declared but never assigned by the handler.
+    description: Option<String>,
 }
 
 #[cfg(feature = "gpl")]
@@ -13243,7 +11168,7 @@ mod yokogawa_tests {
     fn cv7000_channel_reacquired_in_second_action_is_a_separate_channel() {
         let dir = std::env::temp_dir().join(format!("bf_cv7000_actions_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("P.wpi"), r#"<bts:WellPlate bts:Name="PlateX" bts:Rows="2" bts:Columns="3"/>"#).unwrap();
+        std::fs::write(dir.join("P.wpi"), r#"<bts:WellPlate bts:Name="PlateX" bts:ProductID="PROD-1" bts:Rows="2" bts:Columns="3"/>"#).unwrap();
         let meta = ImageMetadata {
             size_x: 2,
             size_y: 1,
@@ -13264,7 +11189,7 @@ mod yokogawa_tests {
             }
         }
         std::fs::write(dir.join("MeasurementData.mlf"), format!("<root>{records}</root>")).unwrap();
-        std::fs::write(dir.join("MeasurementDetail.mrf"), r#"<bts:MeasurementDetail bts:TargetSystem="CV7000" bts:MeasurementSettingFileName="S.mes"><bts:MeasurementChannel bts:Ch="1" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="1"/><bts:MeasurementChannel bts:Ch="2" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="2"/></bts:MeasurementDetail>"#).unwrap();
+        std::fs::write(dir.join("MeasurementDetail.mrf"), r#"<bts:MeasurementDetail bts:TargetSystem="CV7000" bts:BeginTime="2017-08-08T10:51:39.113+09:00" bts:EndTime="2017-08-08T11:00:00+09:00" bts:MeasurementSettingFileName="S.mes"><bts:MeasurementChannel bts:Ch="1" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="1"/><bts:MeasurementChannel bts:Ch="2" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="2"/></bts:MeasurementDetail>"#).unwrap();
         std::fs::write(dir.join("S.mes"), r##"<bts:MeasurementSetting><bts:LightSource bts:Name="405nm" bts:Type="Laser" bts:WaveLength="405" bts:Power="100"/><bts:Timeline><bts:ActionAcquire2D><bts:Ch>1</bts:Ch><bts:Ch>2</bts:Ch></bts:ActionAcquire2D><bts:ActionAcquire2D><bts:Ch>1</bts:Ch></bts:ActionAcquire2D></bts:Timeline><bts:Channel bts:Ch="1" bts:Target="DAPI" bts:ExposureTime="100" bts:Acquisition="BP445/45" bts:Color="#FF0000FF"><bts:LightSourceName>405nm</bts:LightSourceName></bts:Channel><bts:Channel bts:Ch="2" bts:Target="FITC" bts:ExposureTime="200"/></bts:MeasurementSetting>"##).unwrap();
 
         let mut reader = CV7000Reader::new();
@@ -13295,6 +11220,15 @@ mod yokogawa_tests {
         assert_eq!(plate.wells[4].id.as_deref(), Some("Well:0:4"));
         assert_eq!(plate.wells[4].well_samples[0].id.as_deref(), Some("WellSample:0:4:0"));
         assert_eq!(plate.wells[4].well_samples[0].position_x, Some(200.0));
+        // Plate ExternalIdentifier and the PlateAcquisition, as Java sets them.
+        assert_eq!(plate.external_identifier.as_deref(), Some("PROD-1"));
+        assert_eq!(plate.description, None);
+        let acquisition = &plate.plate_acquisitions[0];
+        assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+        assert_eq!(acquisition.maximum_field_count, Some(1));
+        assert_eq!(acquisition.start_time.as_deref(), Some("2017-08-08T01:51:39.113"));
+        assert_eq!(acquisition.end_time.as_deref(), Some("2017-08-08T02:00:00"));
+        assert_eq!(acquisition.well_sample_refs, ["WellSample:0:0:0", "WellSample:0:4:0"]);
         assert_eq!(ome.instruments[0].light_sources[0].wavelength, Some(405.0));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -13367,7 +11301,7 @@ const LOF_MEMORY_BYTE: u8 = 0x2a;
 const LOF_TYPE_NAME: &str = "LMS_Object_File";
 
 /// In-memory little/big-endian byte cursor mirroring the subset of
-/// `loci.common.RandomAccessInputStream` used by the NAF and LOF readers.
+/// `loci.common.RandomAccessInputStream` used by the LOF reader.
 #[cfg(feature = "gpl")]
 struct ByteCursor<'a> {
     data: &'a [u8],
@@ -13481,26 +11415,6 @@ impl<'a> ByteCursor<'a> {
         Ok(v)
     }
     /// Java `readString(n)`: `n` bytes interpreted as ISO-8859-1.
-    fn read_string(&mut self, n: usize, what: &str) -> Result<String> {
-        self.ensure(n, what)?;
-        let s: String = self.data[self.pos..self.pos + n]
-            .iter()
-            .map(|&c| c as char)
-            .collect();
-        self.pos += n;
-        Ok(s)
-    }
-    /// Java `readCString()`: bytes up to and consuming the next NUL terminator.
-    fn read_cstring(&mut self) -> String {
-        let mut s = String::new();
-        while let Some(b) = self.read_u8_opt() {
-            if b == 0 {
-                break;
-            }
-            s.push(b as char);
-        }
-        s
-    }
     /// Java loop of `readChar()`: `count` UTF-16 code units (2 bytes each).
     fn read_utf16(&mut self, count: i32, what: &str) -> Result<String> {
         if count < 0 {
@@ -13523,7 +11437,7 @@ impl<'a> ByteCursor<'a> {
 }
 
 #[cfg(feature = "gpl")]
-pub struct LofReader {
+pub struct LOFReader {
     file: Option<File>,
     meta: Option<ImageMetadata>,
     ome: Option<OmeImage>,
@@ -13540,9 +11454,9 @@ pub struct LofReader {
 }
 
 #[cfg(feature = "gpl")]
-impl LofReader {
+impl LOFReader {
     pub fn new() -> Self {
-        LofReader {
+        LOFReader {
             file: None,
             meta: None,
             ome: None,
@@ -13601,14 +11515,14 @@ impl LofReader {
 }
 
 #[cfg(feature = "gpl")]
-impl Default for LofReader {
+impl Default for LOFReader {
     fn default() -> Self {
         Self::new()
     }
 }
 
 #[cfg(feature = "gpl")]
-impl FormatReader for LofReader {
+impl FormatReader for LOFReader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -13618,7 +11532,7 @@ impl FormatReader for LofReader {
     }
 
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
-        LofReader::check_magic(header)
+        LOFReader::check_magic(header)
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
@@ -14796,10 +12710,11 @@ struct PngBlock {
     type_: [u8; 4],
 }
 
-pub struct ApngReader {
+pub struct APNGReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
-    data: Vec<u8>,
+    /// Java `in`: chunk payloads are read from the file on demand.
+    in_: Option<RandomAccessInputStream>,
     blocks: Vec<PngBlock>,
     /// One [x, y, w, h] per frame (the default image plus each fcTL).
     frame_coordinates: Vec<[u32; 4]>,
@@ -14810,12 +12725,12 @@ pub struct ApngReader {
     interlace: u8,
 }
 
-impl ApngReader {
+impl APNGReader {
     pub fn new() -> Self {
-        ApngReader {
+        APNGReader {
             path: None,
             meta: None,
-            data: Vec::new(),
+            in_: None,
             blocks: Vec::new(),
             frame_coordinates: Vec::new(),
             lut: None,
@@ -14858,22 +12773,18 @@ impl ApngReader {
         false
     }
 
-    fn read_be_i32(&self, off: usize) -> Result<i32> {
-        self.data
-            .get(off..off + 4)
-            .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-            .ok_or_else(|| BioFormatsError::Format("APNG: truncated chunk".into()))
-    }
-
     /// `initFile`: parse the PNG signature and every chunk, building `blocks`,
     /// `frame_coordinates`, the palette, and the core metadata.
     fn init_file(&mut self, path: &Path) -> Result<()> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let mut in_ = RandomAccessInputStream::new(path)?;
+        in_.order(false);
 
-        if !data.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        // check that this is a valid PNG file
+        let mut signature = [0u8; 8];
+        in_.read_bytes(&mut signature)?;
+        if signature != [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
             return Err(BioFormatsError::Format("Invalid PNG signature.".into()));
         }
-        self.data = data;
 
         let mut image_count: u32 = 0;
         let mut size_x: u32 = 0;
@@ -14886,23 +12797,22 @@ impl ApngReader {
         let mut is_indexed = false;
         let mut lut: Option<[[u8; 256]; 3]> = None;
 
-        let mut offset = 8usize;
-        let total = self.data.len();
-        while offset < total {
-            let length = self.read_be_i32(offset)? as i64;
+        // read data chunks - each chunk consists of the following:
+        // 1) 32 bit length
+        // 2) 4 char type
+        // 3) 'length' bytes of data
+        // 4) 32 bit CRC
+        while in_.get_file_pointer() < in_.length() {
+            let length = in_.read_int()? as i64;
             if length < 0 {
                 return Err(BioFormatsError::Format(
                     "APNG: negative chunk length".into(),
                 ));
             }
             let length = length as u32;
-            let type_bytes = self
-                .data
-                .get(offset + 4..offset + 8)
-                .ok_or_else(|| BioFormatsError::Format("APNG: truncated chunk type".into()))?;
             let mut type_ = [0u8; 4];
-            type_.copy_from_slice(type_bytes);
-            let data_offset = (offset + 8) as u64;
+            in_.read_fully(&mut type_)?;
+            let data_offset = in_.get_file_pointer() as u64;
 
             self.blocks.push(PngBlock {
                 offset: data_offset,
@@ -14910,19 +12820,20 @@ impl ApngReader {
                 type_,
             });
 
-            let d = data_offset as usize;
             match &type_ {
                 b"acTL" => {
-                    image_count = self.read_be_i32(d)? as u32;
-                    // d + 4 is the loop count ("num_plays"); recorded as global
-                    // metadata in Java, not needed for pixel access.
+                    image_count = in_.read_int()? as u32;
+                    // The loop count ("num_plays") is global metadata in Java,
+                    // not needed for pixel access.
+                    let _loop_count = in_.read_int()?;
                 }
                 b"fcTL" => {
                     // Skip the 4-byte sequence number, then read w, h, x, y.
-                    let w = self.read_be_i32(d + 4)? as u32;
-                    let h = self.read_be_i32(d + 8)? as u32;
-                    let x = self.read_be_i32(d + 12)? as u32;
-                    let y = self.read_be_i32(d + 16)? as u32;
+                    in_.skip_bytes(4);
+                    let w = in_.read_int()? as u32;
+                    let h = in_.read_int()? as u32;
+                    let x = in_.read_int()? as u32;
+                    let y = in_.read_int()? as u32;
                     self.frame_coordinates.push([x, y, w, h]);
                 }
                 b"IDAT" => {}
@@ -14931,20 +12842,20 @@ impl ApngReader {
                     let mut table = [[0u8; 256]; 3];
                     let entries = (length / 3) as usize;
                     for i in 0..entries.min(256) {
-                        for (c, row) in table.iter_mut().enumerate() {
-                            row[i] = self.data[d + i * 3 + c];
+                        for row in table.iter_mut() {
+                            row[i] = in_.read_byte()? as u8;
                         }
                     }
                     lut = Some(table);
                 }
                 b"IHDR" => {
-                    size_x = self.read_be_i32(d)? as u32;
-                    size_y = self.read_be_i32(d + 4)? as u32;
-                    bits_per_pixel = self.data[d + 8];
-                    color_type = self.data[d + 9];
-                    compression = self.data[d + 10];
-                    let filter = self.data[d + 11];
-                    interlace = self.data[d + 12];
+                    size_x = in_.read_int()? as u32;
+                    size_y = in_.read_int()? as u32;
+                    bits_per_pixel = in_.read()? as u8;
+                    color_type = in_.read()? as u8;
+                    compression = in_.read()? as u8;
+                    let filter = in_.read()? as u8;
+                    interlace = in_.read()? as u8;
 
                     if filter != 0 {
                         return Err(BioFormatsError::Format(format!(
@@ -14969,11 +12880,12 @@ impl ApngReader {
             }
 
             // Advance past the data payload and the 4-byte CRC.
-            offset = offset
-                .checked_add(12)
-                .and_then(|v| v.checked_add(length as usize))
-                .ok_or_else(|| BioFormatsError::Format("APNG: chunk offset overflow".into()))?;
+            in_.seek(data_offset as i64 + length as i64)?;
+            if in_.get_file_pointer() < in_.length() - 4 {
+                in_.skip_bytes(4); // skip the CRC
+            }
         }
+        self.in_ = Some(in_);
 
         if image_count == 0 {
             image_count = 1;
@@ -15032,7 +12944,7 @@ impl ApngReader {
     /// frame's compressed data (IDAT for frame 0, the fdAT chunks otherwise),
     /// then decode it. Mirrors Java's `PNGInputStream` + `decode`: the per-frame
     /// fdAT/IDAT chunks describe a sub-PNG of size (width, height).
-    fn decode_frame(&self, frame: usize) -> Result<(Vec<u8>, u32, u32)> {
+    fn decode_frame(&mut self, frame: usize) -> Result<(Vec<u8>, u32, u32)> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         if self.compression != 0 {
             return Err(BioFormatsError::UnsupportedFormat(format!(
@@ -15048,14 +12960,18 @@ impl ApngReader {
             (c[2], c[3])
         };
 
-        // Collect the compressed payload for this frame.
+        // Collect the compressed payload for this frame (Java PNGInputStream
+        // reads the blocks from `in`).
+        let in_ = self.in_.as_mut().ok_or(BioFormatsError::NotInitialized)?;
         let payload = if frame == 0 {
             // All IDAT chunks (the default image), concatenated.
             let mut p = Vec::new();
             for b in &self.blocks {
                 if &b.type_ == b"IDAT" {
-                    let s = b.offset as usize;
-                    p.extend_from_slice(&self.data[s..s + b.length as usize]);
+                    let start = p.len();
+                    p.resize(start + b.length as usize, 0);
+                    in_.seek(b.offset as i64)?;
+                    in_.read_fully(&mut p[start..])?;
                 }
             }
             p
@@ -15069,9 +12985,11 @@ impl ApngReader {
                 if &b.type_ == b"fcTL" {
                     fctl_count += 1;
                 } else if &b.type_ == b"fdAT" && fctl_count as usize == frame {
-                    let s = b.offset as usize + 4;
                     let len = b.length.saturating_sub(4) as usize;
-                    p.extend_from_slice(&self.data[s..s + len]);
+                    let start = p.len();
+                    p.resize(start + len, 0);
+                    in_.seek(b.offset as i64 + 4)?;
+                    in_.read_fully(&mut p[start..])?;
                 }
             }
             p
@@ -15341,13 +13259,13 @@ fn apng_paeth_predictor(left: u8, up: u8, up_left: u8) -> u8 {
     }
 }
 
-impl Default for ApngReader {
+impl Default for APNGReader {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl FormatReader for ApngReader {
+impl FormatReader for APNGReader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -15365,8 +13283,29 @@ impl FormatReader for ApngReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if !Self::has_actl(&data) {
+        // Walk the chunk headers (seeking over payloads) for an acTL chunk.
+        let mut in_ = RandomAccessInputStream::new(path)?;
+        let mut header = [0u8; 8];
+        let mut found_actl = false;
+        if in_.read_bytes(&mut header)? == 8
+            && header == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        {
+            while in_.read_bytes(&mut header)? == 8 {
+                let length = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+                match &header[4..8] {
+                    b"acTL" => {
+                        found_actl = true;
+                        break;
+                    }
+                    b"IEND" => break,
+                    _ => {}
+                }
+                let next = in_.get_file_pointer() + length as i64 + 4;
+                in_.seek(next)?;
+            }
+        }
+        drop(in_);
+        if !found_actl {
             return Err(BioFormatsError::UnsupportedFormat(
                 "not an animated PNG (no acTL chunk); use PngReader for still PNGs".into(),
             ));
@@ -15377,7 +13316,7 @@ impl FormatReader for ApngReader {
     fn close(&mut self) -> Result<()> {
         self.path = None;
         self.meta = None;
-        self.data = Vec::new();
+        self.in_ = None;
         self.blocks = Vec::new();
         self.frame_coordinates = Vec::new();
         self.lut = None;
@@ -16129,27 +14068,183 @@ mod povray_tests {
 /// subsequent series follow contiguously. Compressed payloads are unsupported
 /// (Java throws `UnsupportedCompressionException`).
 #[cfg(feature = "gpl")]
-pub struct NafReader {
+pub struct NAFReader {
     path: Option<PathBuf>,
+    in_: Option<RandomAccessInputStream>,
     series: Vec<ImageMetadata>,
     offsets: Vec<u64>,
     current_series: usize,
 }
 
 #[cfg(feature = "gpl")]
-impl NafReader {
+impl NAFReader {
     pub fn new() -> Self {
-        NafReader {
+        NAFReader {
             path: None,
+            in_: None,
             series: Vec::new(),
             offsets: Vec::new(),
             current_series: 0,
         }
     }
+
+    /// `initFile(String id)`: the header is parsed from the stream with
+    /// seeks, as in Java; only the 3 MiB marker-search buffer is held.
+    fn init_file(&mut self, id: &Path) -> Result<()> {
+        let mut in_ = RandomAccessInputStream::new(id)?;
+
+        let endian = in_.read_string(2)?;
+        let little = endian == "II";
+        in_.order(little);
+
+        in_.seek(98)?;
+        let series_count = in_.read_int()?;
+        // Java allocates `new long[seriesCount]` (fails when negative) and
+        // later rejects zero series.
+        if series_count <= 0 {
+            return Err(BioFormatsError::Format(
+                "NAF series count must be positive".into(),
+            ));
+        }
+        let series_count = series_count as usize;
+
+        in_.seek(192)?;
+        while in_.read()? == 0 {}
+        let description = in_.read_c_string()?;
+
+        while in_.read_int()? == 0 {}
+
+        let mut fp = in_.get_file_pointer();
+        if fp % 2 == 0 {
+            fp -= 4;
+        } else {
+            fp -= 1;
+        }
+
+        let mut offsets = vec![0i64; series_count];
+        let mut metas: Vec<ImageMetadata> = Vec::with_capacity(series_count);
+        for i in 0..series_count {
+            in_.seek(fp + i as i64 * 256)?;
+            let size_x = in_.read_int()?;
+            let size_y = in_.read_int()?;
+            let num_bits = in_.read_int()?;
+            let size_c = in_.read_int()?;
+            let size_z = in_.read_int()?;
+            let size_t = in_.read_int()?;
+            // Java accepts any int and fails later (populatePixels).
+            if size_x <= 0 || size_y <= 0 || size_c <= 0 || size_z <= 0 || size_t <= 0 {
+                return Err(BioFormatsError::Format(
+                    "NAF core metadata dimensions must be positive".into(),
+                ));
+            }
+
+            let image_count = size_z * size_c * size_t;
+            let n_bytes = num_bits / 8;
+            let (pixel_type, bits_per_pixel) = naf_pixel_type(n_bytes)?;
+
+            in_.skip_bytes(4);
+
+            let pointer = in_.get_file_pointer();
+            let _name = in_.read_c_string()?;
+
+            if i == 0 {
+                let skip = 92 - in_.get_file_pointer() + pointer;
+                in_.skip_bytes(skip);
+                loop {
+                    let check = in_.read_int()?;
+                    if check as i64 > in_.get_file_pointer() {
+                        offsets[i] = check as i64 + NAF_LUT_SIZE as i64;
+                        break;
+                    }
+                    in_.skip_bytes(92);
+                }
+            } else {
+                let mp = &metas[i - 1];
+                offsets[i] = offsets[i - 1]
+                    + mp.size_x as i64
+                        * mp.size_y as i64
+                        * mp.image_count as i64
+                        * mp.pixel_type.bytes_per_sample() as i64;
+            }
+            offsets[i] += 352;
+            in_.seek(offsets[i])?;
+            while in_.get_file_pointer() + 116 < in_.length()
+                && in_.read()? == 3
+                && in_.read()? == 37
+            {
+                in_.skip_bytes(114);
+                offsets[i] = in_.get_file_pointer();
+            }
+            let fp = in_.get_file_pointer();
+            in_.seek(fp - 1)?;
+            let mut buf = vec![0u8; 3 * 1024 * 1024];
+            let mut n = in_.read_bytes(&mut buf[..1])? as i64;
+            let mut found = false;
+            while !found && in_.get_file_pointer() < in_.length() {
+                let len = buf.len();
+                n += in_.read_bytes(&mut buf[1..len])? as i64;
+                for q in 0..buf.len() - 1 {
+                    if buf[q] == 192 && buf[q + 1] == 46 {
+                        offsets[i] = in_.get_file_pointer() - n + q as i64;
+                        found = true;
+                        break;
+                    }
+                }
+                buf[0] = buf[buf.len() - 1];
+                n = 1;
+            }
+            if found {
+                offsets[i] += 16063;
+            }
+            if i == offsets.len() - 1 && i > 0 {
+                // Java narrows this offset to int; Rust keeps the full value.
+                offsets[i] = in_.length()
+                    - size_x as i64 * size_y as i64 * image_count as i64 * n_bytes as i64;
+            }
+
+            let mut series_metadata = HashMap::new();
+            if let Some(description) = &description {
+                series_metadata.insert(
+                    "Description".to_string(),
+                    MetadataValue::String(description.clone()),
+                );
+            }
+            metas.push(ImageMetadata {
+                size_x: size_x as u32,
+                size_y: size_y as u32,
+                size_z: size_z as u32,
+                size_c: size_c as u32,
+                size_t: size_t as u32,
+                pixel_type,
+                bits_per_pixel: bits_per_pixel.into(),
+                image_count: image_count as u32,
+                dimension_order: DimensionOrder::XYCZT,
+                is_rgb: false,
+                is_interleaved: false,
+                is_indexed: false,
+                is_little_endian: little,
+                resolution_count: 1,
+                thumbnail: false,
+                false_color: true,
+                series_metadata,
+                lookup_table: None,
+                modulo_z: None,
+                modulo_c: None,
+                modulo_t: None,
+            });
+        }
+
+        self.path = Some(id.to_path_buf());
+        self.in_ = Some(in_);
+        self.series = metas;
+        self.offsets = offsets.into_iter().map(|o| o.max(0) as u64).collect();
+        self.current_series = 0;
+        Ok(())
+    }
 }
 
 #[cfg(feature = "gpl")]
-impl Default for NafReader {
+impl Default for NAFReader {
     fn default() -> Self {
         Self::new()
     }
@@ -16177,7 +14272,7 @@ fn naf_pixel_type(n_bytes: i32) -> Result<(PixelType, u8)> {
 }
 
 #[cfg(feature = "gpl")]
-impl FormatReader for NafReader {
+impl FormatReader for NAFReader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -16193,163 +14288,16 @@ impl FormatReader for NafReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let mut c = ByteCursor::new(&data, true);
-
-        let endian = c.read_string(2, "NAF endian marker")?;
-        let little = endian == "II";
-        c.little = little;
-
-        c.seek(98);
-        let series_count = c.read_i32("NAF series count")?;
-        if series_count <= 0 {
-            return Err(BioFormatsError::Format(
-                "NAF series count must be positive".into(),
-            ));
+        let result = self.init_file(path);
+        if result.is_err() {
+            self.close()?;
         }
-        let series_count = series_count as usize;
-
-        // Description block: skip leading zero bytes, read a C-string, then skip
-        // any run of zero ints (Java `while (in.read()==0); readCString();
-        // while (in.readInt()==0);`).
-        c.seek(192);
-        while c.read_u8_opt() == Some(0) {}
-        let _description = c.read_cstring();
-        loop {
-            if c.read_i32("NAF post-description marker")? != 0 {
-                break;
-            }
-        }
-
-        let mut fp = c.pos() as i64;
-        if fp % 2 == 0 {
-            fp -= 4;
-        } else {
-            fp -= 1;
-        }
-        let fp = fp.max(0) as usize;
-
-        let mut offsets = vec![0u64; series_count];
-        let mut metas: Vec<ImageMetadata> = Vec::with_capacity(series_count);
-
-        for i in 0..series_count {
-            c.seek(fp + i * 256);
-            let size_x = c.read_i32("NAF sizeX")?;
-            let size_y = c.read_i32("NAF sizeY")?;
-            let num_bits = c.read_i32("NAF numBits")?;
-            let size_c = c.read_i32("NAF sizeC")?;
-            let size_z = c.read_i32("NAF sizeZ")?;
-            let size_t = c.read_i32("NAF sizeT")?;
-            if size_x <= 0 || size_y <= 0 || size_c <= 0 || size_z <= 0 || size_t <= 0 {
-                return Err(BioFormatsError::Format(
-                    "NAF core metadata dimensions must be positive".into(),
-                ));
-            }
-            let image_count = (size_z * size_c * size_t) as u32;
-            let n_bytes = num_bits / 8;
-            let (pixel_type, bits_per_pixel) = naf_pixel_type(n_bytes)?;
-
-            c.skip(4);
-            let pointer = c.pos();
-            let _name = c.read_cstring();
-
-            if i == 0 {
-                // Java: skipBytes(92 - getFilePointer() + pointer) -> pointer+92.
-                c.seek(pointer + 92);
-                loop {
-                    let check = c.read_i32("NAF first-series offset scan")? as i64;
-                    if check > c.pos() as i64 {
-                        offsets[i] = check as u64 + NAF_LUT_SIZE;
-                        break;
-                    }
-                    c.skip(92);
-                    if c.pos() + 4 > c.len() {
-                        return Err(BioFormatsError::Format(
-                            "NAF first-series pixel offset marker not found".into(),
-                        ));
-                    }
-                }
-            } else {
-                let mp = &metas[i - 1];
-                offsets[i] = offsets[i - 1]
-                    + (mp.size_x as u64)
-                        * (mp.size_y as u64)
-                        * (mp.image_count as u64)
-                        * (mp.pixel_type.bytes_per_sample() as u64);
-            }
-
-            offsets[i] += 352;
-            c.seek(offsets[i] as usize);
-            // Skip runs of the `0x03 0x25` + 114-byte block marker.
-            while c.pos() + 116 < c.len() {
-                if c.read_u8_opt() != Some(3) {
-                    break;
-                }
-                if c.read_u8_opt() != Some(37) {
-                    break;
-                }
-                c.skip(114);
-                offsets[i] = c.pos() as u64;
-            }
-
-            // Java: seek(getFilePointer() - 1); scan forward for 0xC0 0x2E.
-            let start = c.pos().saturating_sub(1);
-            let mut found = false;
-            let mut q = start;
-            while q + 1 < data.len() {
-                if data[q] == 192 && data[q + 1] == 46 {
-                    offsets[i] = q as u64;
-                    found = true;
-                    break;
-                }
-                q += 1;
-            }
-            if found {
-                offsets[i] += 16063;
-            }
-
-            // Last-series correction (Java): position so the final plane stack
-            // ends exactly at EOF.
-            if i == series_count - 1 && i > 0 {
-                let needed =
-                    (size_x as i64) * (size_y as i64) * (image_count as i64) * (n_bytes as i64);
-                offsets[i] = (data.len() as i64 - needed).max(0) as u64;
-            }
-
-            metas.push(ImageMetadata {
-                size_x: size_x as u32,
-                size_y: size_y as u32,
-                size_z: size_z as u32,
-                size_c: size_c as u32,
-                size_t: size_t as u32,
-                pixel_type,
-                bits_per_pixel: bits_per_pixel.into(),
-                image_count,
-                dimension_order: DimensionOrder::XYCZT,
-                is_rgb: false,
-                is_interleaved: false,
-                is_indexed: false,
-                is_little_endian: little,
-                resolution_count: 1,
-                thumbnail: false,
-                false_color: true,
-                series_metadata: HashMap::new(),
-                lookup_table: None,
-                modulo_z: None,
-                modulo_c: None,
-                modulo_t: None,
-            });
-        }
-
-        self.path = Some(path.to_path_buf());
-        self.series = metas;
-        self.offsets = offsets;
-        self.current_series = 0;
-        Ok(())
+        result
     }
 
     fn close(&mut self) -> Result<()> {
         self.path = None;
+        self.in_ = None;
         self.series.clear();
         self.offsets.clear();
         self.current_series = 0;
@@ -16380,27 +14328,17 @@ impl FormatReader for NafReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let meta = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let plane_bytes =
-            meta.size_x as usize * meta.size_y as usize * meta.pixel_type.bytes_per_sample();
-        let base = self.offsets[self.current_series];
-        let offset = base + plane_index as u64 * plane_bytes as u64;
-
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
+        let (w, h) = {
+            let meta = self
+                .series
+                .get(self.current_series)
+                .ok_or(BioFormatsError::NotInitialized)?;
+            (meta.size_x, meta.size_y)
+        };
+        self.open_bytes_region(plane_index, 0, 0, w, h)
     }
 
+    /// `openBytes(int no, byte[] buf, int x, int y, int w, int h)`.
     fn open_bytes_region(
         &mut self,
         plane_index: u32,
@@ -16409,12 +14347,24 @@ impl FormatReader for NafReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let full = self.open_bytes(plane_index)?;
         let meta = self
             .series
             .get(self.current_series)
             .ok_or(BioFormatsError::NotInitialized)?;
-        crop_full_plane("NAF", &full, meta, 1, x, y, w, h)
+        // FormatTools.checkPlaneParameters
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        crate::common::region::validate_region("NAF", meta.size_x, meta.size_y, x, y, w, h)?;
+        let bpp = meta.pixel_type.bytes_per_sample();
+        let (size_x, size_y) = (meta.size_x, meta.size_y);
+        let plane_size = size_x as u64 * size_y as u64 * bpp as u64;
+        let offset = self.offsets[self.current_series] + plane_index as u64 * plane_size;
+        let mut buf = vec![0u8; w as usize * h as usize * bpp];
+        let in_ = self.in_.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        in_.seek(offset as i64)?;
+        read_plane(in_, size_x, size_y, bpp, x, y, w, h, &mut buf)?;
+        Ok(buf)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -16713,13 +14663,13 @@ impl FormatReader for BurleighReader {
 #[cfg(feature = "gpl")]
 #[cfg(test)]
 mod mrw_tests {
-    use super::MrwReader;
+    use super::MRWReader;
     use crate::common::reader::FormatReader;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Build a minimal synthetic MRW file with a PRD + WBG block and a 12-bit
     /// packed Bayer mosaic of `sensor_w * sensor_h` samples. Layout follows the
-    /// parsing offsets used by `MRWReader.java` / `MrwReader::set_id`.
+    /// parsing offsets used by `MRWReader.java` / `MRWReader::set_id`.
     fn build_mrw(
         sensor_w: u16,
         sensor_h: u16,
@@ -16802,7 +14752,7 @@ mod mrw_tests {
         let path = temp_path("decode");
         std::fs::write(&path, &bytes).unwrap();
 
-        let mut reader = MrwReader::new();
+        let mut reader = MRWReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
         assert_eq!((meta.size_x, meta.size_y, meta.size_c), (2, 2, 3));
@@ -16843,7 +14793,7 @@ mod mrw_tests {
         let path = temp_path("padding");
         std::fs::write(&path, &bytes).unwrap();
 
-        let mut reader = MrwReader::new();
+        let mut reader = MRWReader::new();
         reader.set_id(&path).unwrap();
         let plane = reader.open_bytes(0).unwrap();
         let px = |buf: &[u8], row: usize, col: usize, c: usize| -> u16 {
@@ -16858,21 +14808,43 @@ mod mrw_tests {
         std::fs::remove_file(&path).ok();
     }
 
+    /// Java seeks through the block headers and reads only the Bayer bit
+    /// stream; the old port read the whole file in `set_id` and again for
+    /// every decode. A sparse multi-GiB tail after the pixel data must not be
+    /// read.
+    #[test]
+    fn mrw_reads_only_headers_and_pixel_bitstream() {
+        let samples = [100u16, 200, 300, 400];
+        let bytes = build_mrw(2, 2, 2, 2, 0, &samples);
+        let path = temp_path("sparse_tail");
+        std::fs::write(&path, &bytes).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(3 << 30).unwrap();
+        drop(file);
+
+        let mut reader = MRWReader::new();
+        reader.set_id(&path).unwrap();
+        let plane = reader.open_bytes(0).unwrap();
+        assert_eq!(plane.len(), 24);
+        assert_eq!(u16::from_be_bytes([plane[2], plane[3]]), 100);
+        std::fs::remove_file(&path).ok();
+    }
+
     #[test]
     fn mrw_accepts_java_magic_suffix_and_rejects_malformed_prd_values() {
         let mut bytes = build_mrw(2, 2, 2, 2, 0, &[1, 2, 3, 4]);
         bytes[0] = b'X';
         let path = temp_path("magic_suffix");
         std::fs::write(&path, &bytes).unwrap();
-        let reader = MrwReader::new();
+        let reader = MRWReader::new();
         assert!(reader.is_this_type_by_bytes(&bytes[..4]));
-        MrwReader::new().set_id(&path).unwrap();
+        MRWReader::new().set_id(&path).unwrap();
         std::fs::remove_file(&path).ok();
 
         let bytes = build_mrw(1, 1, 2, 2, 0, &[1]);
         let path = temp_path("small_sensor");
         std::fs::write(&path, &bytes).unwrap();
-        let err = MrwReader::new().set_id(&path).unwrap_err();
+        let err = MRWReader::new().set_id(&path).unwrap_err();
         assert!(err.to_string().contains("sensor dimensions"));
         std::fs::remove_file(&path).ok();
 
@@ -16882,7 +14854,7 @@ mod mrw_tests {
         bytes[8 + 32 + 8] = 32;
         let path = temp_path("bad_wbg_scale");
         std::fs::write(&path, &bytes).unwrap();
-        let err = MrwReader::new().set_id(&path).unwrap_err();
+        let err = MRWReader::new().set_id(&path).unwrap_err();
         assert!(err.to_string().contains("WBG scale"));
         std::fs::remove_file(&path).ok();
     }

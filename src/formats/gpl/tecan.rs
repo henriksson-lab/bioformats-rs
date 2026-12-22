@@ -662,6 +662,7 @@ mod imp {
                 rows: self.plate_rows as u32,
                 columns: self.plate_columns as u32,
                 wells: Vec::new(),
+                ..Default::default()
             };
 
             // PlateAcquisition (ID, MaximumFieldCount, WellSampleRefs) has no

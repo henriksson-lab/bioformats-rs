@@ -1666,6 +1666,7 @@ impl FormatReader for InCellReader {
             rows: h.well_rows as u32,
             columns: h.well_cols as u32,
             wells,
+            ..Default::default()
         };
 
         Some(OmeMetadata {

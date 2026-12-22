@@ -30,7 +30,7 @@ other_path = "APLReader.java"
 
 [[entries]]
 rust = "close"
-rust_class = "ApngReader"
+rust_class = "APNGReader"
 other = "close"
 other_path = "APNGReader.java"
 
@@ -138,7 +138,7 @@ other_path = "GatanDM2Reader.java"
 
 [[entries]]
 rust = "close"
-rust_class = "DngReader"
+rust_class = "DNGReader"
 other = "close"
 other_path = "DNGReader.java"
 
@@ -210,7 +210,7 @@ other_path = "GIFReader.java"
 
 [[entries]]
 rust = "close"
-rust_class = "HamamatsuVmsReader"
+rust_class = "HamamatsuVMSReader"
 other = "close"
 other_path = "HamamatsuVMSReader.java"
 
@@ -354,7 +354,7 @@ other_path = "L2DReader.java"
 
 [[entries]]
 rust = "close"
-rust_class = "LeicaLofReader"
+rust_class = "LOFReader"
 other = "close"
 other_path = "LOFReader.java"
 
@@ -444,13 +444,13 @@ other_path = "MRCReader.java"
 
 [[entries]]
 rust = "close"
-rust_class = "MrwReader"
+rust_class = "MRWReader"
 other = "close"
 other_path = "MRWReader.java"
 
 [[entries]]
 rust = "close"
-rust_class = "NafReader"
+rust_class = "NAFReader"
 other = "close"
 other_path = "NAFReader.java"
 
@@ -918,7 +918,7 @@ other_path = "FlexReader.java"
 
 [[entries]]
 rust = "init_file"
-rust_class = "ApngReader"
+rust_class = "APNGReader"
 other = "initFile"
 other_path = "APNGReader.java"
 
@@ -990,7 +990,7 @@ other_path = "APLReader.java"
 
 [[entries]]
 rust = "is_this_type_by_name"
-rust_class = "ApngReader"
+rust_class = "APNGReader"
 other = "isThisType"
 other_path = "APNGReader.java"
 
@@ -1104,7 +1104,7 @@ other_path = "GatanDM2Reader.java"
 
 [[entries]]
 rust = "is_this_type_by_name"
-rust_class = "DngReader"
+rust_class = "DNGReader"
 other = "isThisType"
 other_path = "DNGReader.java"
 
@@ -1308,7 +1308,7 @@ other_path = "L2DReader.java"
 
 [[entries]]
 rust = "is_this_type_by_name"
-rust_class = "LeicaLofReader"
+rust_class = "LOFReader"
 other = "isThisType"
 other_path = "LOFReader.java"
 
@@ -1380,7 +1380,7 @@ other_path = "MRCReader.java"
 
 [[entries]]
 rust = "is_this_type_by_name"
-rust_class = "MrwReader"
+rust_class = "MRWReader"
 other = "isThisType"
 other_path = "MRWReader.java"
 
@@ -1698,7 +1698,7 @@ other_path = "APLReader.java"
 
 [[entries]]
 rust = "open_bytes"
-rust_class = "ApngReader"
+rust_class = "APNGReader"
 other = "openBytes"
 other_path = "APNGReader.java"
 
@@ -1818,7 +1818,7 @@ other_path = "GatanDM2Reader.java"
 
 [[entries]]
 rust = "open_bytes"
-rust_class = "DngReader"
+rust_class = "DNGReader"
 other = "openBytes"
 other_path = "DNGReader.java"
 
@@ -1890,7 +1890,7 @@ other_path = "GIFReader.java"
 
 [[entries]]
 rust = "open_bytes"
-rust_class = "HamamatsuVmsReader"
+rust_class = "HamamatsuVMSReader"
 other = "openBytes"
 other_path = "HamamatsuVMSReader.java"
 
@@ -2052,7 +2052,7 @@ other_path = "L2DReader.java"
 
 [[entries]]
 rust = "open_bytes"
-rust_class = "LeicaLofReader"
+rust_class = "LOFReader"
 other = "openBytes"
 other_path = "LOFReader.java"
 
@@ -2130,13 +2130,13 @@ other_path = "MRCReader.java"
 
 [[entries]]
 rust = "open_bytes"
-rust_class = "MrwReader"
+rust_class = "MRWReader"
 other = "openBytes"
 other_path = "MRWReader.java"
 
 [[entries]]
 rust = "open_bytes"
-rust_class = "NafReader"
+rust_class = "NAFReader"
 other = "openBytes"
 other_path = "NAFReader.java"
 
@@ -2604,7 +2604,7 @@ other_path = "VentanaReader.java"
 
 [[entries]]
 rust = "seek_start_of_plane"
-rust_class = "LeicaLofReader"
+rust_class = "LOFReader"
 other = "seekStartOfPlane"
 other_path = "LOFReader.java"
 
@@ -2748,7 +2748,7 @@ other_path = "GatanDM2Reader.java"
 
 [[entries]]
 rust = "set_id"
-rust_class = "DngReader"
+rust_class = "DNGReader"
 other = "initFile"
 other_path = "DNGReader.java"
 
@@ -2814,7 +2814,7 @@ other_path = "GIFReader.java"
 
 [[entries]]
 rust = "set_id"
-rust_class = "HamamatsuVmsReader"
+rust_class = "HamamatsuVMSReader"
 other = "initFile"
 other_path = "HamamatsuVMSReader.java"
 
@@ -2970,7 +2970,7 @@ other_path = "L2DReader.java"
 
 [[entries]]
 rust = "set_id"
-rust_class = "LeicaLofReader"
+rust_class = "LOFReader"
 other = "initFile"
 other_path = "LOFReader.java"
 
@@ -3048,13 +3048,13 @@ other_path = "MRCReader.java"
 
 [[entries]]
 rust = "set_id"
-rust_class = "MrwReader"
+rust_class = "MRWReader"
 other = "initFile"
 other_path = "MRWReader.java"
 
 [[entries]]
 rust = "set_id"
-rust_class = "NafReader"
+rust_class = "NAFReader"
 other = "initFile"
 other_path = "NAFReader.java"
 

@@ -46,7 +46,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
             Box::new(crate::formats::misc4::FilePatternReader::new())
         }
         "loci.formats.in.ZipReader" => Box::new(crate::formats::bsd::zip::ZipReader::new()),
-        "loci.formats.in.APNGReader" => Box::new(crate::formats::extended::ApngReader::new()),
+        "loci.formats.in.APNGReader" => Box::new(crate::formats::extended::APNGReader::new()),
         "loci.formats.in.JPEGReader" => Box::new(crate::formats::bsd::jpeg::JpegReader::new()),
         "loci.formats.in.SlideBook7Reader" => {
             Box::new(crate::formats::flim2::SlideBook7Reader::new())
@@ -276,7 +276,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.NAFReader" => {
             #[cfg(feature = "gpl")]
             {
-                Box::new(crate::formats::extended::NafReader::new())
+                Box::new(crate::formats::extended::NAFReader::new())
             }
             #[cfg(not(feature = "gpl"))]
             {
@@ -297,7 +297,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.MRWReader" => {
             #[cfg(feature = "gpl")]
             {
-                Box::new(crate::formats::extended::MrwReader::new())
+                Box::new(crate::formats::extended::MRWReader::new())
             }
             #[cfg(not(feature = "gpl"))]
             {
@@ -557,7 +557,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.HamamatsuVMSReader" => {
             #[cfg(feature = "gpl")]
             {
-                Box::new(crate::formats::extended::HamamatsuVmsReader::new())
+                Box::new(crate::formats::extended::HamamatsuVMSReader::new())
             }
             #[cfg(not(feature = "gpl"))]
             {
@@ -753,7 +753,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.LOFReader" => {
             #[cfg(feature = "gpl")]
             {
-                Box::new(crate::formats::extended::LofReader::new())
+                Box::new(crate::formats::extended::LOFReader::new())
             }
             #[cfg(not(feature = "gpl"))]
             {
@@ -965,7 +965,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.CV7000Reader" => {
             #[cfg(feature = "gpl")]
             {
-                Box::new(crate::formats::extended::YokogawaReader::new())
+                Box::new(crate::formats::extended::CV7000Reader::new())
             }
             #[cfg(not(feature = "gpl"))]
             {
@@ -1383,7 +1383,7 @@ fn java_reader_for_class(class: &str) -> Option<Box<dyn FormatReader>> {
         "loci.formats.in.DNGReader" => {
             #[cfg(feature = "gpl")]
             {
-                Box::new(crate::formats::extended::DngReader::new())
+                Box::new(crate::formats::extended::DNGReader::new())
             }
             #[cfg(not(feature = "gpl"))]
             {

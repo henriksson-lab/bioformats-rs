@@ -2228,6 +2228,7 @@ impl FormatReader for MetamorphReader {
                             }
                         })
                         .collect(),
+                    ..Default::default()
                 });
             }
             return Some(ome);
@@ -2342,6 +2343,7 @@ impl FormatReader for MetamorphReader {
                         }],
                     })
                     .collect(),
+                ..Default::default()
             });
         }
         Some(ome)

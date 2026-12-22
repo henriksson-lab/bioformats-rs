@@ -4112,6 +4112,13 @@ struct HcsAssembly {
     tiff_reader: crate::tiff::TiffReader,
     tiff_loaded_path: Option<PathBuf>,
     mask_12bit_pixels: bool,
+    /// OperettaReader.openBytes: a uint32 TIFF in a plate of another pixel
+    /// type is an invalid (saturated) acquisition and reads as a blank plane.
+    blank_uint32_planes: bool,
+    /// OME metadata populated directly by the parser, mirroring the Java
+    /// reader's `MetadataStore` calls in `initFile`. When set it replaces the
+    /// generic projection of `series_metadata` keys in `ome_metadata`.
+    ome: Option<crate::common::ome_metadata::OmeMetadata>,
 }
 
 impl HcsAssembly {
@@ -4123,6 +4130,8 @@ impl HcsAssembly {
             tiff_reader: crate::tiff::TiffReader::new(),
             tiff_loaded_path: None,
             mask_12bit_pixels: false,
+            blank_uint32_planes: false,
+            ome: None,
         }
     }
 
@@ -4188,11 +4197,43 @@ impl HcsAssembly {
                 if self.ensure_loaded(&t.filename).is_err() {
                     return Ok(vec![0u8; nbytes]);
                 }
-                let Ok(buf) = self.tiff_reader.open_bytes(t.file_index) else {
+                let sm = self.tiff_reader.metadata();
+                if self.blank_uint32_planes
+                    && sm.pixel_type != meta.pixel_type
+                    && sm.pixel_type == PixelType::Uint32
+                {
                     return Ok(vec![0u8; nbytes]);
-                };
-                if buf.len() == nbytes {
-                    let mut out = buf;
+                }
+                // A source plane of other XY dimensions is placed at the upper
+                // left corner (clipped) by the general path below, rather than
+                // copied as a flat byte run with the wrong row stride.
+                let same_size = sm.size_x == meta.size_x && sm.size_y == meta.size_y;
+                if same_size {
+                    let Ok(buf) = self.tiff_reader.open_bytes(t.file_index) else {
+                        return Ok(vec![0u8; nbytes]);
+                    };
+                    if buf.len() == nbytes {
+                        let mut out = buf;
+                        if self.mask_12bit_pixels && bps == 2 {
+                            for px in out.as_chunks_mut::<2>().0 {
+                                let value = if meta.is_little_endian {
+                                    u16::from_le_bytes([px[0], px[1]]) & 0x0fff
+                                } else {
+                                    u16::from_be_bytes([px[0], px[1]]) & 0x0fff
+                                };
+                                let bytes = if meta.is_little_endian {
+                                    value.to_le_bytes()
+                                } else {
+                                    value.to_be_bytes()
+                                };
+                                px.copy_from_slice(&bytes);
+                            }
+                        }
+                        return Ok(out);
+                    }
+                    let mut out = vec![0u8; nbytes];
+                    let n = buf.len().min(nbytes);
+                    out[..n].copy_from_slice(&buf[..n]);
                     if self.mask_12bit_pixels && bps == 2 {
                         for px in out.as_chunks_mut::<2>().0 {
                             let value = if meta.is_little_endian {
@@ -4210,25 +4251,6 @@ impl HcsAssembly {
                     }
                     return Ok(out);
                 }
-                let mut out = vec![0u8; nbytes];
-                let n = buf.len().min(nbytes);
-                out[..n].copy_from_slice(&buf[..n]);
-                if self.mask_12bit_pixels && bps == 2 {
-                    for px in out.as_chunks_mut::<2>().0 {
-                        let value = if meta.is_little_endian {
-                            u16::from_le_bytes([px[0], px[1]]) & 0x0fff
-                        } else {
-                            u16::from_be_bytes([px[0], px[1]]) & 0x0fff
-                        };
-                        let bytes = if meta.is_little_endian {
-                            value.to_le_bytes()
-                        } else {
-                            value.to_be_bytes()
-                        };
-                        px.copy_from_slice(&bytes);
-                    }
-                }
-                return Ok(out);
             }
         }
 
@@ -4236,6 +4258,12 @@ impl HcsAssembly {
         let mut out = vec![0u8; nbytes];
         for t in &plane.tiles {
             if self.ensure_loaded(&t.filename).is_err() {
+                continue;
+            }
+            if self.blank_uint32_planes
+                && self.tiff_reader.metadata().pixel_type != meta.pixel_type
+                && self.tiff_reader.metadata().pixel_type == PixelType::Uint32
+            {
                 continue;
             }
             // Source region: explicit crop, or the whole source plane.
@@ -4329,6 +4357,13 @@ impl HcsAssembly {
                 if self.ensure_loaded(&t.filename).is_err() {
                     return Ok(vec![0u8; region_bytes]);
                 }
+                let sm = self.tiff_reader.metadata();
+                let same_type = sm.pixel_type == meta.pixel_type;
+                let same_size = sm.size_x == meta.size_x && sm.size_y == meta.size_y;
+                if !(same_size && (same_type || !self.blank_uint32_planes)) {
+                    let full = self.open_bytes(plane_index)?;
+                    return crop_full_plane("BD Pathway", &full, &meta, 1, x, y, w, h);
+                }
                 let Ok(mut buf) = self.tiff_reader.open_bytes_region(t.file_index, x, y, w, h)
                 else {
                     return Ok(vec![0u8; region_bytes]);
@@ -4369,6 +4404,9 @@ impl HcsAssembly {
 
         if self.series.is_empty() {
             return None;
+        }
+        if let Some(ome) = &self.ome {
+            return Some(ome.clone());
         }
 
         let mut ome = OmeMetadata::default();
@@ -4513,6 +4551,7 @@ impl HcsAssembly {
                 rows: plate_rows,
                 columns: plate_columns,
                 wells,
+                ..Default::default()
             });
         }
 
@@ -4740,6 +4779,105 @@ fn probe_tiff(path: &Path) -> Option<(u32, u32, PixelType, u16, bool)> {
     }
 }
 
+/// Adapter for Java `new ome.xml.model.primitives.Timestamp(String)` (Joda
+/// `ISODateTimeFormat.dateTimeParser`, printed in UTC with milliseconds only
+/// when non-zero). Joda keeps millisecond precision, so longer fractions
+/// (Harmony writes 7 digits) are truncated before parsing. Java throws on an
+/// unparseable value; `None` here.
+fn java_timestamp(value: &str) -> Option<String> {
+    let ms = java_timestamp_millis(value)?;
+    let format = if ms % 1000 != 0 {
+        date_tools::ISO8601_FORMAT_MS
+    } else {
+        date_tools::ISO8601_FORMAT
+    };
+    Some(date_tools::convert_date(ms, date_tools::UNIX, format))
+}
+
+/// Java `new Timestamp(value).asInstant().getMillis()`; see `java_timestamp`.
+fn java_timestamp_millis(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let mut normalized = String::with_capacity(value.len());
+    let mut chars = value.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        normalized.push(ch);
+        if ch == '.' && i > 10 {
+            let mut digits = 0;
+            while let Some(&(_, d)) = chars.peek() {
+                if !d.is_ascii_digit() {
+                    break;
+                }
+                if digits < 3 {
+                    normalized.push(d);
+                }
+                digits += 1;
+                chars.next();
+            }
+            for _ in digits..3 {
+                normalized.push('0');
+            }
+        }
+    }
+    [
+        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS",
+        "yyyy-MM-dd'T'HH:mm:ss",
+    ]
+    .iter()
+    .map(|format| date_tools::get_time(&normalized, format, None))
+    .find(|&ms| ms != -1)
+}
+
+/// Java `MetadataTools.getAcquisitionMode` / `getContrastMethod`: the OME
+/// enumeration value when `value` names one, otherwise `Other` (the enum
+/// handler's fallback).
+fn java_ome_enum(value: &str, values: &[&str]) -> String {
+    values
+        .iter()
+        .find(|v| v.eq_ignore_ascii_case(value.trim()))
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| "Other".to_string())
+}
+
+const OME_ACQUISITION_MODES: &[&str] = &[
+    "WideField",
+    "LaserScanningConfocalMicroscopy",
+    "SpinningDiskConfocal",
+    "SlitScanConfocal",
+    "MultiPhotonMicroscopy",
+    "StructuredIllumination",
+    "SingleMoleculeImaging",
+    "TotalInternalReflection",
+    "FluorescenceLifetime",
+    "SpectralImaging",
+    "FluorescenceCorrelationSpectroscopy",
+    "NearFieldScanningOpticalMicroscopy",
+    "SecondHarmonicGenerationImaging",
+    "PALM",
+    "STORM",
+    "STED",
+    "TIRF",
+    "FSM",
+    "LCM",
+    "Other",
+    "BrightField",
+    "SweptFieldConfocal",
+    "SPIM",
+];
+
+const OME_CONTRAST_METHODS: &[&str] = &[
+    "Brightfield",
+    "Phase",
+    "DIC",
+    "HoffmanModulation",
+    "ObliqueIllumination",
+    "PolarizedLight",
+    "Darkfield",
+    "Fluorescence",
+    "Other",
+];
+
 /// Macro generating the full `FormatReader` impl that delegates pixel I/O to an
 /// inner `HcsAssembly`. Detection (`is_this_type_by_name`) and parsing
 /// (`set_id`) bodies are supplied by each reader.
@@ -4864,7 +5002,13 @@ impl_assembled_reader!(
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
-        matches!(ext.as_deref(), Some("exp"))
+        // Java isThisType(name, open): Experiment.exp, or any file whose
+        // experiment file can be located (a .tif inside a `Well NN` dir).
+        match ext.as_deref() {
+            Some("exp") => true,
+            Some("tif") => bd::locate_experiment_file(path).is_ok(),
+            _ => false,
+        }
     },
     parse = bd::parse
 );
@@ -5119,11 +5263,16 @@ impl FormatReader for InCell3000Reader {
         //   int16 pixelsOffset
         //   int16 sizeX
         //   int16 nLines  -> numPlanes = nLines % 32; sizeY = (nLines - numPlanes)/numPlanes
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if data.len() < 6 {
-            return Err(BioFormatsError::Format(
-                "InCell 3000: file too small for header".to_string(),
-            ));
+        // Java reads only the header shorts here; the frame is read in openBytes.
+        let mut data = [0u8; 6];
+        {
+            use std::io::Read;
+            let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+            if file.read_exact(&mut data).is_err() {
+                return Err(BioFormatsError::Format(
+                    "InCell 3000: file too small for header".to_string(),
+                ));
+            }
         }
         let rd16 = |off: usize| i16::from_le_bytes([data[off], data[off + 1]]) as i64;
         let pixels_offset = rd16(0);
@@ -5611,6 +5760,10 @@ mod operetta {
         plate_description: Option<String>,
         plate_identifier: Option<String>,
         measurement_id: Option<String>,
+        /// Handler `displayName` (`User`).
+        display_name: Option<String>,
+        /// Handler `measurementTime` (`MeasurementStartTime`).
+        measurement_time: Option<String>,
     }
 
     pub fn parse(path: &Path) -> Result<HcsAssembly> {
@@ -5882,9 +6035,224 @@ mod operetta {
             );
         }
 
+        // populate the MetadataStore (OperettaReader.initFile)
+        use crate::common::ome_metadata::{
+            create_lsid, OmeExperimenter, OmeInstrument, OmeMetadata, OmeObjective, OmePlane,
+            OmePlate, OmePlateAcquisition, OmeWell, OmeWellSample,
+        };
+        let mut store = OmeMetadata::default();
+        for (i, meta) in series.iter().enumerate() {
+            let _ = store.populate_pixels(meta, i);
+            let image = &mut store.images[i];
+            image.planes = (0..meta.image_count)
+                .map(|p| {
+                    let (z, c, t) = super::get_zct_coords(
+                        meta.dimension_order,
+                        meta.size_z,
+                        meta.size_c,
+                        meta.size_t,
+                        p,
+                    );
+                    OmePlane {
+                        the_z: z,
+                        the_c: c,
+                        the_t: t,
+                        delta_t: None,
+                        exposure_time: None,
+                        position_x: None,
+                        position_y: None,
+                        position_z: None,
+                        position_x_unit: None,
+                        position_y_unit: None,
+                        position_z_unit: None,
+                    }
+                })
+                .collect();
+        }
+
+        let mut objective = OmeObjective {
+            id: Some(create_lsid("Objective", &[0, 0])),
+            ..Default::default()
+        };
+        if let Some(Some(p00)) = series_planes.first().and_then(|sp| sp.first()) {
+            objective.nominal_magnification = p00.magnification;
+            objective.lens_na = p00.lens_na;
+        }
+        store.instruments.push(OmeInstrument {
+            id: Some(create_lsid("Instrument", &[0])),
+            objectives: vec![objective],
+            ..Default::default()
+        });
+
+        let mut plate = OmePlate {
+            id: Some(create_lsid("Plate", &[0])),
+            rows: plate_rows.max(0) as u32,
+            columns: plate_cols.max(0) as u32,
+            ..Default::default()
+        };
+        let mut plate_acq = OmePlateAcquisition {
+            id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+            ..Default::default()
+        };
+        // FormatTools.getMaxFieldCount(fields.length)
+        if !fields.is_empty() {
+            plate_acq.maximum_field_count = Some(fields.len() as u32);
+        }
+        if let Some(start_time) = &plate_info.measurement_time {
+            plate_acq.start_time = super::java_timestamp(start_time);
+        }
+
+        let mut well = 0usize;
+        for &r in &rows {
+            for &cc in &cols {
+                let well_name = super::well_name(r, cc);
+                if !unique_wells.contains(&well_name) {
+                    continue;
+                }
+                let mut ome_well = OmeWell {
+                    id: Some(create_lsid("Well", &[0, well])),
+                    row: r.max(0) as u32,
+                    column: cc.max(0) as u32,
+                    well_samples: Vec::new(),
+                };
+                for field in 0..fields.len() {
+                    let image_index = well * fields.len() + field;
+                    let well_sample_id = create_lsid("WellSample", &[0, well, field]);
+                    let mut sample = OmeWellSample {
+                        id: Some(well_sample_id.clone()),
+                        index: image_index as u32,
+                        image_ref: Some(image_index),
+                        ..Default::default()
+                    };
+                    if let Some(image) = store.images.get_mut(image_index) {
+                        image.instrument_ref = Some(0);
+                        image.objective_ref = Some(0);
+                        image.name = Some(format!("Well {well_name}, Field {}", field + 1));
+                    }
+                    plate_acq.well_sample_refs.push(well_sample_id);
+                    if let Some(Some(p0)) = series_planes.get(image_index).and_then(|sp| sp.first())
+                    {
+                        if let Some(abs) = &p0.absolute_time {
+                            if let Some(image) = store.images.get_mut(image_index) {
+                                image.acquisition_date = super::java_timestamp(abs);
+                            }
+                            // Length(meters, METRE); the OME well-sample
+                            // position here is recorded in metres.
+                            sample.position_x = p0.position_x;
+                            sample.position_y = p0.position_y;
+                        }
+                    }
+                    ome_well.well_samples.push(sample);
+                }
+                plate.wells.push(ome_well);
+                well += 1;
+            }
+        }
+
+        plate.name = plate_info.plate_name.clone();
+        plate.description = plate_info.plate_description.clone();
+        plate.external_identifier = plate_info.plate_identifier.clone();
+        plate.plate_acquisitions.push(plate_acq);
+        store.plates.push(plate);
+        store.experimenters.push(OmeExperimenter {
+            id: Some(create_lsid("Experimenter", &[0])),
+            last_name: plate_info.display_name.clone(),
+            ..Default::default()
+        });
+
+        for (i, sp) in series_planes.iter().enumerate() {
+            let size_c = series[i].size_c as usize;
+            let size_z = series[i].size_z;
+            let image = &mut store.images[i];
+            let mut first: Option<&Plane> = sp.first().and_then(|p| p.as_ref());
+            for c in 0..size_c {
+                // try to get a non-null plane for this channel
+                let mut plane: Option<&Plane> = sp.get(c).and_then(|p| p.as_ref());
+                if plane.is_none() {
+                    let mut start = c;
+                    while plane.is_none() && start < sp.len() {
+                        plane = sp[start].as_ref();
+                        start += size_c;
+                    }
+                }
+                if let Some(plane) = plane {
+                    if first.is_none() {
+                        first = Some(plane);
+                    }
+                    let channel = &mut image.channels[c];
+                    if let Some(name) = &plane.channel_name {
+                        channel.name = Some(name.clone());
+                    }
+                    if let Some(acq) = &plane.acq_type {
+                        channel.acquisition_mode =
+                            Some(super::java_ome_enum(acq, super::OME_ACQUISITION_MODES));
+                    }
+                    if let Some(ct) = &plane.channel_type {
+                        channel.contrast_method =
+                            Some(super::java_ome_enum(ct, super::OME_CONTRAST_METHODS));
+                    }
+                    // getColor(emWavelength): RGBA packed as OME Color.
+                    channel.color = plane.em_wavelength.map(|em| {
+                        let (r, g, b): (u32, u32, u32) = if em < 450.0 {
+                            (255, 0, 255)
+                        } else if em < 500.0 {
+                            (0, 0, 255)
+                        } else if em < 570.0 {
+                            (0, 255, 0)
+                        } else if em < 590.0 {
+                            (255, 255, 0)
+                        } else if em < 610.0 {
+                            (255, 127, 0)
+                        } else {
+                            (255, 0, 0)
+                        };
+                        ((r << 24) | (g << 16) | (b << 8) | 255) as i32
+                    });
+                    // FormatTools.getEmission/ExcitationWavelength: null unless > 0.
+                    channel.emission_wavelength = plane.em_wavelength.filter(|w| *w > 0.0);
+                    channel.excitation_wavelength = plane.ex_wavelength.filter(|w| *w > 0.0);
+                }
+            }
+
+            let mut last: Option<&Plane> = None;
+            for (p, slot) in sp.iter().enumerate().take(image.planes.len()) {
+                if let Some(plane) = slot {
+                    let ome_plane = &mut image.planes[p];
+                    ome_plane.position_x = plane.position_x;
+                    ome_plane.position_y = plane.position_y;
+                    ome_plane.position_z = plane.position_z;
+                    ome_plane.position_x_unit = plane.position_x.map(|_| "m".to_string());
+                    ome_plane.position_y_unit = plane.position_y.map(|_| "m".to_string());
+                    ome_plane.position_z_unit = plane.position_z.map(|_| "m".to_string());
+                    ome_plane.exposure_time = plane.exposure_time;
+                    ome_plane.delta_t = plane.delta_t;
+                    if ome_plane.the_z == size_z - 1 {
+                        last = Some(plane);
+                    }
+                }
+            }
+
+            if let Some(first) = first {
+                // FormatTools.getPhysicalSizeX/Y: null unless > 0.
+                image.physical_size_x = first.resolution_x.filter(|v| *v > 0.0);
+                image.physical_size_y = first.resolution_y.filter(|v| *v > 0.0);
+                if size_z > 1 {
+                    if let (Some(last), Some(first_z)) = (last, first.position_z) {
+                        if let Some(last_z) = last.position_z {
+                            let average_step = (last_z * 1_000_000.0 - first_z * 1_000_000.0)
+                                / (size_z as f64 - 1.0);
+                            image.physical_size_z = Some(average_step).filter(|v| *v > 0.0);
+                        }
+                    }
+                }
+            }
+        }
+
         let mut asm = HcsAssembly::new();
         asm.series = series;
         asm.planes = asm_planes;
+        asm.blank_uint32_planes = true;
+        asm.ome = Some(store);
         Ok(asm)
     }
 
@@ -6021,6 +6389,12 @@ mod operetta {
             }
             "MeasurementID" => {
                 plate_info.measurement_id = Some(v.to_string());
+            }
+            "User" => {
+                plate_info.display_name = Some(v.to_string());
+            }
+            "MeasurementStartTime" => {
+                plate_info.measurement_time = Some(v.to_string());
             }
             _ => {}
         }
@@ -6616,6 +6990,8 @@ mod columbus {
         delta_t: Option<f64>,
         /// AbsTime timestamp text (Java parses this to epoch seconds for deltaT).
         abs_time: Option<String>,
+        /// AbsTime as epoch seconds (Java `Plane.deltaT` when AbsTime is set).
+        abs_delta_t: Option<f64>,
         /// MainEmissionWavelength (nm).
         em_wavelength: Option<f64>,
         /// MainExcitationWavelength (nm).
@@ -6718,6 +7094,16 @@ mod columbus {
                 .then(a.z.cmp(&b.z))
         });
 
+        // Java `lookupPlane` scans the whole plane list for every lookup (the
+        // first match wins); index the sorted list once instead so plate-sized
+        // datasets are not quadratic. Same result: first plane per key.
+        let mut plane_index: Map<(i32, i32, i32, i32, i32, i32), usize> = Map::new();
+        for (i, p) in planes.iter().enumerate() {
+            plane_index
+                .entry((p.row, p.col, p.field, p.timepoint, p.channel, p.z))
+                .or_insert(i);
+        }
+
         // Java ColumbusReader uses the raw getPlateColumns() for the sample
         // index (ColumbusReader.java:316,375), with no minimum-of-1 clamp.
         let cols_for_sample = plate_cols;
@@ -6780,14 +7166,10 @@ mod columbus {
                     for t in 0..size_t {
                         for c in 0..size_c {
                             for z in 0..size_z {
-                                if let Some(p) = planes.iter_mut().find(|p| {
-                                    p.row == row
-                                        && p.col == col
-                                        && p.field == field
-                                        && p.timepoint == t as i32
-                                        && p.channel == c as i32
-                                        && p.z == z as i32
-                                }) {
+                                if let Some(p) = plane_index
+                                    .get(&(row, col, field, t as i32, c as i32, z as i32))
+                                    .map(|&i| &mut planes[i])
+                                {
                                     // Java assigns p.series = wellSample as each
                                     // plane is projected into the store.
                                     p.series = well_sample;
@@ -6818,6 +7200,7 @@ mod columbus {
                     project_series_metadata(
                         &mut meta,
                         &planes,
+                        &plane_index,
                         row,
                         col,
                         field,
@@ -6868,11 +7251,165 @@ mod columbus {
                 }
             }
         }
-        let _ = plate_rows;
+        // populate the MetadataStore (ColumbusReader.initFile)
+        use crate::common::ome_metadata::{
+            create_lsid, OmeMetadata, OmePlane, OmePlate, OmeScreen, OmeWell, OmeWellSample,
+        };
+        let global = |name: &str| {
+            measurement
+                .global
+                .iter()
+                .find_map(|(key, value)| match value {
+                    MetadataValue::String(v) if key == name => Some(v.clone()),
+                    _ => None,
+                })
+        };
+        let mut store = OmeMetadata::default();
+        for (i, meta) in series.iter().enumerate() {
+            let _ = store.populate_pixels(meta, i);
+            store.images[i].planes = (0..meta.image_count)
+                .map(|p| {
+                    let (z, c, t) = super::get_zct_coords(order, size_z, size_c, size_t, p);
+                    OmePlane {
+                        the_z: z,
+                        the_c: c,
+                        the_t: t,
+                        delta_t: None,
+                        exposure_time: None,
+                        position_x: None,
+                        position_y: None,
+                        position_z: None,
+                        position_x_unit: None,
+                        position_y_unit: None,
+                        position_z_unit: None,
+                    }
+                })
+                .collect();
+        }
+        store.screens.push(OmeScreen {
+            id: Some(create_lsid("Screen", &[0])),
+            name: global("ScreenName"),
+            ..Default::default()
+        });
+        let plate_name = global("PlateName");
+        let mut plate = OmePlate {
+            id: Some(create_lsid("Plate", &[0])),
+            name: plate_name.clone(),
+            rows: plate_rows.max(0) as u32,
+            columns: plate_cols.max(0) as u32,
+            ..Default::default()
+        };
+        let image_prefix = format!("{} Well ", plate_name.as_deref().unwrap_or("null"));
+        let date = acquisition_date.as_deref().and_then(super::java_timestamp);
+        // long timestampSeconds = date.asInstant().getMillis() / 1000;
+        let timestamp_seconds = acquisition_date
+            .as_deref()
+            .and_then(super::java_timestamp_millis)
+            .map(|ms| ms / 1000)
+            .unwrap_or(0);
+        let lookup = |row: i32, col: i32, field: i32, t: u32, c: u32, z: u32| {
+            plane_index
+                .get(&(row, col, field, t as i32, c as i32, z as i32))
+                .map(|&i| &planes[i])
+        };
+        let mut well_sample = 0usize;
+        let mut next_well = 0usize;
+        for &row in &unique_rows {
+            for &col in &unique_cols {
+                if !unique_samples.contains(&(row * cols_for_sample + col)) {
+                    continue;
+                }
+                let mut well = OmeWell {
+                    id: Some(create_lsid("Well", &[0, next_well])),
+                    row: row.max(0) as u32,
+                    column: col.max(0) as u32,
+                    well_samples: Vec::new(),
+                };
+                for field in 0..n_fields {
+                    let p = lookup(row, col, field, 0, 0, 0);
+                    let mut sample = OmeWellSample {
+                        id: Some(create_lsid("WellSample", &[0, next_well, field as usize])),
+                        index: well_sample as u32,
+                        image_ref: Some(well_sample),
+                        ..Default::default()
+                    };
+                    if let Some(p) = p {
+                        // Length(p.positionX, MICROMETER)
+                        sample.position_x = p.position_x;
+                        sample.position_y = p.position_y;
+                    }
+                    well.well_samples.push(sample);
+
+                    let image = &mut store.images[well_sample];
+                    image.name = Some(format!(
+                        "{image_prefix}{}{} Field #{}",
+                        well_row_letters(row),
+                        col + 1,
+                        field + 1
+                    ));
+                    image.acquisition_date = date.clone();
+                    if let Some(p) = p {
+                        image.physical_size_x = p.physical_size_x.filter(|v| *v > 0.0);
+                        image.physical_size_y = p.physical_size_y.filter(|v| *v > 0.0);
+                        for c in 0..size_c {
+                            if let Some(p) = lookup(row, col, field, 0, c, 0) {
+                                let channel = &mut image.channels[c as usize];
+                                channel.name = p.channel_name.clone();
+                                if p.em_wavelength.is_some_and(|w| w as i64 > 0) {
+                                    channel.emission_wavelength = p.em_wavelength;
+                                }
+                                if p.ex_wavelength.is_some_and(|w| w as i64 > 0) {
+                                    channel.excitation_wavelength = p.ex_wavelength;
+                                }
+                            }
+                            for t in 0..size_t {
+                                if let Some(p) = lookup(row, col, field, t, c, 0) {
+                                    // p.deltaT - timestampSeconds, where p.deltaT is
+                                    // the AbsTime instant. Java subtracts the start
+                                    // time from a bare MeasurementTimeOffset too;
+                                    // that offset is already relative, so it is
+                                    // used as-is.
+                                    let delta_t = match (p.abs_delta_t, p.delta_t) {
+                                        (Some(abs), _) => Some(abs - timestamp_seconds as f64),
+                                        (None, offset) => offset,
+                                    };
+                                    let index =
+                                        super::get_index(order, size_z, size_c, size_t, 0, c, t);
+                                    image.planes[index as usize].delta_t = delta_t;
+                                }
+                                for z in 0..size_z {
+                                    if let Some(p) = lookup(row, col, field, t, c, z) {
+                                        let index = super::get_index(
+                                            order, size_z, size_c, size_t, z, c, t,
+                                        )
+                                            as usize;
+                                        let plane = &mut image.planes[index];
+                                        plane.position_x = p.position_x;
+                                        plane.position_y = p.position_y;
+                                        plane.position_z = p.position_z;
+                                        plane.position_x_unit =
+                                            p.position_x.map(|_| "µm".to_string());
+                                        plane.position_y_unit =
+                                            p.position_y.map(|_| "µm".to_string());
+                                        plane.position_z_unit =
+                                            p.position_z.map(|_| "µm".to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    well_sample += 1;
+                }
+                plate.wells.push(well);
+                next_well += 1;
+            }
+        }
+        store.plates.push(plate);
 
         let mut asm = HcsAssembly::new();
         asm.series = series;
         asm.planes = asm_planes;
+        asm.ome = Some(store);
         Ok(asm)
     }
 
@@ -6985,9 +7522,11 @@ mod columbus {
     /// one series' metadata map, mirroring the OME store writes in
     /// `ColumbusReader.initFile` (acquisition date, well-sample/plane positions,
     /// physical sizes, and per-channel name + emission/excitation wavelengths).
+    #[allow(clippy::too_many_arguments)]
     fn project_series_metadata(
         meta: &mut ImageMetadata,
         planes: &[Plane],
+        plane_index: &Map<(i32, i32, i32, i32, i32, i32), usize>,
         row: i32,
         col: i32,
         field: i32,
@@ -6995,14 +7534,9 @@ mod columbus {
         acquisition_date: Option<&str>,
     ) {
         let find = |t: i32, c: i32, z: i32| -> Option<&Plane> {
-            planes.iter().find(|p| {
-                p.row == row
-                    && p.col == col
-                    && p.field == field
-                    && p.timepoint == t
-                    && p.channel == c
-                    && p.z == z
-            })
+            plane_index
+                .get(&(row, col, field, t, c, z))
+                .map(|&i| &planes[i])
         };
         let m = &mut meta.series_metadata;
 
@@ -7271,10 +7805,13 @@ mod columbus {
                 }
             }
             "AbsTime" => {
-                // Java parses this ISO timestamp to epoch seconds and stores it
-                // as deltaT; we retain the raw text for metadata projection.
+                // Java: p.deltaT = new Timestamp(value).asInstant().getMillis() / 1000d;
+                // the raw text is kept for metadata projection.
                 if !value.is_empty() {
                     p.abs_time = Some(value.to_string());
+                    if let Some(ms) = super::java_timestamp_millis(value) {
+                        p.abs_delta_t = Some(ms as f64 / 1000.0);
+                    }
                 }
             }
             "MainEmissionWavelength" => {
@@ -8007,17 +8544,7 @@ mod bd {
 
     pub fn parse(path: &Path) -> Result<HcsAssembly> {
         // Locate Experiment.exp.
-        let exp_path = if path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("exp"))
-            .unwrap_or(false)
-        {
-            path.to_path_buf()
-        } else {
-            let parent = path.parent().unwrap_or(Path::new("."));
-            parent.join("Experiment.exp")
-        };
+        let exp_path = locate_experiment_file(path)?;
         let dir = exp_path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
         let exp_text = std::fs::read_to_string(&exp_path).map_err(BioFormatsError::Io)?;
@@ -8027,6 +8554,8 @@ mod bd {
         let mut well_rows = 0i32;
         let mut well_cols = 0i32;
         let mut z_axis_value: Option<f64> = None;
+        let mut plate_brand: Option<String> = None;
+        let mut plate_type_description: Option<String> = None;
         if let Ok(entries) = std::fs::read_dir(&dir) {
             for e in entries.flatten() {
                 let p = e.path();
@@ -8037,6 +8566,8 @@ mod bd {
                 if ext.as_deref() == Some("plt") {
                     if let Ok(t) = std::fs::read_to_string(&p) {
                         let plt = parse_ini(&t);
+                        plate_brand = get(&plt, "PlateType", "Brand").cloned();
+                        plate_type_description = get(&plt, "PlateType", "Description").cloned();
                         if let Some(w) = get(&plt, "PlateType", "Wells") {
                             match w.trim().parse::<i32>() {
                                 Ok(96) => {
@@ -8266,12 +8797,361 @@ mod bd {
                 asm_planes.push(sp);
             }
         }
-        let _ = (well_rows, well_cols);
+
+        // readMetaData: RoiSummary.txt (root or well directories) names the plate.
+        let mut roi_file: Option<PathBuf> = None;
+        {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                let mut root: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+                root.sort();
+                for f in root {
+                    if f.is_dir() {
+                        if let Ok(sub) = std::fs::read_dir(&f) {
+                            let mut wells: Vec<PathBuf> = sub.flatten().map(|e| e.path()).collect();
+                            wells.sort();
+                            candidates.extend(wells.into_iter().filter(|w| !w.is_dir()));
+                        }
+                    } else {
+                        candidates.push(f);
+                    }
+                }
+            }
+            for f in candidates {
+                if f.to_string_lossy().ends_with("RoiSummary.txt") {
+                    roi_file = Some(f);
+                }
+            }
+        }
+        let mut plate_name: Option<String> = None;
+        if let Some(roi) = &roi_file {
+            if let Ok(text) = std::fs::read_to_string(roi) {
+                if let Some(line) = text.lines().map(str::trim).find(|l| l.ends_with(".adf\"")) {
+                    if let Some(colon) = line.find(':') {
+                        let mut name = line[colon..].trim().replace('\\', "/");
+                        for _ in 0..3 {
+                            if let Some(i) = name.rfind('/') {
+                                name.truncate(i);
+                            }
+                        }
+                        plate_name = Some(match name.rfind('/') {
+                            Some(i) => name[i + 1..].to_string(),
+                            None => name,
+                        });
+                    }
+                }
+            }
+        }
+        if plate_name.is_none() {
+            plate_name = plate_brand.clone();
+        }
+        let plate_description = format!(
+            "{} {}",
+            plate_brand.as_deref().unwrap_or("null"),
+            plate_type_description.as_deref().unwrap_or("null")
+        );
+
+        // initFile (metadata level != MINIMUM): objective, binning, channel data.
+        let objective = get(&exp, "Geometry", "Name").cloned();
+        let binning = format!(
+            "{}x{}",
+            get(&exp, "Camera", "BinX")
+                .map(String::as_str)
+                .unwrap_or("null"),
+            get(&exp, "Camera", "BinY")
+                .map(String::as_str)
+                .unwrap_or("null")
+        );
+        // parseChannelData: Numerator table of each <channel>.dye file.
+        let n = channel_names.len();
+        let (mut em_wave, mut ex_wave) = (vec![0.0f64; n], vec![0.0f64; n]);
+        let (mut exposure, mut gain, mut offset) =
+            (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
+        for (c, name) in channel_names.iter().enumerate() {
+            let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.dye"))) else {
+                continue;
+            };
+            let dye = parse_ini(&text);
+            if let Some(em) = get(&dye, "Numerator", "Emission") {
+                let em = em.find(' ').map(|i| &em[..i]).unwrap_or(em);
+                em_wave[c] = em.trim().parse().unwrap_or(0.0);
+            }
+            if let Some(ex) = get(&dye, "Numerator", "Excitation") {
+                let mut ex = ex.rfind(' ').map(|i| &ex[..i]).unwrap_or(ex);
+                if let Some(i) = ex.rfind(' ') {
+                    ex = &ex[i + 1..];
+                }
+                ex_wave[c] = ex.trim().parse().unwrap_or(0.0);
+            }
+            let num = |key: &str| {
+                get(&dye, "Numerator", key)
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            exposure[c] = num("Exposure");
+            gain[c] = num("Gain");
+            offset[c] = num("Offset");
+        }
+
+        // populate the MetadataStore
+        use crate::common::ome_metadata::{
+            create_lsid, OmeDetector, OmeInstrument, OmeMetadata, OmeObjective, OmePlane, OmePlate,
+            OmePlateAcquisition, OmeROI, OmeShape, OmeWell, OmeWellSample,
+        };
+        let mut store = OmeMetadata::default();
+        for (i, meta) in series.iter().enumerate() {
+            let _ = store.populate_pixels(meta, i);
+            store.images[i].planes = (0..meta.image_count)
+                .map(|p| {
+                    let (z, c, t) = super::get_zct_coords(order, size_z, size_c, size_t, p);
+                    OmePlane {
+                        the_z: z,
+                        the_c: c,
+                        the_t: t,
+                        delta_t: None,
+                        exposure_time: None,
+                        position_x: None,
+                        position_y: None,
+                        position_z: None,
+                        position_x_unit: None,
+                        position_y_unit: None,
+                        position_z_unit: None,
+                    }
+                })
+                .collect();
+        }
+        let n_fields_us = n_fields as usize;
+        let mut plate_acq = OmePlateAcquisition {
+            id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+            maximum_field_count: Some(n_fields as u32),
+            ..Default::default()
+        };
+        let mut plate = OmePlate {
+            id: Some(create_lsid("Plate", &[0])),
+            rows: well_rows.max(0) as u32,
+            columns: well_cols.max(0) as u32,
+            name: plate_name,
+            description: Some(plate_description),
+            ..Default::default()
+        };
+        for row in 0..well_rows.max(0) as usize {
+            for col in 0..well_cols.max(0) as usize {
+                let index = row * well_cols as usize + col;
+                plate.wells.push(OmeWell {
+                    id: Some(create_lsid("Well", &[0, index])),
+                    row: row as u32,
+                    column: col as u32,
+                    well_samples: Vec::new(),
+                });
+            }
+        }
+        for i in 0..series.len() {
+            let well = i / n_fields_us;
+            let field = i % n_fields_us;
+            let name = &well_tiffs[well].0;
+            let row = name
+                .chars()
+                .next()
+                .map(|c| c as i64 - 'A' as i64)
+                .unwrap_or(0);
+            let col: i64 = name
+                .get(1..)
+                .and_then(|c| c.trim().parse().ok())
+                .unwrap_or(1);
+            let index = row * well_cols as i64 + col - 1;
+            let well_sample_id = create_lsid("WellSample", &[0, index.max(0) as usize, field]);
+            if index >= 0 {
+                if let Some(w) = plate.wells.get_mut(index as usize) {
+                    w.well_samples.push(OmeWellSample {
+                        id: Some(well_sample_id.clone()),
+                        index: i as u32,
+                        image_ref: Some(i),
+                        ..Default::default()
+                    });
+                }
+            }
+            store.images[i].name = Some(format!("{name} Field #{}", field + 1));
+            plate_acq.well_sample_refs.push(well_sample_id);
+        }
+
+        let mut objective_ome = OmeObjective {
+            id: Some(create_lsid("Objective", &[0, 0])),
+            ..Default::default()
+        };
+        if let Some(objective) = &objective {
+            let tokens: Vec<&str> = objective.split(' ').collect();
+            let mag = tokens[0].replace(['x', 'X'], "");
+            let mut na: Option<String> = None;
+            let mut na_index = 0usize;
+            for (i, token) in tokens.iter().enumerate() {
+                if *token == "NA" {
+                    na_index = i + 1;
+                    na = tokens.get(na_index).map(|s| s.to_string());
+                    break;
+                }
+            }
+            objective_ome.nominal_magnification = mag.trim().parse().ok();
+            if let Some(na) = na.filter(|na| !na.is_empty()) {
+                let na = format!("{}.{}", &na[..1], &na[1..]);
+                objective_ome.lens_na = na.parse().ok();
+            }
+            if na_index + 1 < tokens.len() {
+                objective_ome.manufacturer = Some(tokens[na_index + 1].to_string());
+            }
+        }
+        let mut instrument = OmeInstrument {
+            id: Some(create_lsid("Instrument", &[0])),
+            objectives: vec![objective_ome],
+            ..Default::default()
+        };
+        for c in 0..size_c as usize {
+            instrument.detectors.push(OmeDetector {
+                id: Some(create_lsid("Detector", &[0, c])),
+                ..Default::default()
+            });
+        }
+        store.instruments.push(instrument);
+
+        // getTimestamp reads one TIFF header per plane file; montaged fields
+        // share files, so each file is read once.
+        let mut timestamps: Map<PathBuf, i64> = Map::new();
+        for (i, plane_refs) in asm_planes.iter().enumerate() {
+            let image = &mut store.images[i];
+            image.instrument_ref = Some(0);
+            image.objective_ref = Some(0);
+            for c in 0..size_c as usize {
+                let channel = &mut image.channels[c];
+                channel.name = channel_names.get(c).cloned();
+                channel.emission_wavelength = em_wave.get(c).copied().filter(|w| *w > 0.0);
+                channel.excitation_wavelength = ex_wave.get(c).copied().filter(|w| *w > 0.0);
+                channel.detector_ref = Some(create_lsid("Detector", &[0, c]));
+                channel.detector_settings_gain = gain.get(c).copied();
+                channel.detector_settings_offset = offset.get(c).copied();
+                channel.detector_settings_binning = Some(binning.clone());
+            }
+            let mut first_plane = 0i64;
+            for (p, plane_ref) in plane_refs.iter().enumerate() {
+                let plane = &mut image.planes[p];
+                plane.exposure_time = exposure.get(plane.the_c as usize).copied();
+                if let Some(tile) = plane_ref.tiles.first() {
+                    let stamp = *timestamps
+                        .entry(tile.filename.clone())
+                        .or_insert_with(|| get_timestamp(&tile.filename));
+                    if p == 0 {
+                        first_plane = stamp;
+                    }
+                    plane.delta_t = Some((stamp - first_plane) as f64 / 1000.0);
+                }
+            }
+        }
+
+        // parseROIs (metadata level != NO_OVERLAYS)
+        if let Some(roi) = &roi_file {
+            if let Ok(roi_data) = std::fs::read_to_string(roi) {
+                let lines: Vec<&str> = roi_data.split("\r\n").collect();
+                let mut first_row = 0usize;
+                while first_row < lines.len() && !lines[first_row].starts_with("ROI") {
+                    first_row += 1;
+                }
+                first_row += 2;
+                if first_row < lines.len() {
+                    for (k, line) in lines[first_row..].iter().enumerate() {
+                        let cols: Vec<&str> = line.split('\t').collect();
+                        if cols.len() < 6 {
+                            break;
+                        }
+                        if !cols[2].trim().is_empty() {
+                            let value = |s: &str| s.trim().parse::<f64>().unwrap_or(f64::NAN);
+                            // ROI index is i - firstRow (skipped rows keep their slot).
+                            let roi_id = create_lsid("ROI", &[k]);
+                            store.rois.push(OmeROI {
+                                id: Some(roi_id.clone()),
+                                name: None,
+                                shapes: vec![OmeShape::Rectangle {
+                                    x: value(cols[2]),
+                                    y: value(cols[3]),
+                                    width: value(cols[4]),
+                                    height: value(cols[5]),
+                                    the_z: None,
+                                    the_t: None,
+                                    the_c: None,
+                                }],
+                            });
+                            for image in &mut store.images {
+                                image.roi_refs.push(roi_id.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        plate.plate_acquisitions.push(plate_acq);
+        store.plates.push(plate);
 
         let mut asm = HcsAssembly::new();
         asm.series = series;
         asm.planes = asm_planes;
+        asm.ome = Some(store);
         Ok(asm)
+    }
+
+    /// Java `BDReader.locateExperimentFile`: a `.tif` lives in a `Well NN`
+    /// directory, so its experiment file is in the grandparent directory;
+    /// any other companion file has it alongside.
+    pub(super) fn locate_experiment_file(id: &Path) -> Result<PathBuf> {
+        let suffix = id
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if suffix.as_deref() == Some("exp") {
+            return Ok(id.to_path_buf());
+        }
+        let mut parent = id.parent().unwrap_or(Path::new(".")).to_path_buf();
+        if suffix.as_deref() == Some("tif") {
+            parent = parent.parent().unwrap_or(Path::new(".")).to_path_buf();
+        }
+        let exp_file = parent.join("Experiment.exp");
+        if exp_file.exists() {
+            return Ok(exp_file);
+        }
+        Err(BioFormatsError::Format(format!(
+            "Could not find Experiment.exp in {}",
+            parent.display()
+        )))
+    }
+
+    /// Java `BDReader.getTimestamp`: the first IFD's DateTime parsed with
+    /// `BaseTiffReader.DATE_FORMATS`, else the file's modification time.
+    fn get_timestamp(file: &Path) -> i64 {
+        use crate::tiff::ifd::tag;
+        use crate::tiff::parser::TiffParser;
+        if let Ok(f) = std::fs::File::open(file) {
+            if let Ok(mut parser) = TiffParser::new(std::io::BufReader::new(f)) {
+                let offset = parser.first_ifd_offset;
+                if let Ok((ifd, _)) = parser.read_ifd(offset) {
+                    if let Some(stamp) = ifd.get(tag::DATE_TIME).and_then(|v| v.as_str()) {
+                        // Java: Timestamp.valueOf(formatDate(...)) throws (NPE)
+                        // on an unparseable stamp; fall back to lastModified.
+                        if let Some(stamp) = date_tools::format_date_formats(
+                            stamp,
+                            &crate::tiff::DATE_FORMATS,
+                            Some("."),
+                        ) {
+                            if let Some(ms) = super::java_timestamp_millis(&stamp) {
+                                return ms;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::metadata(file)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
     }
 
     fn matches_bd_tiff(p: &Path) -> bool {
@@ -9397,6 +10277,278 @@ mod tests {
         assert_eq!(channel.name.as_deref(), Some("DAPI"));
         assert_eq!(channel.emission_wavelength, Some(461.0));
         assert_eq!(channel.excitation_wavelength, Some(358.0));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// OperettaReader.initFile store block: per-plane PositionX/Y/Z (metres),
+    /// DeltaT and ExposureTime, WellSample IDs keyed by the field *index*
+    /// (not the 1-based FieldID), the image name for a series whose first
+    /// plane is missing, plate acquisition start time and channel colour.
+    #[test]
+    fn operetta_ome_metadata_per_plane_and_well_sample_ids_like_java() {
+        let dir = temp_path("operetta_planes");
+        let images = dir.join("Images");
+        std::fs::create_dir_all(&images).unwrap();
+        let meta = test_meta(2, 2);
+        write_tiff(&images.join("a.tif"), &meta, &[1u8, 2, 3, 4]);
+
+        let image = |row: u32, field: u32, z: u32, pz: &str, dt: &str| {
+            format!(
+                "<Image><URL>a.tif</URL><Row>{row}</Row><Col>1</Col><FieldID>{field}</FieldID>\
+                 <PlaneID>{z}</PlaneID><TimepointID>0</TimepointID><ChannelID>1</ChannelID>\
+                 <ImageSizeX>2</ImageSizeX><ImageSizeY>2</ImageSizeY>\
+                 <ChannelName>DAPI</ChannelName><MainEmissionWavelength>525</MainEmissionWavelength>\
+                 <ImageResolutionX>1E-06</ImageResolutionX><ImageResolutionY>1E-06</ImageResolutionY>\
+                 <PositionX>0.001</PositionX><PositionY>0.002</PositionY>\
+                 <AbsPositionZ>{pz}</AbsPositionZ><MeasurementTimeOffset>{dt}</MeasurementTimeOffset>\
+                 <ExposureTime>0.2</ExposureTime>\
+                 <AbsTime>2013-04-03T09:17:41.0031234+01:00</AbsTime></Image>"
+            )
+        };
+        let xml = format!(
+            "<EvaluationInputData><MeasurementStartTime>2013-04-03T09:16:35.0646547+01:00</MeasurementStartTime>\
+             <User>Manu</User><PlateID>42</PlateID><PlateRows>2</PlateRows><PlateColumns>1</PlateColumns><Images>{}{}{}</Images></EvaluationInputData>",
+            image(1, 1, 1, "0.000010", "1.5"),
+            image(1, 1, 2, "0.000012", "2.5"),
+            // well B01: only Z=2, so planes[1][0] is null
+            image(2, 1, 2, "0.000012", "3.5"),
+        );
+        std::fs::write(images.join("Index.idx.xml"), xml).unwrap();
+
+        let mut reader = OperettaReader::new();
+        reader.set_id(&images.join("Index.idx.xml")).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        let ome = reader.ome_metadata().unwrap();
+
+        let planes = &ome.images[0].planes;
+        assert_eq!(planes.len(), 2);
+        assert_eq!(planes[0].position_z, Some(0.000010));
+        assert_eq!(planes[1].position_z, Some(0.000012));
+        assert_eq!(planes[1].position_x, Some(0.001));
+        assert_eq!(planes[0].position_z_unit.as_deref(), Some("m"));
+        assert_eq!(planes[0].delta_t, Some(1.5));
+        assert_eq!(planes[1].delta_t, Some(2.5));
+        assert_eq!(planes[1].exposure_time, Some(0.2));
+        assert!((ome.images[0].physical_size_z.unwrap() - 2.0).abs() < 1e-6);
+        assert_eq!(ome.images[0].physical_size_x, Some(1.0));
+        assert_eq!(ome.images[0].channels[0].color, Some(0x00ff00ff));
+        assert_eq!(
+            ome.images[0].acquisition_date.as_deref(),
+            Some("2013-04-03T08:17:41.003")
+        );
+        // Second series: first plane missing, plane 1 populated.
+        assert_eq!(ome.images[1].planes[0].delta_t, None);
+        assert_eq!(ome.images[1].planes[1].delta_t, Some(3.5));
+        assert_eq!(ome.images[1].name.as_deref(), Some("Well B01, Field 1"));
+
+        let plate = &ome.plates[0];
+        assert_eq!(plate.external_identifier.as_deref(), Some("42"));
+        assert_eq!(plate.wells.len(), 2);
+        assert_eq!(plate.wells[1].row, 1);
+        assert_eq!(
+            plate.wells[0].well_samples[0].id.as_deref(),
+            Some("WellSample:0:0:0")
+        );
+        assert_eq!(
+            plate.wells[1].well_samples[0].id.as_deref(),
+            Some("WellSample:0:1:0")
+        );
+        assert_eq!(
+            plate.plate_acquisitions[0].start_time.as_deref(),
+            Some("2013-04-03T08:16:35.064")
+        );
+        assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Manu"));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// ColumbusReader.initFile store block: per-plane PositionZ at
+    /// getIndex(z, c, t) and DeltaT = AbsTime - MeasurementStartTime at
+    /// getIndex(0, c, t) (previously every plane got the base plane's values).
+    #[test]
+    fn columbus_ome_metadata_per_plane_positions_and_delta_t_like_java() {
+        let dir = temp_path("columbus_planes");
+        std::fs::create_dir_all(&dir).unwrap();
+        write_tiff(&dir.join("img.tif"), &test_meta(2, 2), &[1u8, 2, 3, 4]);
+        std::fs::write(
+            dir.join("MeasurementIndex.ColumbusIDX.xml"),
+            r#"<ColumbusMeasurementIndex><ScreenName>S</ScreenName><PlateName>P</PlateName><PlateRows>1</PlateRows><PlateColumns>1</PlateColumns><Reference>Images.ColumbusIDX.xml</Reference></ColumbusMeasurementIndex>"#,
+        )
+        .unwrap();
+        let image = |z: u32, t: u32, pz: &str, abs: &str| {
+            format!(
+                "<Image><URL BufferNo=\"0\">img.tif</URL><Row>1</Row><Col>1</Col><FieldID>1</FieldID>\
+                 <PlaneID>{z}</PlaneID><TimepointID>{t}</TimepointID><ChannelID>1</ChannelID>\
+                 <PositionX Unit=\"m\">0.001</PositionX><PositionY Unit=\"m\">0.002</PositionY>\
+                 <PositionZ Unit=\"m\">{pz}</PositionZ>\
+                 <MeasurementTimeOffset>99</MeasurementTimeOffset><AbsTime>{abs}</AbsTime></Image>"
+            )
+        };
+        std::fs::write(
+            dir.join("Images.ColumbusIDX.xml"),
+            format!(
+                "<Root><Plates><Plate><MeasurementStartTime>2020-01-02T03:04:05+01:00</MeasurementStartTime></Plate></Plates><Images>{}{}{}{}</Images></Root>",
+                image(1, 1, "0.000001", "2020-01-02T03:04:06.5+01:00"),
+                image(2, 1, "0.000003", "2020-01-02T03:04:07+01:00"),
+                image(1, 2, "0.000001", "2020-01-02T03:04:15+01:00"),
+                image(2, 2, "0.000003", "2020-01-02T03:04:16+01:00"),
+            ),
+        )
+        .unwrap();
+
+        let mut reader = ColumbusReader::new();
+        reader
+            .set_id(&dir.join("MeasurementIndex.ColumbusIDX.xml"))
+            .unwrap();
+        let md = reader.metadata();
+        assert_eq!((md.size_z, md.size_t, md.size_c), (2, 2, 1));
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.name.as_deref(), Some("P Well A1 Field #1"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2020-01-02T02:04:05")
+        );
+        // XYCTZ: index = c + t*C + z*C*T
+        let plane = |z: u32, t: u32| &image.planes[(t + z * 2) as usize];
+        assert!((plane(0, 0).position_z.unwrap() - 1.0).abs() < 1e-9);
+        assert!((plane(1, 0).position_z.unwrap() - 3.0).abs() < 1e-9);
+        assert_eq!(plane(1, 1).position_z_unit.as_deref(), Some("µm"));
+        assert!((plane(0, 1).position_x.unwrap() - 1000.0).abs() < 1e-9);
+        assert_eq!(plane(0, 0).delta_t, Some(1.5));
+        assert_eq!(plane(0, 1).delta_t, Some(10.0));
+        // Java sets DeltaT only on the z = 0 plane of each (c, t).
+        assert_eq!(plane(1, 1).delta_t, None);
+        assert_eq!(ome.screens[0].name.as_deref(), Some("S"));
+        assert_eq!(
+            ome.plates[0].wells[0].well_samples[0].id.as_deref(),
+            Some("WellSample:0:0:0")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// BDReader: opening a plane `.tif` locates `Experiment.exp` in the
+    /// grandparent (locateExperimentFile), and initFile populates image names,
+    /// well samples, objective, channel/detector settings, per-plane exposure
+    /// and DeltaT from getTimestamp (TIFF DateTime, else file mtime).
+    #[test]
+    fn bd_tif_entry_and_ome_metadata_like_java() {
+        let dir = temp_path("bd_pathway");
+        for well in ["Well A01", "Well A02"] {
+            std::fs::create_dir_all(dir.join(well)).unwrap();
+        }
+        std::fs::write(
+            dir.join("Experiment.exp"),
+            "[General]\r\nDyes=1\r\n[Dyes]\r\n1=DAPI\r\n[Camera]\r\nBitdepthUsed=12\r\nBinX=2\r\nBinY=2\r\n\
+             [Image]\r\nMontaged=0\r\n[Geometry]\r\nName=20x Olympus NA 075 Olympus\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("plate.plt"),
+            "[PlateType]\r\nWells=96\r\nBrand=Falcon\r\nDescription=96 well\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("DAPI.dye"),
+            "[Numerator]\r\nEmission=460 nm\r\nExcitation=Ex 380 nm\r\nExposure=0.25\r\nGain=1.5\r\nOffset=3\r\n",
+        )
+        .unwrap();
+        let base = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_577_836_800);
+        for well in ["Well A01", "Well A02"] {
+            for (n, offset_ms) in [(0u32, 0u64), (1, 7500)] {
+                let path = dir.join(well).join(format!("DAPI - n00000{n}.tif"));
+                write_tiff(&path, &test_meta(2, 2), &[n as u8 + 1; 4]);
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .unwrap()
+                    .set_modified(base + std::time::Duration::from_millis(offset_ms))
+                    .unwrap();
+            }
+        }
+
+        let entry = dir.join("Well A02").join("DAPI - n000001.tif");
+        let mut reader = BdReader::new();
+        assert!(reader.is_this_type_by_name(&entry));
+        reader.set_id(&entry).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.metadata().size_t, 2);
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![2u8; 4]);
+
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[1].name.as_deref(), Some("A02 Field #1"));
+        let channel = &ome.images[0].channels[0];
+        assert_eq!(channel.name.as_deref(), Some("DAPI"));
+        assert_eq!(channel.emission_wavelength, Some(460.0));
+        assert_eq!(channel.excitation_wavelength, Some(380.0));
+        assert_eq!(channel.detector_settings_gain, Some(1.5));
+        assert_eq!(channel.detector_settings_binning.as_deref(), Some("2x2"));
+        let planes = &ome.images[0].planes;
+        assert_eq!(planes[0].delta_t, Some(0.0));
+        assert_eq!(planes[1].delta_t, Some(7.5));
+        assert_eq!(planes[1].exposure_time, Some(0.25));
+        let objective = &ome.instruments[0].objectives[0];
+        assert_eq!(objective.nominal_magnification, Some(20.0));
+        assert_eq!(objective.lens_na, Some(0.75));
+        assert_eq!(objective.manufacturer.as_deref(), Some("Olympus"));
+        let plate = &ome.plates[0];
+        assert_eq!((plate.rows, plate.columns), (8, 12));
+        assert_eq!(plate.name.as_deref(), Some("Falcon"));
+        assert_eq!(plate.description.as_deref(), Some("Falcon 96 well"));
+        assert_eq!(
+            plate.wells[1].well_samples[0].id.as_deref(),
+            Some("WellSample:0:1:0")
+        );
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// OperettaReader.openBytes: a TIFF smaller than the plate's XY size is
+    /// read into the upper-left corner (row stride of the plane, not a flat
+    /// byte copy), and a uint32 TIFF in a non-uint32 plate reads as blank.
+    #[test]
+    fn operetta_open_bytes_smaller_and_uint32_tiffs_like_java() {
+        let dir = temp_path("operetta_mismatch");
+        let images = dir.join("Images");
+        std::fs::create_dir_all(&images).unwrap();
+        write_tiff(&images.join("small.tif"), &test_meta(2, 2), &[1u8, 2, 3, 4]);
+        let mut wide = test_meta(4, 2);
+        wide.pixel_type = PixelType::Uint32;
+        wide.bits_per_pixel = 32;
+        write_tiff(&images.join("wide32.tif"), &wide, &[7u8; 4 * 2 * 4]);
+        let image = |c: u32, file: &str| {
+            format!(
+                "<Image><URL>{file}</URL><Row>1</Row><Col>1</Col><FieldID>1</FieldID>\
+                 <PlaneID>1</PlaneID><TimepointID>0</TimepointID><ChannelID>{c}</ChannelID>\
+                 <ImageSizeX>4</ImageSizeX><ImageSizeY>2</ImageSizeY></Image>"
+            )
+        };
+        std::fs::write(
+            images.join("Index.idx.xml"),
+            format!(
+                "<EvaluationInputData><PlateRows>1</PlateRows><PlateColumns>1</PlateColumns><Images>{}{}</Images></EvaluationInputData>",
+                image(1, "small.tif"),
+                image(2, "wide32.tif"),
+            ),
+        )
+        .unwrap();
+
+        let mut reader = OperettaReader::new();
+        reader.set_id(&images.join("Index.idx.xml")).unwrap();
+        let md = reader.metadata();
+        assert_eq!(
+            (md.size_x, md.size_y, md.pixel_type),
+            (4, 2, PixelType::Uint8)
+        );
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 0, 0, 3, 4, 0, 0]);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
+            vec![2, 0, 4, 0]
+        );
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![0u8; 8]);
 
         let _ = std::fs::remove_dir_all(dir);
     }

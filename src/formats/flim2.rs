@@ -1173,14 +1173,34 @@ enum Im3State {
     Native(Im3NativeState),
 }
 
-fn im3_read_u32_le(bytes: &[u8], offset: usize, context: &str) -> Result<u32> {
+/// Adapter for Java's `IRandomAccess` in IM3Reader: record bytes are read
+/// from the file on demand instead of loading the whole file into memory.
+struct Im3Source {
+    file: std::cell::RefCell<BufReader<File>>,
+    len: usize,
+}
+
+impl Im3Source {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn get(&self, range: std::ops::Range<usize>) -> Option<Vec<u8>> {
+        if range.start > range.end || range.end > self.len {
+            return None;
+        }
+        read_bytes_at(&mut *self.file.borrow_mut(), range.start as u64, range.len()).ok()
+    }
+}
+
+fn im3_read_u32_le(bytes: &Im3Source, offset: usize, context: &str) -> Result<u32> {
     let raw = bytes
         .get(offset..offset + 4)
         .ok_or_else(|| BioFormatsError::Format(format!("IM3 native {context} is truncated")))?;
     Ok(u32::from_le_bytes(raw.try_into().unwrap()))
 }
 
-fn im3_parse_record(bytes: &[u8], pos: &mut usize, end: usize) -> Result<Option<Im3Record>> {
+fn im3_parse_record(bytes: &Im3Source, pos: &mut usize, end: usize) -> Result<Option<Im3Record>> {
     if *pos + 4 > end {
         return Ok(None);
     }
@@ -1189,7 +1209,7 @@ fn im3_parse_record(bytes: &[u8], pos: &mut usize, end: usize) -> Result<Option<
     let name_bytes = bytes
         .get(*pos..pos.saturating_add(name_len))
         .ok_or_else(|| BioFormatsError::Format("IM3 native record name is truncated".into()))?;
-    let name = std::str::from_utf8(name_bytes)
+    let name = std::str::from_utf8(&name_bytes)
         .map_err(|_| BioFormatsError::Format("IM3 native record name is not UTF-8".into()))?
         .to_string();
     *pos += name_len;
@@ -1221,7 +1241,7 @@ fn im3_parse_record(bytes: &[u8], pos: &mut usize, end: usize) -> Result<Option<
     }))
 }
 
-fn im3_container_children(bytes: &[u8], rec: &Im3Record) -> Result<Vec<Im3Record>> {
+fn im3_container_children(bytes: &Im3Source, rec: &Im3Record) -> Result<Vec<Im3Record>> {
     if rec.rec_type != 0 {
         return Ok(Vec::new());
     }
@@ -1243,7 +1263,7 @@ fn im3_container_children(bytes: &[u8], rec: &Im3Record) -> Result<Vec<Im3Record
     Ok(children)
 }
 
-fn im3_int_entries(bytes: &[u8], rec: &Im3Record) -> Result<Vec<u32>> {
+fn im3_int_entries(bytes: &Im3Source, rec: &Im3Record) -> Result<Vec<u32>> {
     if rec.rec_type != 6 {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "IM3 native {} record is not an integer array",
@@ -1275,9 +1295,13 @@ fn im3_int_entries(bytes: &[u8], rec: &Im3Record) -> Result<Vec<u32>> {
             rec.name
         )));
     }
-    (0..count)
-        .map(|idx| im3_read_u32_le(bytes, values_offset + idx * 4, "integer array value"))
-        .collect()
+    let values = bytes
+        .get(values_offset..values_offset + byte_len)
+        .ok_or_else(|| BioFormatsError::Format("IM3 native integer array value is truncated".into()))?;
+    Ok(values
+        .chunks_exact(4)
+        .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
+        .collect())
 }
 
 fn im3_metadata_key(name: &str) -> Option<String> {
@@ -1297,7 +1321,7 @@ fn im3_metadata_key(name: &str) -> Option<String> {
     }
 }
 
-fn im3_string_entry(bytes: &[u8], rec: &Im3Record) -> Option<String> {
+fn im3_string_entry(bytes: &Im3Source, rec: &Im3Record) -> Option<String> {
     let raw = match rec.rec_type {
         // Compatibility with earlier synthetic fixtures.
         2 if rec.payload_len > 0 && rec.payload_len <= 512 => {
@@ -1327,7 +1351,7 @@ fn im3_string_entry(bytes: &[u8], rec: &Im3Record) -> Option<String> {
     Some(text.to_string())
 }
 
-fn im3_float_entries(bytes: &[u8], rec: &Im3Record) -> Option<Vec<f64>> {
+fn im3_float_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<f64>> {
     match (rec.rec_type, rec.payload_len) {
         (3, 4) => {
             let raw = bytes.get(rec.payload_offset..rec.payload_offset + 4)?;
@@ -1370,7 +1394,7 @@ fn im3_float_entries(bytes: &[u8], rec: &Im3Record) -> Option<Vec<f64>> {
     }
 }
 
-fn im3_float_entry(bytes: &[u8], rec: &Im3Record) -> Option<f64> {
+fn im3_float_entry(bytes: &Im3Source, rec: &Im3Record) -> Option<f64> {
     let values = im3_float_entries(bytes, rec)?;
     (values.len() == 1).then_some(values[0])
 }
@@ -1380,7 +1404,7 @@ fn im3_float_entry(bytes: &[u8], rec: &Im3Record) -> Option<f64> {
 /// Mirrors the Java `BooleanIM3Record.getNumEntries`/`getEntry` accessors: the
 /// count is stored as an int32 at `offset + 4`, and each value is a single
 /// non-zero byte starting at `offset + 8`.
-fn im3_bool_entries(bytes: &[u8], rec: &Im3Record) -> Option<Vec<bool>> {
+fn im3_bool_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<bool>> {
     if rec.rec_type != 9 || rec.payload_len < 8 {
         return None;
     }
@@ -1390,7 +1414,7 @@ fn im3_bool_entries(bytes: &[u8], rec: &Im3Record) -> Option<Vec<bool>> {
     }
     let mut values = Vec::with_capacity(count);
     for index in 0..count {
-        let byte = *bytes.get(rec.payload_offset + 8 + index)?;
+        let byte = bytes.get(rec.payload_offset + 8 + index..rec.payload_offset + 9 + index)?[0];
         values.push(byte != 0);
     }
     Some(values)
@@ -1402,7 +1426,7 @@ fn im3_bool_entries(bytes: &[u8], rec: &Im3Record) -> Option<Vec<bool>> {
 /// The container groups a `Name` string record and a `Spectrum` container
 /// record; the latter is walked by `im3_parse_spectrum_record` for the
 /// per-bin wavelengths and magnitudes.
-fn im3_parse_spectrum(bytes: &[u8], rec: &Im3Record) -> Result<Im3Spectrum> {
+fn im3_parse_spectrum(bytes: &Im3Source, rec: &Im3Record) -> Result<Im3Spectrum> {
     let mut spectrum = Im3Spectrum {
         name: None,
         wavelengths: None,
@@ -1422,7 +1446,7 @@ fn im3_parse_spectrum(bytes: &[u8], rec: &Im3Record) -> Result<Im3Spectrum> {
 /// `IM3Reader.Spectrum.parseSpectrumRecord` method: one level of unnamed
 /// container nesting holds the `Wavelengths` and `Magnitudes` float records.
 fn im3_parse_spectrum_record(
-    bytes: &[u8],
+    bytes: &Im3Source,
     rec: &Im3Record,
     spectrum: &mut Im3Spectrum,
 ) -> Result<()> {
@@ -1441,7 +1465,7 @@ fn im3_parse_spectrum_record(
     Ok(())
 }
 
-fn im3_scalar_metadata_value(bytes: &[u8], rec: &Im3Record) -> Result<Option<MetadataValue>> {
+fn im3_scalar_metadata_value(bytes: &Im3Source, rec: &Im3Record) -> Result<Option<MetadataValue>> {
     if rec.rec_type == 6 && rec.name != "Shape" {
         let values = im3_int_entries(bytes, rec)?;
         if values.len() == 1 {
@@ -1486,7 +1510,7 @@ fn im3_scalar_metadata_value(bytes: &[u8], rec: &Im3Record) -> Result<Option<Met
     }
 }
 
-fn im3_metadata_number(bytes: &[u8], rec: &Im3Record) -> Result<Option<f64>> {
+fn im3_metadata_number(bytes: &Im3Source, rec: &Im3Record) -> Result<Option<f64>> {
     if rec.rec_type == 6 && rec.name != "Shape" {
         let values = im3_int_entries(bytes, rec)?;
         Ok((values.len() == 1).then_some(values[0] as f64))
@@ -1506,7 +1530,7 @@ fn im3_channel_labels(value: &str, size_c: u32) -> Option<Vec<String>> {
 }
 
 fn im3_insert_interpreted_metadata(
-    bytes: &[u8],
+    bytes: &Im3Source,
     children: &[Im3Record],
     meta: &mut ImageMetadata,
 ) -> Result<()> {
@@ -1589,7 +1613,7 @@ fn im3_insert_interpreted_metadata(
 }
 
 fn im3_insert_container_scalar_metadata(
-    bytes: &[u8],
+    bytes: &Im3Source,
     container: &Im3Record,
     meta: &mut ImageMetadata,
 ) -> Result<()> {
@@ -1627,7 +1651,7 @@ fn im3_insert_container_scalar_metadata(
     Ok(())
 }
 
-fn im3_unsupported_metadata_record(bytes: &[u8], rec: &Im3Record) -> Result<Option<String>> {
+fn im3_unsupported_metadata_record(bytes: &Im3Source, rec: &Im3Record) -> Result<Option<String>> {
     if matches!(rec.name.as_str(), "Shape" | "Data") || rec.rec_type == 1 {
         return Ok(None);
     }
@@ -1653,7 +1677,7 @@ fn im3_unsupported_metadata_record(bytes: &[u8], rec: &Im3Record) -> Result<Opti
 }
 
 fn im3_collect_dataset_candidates(
-    bytes: &[u8],
+    bytes: &Im3Source,
     rec: &Im3Record,
     out: &mut Vec<Im3DatasetCandidate>,
 ) -> Result<()> {
@@ -1688,8 +1712,14 @@ fn im3_collect_dataset_candidates(
 }
 
 fn parse_im3_native(path: &Path) -> Result<Im3NativeState> {
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
-    if !im3_native_cookie(&bytes) {
+    let file = File::open(path).map_err(BioFormatsError::Io)?;
+    let len = usize::try_from(file.metadata().map_err(BioFormatsError::Io)?.len())
+        .map_err(|_| BioFormatsError::Format("IM3 file is too large".into()))?;
+    let bytes = Im3Source {
+        file: std::cell::RefCell::new(BufReader::new(file)),
+        len,
+    };
+    if !bytes.get(0..4).is_some_and(|cookie| im3_native_cookie(&cookie)) {
         return Err(synthetic_raw_unsupported(Im3Reader::spec()));
     }
     if bytes.len() < 4 {
@@ -1774,7 +1804,7 @@ fn parse_im3_native(path: &Path) -> Result<Im3NativeState> {
 }
 
 fn parse_im3_native_dataset(
-    bytes: &[u8],
+    bytes: &Im3Source,
     dataset: &Im3DatasetCandidate,
     dataset_count: usize,
     dataset_index: usize,
@@ -1909,7 +1939,7 @@ fn parse_im3_native_dataset(
 }
 
 fn im3_native_open_bytes_region(
-    state: &Im3NativeState,
+    interleaved: &[u8],
     dataset: &Im3NativeDataset,
     plane_index: u32,
     x: u32,
@@ -1929,8 +1959,6 @@ fn im3_native_open_bytes_region(
             w, h, x, y, meta.size_x, meta.size_y
         )));
     }
-    let mut reader = BufReader::new(File::open(&state.path).map_err(BioFormatsError::Io)?);
-    let interleaved = read_bytes_at(&mut reader, dataset.data_offset, dataset.interleaved_len)?;
     let channels = meta.size_c as usize;
     let width = meta.size_x as usize;
     let mut out = Vec::with_capacity((w as usize) * (h as usize) * 2);
@@ -1955,6 +1983,9 @@ fn im3_native_open_bytes_region(
 pub struct Im3Reader {
     state: Option<Im3State>,
     current_series: usize,
+    /// Java `data`: the current series' interleaved Data block (openRaw()),
+    /// read once and reused for every plane; dropped on series change.
+    data: Option<Vec<u8>>,
 }
 
 impl Im3Reader {
@@ -1962,7 +1993,27 @@ impl Im3Reader {
         Self {
             state: None,
             current_series: 0,
+            data: None,
         }
+    }
+
+    /// Java `IM3Reader.openRaw()`: read the current series' interleaved Data
+    /// payload (cached in `data`, as Java's openBytes does).
+    fn open_raw(&mut self) -> Result<()> {
+        if self.data.is_some() {
+            return Ok(());
+        }
+        let Some(Im3State::Native(state)) = self.state.as_ref() else {
+            return Err(BioFormatsError::NotInitialized);
+        };
+        let dataset = &state.datasets[self.current_series];
+        let mut reader = BufReader::new(File::open(&state.path).map_err(BioFormatsError::Io)?);
+        self.data = Some(read_bytes_at(
+            &mut reader,
+            dataset.data_offset,
+            dataset.interleaved_len,
+        )?);
+        Ok(())
     }
 
     fn spec() -> SyntheticRawSpec {
@@ -2007,12 +2058,14 @@ impl FormatReader for Im3Reader {
             Err(err) => return Err(err),
         });
         self.current_series = 0;
+        self.data = None;
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
         self.state = None;
         self.current_series = 0;
+        self.data = None;
         Ok(())
     }
 
@@ -2031,6 +2084,9 @@ impl FormatReader for Im3Reader {
                 Ok(())
             }
             Some(Im3State::Native(state)) if s < state.datasets.len() => {
+                if s != self.current_series {
+                    self.data = None;
+                }
                 self.current_series = s;
                 Ok(())
             }
@@ -2054,22 +2110,8 @@ impl FormatReader for Im3Reader {
     }
 
     fn open_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
-        let state = self.state.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        match state {
-            Im3State::Synthetic(state) => synthetic_raw_open_bytes(state, Self::spec(), p),
-            Im3State::Native(state) => {
-                let dataset = &state.datasets[self.current_series];
-                im3_native_open_bytes_region(
-                    state,
-                    dataset,
-                    p,
-                    0,
-                    0,
-                    dataset.meta.size_x,
-                    dataset.meta.size_y,
-                )
-            }
-        }
+        let (w, h) = (self.metadata().size_x, self.metadata().size_y);
+        self.open_bytes_region(p, 0, 0, w, h)
     }
 
     fn open_bytes_region(&mut self, p: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
@@ -2078,15 +2120,24 @@ impl FormatReader for Im3Reader {
             Im3State::Synthetic(state) => {
                 synthetic_raw_open_bytes_region(state, Self::spec(), p, x, y, w, h)
             }
-            Im3State::Native(state) => im3_native_open_bytes_region(
-                state,
-                &state.datasets[self.current_series],
-                p,
-                x,
-                y,
-                w,
-                h,
-            ),
+            Im3State::Native(state) => {
+                if p >= state.datasets[self.current_series].meta.image_count {
+                    return Err(BioFormatsError::PlaneOutOfRange(p));
+                }
+                self.open_raw()?;
+                let Some(Im3State::Native(state)) = self.state.as_ref() else {
+                    return Err(BioFormatsError::NotInitialized);
+                };
+                im3_native_open_bytes_region(
+                    self.data.as_deref().unwrap_or_default(),
+                    &state.datasets[self.current_series],
+                    p,
+                    x,
+                    y,
+                    w,
+                    h,
+                )
+            }
         }
     }
 
@@ -6260,6 +6311,9 @@ pub struct NdpisReader {
     ndpi_files: Vec<PathBuf>,
     /// Per-channel resolved channel name (from NDPI tag 65434), if present.
     channel_names: Vec<Option<String>>,
+    /// Per-channel emission wavelength and color (Java store calls in initFile).
+    channel_wavelengths: Vec<Option<f64>>,
+    channel_colors: Vec<Option<i32>>,
     /// Java NDPISReader `bandUsed`: selected RGB band for each NDPI companion.
     band_used: Vec<usize>,
     metas: Vec<ImageMetadata>,
@@ -6280,18 +6334,24 @@ const NDPI_TAG_EMISSION_WAVELENGTH: u16 = 65451;
 const NDPI_TAG_METADATA: u16 = 65449;
 
 #[cfg(feature = "gpl")]
-fn ndpis_channel_info(path: &Path) -> (Option<String>, usize) {
+/// Per-companion channel info from Java NDPISReader.initFile's channel loop:
+/// (channel name, bandUsed, emission wavelength, channel color as RGBA).
+type NdpisChannelInfo = (Option<String>, usize, Option<f64>, Option<i32>);
+
+#[cfg(feature = "gpl")]
+fn ndpis_channel_info(path: &Path) -> NdpisChannelInfo {
     let Ok(file) = File::open(path) else {
-        return (None, 0);
+        return (None, 0, None, None);
     };
     let Ok(mut parser) = crate::tiff::parser::TiffParser::new(file) else {
-        return (None, 0);
+        return (None, 0, None, None);
     };
     let Ok((ifd, _)) = parser.read_ifd(parser.first_ifd_offset) else {
-        return (None, 0);
+        return (None, 0, None, None);
     };
     let mut name = ifd.get_str(NDPI_TAG_CHANNEL).map(str::to_owned);
     let mut band_used = 0usize;
+    let mut color = None;
     let wavelength = ifd
         .get(NDPI_TAG_EMISSION_WAVELENGTH)
         .and_then(|v| v.as_vec_f64().first().copied());
@@ -6320,6 +6380,9 @@ fn ndpis_channel_info(path: &Path) -> (Option<String>, usize) {
                         if let Some(ch) = key.chars().last() {
                             if let Some(index) = "RGB".find(ch) {
                                 band_used = index;
+                                // store.setChannelColor(new Color(r, g, b, 255), 0, c)
+                                let on = |b: usize| if band_used == b { 255i32 } else { 0 };
+                                color = Some((on(0) << 24) | (on(1) << 16) | (on(2) << 8) | 255);
                             }
                         }
                     }
@@ -6331,7 +6394,7 @@ fn ndpis_channel_info(path: &Path) -> (Option<String>, usize) {
         }
     }
 
-    (name, band_used)
+    (name, band_used, wavelength, color)
 }
 
 #[cfg(feature = "gpl")]
@@ -6341,6 +6404,8 @@ impl NdpisReader {
             readers: Vec::new(),
             ndpi_files: Vec::new(),
             channel_names: Vec::new(),
+            channel_wavelengths: Vec::new(),
+            channel_colors: Vec::new(),
             band_used: Vec::new(),
             metas: Vec::new(),
             pyramid_series: Vec::new(),
@@ -6480,14 +6545,18 @@ impl FormatReader for NdpisReader {
         let mut readers = Vec::with_capacity(files.len());
         let mut channel_names = Vec::with_capacity(files.len());
         let mut band_used = Vec::with_capacity(files.len());
+        let mut channel_wavelengths = Vec::with_capacity(files.len());
+        let mut channel_colors = Vec::with_capacity(files.len());
         for file in &files {
             let mut r = crate::formats::gpl::tiff_wrappers::NdpiReader::new();
             r.set_flattened_resolutions(self.flattened_resolutions)?;
             r.set_id(file)?;
             // Channel name and RGB band selection from the first IFD.
-            let (name, band) = ndpis_channel_info(file);
+            let (name, band, wavelength, color) = ndpis_channel_info(file);
             channel_names.push(name);
             band_used.push(band);
+            channel_wavelengths.push(wavelength);
+            channel_colors.push(color);
             readers.push(r);
         }
 
@@ -6529,6 +6598,8 @@ impl FormatReader for NdpisReader {
         self.readers = readers;
         self.ndpi_files = files;
         self.channel_names = channel_names;
+        self.channel_wavelengths = channel_wavelengths;
+        self.channel_colors = channel_colors;
         self.band_used = band_used;
         self.metas = metas;
         self.pyramid_series = pyramid_series;
@@ -6544,6 +6615,8 @@ impl FormatReader for NdpisReader {
         self.readers.clear();
         self.ndpi_files.clear();
         self.channel_names.clear();
+        self.channel_wavelengths.clear();
+        self.channel_colors.clear();
         self.band_used.clear();
         self.metas.clear();
         self.pyramid_series.clear();
@@ -6562,7 +6635,10 @@ impl FormatReader for NdpisReader {
         self.current_series = s;
         self.current_resolution = 0;
         self.resolution_meta = None;
-        for r in &mut self.readers {
+        // Java only switches readers[channel] for pyramid cores; extra images
+        // (macro/map) come from readers[0], so companions need not have them.
+        let used = if self.is_pyramid_series() { self.readers.len() } else { 1 };
+        for r in self.readers.iter_mut().take(used) {
             r.set_series(s)?;
             r.set_resolution(0)?;
         }
@@ -6721,6 +6797,36 @@ impl FormatReader for NdpisReader {
         self.flattened_resolutions = flattened;
         Ok(())
     }
+    /// Java initFile: readers[0]'s NDPIReader fills the store, then
+    /// populatePixels(store, this) applies the merged core and the channel
+    /// loop sets name / emission wavelength / color on image 0.
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        let first = self.readers.first()?;
+        let mut ome = first.ome_metadata().unwrap_or_default();
+        for (series, meta) in self.metas.iter().enumerate() {
+            let _ = ome.populate_pixels(meta, series);
+            if self.pyramid_series.get(series).copied().unwrap_or(false) {
+                for channel in &mut ome.images[series].channels {
+                    channel.samples_per_pixel = 1;
+                }
+            }
+        }
+        if let Some(image) = ome.images.first_mut() {
+            for c in 0..self.ndpi_files.len() {
+                let Some(channel) = image.channels.get_mut(c) else {
+                    break;
+                };
+                channel.name = self.channel_names.get(c).cloned().flatten();
+                if let Some(w) = self.channel_wavelengths.get(c).copied().flatten() {
+                    channel.emission_wavelength = (w > 0.0).then_some(w);
+                }
+                if let Some(color) = self.channel_colors.get(c).copied().flatten() {
+                    channel.color = Some(color);
+                }
+            }
+        }
+        Some(ome)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6779,7 +6885,14 @@ impl Default for IvisionReader {
 
 #[cfg(feature = "gpl")]
 fn parse_ivision_native(path: &Path, metadata_level: MetadataLevel) -> Result<IvisionNativeState> {
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    // Header + LUT only (72 + 2048 bytes); the pixel payload is never read here.
+    let mut file = File::open(path).map_err(BioFormatsError::Io)?;
+    let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut bytes = Vec::with_capacity(72 + 2048);
+    (&mut file)
+        .take(72 + 2048)
+        .read_to_end(&mut bytes)
+        .map_err(BioFormatsError::Io)?;
     if !ivision_structural_header(&bytes) {
         return Err(BioFormatsError::UnsupportedFormat(
             "iVision IPM native header is not recognized".into(),
@@ -6951,10 +7064,10 @@ fn parse_ivision_native(path: &Path, metadata_level: MetadataLevel) -> Result<Iv
                 })?,
         )
         .ok_or_else(|| BioFormatsError::Format("iVision IPM payload end overflows".into()))?;
-    if bytes.len() < expected_pixel_end as usize {
+    if file_len < expected_pixel_end {
         return Err(BioFormatsError::InvalidData(format!(
             "iVision IPM native pixel payload is {}, expected at least {}",
-            bytes.len().saturating_sub(image_offset as usize),
+            file_len.saturating_sub(image_offset),
             expected_pixel_end - image_offset
         )));
     }
@@ -7029,7 +7142,12 @@ fn parse_ivision_native(path: &Path, metadata_level: MetadataLevel) -> Result<Iv
     let ome = if metadata_level == MetadataLevel::Minimal {
         None
     } else {
-        ivision_apply_xml_metadata(&bytes, expected_pixel_end as usize, &mut meta)
+        // Java: skip the pixel data, then findString("<?xml") in the tail.
+        let mut tail = Vec::new();
+        file.seek(std::io::SeekFrom::Start(expected_pixel_end))
+            .map_err(BioFormatsError::Io)?;
+        file.read_to_end(&mut tail).map_err(BioFormatsError::Io)?;
+        ivision_apply_xml_metadata(&tail, 0, &mut meta)
     };
 
     Ok(IvisionNativeState {
@@ -7277,13 +7395,12 @@ impl IvisionAcquisitionMetadata {
     /// Surface the scraped acquisition fields into `series_metadata` and the OME
     /// store, mirroring `IvisionReader.initFile`'s MetadataStore calls:
     ///   * `Capture_Date` → image acquisition date,
-    ///   * `Interval_T` → Pixels TimeIncrement + per-plane DeltaT,
-    ///   * `Exposure` → per-plane ExposureTime,
+    ///   * `Interval_T` → Pixels TimeIncrement,
     ///   * `Objective_Mag`/`Objective_NA` → Objective + settings refractive index,
     ///   * `Gain`/`Bin_X`/`Bin_Y` → DetectorSettings gain + binning.
     fn apply(&self, meta: &mut ImageMetadata, ome: &mut crate::common::ome_metadata::OmeMetadata) {
         use crate::common::ome_metadata::{
-            create_lsid, OmeChannel, OmeDetector, OmeImage, OmeInstrument, OmeObjective, OmePlane,
+            create_lsid, OmeChannel, OmeDetector, OmeImage, OmeInstrument, OmeObjective,
         };
 
         // addGlobalMeta(key, value): the handler records every recognised key.
@@ -7340,37 +7457,8 @@ impl IvisionAcquisitionMetadata {
             ome.images[0].time_increment = Some(increment);
         }
 
-        // exposureTime → per-plane ExposureTime (seconds).
-        let exposure = self
-            .exposure_time
-            .as_ref()
-            .and_then(|v| v.trim().parse::<f64>().ok())
-            .filter(|v| v.is_finite());
-
-        // Build one OmePlane per image plane so DeltaT/ExposureTime have a home.
-        if (delta_t.is_some() || exposure.is_some()) && ome.images[0].planes.is_empty() {
-            let plane_count = meta.image_count.max(1);
-            for index in 0..plane_count {
-                let the_z = if meta.size_z > 0 {
-                    index % meta.size_z
-                } else {
-                    0
-                };
-                let the_t = if meta.size_z > 0 {
-                    index / meta.size_z
-                } else {
-                    0
-                };
-                ome.images[0].planes.push(OmePlane {
-                    the_z,
-                    the_c: 0,
-                    the_t,
-                    delta_t,
-                    exposure_time: exposure,
-                    ..OmePlane::default()
-                });
-            }
-        }
+        // Java parses exposureTime but never stores it, and sets no Plane
+        // DeltaT/ExposureTime: only Pixels TimeIncrement above.
 
         // Objective (lensNA / magnification) and Detector (gain / binning) live
         // on a single Instrument, referenced by the image.
@@ -8340,14 +8428,14 @@ impl ImarisTiffReader {
 
     /// Port of `ImarisTiffReader.initFile`'s IFD-reshape + core-metadata block.
     ///
-    /// Imaris TIFFs store a thumbnail in the first IFD (already dropped by the
-    /// minimal-TIFF init) and then one IFD per channel, each IFD being a stack of
+    /// Imaris TIFFs store a thumbnail in the first IFD (dropped via
+    /// `channel_ifds`, as MinimalTiffReader does) and then one IFD per channel, each IFD being a stack of
     /// strips where every strip is a full Z plane. Java explodes the IFD list so
     /// that each strip becomes its own one-strip IFD (`tmp`), then sets
     /// `sizeC = #originalIFDs`, `sizeZ = tmp.size()/sizeC`, `sizeT = 1`.
     fn reshape_ifds(&mut self) {
-        let ifd_count = self.inner.ifd_count();
-        if ifd_count == 0 {
+        let channel_ifds = self.channel_ifds();
+        if channel_ifds.is_empty() {
             return;
         }
         // Build `tmp`: outer loop over channel IFDs, inner over their strips.
@@ -8356,8 +8444,8 @@ impl ImarisTiffReader {
         let mut size_y = 0u32;
         let mut ok = true;
 
-        for i in 0..ifd_count {
-            let Some(ifd) = self.inner.ifd(i) else {
+        for (i, &ifd_index) in channel_ifds.iter().enumerate() {
+            let Some(ifd) = self.inner.ifd(ifd_index) else {
                 ok = false;
                 break;
             };
@@ -8383,16 +8471,14 @@ impl ImarisTiffReader {
                 size_y = length;
             }
 
-            for (s, (&offset, &byte_count)) in offsets.iter().zip(byte_counts.iter()).enumerate() {
-                let row_start = (s as u32).saturating_mul(rows_per_strip);
-                if row_start >= length && length != 0 {
-                    break;
-                }
-                let rows = if length == 0 {
-                    rows_per_strip
-                } else {
-                    rows_per_strip.min(length - row_start)
-                };
+            // Java gives every strip its own IFD (one Z plane each); the tile
+            // length is IFD.getRowsPerStrip()[0], clamped to ImageLength.
+            let rows = if length == 0 {
+                rows_per_strip
+            } else {
+                rows_per_strip.min(length)
+            };
+            for (&offset, &byte_count) in offsets.iter().zip(byte_counts.iter()) {
                 planes.push(ImarisPlane {
                     offset,
                     byte_count: byte_count as usize,
@@ -8410,7 +8496,7 @@ impl ImarisTiffReader {
             return;
         }
 
-        let size_c = ifd_count as u32;
+        let size_c = channel_ifds.len() as u32;
         let total = planes.len() as u32;
         // Java: sizeZ = tmp.size() / sizeC. If strips do not divide evenly across
         // channels the file is not a clean Imaris stack; fall back to TiffReader.
@@ -8440,9 +8526,27 @@ impl ImarisTiffReader {
         self.planes = Some(planes);
     }
 
+    /// Java `MinimalTiffReader.ifds`: the IFD list with thumbnail IFDs
+    /// (NewSubfileType == 1) removed, unless the file has only one IFD.
+    fn channel_ifds(&self) -> Vec<usize> {
+        let count = self.inner.ifd_count();
+        (0..count)
+            .filter(|&i| {
+                count <= 1
+                    || self
+                        .inner
+                        .ifd(i)
+                        .and_then(|ifd| ifd.get_u32(tag::NEW_SUBFILE_TYPE))
+                        != Some(1)
+            })
+            .collect()
+    }
+
     fn enrich_metadata(&mut self) {
         use crate::common::metadata::MetadataValue;
-        let comment = self.inner.ifd(0).and_then(|ifd| {
+        let channel_ifds = self.channel_ifds();
+        // Java: ifds.get(0).getComment(), after thumbnail IFDs were removed.
+        let comment = channel_ifds.first().and_then(|&i| self.inner.ifd(i)).and_then(|ifd| {
             ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
                 .map(str::to_owned)
         });
@@ -8493,7 +8597,7 @@ impl ImarisTiffReader {
             }
         }
 
-        let ifd_count = self.inner.ifd_count() as u32;
+        let ifd_count = channel_ifds.len() as u32;
         let reshaped = self.planes.is_some();
         if let Some(s) = self.inner.series_list_mut().first_mut() {
             // sizeC equals the number of IFDs (channels), per Java. When the IFDs
@@ -10667,7 +10771,7 @@ fn xlef_delegate_for_reference(reference: &Path) -> Box<dyn FormatReader> {
         .map(|e| e.to_ascii_lowercase())
         .as_deref()
     {
-        Some("lof") => Box::new(crate::formats::extended::LofReader::new()),
+        Some("lof") => Box::new(crate::formats::extended::LOFReader::new()),
         Some("jpg") | Some("jpeg") => Box::new(crate::formats::bsd::jpeg::JpegReader::new()),
         Some("png") => Box::new(crate::formats::png::PngReader::new()),
         Some("bmp") => Box::new(crate::formats::bsd::bmp::BmpReader::new()),
@@ -17113,14 +17217,14 @@ impl CellSensReader {
         read_bytes_at(&mut reader, *offset, *n_bytes as usize)
     }
 
-    fn enrich_metadata(&mut self, vsi_path: &Path) {
+    fn enrich_metadata(&mut self, vsi_path: &Path) -> Result<()> {
         use crate::common::metadata::MetadataValue;
         let ets_files = Self::find_ets_files(vsi_path);
         let mut volumes = Vec::new();
         for f in &ets_files {
-            if let Ok(v) = Self::parse_ets(f) {
-                volumes.push(v);
-            }
+            // Java initFile: parseETSFile throws (no catch) on an unreadable
+            // frame file; skipping it would shift the in-order pyramid pairing.
+            volumes.push(Self::parse_ets(f)?);
         }
         self.tiff_series = self.inner.series_count();
         let filename = vsi_path
@@ -17244,7 +17348,7 @@ impl CellSensReader {
                     });
                 self.series_phys.push(None);
             }
-            return;
+            return Ok(());
         } else if pyramids.is_empty() {
             for vol in volumes.iter_mut() {
                 vol.compute_levels();
@@ -17431,6 +17535,7 @@ impl CellSensReader {
                 self.series_phys.push(None);
             }
         }
+        Ok(())
     }
 
     /// Resolve a flattened public-series index into a concrete target.
@@ -17901,7 +18006,10 @@ impl FormatReader for CellSensReader {
             )
         })?;
         self.vsi_path = Some(path.to_path_buf());
-        self.enrich_metadata(path);
+        if let Err(err) = self.enrich_metadata(path) {
+            let _ = self.close();
+            return Err(err);
+        }
         // Default to logical series 0.
         if !self.series_map.is_empty() {
             let _ = self.set_series(0);
@@ -18542,11 +18650,16 @@ impl FormatReader for VolocityClippingReader {
                 if let Ok(decoded) = crate::common::codec::decompress_lzo(&data[probe..]) {
                     if !decoded.is_empty() && decoded.len() % plane_pixels == 0 {
                         let bytes = decoded.len() / plane_pixels;
+                        // FormatTools.pixelTypeFromBytes(bytes, signed=false, fp=false).
                         pixel_type = match bytes {
                             1 => PixelType::Uint8,
                             2 => PixelType::Uint16,
-                            4 => PixelType::Float32,
-                            _ => PixelType::Uint8,
+                            4 => PixelType::Uint32,
+                            _ => {
+                                return Err(BioFormatsError::Format(format!(
+                                    "Unsupported byte depth: {bytes}"
+                                )))
+                            }
                         };
                         pixel_offset = probe as u64;
                         break;
@@ -18617,15 +18730,25 @@ impl FormatReader for VolocityClippingReader {
         let plane_size =
             (meta.size_x as usize) * (meta.size_y as usize) * meta.pixel_type.bytes_per_sample();
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let start = self.pixel_offset as usize;
+        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let start = self.pixel_offset;
 
         // Java: if planeSize * 2 + pixelOffset < fileLength -> data is raw.
-        let full = if plane_size * 2 + start < data.len() {
-            data.get(start..).map(<[u8]>::to_vec).unwrap_or_default()
-        } else {
-            crate::common::codec::decompress_lzo(data.get(start..).unwrap_or_default())?
-        };
+        if (plane_size as u64) * 2 + start < file_len {
+            let offset = start + plane_index as u64 * plane_size as u64;
+            if offset + plane_size as u64 > file_len {
+                return Err(BioFormatsError::InvalidData(
+                    "Volocity clipping plane extends beyond available pixel data".into(),
+                ));
+            }
+            return read_bytes_at(&mut file, offset, plane_size);
+        }
+        let mut compressed = Vec::new();
+        file.seek(std::io::SeekFrom::Start(start))
+            .map_err(BioFormatsError::Io)?;
+        file.read_to_end(&mut compressed).map_err(BioFormatsError::Io)?;
+        let full = crate::common::codec::decompress_lzo(&compressed)?;
 
         let offset = (plane_index as usize) * plane_size;
         let end = offset + plane_size;
@@ -18791,18 +18914,27 @@ impl FormatReader for BioRadScnReader {
     }
     fn set_id(&mut self, path: &Path) -> Result<()> {
         use crate::common::metadata::MetadataValue;
+        use std::io::BufRead;
         self.close()?;
-        let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let text = String::from_utf8_lossy(&bytes);
-        if !text.contains("Generated by Image Lab") {
+        let mut header = Vec::with_capacity(64);
+        let file = File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut input = BufReader::new(file);
+        (&mut input)
+            .take(64)
+            .read_to_end(&mut header)
+            .map_err(BioFormatsError::Io)?;
+        if !self.is_this_type_by_bytes(&header) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Bio-Rad SCN: missing 'Generated by Image Lab' magic".into(),
             ));
         }
+        input.rewind().map_err(BioFormatsError::Io)?;
 
-        // Walk the MIME-multipart structure to find the pixel block offset and
-        // collect text/xml blocks. We track byte offsets so the octet-stream
-        // body offset matches the on-disk pixel position.
+        // Java initFile: walk the MIME-multipart header lines with readLine();
+        // an octet-stream body is skipped (in.skipBytes(currentLength)) and a
+        // text/xml body is consumed with readString(currentLength), so the
+        // line scan never runs through the binary pixel payload.
         let mut pixels_offset: Option<u64> = None;
         let mut pixels_length: Option<usize> = None;
         let mut current_type = String::new();
@@ -18810,14 +18942,19 @@ impl FormatReader for BioRadScnReader {
         let mut current_length = 0usize;
         let mut xml_blocks: Vec<String> = Vec::new();
 
-        // Iterate over physical lines, tracking byte position.
-        let mut pos = 0usize; // byte offset of start of current line
-        let line_iter = bytes.split(|&b| b == b'\n');
-        for raw_line in line_iter {
-            // The byte offset just after this line's terminating '\n'.
-            let line_len_with_nl = raw_line.len() + 1;
-            let line = String::from_utf8_lossy(raw_line);
-            let line = line.trim_end_matches('\r').trim();
+        let mut raw_line = Vec::new();
+        let mut pos = 0u64; // in.getFilePointer()
+        loop {
+            raw_line.clear();
+            let n = input
+                .read_until(b'\n', &mut raw_line)
+                .map_err(BioFormatsError::Io)?;
+            if n == 0 {
+                break;
+            }
+            pos += n as u64;
+            let line = String::from_utf8_lossy(&raw_line);
+            let line = line.trim();
 
             if line.starts_with("Content-Type") {
                 current_type =
@@ -18842,19 +18979,24 @@ impl FormatReader for BioRadScnReader {
                     .unwrap_or(0);
             } else if line.is_empty() {
                 // A blank line ends the headers of a part; its body follows.
-                let body_offset = (pos + line_len_with_nl) as u64;
                 if current_type == "application/octet-stream" {
-                    pixels_offset = Some(body_offset);
+                    pixels_offset = Some(pos);
                     pixels_length = Some(current_length);
+                    pos = pos.saturating_add(current_length as u64).min(file_len);
+                    input.seek(std::io::SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
                 } else if current_type == "text/xml" {
-                    let start = body_offset as usize;
-                    let end = (start + current_length).min(bytes.len());
-                    if start <= end {
-                        xml_blocks.push(String::from_utf8_lossy(&bytes[start..end]).into_owned());
-                    }
+                    let mut block = Vec::new();
+                    (&mut input)
+                        .take(current_length as u64)
+                        .read_to_end(&mut block)
+                        .map_err(BioFormatsError::Io)?;
+                    pos += block.len() as u64;
+                    xml_blocks.push(String::from_utf8_lossy(&block).into_owned());
                 }
             }
-            pos += line_len_with_nl;
+            if pos >= file_len {
+                break;
+            }
         }
 
         // Parse the XML metadata blocks via the lightweight tag scanner.
@@ -18863,7 +19005,9 @@ impl FormatReader for BioRadScnReader {
             size_t: 1,
             size_c: 1,
             image_count: 1,
-            is_little_endian: true,
+            // CoreMetadata.littleEndian defaults to false; only <endian>little</endian>
+            // switches it.
+            is_little_endian: false,
             pixel_type: PixelType::Uint8,
             bits_per_pixel: 8,
             dimension_order: crate::common::metadata::DimensionOrder::XYCZT,
@@ -19012,7 +19156,7 @@ impl FormatReader for BioRadScnReader {
             .ok_or_else(|| {
                 BioFormatsError::Format("Bio-Rad SCN: pixel payload end overflows".into())
             })?;
-        if pixel_end > bytes.len() as u64 {
+        if pixel_end > file_len {
             return Err(BioFormatsError::Format(
                 "Bio-Rad SCN: pixel payload extends beyond file".into(),
             ));
@@ -19449,9 +19593,10 @@ fn slidebook_tiff_matches_header(header: &[u8]) -> bool {
 #[cfg(feature = "gpl")]
 fn slidebook_tiff_matches_path(path: &Path) -> Result<bool> {
     let file = File::open(path).map_err(BioFormatsError::Io)?;
-    let mut parser = TiffParser::new(file)?;
-    let ifds = parser.read_ifds()?;
-    Ok(ifds.first().is_some_and(slidebook_tiff_matches_first_ifd))
+    let mut parser = TiffParser::new(BufReader::new(file))?;
+    // Java isThisType: TiffParser.getFirstIFD() only.
+    let (ifd, _) = parser.read_ifd(parser.first_ifd_offset)?;
+    Ok(slidebook_tiff_matches_first_ifd(&ifd))
 }
 
 #[cfg(feature = "gpl")]
@@ -19469,20 +19614,18 @@ impl SlidebookTiffReader {
 
     fn timestamp(path: &Path) -> Result<Option<String>> {
         let file = File::open(path).map_err(BioFormatsError::Io)?;
-        let mut parser = TiffParser::new(file)?;
-        let ifds = parser.read_ifds()?;
-        Ok(ifds
-            .first()
-            .and_then(|ifd| slidebook_ifd_value_text(ifd, tag::DATE_TIME)))
+        let mut parser = TiffParser::new(BufReader::new(file))?;
+        // Java getTimestamp: parser.getFirstIFD() only.
+        let (ifd, _) = parser.read_ifd(parser.first_ifd_offset)?;
+        Ok(slidebook_ifd_value_text(&ifd, tag::DATE_TIME))
     }
 
     fn first_channel(path: &Path) -> Result<Option<String>> {
         let file = File::open(path).map_err(BioFormatsError::Io)?;
-        let mut parser = TiffParser::new(file)?;
-        let ifds = parser.read_ifds()?;
-        Ok(ifds
-            .first()
-            .and_then(|ifd| slidebook_ifd_value_text(ifd, SLIDEBOOK_CHANNEL_TAG)))
+        let mut parser = TiffParser::new(BufReader::new(file))?;
+        // Java getFirstChannel: parser.getFirstIFD() only.
+        let (ifd, _) = parser.read_ifd(parser.first_ifd_offset)?;
+        Ok(slidebook_ifd_value_text(&ifd, SLIDEBOOK_CHANNEL_TAG))
     }
 
     fn discover_files(path: &Path) -> Result<Vec<PathBuf>> {
@@ -20161,6 +20304,9 @@ impl SpcReader {
             unit: "ps".to_owned(),
             labels: Vec::new(),
         });
+        // addGlobalMeta values are part of the reader's original metadata.
+        m.series_metadata
+            .extend(self.global_meta.iter().map(|(k, v)| (k.clone(), v.clone())));
 
         self.meta = m;
 
@@ -20681,13 +20827,43 @@ mod tests {
         data.extend_from_slice(b"Content-Type: multipart/mixed; boundary=\"bf\"\n\n");
         data.extend_from_slice(b"--bf\n");
         data.extend_from_slice(b"Content-Type: text/xml\n");
-        data.extend_from_slice(format!("Content-Length: {}\n\n", xml.len()).as_bytes());
+        data.extend_from_slice(format!("Content-Length: {}\n\n", xml.len() + 1).as_bytes());
         data.extend_from_slice(xml.as_bytes());
         data.extend_from_slice(b"\n--bf\n");
         data.extend_from_slice(b"Content-Type: application/octet-stream\n");
         data.extend_from_slice(format!("Content-Length: {declared_pixel_len}\n\n").as_bytes());
         data.extend_from_slice(pixels);
         data
+    }
+
+    /// Java skips the octet-stream body (`in.skipBytes(currentLength)`), so
+    /// pixel bytes forming blank "lines" (e.g. 0x0A 0x0A) must not move the
+    /// pixel offset. Without <endian>, CoreMetadata.littleEndian stays false.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn biorad_scn_pixel_payload_with_newlines_keeps_pixel_offset() {
+        let path = temp_path("biorad_newlines.scn");
+        let xml = "<root><size_pix width=\"4\" height=\"2\"/><scanner max_value=\"65535\"/><channel_count>1</channel_count></root>\n";
+        let pixels = [10u8, 10, 10, 32, 10, 13, 10, 10, 1, 2, 3, 4, 10, 10, 5, 6];
+        // Same bytes as the oracle check (Bio-Formats 9.0.0: big-endian uint16,
+        // pixels returned unchanged).
+        let mut data = Vec::new();
+        data.extend_from_slice(b"Generated by Image Lab\n");
+        data.extend_from_slice(b"Content-Type: multipart/mixed; boundary=\"bf\"\n\n--bf\n");
+        data.extend_from_slice(b"Content-Type: text/xml\n");
+        data.extend_from_slice(format!("Content-Length: {}\n\n", xml.len()).as_bytes());
+        data.extend_from_slice(xml.as_bytes());
+        data.extend_from_slice(b"--bf\nContent-Type: application/octet-stream\n");
+        data.extend_from_slice(format!("Content-Length: {}\n\n", pixels.len()).as_bytes());
+        data.extend_from_slice(&pixels);
+        std::fs::write(&path, data).unwrap();
+
+        let mut reader = BioRadScnReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().pixel_type, PixelType::Uint16);
+        assert!(!reader.metadata().is_little_endian);
+        assert_eq!(reader.open_bytes(0).unwrap(), pixels.to_vec());
+        let _ = std::fs::remove_file(path);
     }
 
     #[cfg(feature = "gpl")]
@@ -23545,10 +23721,12 @@ theUnknownAnnotation70ListSize: 0
         );
         assert!(matches!(image.time_increment, Some(v) if (v - 2.0).abs() < 1e-9));
 
-        // Plane-level DeltaT / ExposureTime.
-        let plane = image.planes.first().expect("OME plane");
-        assert!(matches!(plane.delta_t, Some(v) if (v - 2.0).abs() < 1e-9));
-        assert!(matches!(plane.exposure_time, Some(v) if (v - 0.125).abs() < 1e-9));
+        // Oracle (Bio-Formats 9.0.0): <Plane TheC="0" TheT="0" TheZ="0"/> with
+        // no DeltaT/ExposureTime; Interval_T only sets Pixels TimeIncrement.
+        assert!(image
+            .planes
+            .iter()
+            .all(|plane| plane.delta_t.is_none() && plane.exposure_time.is_none()));
 
         // Objective: lensNA + magnification.
         let instrument = ome
@@ -24488,6 +24666,96 @@ theUnknownAnnotation70ListSize: 0
         file.write_all(&data).unwrap();
     }
 
+    /// Imaris 3 TIFF layout as Java ImarisTiffReader expects it: a thumbnail
+    /// IFD (NewSubfileType=1) followed by one IFD per channel, each IFD holding
+    /// one full-plane strip per Z (RowsPerStrip == ImageLength).
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn imaris_tiff_one_full_plane_strip_per_z_and_skips_thumbnail_ifd() {
+        const W: u32 = 4;
+        const H: u32 = 3;
+        const Z: usize = 3;
+        const C: usize = 2;
+        let long_vec = |tag: u16, values: &[u32]| TestEntry {
+            tag,
+            typ: 4,
+            count: values.len() as u32,
+            value: values.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        };
+        let base = || {
+            vec![
+                long_entry(tag::IMAGE_WIDTH, W),
+                long_entry(tag::IMAGE_LENGTH, H),
+                short_entry(tag::BITS_PER_SAMPLE, 8),
+                short_entry(tag::COMPRESSION, 1),
+                short_entry(tag::PHOTOMETRIC_INTERPRETATION, 1),
+                long_entry(tag::ROWS_PER_STRIP, H),
+            ]
+        };
+        let plane_len = (W * H) as usize;
+        let build = |pixel_base: u32| {
+            let mut thumb = base();
+            thumb.push(long_entry(tag::NEW_SUBFILE_TYPE, 1));
+            thumb.push(long_entry(tag::STRIP_OFFSETS, pixel_base));
+            thumb.push(long_entry(tag::STRIP_BYTE_COUNTS, plane_len as u32));
+            let mut ifds = vec![thumb];
+            for c in 0..C {
+                let mut e = base();
+                let offsets: Vec<u32> = (0..Z)
+                    .map(|z| pixel_base + ((1 + c * Z + z) * plane_len) as u32)
+                    .collect();
+                e.push(long_vec(tag::STRIP_OFFSETS, &offsets));
+                e.push(long_vec(tag::STRIP_BYTE_COUNTS, &[plane_len as u32; Z]));
+                ifds.push(e);
+            }
+            ifds
+        };
+        let ifds = build(0);
+        let mut offsets = vec![8usize];
+        for e in &ifds {
+            let last = *offsets.last().unwrap();
+            offsets.push(last + ifd_table_len(e.len()) + ifd_extra_len(e));
+        }
+        let pixel_base = *offsets.last().unwrap() as u32;
+        let ifds = build(pixel_base);
+        let mut data = Vec::new();
+        data.extend_from_slice(b"II");
+        data.extend_from_slice(&42u16.to_le_bytes());
+        data.extend_from_slice(&8u32.to_le_bytes());
+        for (i, e) in ifds.iter().enumerate() {
+            let next = if i + 1 < ifds.len() { offsets[i + 1] as u32 } else { 0 };
+            write_test_ifd(&mut data, e, offsets[i], next);
+        }
+        data.extend(std::iter::repeat_n(0xEEu8, plane_len));
+        for c in 0..C {
+            for z in 0..Z {
+                data.extend((0..plane_len).map(|i| (c * 16 + z * 4 + i) as u8));
+            }
+        }
+        let ims = temp_flim2_path("strip_per_z.ims");
+        std::fs::write(&ims, &data).unwrap();
+
+        let mut reader = ImarisTiffReader::new();
+        reader.set_id(&ims).unwrap();
+        let meta = reader.metadata().clone();
+        // Oracle (Bio-Formats 9.0.0 ImageInfo): SizeZ=3, SizeC=2, image count 6.
+        assert_eq!((meta.size_x, meta.size_y), (W, H));
+        assert_eq!(meta.size_c, C as u32);
+        assert_eq!(meta.size_z, Z as u32);
+        assert_eq!(meta.image_count, (C * Z) as u32);
+        assert_eq!(meta.dimension_order, crate::common::metadata::DimensionOrder::XYZCT);
+        // XYZCT: plane = z + c*Z. Java 9.0.0 returns strip 0 for every Z plane
+        // (its per-strip IFD copies keep the original StripOffsets); we return
+        // each strip's own plane.
+        for c in 0..C {
+            for z in 0..Z {
+                let expected: Vec<u8> = (0..plane_len).map(|i| (c * 16 + z * 4 + i) as u8).collect();
+                assert_eq!(reader.open_bytes((z + c * Z) as u32).unwrap(), expected, "c={c} z={z}");
+            }
+        }
+        let _ = std::fs::remove_file(ims);
+    }
+
     #[cfg(feature = "gpl")]
     fn write_two_channel_imaris_tiff_with_description(
         path: &Path,
@@ -24599,6 +24867,14 @@ theUnknownAnnotation70ListSize: 0
         assert_eq!(reader.open_bytes(0).unwrap(), vec![20, 60]);
         assert_eq!(reader.open_bytes(1).unwrap(), vec![41, 31]);
         assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), vec![60]);
+
+        // Java store.setChannelName / setChannelEmissionWavelength per companion.
+        let ome = reader.ome_metadata().unwrap();
+        let channels = &ome.images[0].channels;
+        assert_eq!(channels[0].name.as_deref(), Some("blue channel"));
+        assert_eq!(channels[1].name.as_deref(), Some("green channel"));
+        assert_eq!(channels[0].emission_wavelength, Some(450.0));
+        assert_eq!(channels[1].emission_wavelength, Some(520.0));
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -27404,6 +27680,26 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         assert_eq!(reader.open_bytes(0).unwrap(), vec![0x5a]);
 
         let _ = std::fs::remove_file(path);
+    }
+
+    /// Java initFile calls parseETSFile for every frame file without a catch,
+    /// so an unreadable ETS fails setId; skipping it would pair the remaining
+    /// ETS volumes with the wrong VSI pyramid blocks.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn cellsens_unparsable_ets_fails_set_id_like_java() {
+        let dir = temp_flim2_path("bad-ets-dir");
+        let stack = dir.join("_slide_").join("stack1");
+        std::fs::create_dir_all(&stack).unwrap();
+        let vsi = dir.join("slide.vsi");
+        write_one_pixel_tiff(&vsi, 0x5a);
+        std::fs::write(stack.join("frame_t.ets"), b"NOT-AN-ETS-FILE-AT-ALL").unwrap();
+
+        let mut reader = CellSensReader::new();
+        assert!(reader.set_id(&vsi).is_err());
+        assert_eq!(reader.series_count(), 0);
+
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Regression test: `CellSensReader::open_bytes`/`open_bytes_region` for an

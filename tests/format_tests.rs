@@ -3971,7 +3971,7 @@ fn yokogawa_requires_initialization_and_clears_failed_reopen() {
     )
     .unwrap();
 
-    let mut reader = bioformats::formats::extended::YokogawaReader::new();
+    let mut reader = bioformats::formats::extended::CV7000Reader::new();
     assert_eq!(reader.series_count(), 0);
     assert!(matches!(
         reader.set_series(0),
@@ -4017,7 +4017,7 @@ fn yokogawa_duplicates_missing_planes_like_java_default() {
     )
     .unwrap();
 
-    let mut reader = bioformats::formats::extended::YokogawaReader::new();
+    let mut reader = bioformats::formats::extended::CV7000Reader::new();
     reader.set_id(&wpi).unwrap();
     assert_eq!(reader.metadata().size_z, 2);
     assert_eq!(reader.metadata().image_count, 2);
@@ -8962,7 +8962,7 @@ fn extended_hamamatsu_vms_validates_index_then_requires_tile_grid() {
     )
     .unwrap();
 
-    let mut reader = bioformats::formats::extended::HamamatsuVmsReader::new();
+    let mut reader = bioformats::formats::extended::HamamatsuVMSReader::new();
     let err = reader.set_id(&path).unwrap_err();
     assert!(
         matches!(err, BioFormatsError::UnsupportedFormat(ref message) if message.contains("Hamamatsu VMS missing nojpegcolumns")),
@@ -8980,7 +8980,9 @@ fn synthetic_biorad_scn(xml: &str, pixels: &[u8], declared_pixel_len: usize) -> 
     data.extend_from_slice(b"Content-Type: multipart/mixed; boundary=\"bf\"\n\n");
     data.extend_from_slice(b"--bf\n");
     data.extend_from_slice(b"Content-Type: text/xml\n");
-    data.extend_from_slice(format!("Content-Length: {}\n\n", xml.len()).as_bytes());
+    // Content-Length covers the XML body including its trailing newline, as
+    // Java's BioRadSCNReader skips exactly that many bytes.
+    data.extend_from_slice(format!("Content-Length: {}\n\n", xml.len() + 1).as_bytes());
     data.extend_from_slice(xml.as_bytes());
     data.extend_from_slice(b"\n--bf\n");
     data.extend_from_slice(b"Content-Type: application/octet-stream\n");
@@ -9152,6 +9154,49 @@ fn ndpis_rgb_macro_is_channel_separated_like_java() {
         reader.open_bytes_region(1, 1, 0, 2, 1).unwrap(),
         vec![104, 107]
     );
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Java NDPISReader reads extra images (macro) from readers[0] only and never
+/// switches the companion readers to that core, so a companion .ndpi without
+/// a macro IFD must not break set_series. Channel names from tag 65434 are
+/// set on image 0 with one sample per channel.
+#[test]
+fn ndpis_macro_series_does_not_require_macro_in_companions() {
+    let dir = isolated_tmp_dir("ndpis_no_companion_macro");
+    std::fs::write(
+        dir.join("ch0.ndpi"),
+        synthetic_ndpis_ndpi(&[10, 11], &[12], &[13, 14, 15], 1),
+    )
+    .unwrap();
+    // Companion with only the two pyramid IFDs: unlink the macro IFD.
+    let mut ch1 = synthetic_ndpis_ndpi(&[20, 21], &[22], &[23, 24, 25], 1);
+    let ifd1 = u32::from_le_bytes(ch1[8 + 146..8 + 150].try_into().unwrap()) as usize;
+    ch1[ifd1 + 146..ifd1 + 150].copy_from_slice(&0u32.to_le_bytes());
+    std::fs::write(dir.join("ch1.ndpi"), ch1).unwrap();
+    let ndpis = dir.join("set.ndpis");
+    std::fs::write(
+        &ndpis,
+        "NoImages=2\r\nImage0=ch0.ndpi\r\nImage1=ch1.ndpi\r\n",
+    )
+    .unwrap();
+
+    let mut reader = bioformats::formats::flim2::NdpisReader::new();
+    reader.set_id(&ndpis).unwrap();
+    assert_eq!(reader.series_count(), 3);
+    reader.set_series(2).unwrap();
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![13, 14, 15]);
+    reader.set_series(0).unwrap();
+    assert_eq!(reader.open_bytes(1).unwrap(), vec![20, 21]);
+
+    let ome = reader.ome_metadata().unwrap();
+    let channels = &ome.images[0].channels;
+    assert_eq!(channels.len(), 2);
+    for channel in channels {
+        assert_eq!(channel.name.as_deref(), Some("Synthetic channel"));
+        assert_eq!(channel.samples_per_pixel, 1);
+    }
 
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -16039,6 +16084,24 @@ fn gif_transparent_frame_inherits_previous_plane_like_java() {
     assert_eq!(reader.open_bytes(0).unwrap(), vec![1]);
 }
 
+/// Java walks the PNG chunks with seeks and reads frame data from the stream;
+/// the old port read the whole file (twice) in `set_id` and kept it in memory.
+/// A sparse multi-GiB tail after IEND must not be read.
+#[test]
+fn animated_png_streams_chunks_instead_of_loading_the_file() {
+    let path = tmp("animated_sparse_tail.apng");
+    write_two_frame_apng(&path);
+    let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    file.set_len(3 << 30).unwrap();
+    drop(file);
+
+    let mut reader = bioformats::formats::extended::APNGReader::new();
+    reader.set_id(&path).unwrap();
+    assert_eq!(reader.metadata().image_count, 2);
+    assert_eq!(reader.open_bytes(1).unwrap().len(), 2 * 2 * 4);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn animated_png_reads_all_frames_as_image_stack() {
     // The APNGReader port reads every APNG frame as a separate timepoint
@@ -16077,7 +16140,7 @@ fn apng_reader_preserves_uint16_big_endian_bytes_like_java() {
     let path = tmp("gray16.apng");
     write_gray16_apng(&path);
 
-    let mut reader = bioformats::formats::extended::ApngReader::new();
+    let mut reader = bioformats::formats::extended::APNGReader::new();
     reader.set_id(&path).unwrap();
     let meta = reader.metadata();
     assert_eq!(meta.pixel_type, PixelType::Uint16);
@@ -16092,7 +16155,7 @@ fn apng_reader_preserves_gray_alpha_uint16_big_endian_bytes_like_java() {
     let path = tmp("gray_alpha16.apng");
     write_gray_alpha16_apng(&path);
 
-    let mut reader = bioformats::formats::extended::ApngReader::new();
+    let mut reader = bioformats::formats::extended::APNGReader::new();
     reader.set_id(&path).unwrap();
     let meta = reader.metadata();
     assert_eq!(meta.size_c, 2);
@@ -16108,7 +16171,7 @@ fn apng_reader_keeps_indexed_samples_and_lookup_table_like_java() {
     let path = tmp("indexed.apng");
     write_indexed_apng(&path);
 
-    let mut reader = bioformats::formats::extended::ApngReader::new();
+    let mut reader = bioformats::formats::extended::APNGReader::new();
     reader.set_id(&path).unwrap();
     let meta = reader.metadata();
     assert_eq!(meta.size_x, 2);
@@ -16135,7 +16198,7 @@ fn apng_reader_rejects_nonzero_compression_like_java() {
     let path = tmp("bad_compression.apng");
     write_unsupported_compression_apng(&path);
 
-    let mut reader = bioformats::formats::extended::ApngReader::new();
+    let mut reader = bioformats::formats::extended::APNGReader::new();
     reader.set_id(&path).unwrap();
     let err = reader.open_bytes(0).unwrap_err();
     assert!(
@@ -16175,7 +16238,7 @@ fn png_reader_decodes_interlaced_apng_frames_like_java_apng_reader() {
 #[test]
 fn animated_png_round_trip_two_frames() {
     // Write a 2-frame RGBA stack with ApngWriter, then read it back with
-    // ApngReader and verify both frames survive.
+    // APNGReader and verify both frames survive.
     let path = tmp("roundtrip.apng");
 
     let meta = ImageMetadata {

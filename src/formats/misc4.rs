@@ -13,7 +13,7 @@ use crate::common::metadata::{
     DimensionOrder, ImageMetadata, LookupTable, MetadataValue, ModuloAnnotation,
 };
 use crate::common::ome_metadata::{
-    create_lsid, OmeMetadata, OmePlane, OmePlate, OmeWell, OmeWellSample,
+    create_lsid, OmeMetadata, OmePlane, OmePlate, OmePlateAcquisition, OmeWell, OmeWellSample,
 };
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
@@ -1326,6 +1326,8 @@ pub struct JdceReader {
     plate_name: Option<String>,
     plate_rows: u32,
     plate_columns: u32,
+    /// Java `creationTimestamp` (ImageStack.Creation, ISO 8601 via DateTools).
+    creation_timestamp: Option<String>,
     channels: Vec<JdceChannel>,
 }
 
@@ -1377,6 +1379,7 @@ impl JdceReader {
             plate_name: None,
             plate_rows: 0,
             plate_columns: 0,
+            creation_timestamp: None,
             channels: Vec::new(),
         }
     }
@@ -1470,6 +1473,7 @@ impl FormatReader for JdceReader {
         self.plate_name = None;
         self.plate_rows = 0;
         self.plate_columns = 0;
+        self.creation_timestamp = None;
         self.channels.clear();
 
         let parent_dir = path
@@ -1494,6 +1498,32 @@ impl FormatReader for JdceReader {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "JDCE unsupported image format {image_format}"
             )));
+        }
+
+        if let Some(creation) = image_stack.get("Creation") {
+            let date = Self::json_string(creation, "Date").unwrap_or_default();
+            let time = Self::json_string(creation, "Time").unwrap_or_default();
+            let timezone = Self::json_string(creation, "TimeZoneOffset");
+
+            match timezone {
+                None => {
+                    log::warn!("Timezone not defined; plate acquisition time may be wrong");
+                    self.creation_timestamp = crate::common::date_tools::format_date(
+                        &format!("{date} {time}"),
+                        "yyyy-MM-dd HH:mm:ss",
+                        None,
+                    );
+                }
+                Some(timezone) => {
+                    self.creation_timestamp = crate::common::date_tools::format_date(
+                        &format!("{date} {time} {timezone}"),
+                        "yyyy-MM-dd HH:mm:ss Z",
+                        None,
+                    );
+                }
+            }
+        } else {
+            log::debug!("Could not find plate creation time");
         }
 
         let acquisition = Self::json_obj(image_stack, "AutoLeadAcquisitionProtocol")?;
@@ -1837,6 +1867,7 @@ impl FormatReader for JdceReader {
         self.plate_name = None;
         self.plate_rows = 0;
         self.plate_columns = 0;
+        self.creation_timestamp = None;
         self.channels.clear();
         Ok(())
     }
@@ -1932,6 +1963,13 @@ impl FormatReader for JdceReader {
                     rows: self.plate_rows,
                     columns: self.plate_columns,
                     wells: Vec::new(),
+                    plate_acquisitions: vec![OmePlateAcquisition {
+                        id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+                        // new Timestamp(creationTimestamp)
+                        start_time: self.creation_timestamp.clone(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
                 });
             }
             if let Some(plate) = ome.plates.get_mut(0) {
@@ -1949,11 +1987,15 @@ impl FormatReader for JdceReader {
                 well.column = series.well_col.max(0) as u32;
                 let sample_index = well.well_samples.len();
                 let first_plane = series.plane_metadata.iter().find_map(|p| p.as_ref());
+                let well_sample_id =
+                    create_lsid("WellSample", &[0, series.well_index, sample_index]);
+                // WellContainer.fillMetadataStore: setPlateAcquisitionWellSampleRef.
+                if let Some(acquisition) = plate.plate_acquisitions.get_mut(0) {
+                    acquisition.well_sample_refs.push(well_sample_id.clone());
+                }
+                let well = &mut plate.wells[series.well_index];
                 well.well_samples.push(OmeWellSample {
-                    id: Some(create_lsid(
-                        "WellSample",
-                        &[0, series.well_index, sample_index],
-                    )),
+                    id: Some(well_sample_id),
                     index: image_index as u32,
                     image_ref: Some(image_index),
                     position_x: first_plane.and_then(|p| p.position_x),
@@ -2039,6 +2081,48 @@ mod jdce_tests {
         }
     }
 
+    /// Java: Creation Date/Time/TimeZoneOffset -> DateTools.formatDate(...,
+    /// "yyyy-MM-dd HH:mm:ss Z") -> PlateAcquisition StartTime, plus one
+    /// WellSampleRef per image (WellContainer.fillMetadataStore).
+    #[test]
+    fn jdce_creation_time_becomes_plate_acquisition_start_time() {
+        let dir = std::env::temp_dir().join(format!("bf_jdce_plateacq_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let jdce_path = dir.join("plate.jdce");
+        let json = r#"{
+          "ImageStack": {
+            "ImageFormat": "TIFF",
+            "Creation": {"Date": "2024-03-01", "Time": "18:30:05", "TimeZoneOffset": "+09:00"},
+            "AutoLeadAcquisitionProtocol": {
+              "Plate": {"Name": "P", "Rows": 8, "Columns": 12},
+              "PlateMap": {
+                "TimeSchedule": {"Times": [0]},
+                "ZDimensionParameters": {"NumberOfSlices": 1}
+              },
+              "Wavelengths": [{"ImagingMode": "Widefield"}]
+            },
+            "ImageMetadataFiles": ["images.csv"]
+          }
+        }"#;
+        std::fs::write(&jdce_path, json).unwrap();
+        std::fs::write(
+            dir.join("images.csv"),
+            "Row,Column,Field,Wavelength,Timepoint,ZIndex,ImageSubFolderPath,ImageFileName,ImageSizeXPx,ImageSizeYPx\r\n\
+             1,1,0,0,0,0,,missing_f0.tif,4,3\r\n\
+             1,1,1,0,0,0,,missing_f1.tif,4,3\r\n",
+        )
+        .unwrap();
+
+        let mut r = JdceReader::new();
+        r.set_id(&jdce_path).unwrap();
+        let ome = r.ome_metadata().unwrap();
+        let acquisition = &ome.plates[0].plate_acquisitions[0];
+        assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+        assert_eq!(acquisition.start_time.as_deref(), Some("2024-03-01T09:30:05"));
+        assert_eq!(acquisition.well_sample_refs, ["WellSample:0:0:0", "WellSample:0:0:1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn jdce_ome_metadata_projects_java_plate_channel_and_plane_fields() {
         let mut meta = jdce_test_meta(4);
@@ -2078,6 +2162,7 @@ mod jdce_tests {
             plate_name: Some("Plate A".into()),
             plate_rows: 8,
             plate_columns: 12,
+            creation_timestamp: Some("2024-03-01T09:30:00".into()),
             channels: vec![
                 JdceChannel {
                     name: Some("DAPI".into()),
@@ -2132,6 +2217,11 @@ mod jdce_tests {
         assert_eq!(plate.wells[0].well_samples[0].image_ref, Some(0));
         assert_eq!(plate.wells[0].well_samples[0].position_x, Some(10.0));
         assert_eq!(plate.wells[0].well_samples[0].position_y, Some(20.0));
+        assert_eq!(
+            plate.plate_acquisitions[0].start_time.as_deref(),
+            Some("2024-03-01T09:30:00")
+        );
+        assert_eq!(plate.plate_acquisitions[0].well_sample_refs, ["WellSample:0:0:0"]);
     }
 }
 

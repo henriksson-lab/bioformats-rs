@@ -155,6 +155,31 @@ fn volocity_clipping_reads_raw_synthetic_fixture() {
     let _ = std::fs::remove_file(&path);
 }
 
+/// Java: `FormatTools.pixelTypeFromBytes(bytes, false, false)` on the LZO
+/// plane size, so 4 bytes per pixel is UINT32 (not FLOAT).
+#[test]
+fn volocity_clipping_lzo_four_byte_pixels_are_uint32() {
+    let path = temp_path("lzo32.acff");
+    let pixels: Vec<u8> = (1..=8).collect(); // 2x1, 4 bytes per pixel
+    let mut data = vec![b'I', 0, 0, 0, 0];
+    data.extend_from_slice(b"FFCA");
+    for v in [0x208u32, 2, 1, 1] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    data.extend_from_slice(&[0u8; 65]);
+    // LZO1X: literal run of 8 bytes, then end-of-stream marker.
+    data.push(17 + pixels.len() as u8);
+    data.extend_from_slice(&pixels);
+    data.extend_from_slice(&[0x11, 0, 0]);
+    std::fs::write(&path, &data).unwrap();
+
+    let mut reader = VolocityClippingReader::new();
+    reader.set_id(&path).expect("fixture should open");
+    assert_eq!(reader.metadata().pixel_type, PixelType::Uint32);
+    assert_eq!(reader.open_bytes(0).unwrap(), pixels);
+    let _ = std::fs::remove_file(&path);
+}
+
 #[test]
 fn volocity_clipping_rejects_bad_magic() {
     let path = temp_path("badmagic.acff");

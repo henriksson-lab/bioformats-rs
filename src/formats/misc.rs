@@ -3608,9 +3608,15 @@ fn parse_quicktime_track(
 /// output round-trips through it directly, whereas Java-style inverted
 /// grayscale would be re-read as 3-channel RGB.
 pub struct QtWriter {
-    path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
-    planes: Vec<Vec<u8>>,
+    /// Java `out`: the mdat header is written in `set_id`, planes are
+    /// streamed by `save_bytes`, and `close` appends the moov footer.
+    out: Option<std::io::BufWriter<std::fs::File>>,
+    num_written: usize,
+    /// Java `pad`: zero bytes appended to each grayscale row.
+    pad: i32,
+    /// Java `planeSize + pad * height`: stored bytes per plane.
+    stored_plane: i64,
     /// Frames per second used for the duration / `stts` timing (default: 10).
     fps: f64,
 }
@@ -3618,9 +3624,11 @@ pub struct QtWriter {
 impl QtWriter {
     pub fn new() -> Self {
         QtWriter {
-            path: None,
             meta: None,
-            planes: Vec::new(),
+            out: None,
+            num_written: 0,
+            pad: 0,
+            stored_plane: 0,
             fps: 10.0,
         }
     }
@@ -3697,98 +3705,121 @@ impl crate::common::writer::FormatWriter for QtWriter {
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
         validate_qt_writer_metadata(meta)?;
         self.meta = Some(meta.clone());
-        self.planes.clear();
         Ok(())
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.path = Some(path.to_path_buf());
-        Ok(())
-    }
-
-    fn save_bytes(&mut self, plane_index: u32, data: &[u8]) -> Result<()> {
+        use std::io::Write;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::validate_next_plane(
-            "QuickTime",
-            meta,
-            self.planes.len(),
-            plane_index,
-            data.len(),
-        )?;
-        self.planes.push(data.to_vec());
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<()> {
-        // Nothing buffered and nothing to flush: allow idempotent close.
-        let meta = match self.meta.as_ref() {
-            Some(m) => m,
-            None => {
-                self.path = None;
-                self.planes.clear();
-                return Ok(());
-            }
-        };
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-
+        crate::formats::stack_writer::expected_plane_len("QuickTime", meta)?;
         validate_qt_writer_metadata(meta)?;
-        crate::formats::stack_writer::validate_complete("QuickTime", meta, self.planes.len())?;
-
         let width = meta.size_x as i32;
         let height = meta.size_y as i32;
         let nchannels = qt_writer_channels(meta);
-
         // pad = nChannels > 1 ? 0 : (4 - (width % 4)) % 4;  (QTWriter.setId)
-        let pad: i32 = if nchannels > 1 {
+        self.pad = if nchannels > 1 {
             0
         } else {
             (4 - (width % 4)) % 4
         };
-
         let plane_size = (width * height * nchannels as i32) as i64;
-        let stored_plane = plane_size + (pad as i64) * (height as i64);
-        let num_written = self.planes.len() as i32;
+        self.stored_plane = plane_size + (self.pad as i64) * (height as i64);
+        let stored_plane = self.stored_plane;
+        let planes = crate::formats::stack_writer::expected_plane_count("QuickTime", meta)?;
         // Total pixel bytes (Java `numBytes`).
-        let num_bytes = stored_plane * (num_written as i64);
-
-        // -- assemble the whole file in memory (Java seeks/streams via `out`) --
-        let mut out: Vec<u8> = Vec::new();
+        let num_bytes = stored_plane * planes as i64;
 
         // -- write the first header (QTWriter.setId, fresh file branch) --
         // writeAtom(8, "wide"); writeAtom(numBytes + 8, "mdat");
-        qt_write_atom(&mut out, 8, "wide");
-        qt_write_atom(&mut out, (num_bytes + 8) as i32, "mdat");
-        debug_assert_eq!(out.len(), 16);
+        let mut header = Vec::with_capacity(16);
+        qt_write_atom(&mut header, 8, "wide");
+        qt_write_atom(&mut header, (num_bytes + 8) as i32, "mdat");
+        let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+        out.write_all(&header)?;
+        self.out = Some(out);
+        self.num_written = 0;
+        Ok(())
+    }
+
+    fn save_bytes(&mut self, plane_index: u32, data: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        crate::formats::stack_writer::validate_next_plane(
+            "QuickTime",
+            meta,
+            self.num_written,
+            plane_index,
+            data.len(),
+        )?;
+        let out = self.out.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let pad = self.pad;
+        let nchannels = qt_writer_channels(meta);
+        let width = meta.size_x as usize;
+        let height = meta.size_y as usize;
+
+        // -- write the mdat pixel payload (QTWriter.saveBytes) --
+        // Java inverts single-channel pixels and pads each row to a 4-byte
+        // multiple; RGB is copied verbatim with pad == 0. Input is a full
+        // plane, so the generic x/y/w/h sub-region path collapses to a
+        // straight row copy.
+        let plane: std::borrow::Cow<'_, [u8]> = if meta.is_rgb && !meta.is_interleaved {
+            crate::common::writer::to_interleaved_samples(meta, data)?.into()
+        } else {
+            data.into()
+        };
+        let row_len = nchannels * width;
+        let mut row_buf = Vec::with_capacity(row_len + pad as usize);
+        for row in 0..height {
+            let src = &plane[row * row_len..row * row_len + row_len];
+            row_buf.clear();
+            if nchannels == 1 {
+                row_buf.extend(src.iter().map(|&b| 255u8.wrapping_sub(b)));
+            } else {
+                row_buf.extend_from_slice(src);
+            }
+            row_buf.resize(row_len + pad as usize, 0);
+            out.write_all(&row_buf)?;
+        }
+        self.num_written += 1;
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        use std::io::Write;
+        // Nothing opened and nothing to flush: allow idempotent close.
+        let meta = match self.meta.take() {
+            Some(m) => m,
+            None => {
+                self.out = None;
+                self.num_written = 0;
+                return Ok(());
+            }
+        };
+        if let Err(e) = crate::formats::stack_writer::validate_complete(
+            "QuickTime",
+            &meta,
+            self.num_written,
+        ) {
+            // Keep the open movie so the caller can supply missing planes.
+            self.meta = Some(meta);
+            return Err(e);
+        }
+        let mut file = self.out.take().ok_or(BioFormatsError::NotInitialized)?;
+        let num_written_planes = std::mem::take(&mut self.num_written);
+
+        let width = meta.size_x as i32;
+        let height = meta.size_y as i32;
+        let nchannels = qt_writer_channels(&meta);
+        let pad = self.pad;
+        let stored_plane = self.stored_plane;
+        let num_written = num_written_planes as i32;
 
         // Plane offsets: 16 + i * (planeSize + pad * height).  (QTWriter.setId)
         let offsets: Vec<i32> = (0..num_written)
             .map(|i| 16 + i * (stored_plane as i32))
             .collect();
 
-        // -- write the mdat pixel payload, plane by plane (QTWriter.saveBytes) --
-        // Java inverts single-channel pixels and pads each row to a 4-byte
-        // multiple; RGB is copied verbatim with pad == 0. Input is assumed to
-        // be a full interleaved plane (interleaved == true, full plane), so the
-        // generic x/y/w/h sub-region path collapses to a straight row copy.
-        let row_len = (nchannels as i32 * width) as usize;
-        for plane in &self.planes {
-            let plane = if meta.is_rgb && !meta.is_interleaved {
-                crate::common::writer::to_interleaved_samples(meta, plane)?
-            } else {
-                plane.clone()
-            };
-            for row in 0..height as usize {
-                let src = &plane[row * row_len..row * row_len + row_len];
-                if nchannels == 1 {
-                    out.extend(src.iter().map(|&b| 255u8.wrapping_sub(b)));
-                } else {
-                    out.extend_from_slice(src);
-                }
-                out.resize(out.len() + pad as usize, 0);
-            }
-        }
-        debug_assert_eq!(out.len() as i64, 16 + num_bytes);
-
+        let mut out: Vec<u8> = Vec::new();
         // -- write footer (QTWriter.writeFooter) --
         let time_scale: i32 = 1000;
         let duration: i32 = (num_written as f64 * (time_scale as f64 / self.fps)) as i32;
@@ -3995,11 +4026,8 @@ impl crate::common::writer::FormatWriter for QtWriter {
             out.extend_from_slice(&off.to_be_bytes());
         }
 
-        std::fs::write(path, &out).map_err(BioFormatsError::Io)?;
-
-        self.path = None;
-        self.meta = None;
-        self.planes.clear();
+        file.write_all(&out)?;
+        file.flush()?;
         Ok(())
     }
 

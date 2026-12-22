@@ -414,7 +414,7 @@ fn metadata_calibration(meta: &ImageMetadata) -> [Option<f64>; 2] {
     })
 }
 
-fn populate_axis(
+pub(crate) fn populate_axis(
     meta: &ImageMetadata,
     axis: char,
     size: &mut Option<f64>,

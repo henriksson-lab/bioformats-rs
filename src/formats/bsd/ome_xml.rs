@@ -1131,29 +1131,29 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
-fn xml_escape_attr(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 /// OME-XML standalone writer (`.ome` files with Base64-encoded pixel data).
+///
+/// Mirrors Java `OMEXMLWriter`: `set_id` serializes the whole metadata store
+/// (minus pixel storage) and splits it at the `Pixels` element into
+/// fragments; `save_bytes` streams each plane's `BinData` straight to disk
+/// (writing the leading fragment on plane 0); `close` writes the trailing
+/// fragment.
 pub struct OmeXmlWriter {
-    path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
-    planes: Vec<Vec<u8>>,
     ome: Option<crate::common::ome_metadata::OmeMetadata>,
+    out: Option<std::io::BufWriter<fs::File>>,
+    xml_fragments: Vec<String>,
+    planes_written: usize,
 }
 
 impl OmeXmlWriter {
     pub fn new() -> Self {
         OmeXmlWriter {
-            path: None,
             meta: None,
-            planes: Vec::new(),
             ome: None,
+            out: None,
+            xml_fragments: Vec::new(),
+            planes_written: 0,
         }
     }
 
@@ -1203,96 +1203,64 @@ impl crate::common::writer::FormatWriter for OmeXmlWriter {
 
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
         self.meta = Some(meta.clone());
-        self.planes.clear();
         Ok(())
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.path = Some(path.to_path_buf());
-        Ok(())
-    }
-
-    fn save_bytes(&mut self, plane_index: u32, data: &[u8]) -> Result<()> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::validate_next_plane(
-            "OME-XML",
-            validation_layout(meta)?.as_ref(),
-            self.planes.len(),
-            plane_index,
-            data.len(),
-        )?;
-        self.planes.push(data.to_vec());
-        Ok(())
-    }
+        crate::formats::stack_writer::expected_plane_len("OME-XML", meta)?;
+        validation_layout(meta)?;
 
-    fn close(&mut self) -> Result<()> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::validate_complete(
-            "OME-XML",
-            validation_layout(meta)?.as_ref(),
-            self.planes.len(),
-        )?;
-
+        // Java: xml = service.getOMEXML(retrieve), with BinData removed.
         let mut ome = self
             .ome
             .clone()
             .unwrap_or_else(|| crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta));
         ome.populate_pixels(meta, 0)?;
         ome.verify_minimum_populated(meta, 0)?;
-
-        // Build OME-XML with inline BinData
-        use std::fmt::Write;
-        let mut xml = String::new();
-        let _ = write!(xml, r#"<?xml version="1.0" encoding="UTF-8"?>"#);
-        let _ = write!(
-            xml,
-            r#"<OME xmlns="http://www.openmicroscopy.org/Schemas/OME/2016-06">"#
-        );
-
-        let pt_str = match meta.pixel_type {
-            PixelType::Bit => "bit",
-            PixelType::Int8 => "int8",
-            PixelType::Uint8 => "uint8",
-            PixelType::Int16 => "int16",
-            PixelType::Uint16 => "uint16",
-            PixelType::Int32 => "int32",
-            PixelType::Uint32 => "uint32",
-            PixelType::Float32 => "float",
-            PixelType::Float64 => "double",
-        };
-        let dim_order = format!("{:?}", meta.dimension_order);
-
-        // Image element
-        let img_name = ome
-            .images
-            .first()
-            .and_then(|i| i.name.as_deref())
-            .unwrap_or("Image 0");
-        let _ = write!(
-            xml,
-            r#"<Image ID="Image:0" Name="{}">"#,
-            xml_escape_attr(img_name)
-        );
-        let _ = write!(
-            xml,
-            r#"<Pixels ID="Pixels:0" DimensionOrder="{dim_order}" Type="{pt_str}" SizeX="{}" SizeY="{}" SizeZ="{}" SizeC="{}" SizeT="{}" BigEndian="{}">"#,
-            meta.size_x, meta.size_y, meta.size_z, meta.size_c, meta.size_t, !meta.is_little_endian
-        );
-
-        // Channels
-        if let Some(img) = ome.images.first() {
-            for (ci, ch) in img.channels.iter().enumerate() {
-                let _ = write!(
-                    xml,
-                    r#"<Channel ID="Channel:0:{ci}" SamplesPerPixel="{}""#,
-                    ch.samples_per_pixel
-                );
-                if let Some(name) = &ch.name {
-                    let _ = write!(xml, r#" Name="{}""#, xml_escape_attr(name));
-                }
-                xml.push_str("/>");
+        if let Some(image) = ome.images.first_mut() {
+            // Same calibration source as the automatic OME-TIFF path.
+            for (axis, size, unit) in [
+                ('X', &mut image.physical_size_x, &mut image.physical_size_x_unit),
+                ('Y', &mut image.physical_size_y, &mut image.physical_size_y_unit),
+                ('Z', &mut image.physical_size_z, &mut image.physical_size_z_unit),
+            ] {
+                let _ = crate::tiff::populate_axis(meta, axis, size, unit);
             }
+        }
+        let xml = ome.to_ome_xml(meta);
+
+        // Java OMEHandler: split the document at the end of Pixels; the
+        // serializer marks that pixel-storage slot with <MetadataOnly/>.
+        const SLOT: &str = "<MetadataOnly/>";
+        let split = xml.find(SLOT).ok_or_else(|| {
+            BioFormatsError::Format("OME-XML writer: serialized metadata has no Pixels".into())
+        })?;
+        self.xml_fragments = vec![
+            xml[..split].to_string(),
+            xml[split + SLOT.len()..].to_string(),
+        ];
+
+        let file = fs::File::create(path).map_err(BioFormatsError::Io)?;
+        self.out = Some(std::io::BufWriter::new(file));
+        self.planes_written = 0;
+        Ok(())
+    }
+
+    fn save_bytes(&mut self, plane_index: u32, data: &[u8]) -> Result<()> {
+        use std::io::Write;
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        crate::formats::stack_writer::validate_next_plane(
+            "OME-XML",
+            validation_layout(meta)?.as_ref(),
+            self.planes_written,
+            plane_index,
+            data.len(),
+        )?;
+        let out = self.out.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+
+        if plane_index == 0 {
+            out.write_all(self.xml_fragments[0].as_bytes())?;
         }
 
         let samples_per_pixel = crate::common::ome_metadata::rgb_channel_count(meta) as usize;
@@ -1300,49 +1268,50 @@ impl crate::common::writer::FormatWriter for OmeXmlWriter {
         let pixels_per_plane = meta.size_x as usize * meta.size_y as usize;
         let channel_len = pixels_per_plane * bytes_per_sample;
 
-        // BinData for each plane/sample. Java OMEXMLWriter splits RGB samples
-        // into separate BinData elements even when writer input is interleaved.
-        for plane in &self.planes {
-            if samples_per_pixel == 1 {
-                let b64 = base64_encode(plane);
-                let _ = write!(
-                    xml,
-                    r#"<BinData xmlns="http://www.openmicroscopy.org/Schemas/BinaryFile/2016-06" Length="{}" BigEndian="{}">{}</BinData>"#,
-                    plane.len(),
-                    !meta.is_little_endian,
-                    b64
-                );
-            } else {
-                for sample in 0..samples_per_pixel {
-                    let mut channel = Vec::with_capacity(channel_len);
-                    if meta.is_interleaved {
-                        for pixel in 0..pixels_per_plane {
-                            let offset = (pixel * samples_per_pixel + sample) * bytes_per_sample;
-                            channel.extend_from_slice(&plane[offset..offset + bytes_per_sample]);
-                        }
-                    } else {
-                        let offset = sample * channel_len;
-                        channel.extend_from_slice(&plane[offset..offset + channel_len]);
-                    }
-                    let b64 = base64_encode(&channel);
-                    let _ = write!(
-                        xml,
-                        r#"<BinData xmlns="http://www.openmicroscopy.org/Schemas/BinaryFile/2016-06" Length="{}" BigEndian="{}">{}</BinData>"#,
-                        channel.len(),
-                        !meta.is_little_endian,
-                        b64
-                    );
+        // Java: one BinData per sample (ImageTools.splitChannels), even when
+        // the writer input is interleaved RGB.
+        for sample in 0..samples_per_pixel {
+            let channel: std::borrow::Cow<'_, [u8]> = if samples_per_pixel == 1 {
+                std::borrow::Cow::Borrowed(data)
+            } else if meta.is_interleaved {
+                let mut channel = Vec::with_capacity(channel_len);
+                for pixel in 0..pixels_per_plane {
+                    let offset = (pixel * samples_per_pixel + sample) * bytes_per_sample;
+                    channel.extend_from_slice(&data[offset..offset + bytes_per_sample]);
                 }
-            }
+                std::borrow::Cow::Owned(channel)
+            } else {
+                let offset = sample * channel_len;
+                std::borrow::Cow::Borrowed(&data[offset..offset + channel_len])
+            };
+            write!(
+                out,
+                r#"<BinData xmlns="http://www.openmicroscopy.org/Schemas/BinaryFile/2016-06" Length="{}" BigEndian="{}">{}</BinData>"#,
+                channel.len(),
+                !meta.is_little_endian,
+                base64_encode(&channel)
+            )?;
         }
+        self.planes_written += 1;
+        Ok(())
+    }
 
-        xml.push_str("</Pixels></Image></OME>");
-
-        fs::write(path, xml.as_bytes()).map_err(BioFormatsError::Io)?;
+    fn close(&mut self) -> Result<()> {
+        use std::io::Write;
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let out = self.out.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        crate::formats::stack_writer::validate_complete(
+            "OME-XML",
+            validation_layout(meta)?.as_ref(),
+            self.planes_written,
+        )?;
+        out.write_all(self.xml_fragments[self.xml_fragments.len() - 1].as_bytes())?;
+        out.flush()?;
         self.meta = None;
-        self.path = None;
+        self.out = None;
         self.ome = None;
-        self.planes.clear();
+        self.xml_fragments.clear();
+        self.planes_written = 0;
         Ok(())
     }
 

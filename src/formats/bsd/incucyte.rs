@@ -1218,6 +1218,7 @@ impl FormatReader for IncucyteReader {
                     rows,
                     columns,
                     wells: Vec::new(),
+                    ..Default::default()
                 });
                 i
             };

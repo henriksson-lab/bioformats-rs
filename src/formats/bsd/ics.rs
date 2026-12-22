@@ -2516,17 +2516,23 @@ mod tests {
 // ---- writer -----------------------------------------------------------------
 
 pub struct IcsWriter {
-    path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
-    planes: Vec<Vec<u8>>,
+    /// Java `pixels`: the ICS2 file itself, or the ICS1 `.ids` companion.
+    pixels: Option<File>,
+    /// Java `pixelOffset`: start of plane 0 in `pixels`.
+    pixel_offset: u64,
+    /// Planes written so far (planes arrive in order, as for the other
+    /// stack writers; Java seeks to each plane's XYZTC slot the same way).
+    planes_written: usize,
 }
 
 impl IcsWriter {
     pub fn new() -> Self {
         IcsWriter {
-            path: None,
             meta: None,
-            planes: Vec::new(),
+            pixels: None,
+            pixel_offset: 0,
+            planes_written: 0,
         }
     }
 }
@@ -2664,86 +2670,29 @@ impl FormatWriter for IcsWriter {
 
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
         self.meta = Some(meta.clone());
-        self.planes.clear();
         Ok(())
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.meta
+        let meta = self
+            .meta
             .as_ref()
             .ok_or_else(|| BioFormatsError::Format("set_metadata first".into()))?;
-        self.path = Some(path.to_path_buf());
-        self.planes.clear();
-        Ok(())
-    }
-
-    fn save_bytes(&mut self, idx: u32, data: &[u8]) -> Result<()> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::validate_next_plane(
-            "ICS",
-            meta,
-            self.planes.len(),
-            idx,
-            data.len(),
-        )?;
-        let plane = if meta.is_rgb && !meta.is_interleaved && meta.size_c > 1 {
-            let channels = meta.size_c as usize;
-            let bps = meta.pixel_type.bytes_per_sample();
-            let plane_bytes = data.len() / channels;
-            let mut interleaved = vec![0; data.len()];
-            for (pixel, dst) in interleaved.chunks_exact_mut(channels * bps).enumerate() {
-                for (c, value) in dst.chunks_exact_mut(bps).enumerate() {
-                    let src = c * plane_bytes + pixel * bps;
-                    value.copy_from_slice(&data[src..src + bps]);
-                    if !meta.is_little_endian {
-                        value.reverse();
-                    }
-                }
-            }
-            interleaved
-        } else {
-            bytes_as_little_endian(meta, data)
-        };
-        self.planes.push(plane);
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<()> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let _path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::validate_complete("ICS", meta, self.planes.len())?;
-        let meta = self.meta.take().ok_or(BioFormatsError::NotInitialized)?;
-        let path = self.path.take().ok_or(BioFormatsError::NotInitialized)?;
+        crate::formats::stack_writer::expected_plane_len("ICS", meta)?;
         let write_ics1_pair = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("ids"))
             .unwrap_or(false);
         let metadata_path = if write_ics1_pair {
-            ics_metadata_path_for_ids(&path)
+            ics_metadata_path_for_ids(path)
         } else {
-            path.clone()
+            path.to_path_buf()
         };
 
-        // Write ICS2 as one .ics file, or Java-style ICS1 as .ics metadata
-        // plus a sibling .ids pixel file when the requested path ends in .ids.
-        let open = |p: &Path| {
-            File::options()
-                .create(true)
-                .write(true)
-                .truncate(false)
-                .open(p)
-        };
-        let mut f = open(&metadata_path)?;
-        let mut pixel_file = if write_ics1_pair {
-            Some(open(&path)?)
-        } else {
-            None
-        };
-        f.set_len(0)?;
-        if let Some(raw) = &pixel_file {
-            raw.set_len(0)?;
-        }
+        // Java setId(): write the header up front; an ICS1 request writes
+        // .ics metadata plus a sibling .ids pixel file.
+        let mut f = File::create(&metadata_path)?;
 
         let bps = meta.pixel_type.bytes_per_sample() * 8;
         let (format_str, sign_str) = match meta.pixel_type {
@@ -2823,25 +2772,72 @@ impl FormatWriter for IcsWriter {
         // reason. The leading `ics_version\t2.0\r\n` line stays CRLF because the v2
         // probe reads a fixed 17 bytes and needs that line to be exactly 17 long.
         writeln!(f, "end").map_err(BioFormatsError::Io)?;
-        let mut output_planes = vec![None; self.planes.len()];
-        for (input_index, plane) in self.planes.iter().enumerate() {
-            let (z, c, t) = ics_plane_coords(&meta, input_index as u32);
-            let output_index = ics_xyztc_index(&meta, z, c, t);
-            if output_index < output_planes.len() {
-                output_planes[output_index] = Some(plane);
+
+        // Java: pixelOffset = out.getFilePointer() (ICS2) or 0 (.ids).
+        let (pixels, pixel_offset) = if write_ics1_pair {
+            (File::create(path)?, 0)
+        } else {
+            let offset = f.stream_position()?;
+            (f, offset)
+        };
+        self.pixels = Some(pixels);
+        self.pixel_offset = pixel_offset;
+        self.planes_written = 0;
+        Ok(())
+    }
+
+    fn save_bytes(&mut self, idx: u32, data: &[u8]) -> Result<()> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        crate::formats::stack_writer::validate_next_plane(
+            "ICS",
+            meta,
+            self.planes_written,
+            idx,
+            data.len(),
+        )?;
+        let plane_size = data.len();
+        let pixels = self.pixels.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+
+        // Java: realIndex = getIndex(outputOrder="XYZTC", getZCTCoords(order, no)).
+        let (z, c, t) = ics_plane_coords(meta, idx);
+        let real_index = ics_xyztc_index(meta, z, c, t);
+
+        let plane = if meta.is_rgb && !meta.is_interleaved && meta.size_c > 1 {
+            let channels = meta.size_c as usize;
+            let bps = meta.pixel_type.bytes_per_sample();
+            let plane_bytes = data.len() / channels;
+            let mut interleaved = vec![0; data.len()];
+            for (pixel, dst) in interleaved.chunks_exact_mut(channels * bps).enumerate() {
+                for (c, value) in dst.chunks_exact_mut(bps).enumerate() {
+                    let src = c * plane_bytes + pixel * bps;
+                    value.copy_from_slice(&data[src..src + bps]);
+                    if !meta.is_little_endian {
+                        value.reverse();
+                    }
+                }
             }
+            interleaved
+        } else {
+            bytes_as_little_endian(meta, data)
+        };
+        pixels.seek(SeekFrom::Start(
+            self.pixel_offset + real_index as u64 * plane_size as u64,
+        ))?;
+        pixels.write_all(&plane)?;
+        self.planes_written += 1;
+        Ok(())
+    }
+
+    fn close(&mut self) -> Result<()> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if self.pixels.is_none() {
+            return Err(BioFormatsError::NotInitialized);
         }
-        for plane in output_planes {
-            let plane = plane.ok_or_else(|| {
-                BioFormatsError::Format("ICS writer: internal plane reordering gap".into())
-            })?;
-            if let Some(pixel_file) = pixel_file.as_mut() {
-                pixel_file.write_all(plane).map_err(BioFormatsError::Io)?;
-            } else {
-                f.write_all(plane).map_err(BioFormatsError::Io)?;
-            }
-        }
-        self.planes.clear();
+        crate::formats::stack_writer::validate_complete("ICS", meta, self.planes_written)?;
+        self.meta = None;
+        self.pixels = None;
+        self.pixel_offset = 0;
+        self.planes_written = 0;
         Ok(())
     }
 

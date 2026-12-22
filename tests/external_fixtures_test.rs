@@ -492,9 +492,11 @@ fn external_nd2_zenodo_vpa002_opens_and_reads_first_plane() {
         .unwrap_or_else(|err| panic!("failed to open {}: {err}", path.display()));
     let meta = reader.metadata().clone();
     assert_eq!(reader.series_count(), 1, "wrong series count");
-    assert_eq!(meta.size_x, 5570, "wrong width for {}", path.display());
-    assert_eq!(meta.size_y, 5570, "wrong height for {}", path.display());
-    assert_eq!(meta.size_c, 1, "wrong channel count for {}", path.display());
+    assert_eq!(meta.size_x, 1608, "wrong width for {}", path.display());
+    assert_eq!(meta.size_y, 1608, "wrong height for {}", path.display());
+    // Java 9.0 reports 4 channels whose planes are the first third of the
+    // 12-component interleaved buffer; Rust exposes all 12 components.
+    assert_eq!(meta.size_c, 12, "wrong channel count for {}", path.display());
     assert_eq!(meta.size_z, 1, "wrong Z count for {}", path.display());
     assert_eq!(meta.size_t, 1, "wrong T count for {}", path.display());
     assert_eq!(
@@ -511,7 +513,7 @@ fn external_nd2_zenodo_vpa002_opens_and_reads_first_plane() {
     );
     assert_eq!(
         meta.image_count,
-        1,
+        12,
         "wrong plane count for {}",
         path.display()
     );
@@ -533,14 +535,14 @@ fn external_nd2_zenodo_vpa002_opens_and_reads_first_plane() {
     });
     assert_eq!(
         plane.len(),
-        31_024_900,
+        1608 * 1608,
         "wrong first VPA002 plane byte length for {}",
         path.display()
     );
     let actual_hash = fnv1a64(&plane);
     assert_eq!(
         actual_hash,
-        0x1988_df00_f399_bb10,
+        0x432d_90b5_b257_0299,
         "wrong first VPA002 plane hash for {}: {actual_hash:#018x}",
         path.display()
     );

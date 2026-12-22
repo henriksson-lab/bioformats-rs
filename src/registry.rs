@@ -451,7 +451,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     #[cfg(feature = "gpl")]
     {
         if has_wpi_extension(path) {
-            let mut r = boxed_reader(crate::formats::extended::YokogawaReader::new());
+            let mut r = boxed_reader(crate::formats::extended::CV7000Reader::new());
             set_reader_id(&mut r, path, &options, metadata_options)?;
             return Ok(r);
         }
@@ -880,7 +880,7 @@ pub(crate) fn detect_reader_without_set_id(path: &Path) -> Result<Box<dyn Format
 
     #[cfg(feature = "gpl")]
     if has_wpi_extension(path) {
-        return Ok(boxed_reader(crate::formats::extended::YokogawaReader::new()));
+        return Ok(boxed_reader(crate::formats::extended::CV7000Reader::new()));
     }
 
     #[cfg(feature = "gpl")]
@@ -1061,7 +1061,7 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                     crate::formats::gpl::camera2::NikonReader::new(),
                 ));
             }
-            readers.push(boxed_reader(crate::formats::extended::DngReader::new()));
+            readers.push(boxed_reader(crate::formats::extended::DNGReader::new()));
             readers
         }
         #[cfg(feature = "gpl")]
@@ -1265,7 +1265,7 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                     ));
                 }
                 if tiff_first_ifd_matches_dng(path) {
-                    readers.push(boxed_reader(crate::formats::extended::DngReader::new()));
+                    readers.push(boxed_reader(crate::formats::extended::DNGReader::new()));
                 }
                 if let Some(software) = software.as_deref() {
                     if software.starts_with("PerkinElmer-QPI") {
@@ -2166,7 +2166,7 @@ mod tests {
         write_minimal_dng_cfa_tiff(&path);
 
         assert!(super::tiff_first_ifd_matches_dng(&path));
-        let mut direct = crate::formats::extended::DngReader::new();
+        let mut direct = crate::formats::extended::DNGReader::new();
         direct.set_id(&path).expect("direct DNG reader failed");
         assert!(matches!(
             direct.metadata().series_metadata.get("format"),
@@ -3193,7 +3193,7 @@ mod tests {
                 "Volocity MVD2 native Metakit decoding is unsupported",
             ),
             ("sample.cif", "FlowSight CIF is not TIFF-like"),
-            // NOTE: LOF (Leica) is no longer a stub — LofReader is a real
+            // NOTE: LOF (Leica) is no longer a stub — LOFReader is a real
             // reader now; it rejects fake data with its own header error.
             // NOTE: OIR and ACFF (Volocity clipping) are no longer stubs —
             // OirReader and VolocityClippingReader are now real readers. They
@@ -3213,14 +3213,10 @@ mod tests {
                 "EPS: not a PostScript file and no embedded TIFF preview found",
             ),
             ("sample.1sc", "Bio-Rad GEL file is too short"),
-            (
-                "sample.obf",
-                "Imspector OBF/MSR native stack decoding is unsupported",
-            ),
-            (
-                "sample.msr",
-                "Imspector OBF/MSR native stack decoding is unsupported",
-            ),
+            // OMAS_BF data goes to OBFReader (Java ImspectorReader only reads
+            // CDataStack .msr files).
+            ("sample.obf", "OBF file has no stacks"),
+            ("sample.msr", "OBF file has no stacks"),
             ("sample.vms", "Not a Hamamatsu VMS/VMU text index file"),
             ("sample.vmu", "Not a Hamamatsu VMS/VMU text index file"),
             (
@@ -3342,7 +3338,7 @@ mod tests {
 
     #[cfg(feature = "gpl")]
     #[test]
-    fn imspector_magic_rejects_without_fake_metadata() {
+    fn obf_magic_routes_to_obf_reader_and_rejects_without_fake_metadata() {
         let path = temp_path("magic_imspector.obf");
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"OMAS_BF\n");
@@ -3353,13 +3349,14 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
 
         let err = match ImageReader::open(&path) {
-            Ok(_) => panic!("Imspector magic placeholder opened fake data"),
+            Ok(_) => panic!("OBF magic placeholder opened fake data"),
             Err(err) => err,
         };
 
+        // As in Java, OMAS_BF files are OBFReader's, not ImspectorReader's.
         assert!(
-            matches!(err, BioFormatsError::UnsupportedFormat(ref message) if message.contains("Imspector OBF/MSR native stack decoding is unsupported")),
-            "expected unsupported Imspector message, got {err:?}"
+            matches!(err, BioFormatsError::Format(ref message) if message.contains("OBF file has no stacks")),
+            "expected OBF rejection, got {err:?}"
         );
         let _ = std::fs::remove_file(path);
     }

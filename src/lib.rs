@@ -54,7 +54,8 @@ pub use crate::common::compressed::{
 pub use crate::common::ome_metadata::{
     create_lsid, OmeAnnotation, OmeChannel, OmeDataset, OmeDetector, OmeDichroic, OmeExperiment,
     OmeExperimenter, OmeFilter, OmeImage, OmeInstrument, OmeLightPath, OmeLightSource, OmeMetadata,
-    OmeObjective, OmePlane, OmePlate, OmeROI, OmeScreen, OmeShape, OmeWell, OmeWellSample,
+    OmeObjective, OmePlane, OmePlate, OmePlateAcquisition, OmeROI, OmeScreen, OmeShape, OmeWell,
+    OmeWellSample,
 };
 pub use crate::common::writer::FormatWriter;
 pub use crate::memoizer::Memoizer;

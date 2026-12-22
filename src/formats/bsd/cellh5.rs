@@ -1246,6 +1246,7 @@ impl FormatReader for CellH5Reader {
                     position_y: None,
                 }],
             }],
+            ..Default::default()
         });
 
         ome.rois.extend(first.rois.clone());

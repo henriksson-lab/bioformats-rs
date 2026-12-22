@@ -235,9 +235,10 @@ fn avi_writer_rejects_unrepresentable_riff_sizes_before_creating_file() {
     let _ = std::fs::remove_file(&path);
     let mut writer = bioformats::formats::bsd::avi::AviWriter::new();
     writer.set_metadata(&meta).unwrap();
-    writer.set_id(&path).unwrap();
+    // The header is written in set_id (frames stream after it), so the
+    // layout is validated there, before the file is created.
     let err = writer
-        .close()
+        .set_id(&path)
         .expect_err("oversized AVI dimensions should be rejected");
 
     assert!(matches!(

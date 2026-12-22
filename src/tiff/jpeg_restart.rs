@@ -656,6 +656,18 @@ impl JpegRestartIndex {
         h: u32,
         color: JpegColor,
     ) -> Option<Result<DecodedBand>> {
+        let (band_y0, band_height, scan_from, scan_to) = self.band(y, h)?;
+        if scan_to > jpeg.len() {
+            return None;
+        }
+        Some(self.decode_scan(&jpeg[scan_from..scan_to], band_y0, band_height, color))
+    }
+
+    /// The MCU-row band covering `[y, y+h)` and the byte range
+    /// `[scan_from, scan_to)` of the JPEG holding its restart intervals:
+    /// `(band_y0, band_height, scan_from, scan_to)`. `None` when windowing is
+    /// not possible (see [`Self::decode_rows`]).
+    fn band(&self, y: u32, h: u32) -> Option<(u32, u32, usize, usize)> {
         if h == 0 {
             return None;
         }
@@ -725,11 +737,21 @@ impl JpegRestartIndex {
         } else {
             self.scan_end
         };
-        if scan_from > scan_to || scan_to > jpeg.len() {
+        if scan_from > scan_to {
             return None;
         }
-        let scan = &jpeg[scan_from..scan_to];
+        Some((band_y0, band_height, scan_from, scan_to))
+    }
 
+    /// Decode the restart intervals `scan` (see [`Self::band`]) as the band of
+    /// `band_height` rows starting at `band_y0`.
+    fn decode_scan(
+        &self,
+        scan: &[u8],
+        band_y0: u32,
+        band_height: u32,
+        color: JpegColor,
+    ) -> Result<DecodedBand> {
         let mut synthetic = self.header.clone();
         let hb = (band_height as u16).to_be_bytes();
         synthetic[self.sof_height_offset] = hb[0];
@@ -764,29 +786,30 @@ impl JpegRestartIndex {
         synthetic.push(0xFF);
         synthetic.push(0xD9);
 
-        Some(
-            decompress_jpeg_color(&synthetic, color).map(|pixels| DecodedBand {
-                pixels,
-                band_x0: 0,
-                band_width: self.width,
-                band_y0,
-                band_height,
-            }),
-        )
+        decompress_jpeg_color(&synthetic, color).map(|pixels| DecodedBand {
+            pixels,
+            band_x0: 0,
+            band_width: self.width,
+            band_y0,
+            band_height,
+        })
     }
 
-    /// Decode a row band using the JPEG stream's default color transform.
-    ///
-    /// This keeps non-TIFF callers from depending on the private TIFF
-    /// compression module while reusing the same restart-windowing machinery.
+    /// [`Self::decode_rows`] (default color transform) for a JPEG stored at offset 0 of
+    /// `reader`: only the restart intervals covering `[y, y+h)` are read, so a
+    /// windowed region read never loads the whole compressed stream.
     #[cfg(feature = "gpl")]
-    pub(crate) fn decode_rows_default(
+    pub(crate) fn decode_rows_default_from<R: Read + Seek>(
         &self,
-        jpeg: &[u8],
+        reader: &mut R,
         y: u32,
         h: u32,
     ) -> Option<Result<DecodedBand>> {
-        self.decode_rows(jpeg, y, h, JpegColor::Default)
+        let (band_y0, band_height, scan_from, scan_to) = self.band(y, h)?;
+        Some(
+            read_at(reader, scan_from as u64, scan_to - scan_from)
+                .and_then(|scan| self.decode_scan(&scan, band_y0, band_height, JpegColor::Default)),
+        )
     }
 }
 

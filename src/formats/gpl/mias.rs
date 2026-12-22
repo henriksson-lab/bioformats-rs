@@ -1069,6 +1069,7 @@ fn add_cellworx_spw_metadata(ome: &mut OmeMetadata, reader: &CellWorxReader) {
         rows: rows as u32,
         columns: cols as u32,
         wells,
+        ..Default::default()
     });
 }
 
@@ -1227,6 +1228,7 @@ fn add_mias_spw_metadata(ome: &mut OmeMetadata, reader: &MiasReader) {
         rows,
         columns: well_columns,
         wells,
+        ..Default::default()
     });
 }
 

@@ -372,12 +372,11 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
 /// `CustomData|AcqTimesCache` block carries one `double` per image plane as an
 /// undelimited stream of milliseconds at the *end* of the block, which are
 /// divided by 1000 to obtain seconds and stored in `tsT`. Java seeks to
-/// `fp + (len - imageCount*8)` where `fp = helper + 24` (after the 12-byte name
-/// length / data length header plus the 12-byte block-type peek) and
-/// `len = nameLength + dataLength`. Re-expressed with the fields available here
-/// (`data_offset = chunkStart + 16 + nameLength`), the tail begins at
-/// `data_offset + data_length + 8 - imageCount*8`; the trailing `+8` faithfully
-/// reproduces Java's `helper+24` versus block-end (`helper+12+len`) offset quirk.
+/// `fp + (len - imageCount*8)` where `fp = helper + 12`, `helper` being the
+/// position just past the 4-byte chunk magic (so `fp` is the name start,
+/// `chunkStart + 16`), and `len = nameLength + dataLength`. Re-expressed with
+/// `data_offset = chunkStart + 16 + nameLength`, the tail begins at
+/// `data_offset + data_length - imageCount*8`, i.e. the last imageCount doubles.
 fn read_acq_times_cache(
     f: &mut BufReader<File>,
     chunk: &Nd2Chunk,
@@ -390,7 +389,6 @@ fn read_acq_times_cache(
     let tail_start = chunk
         .data_offset
         .saturating_add(chunk.data_length)
-        .saturating_add(8)
         .saturating_sub(timestamp_bytes);
     let file_len = f.get_ref().metadata()?.len();
     if tail_start >= file_len || tail_start + timestamp_bytes > file_len {
@@ -6098,6 +6096,47 @@ impl FormatReader for Nd2Reader {
         crop_full_plane("ND2", &full, meta, spp, x, y, w, h)
     }
 
+    /// ND2Reader.get8BitLookupTable / get16BitLookupTable (java:181-236).
+    /// Java selects `colors[lastChannel]` with `lastChannel = split ? no % sizeC
+    /// : 0` set by the preceding openBytes(no); here the plane is explicit.
+    fn lookup_table(
+        &mut self,
+        plane_index: u32,
+    ) -> Result<Option<crate::common::metadata::LookupTable>> {
+        let meta = self.current_meta_checked(plane_index)?;
+        let bpp = meta.pixel_type.bytes_per_sample();
+        let last_channel = if self.split_channels {
+            (plane_index % meta.size_c.max(1)) as usize
+        } else {
+            0
+        };
+        if (bpp != 1 && bpp != 2) || !meta.is_indexed || last_channel >= self.colors.len() {
+            return Ok(None);
+        }
+        let color = self.colors[last_channel];
+        if color == 0 {
+            return Ok(None);
+        }
+        let red_max = (color & 0xff) as f64;
+        let green_max = ((color & 0xff00) >> 8) as f64;
+        let blue_max = ((color & 0xff0000) >> 16) as f64;
+        let len = if bpp == 1 { 256 } else { 65536 };
+        let mut lut = crate::common::metadata::LookupTable {
+            red: vec![0; len],
+            green: vec![0; len],
+            blue: vec![0; len],
+        };
+        for i in 0..len {
+            // 16-bit: *Max values are from 0-255; Java's scale i/255.0 maps
+            // them onto 0-65535. Java's (byte)/(short) casts truncate.
+            let scale = i as f64 / 255.0;
+            lut.red[i] = (red_max * scale) as i32 as u16;
+            lut.green[i] = (green_max * scale) as i32 as u16;
+            lut.blue[i] = (blue_max * scale) as i32 as u16;
+        }
+        Ok(Some(lut))
+    }
+
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self
             .meta
@@ -6251,6 +6290,8 @@ impl FormatReader for Nd2Reader {
 
             img.instrument_ref = Some(0);
             img.objective_ref = Some(0);
+            // ObjectiveSettings RefractiveIndex (ND2Reader.java:2603-2608).
+            img.objective_settings_refractive_index = self.refractive_index;
 
             // Channel names, emission wavelengths and colors. The effective channel
             // count is the per-series channel count.
@@ -6306,114 +6347,108 @@ impl FormatReader for Nd2Reader {
                 }
             }
 
-            // Per-position stage coordinates for this series. Java indexes posX/Y/Z
-            // by acquisition position; here each split series is one XY position, so
-            // the series index selects the position (falling back to index 0 when a
-            // single list applies to all planes).
+            // Plane DeltaT / ExposureTime / Position (ND2Reader.populateMetadataStore
+            // java:2394-2468), per plane n of series i via getZCTCoords(n).
             let series_count = self.meta.len().max(1);
-            let pos_index = |list: &[f64]| -> Option<f64> {
-                if list.is_empty() {
-                    None
-                } else if list.len() == series_count {
-                    list.get(series).copied()
-                } else {
-                    list.first().copied()
-                }
-            };
-            let plane_pos_x = pos_index(&self.pos_x);
-            let plane_pos_y = pos_index(&self.pos_y);
-            let plane_pos_z_value = pos_index(&self.pos_z);
-            // A single shared exposure time applies to every plane (Java: index 0
-            // when exposureTime.size() == 1, populateMetadataStore:2423-2426).
-            let shared_exposure = (self.exposure_time.len() == 1)
-                .then(|| self.exposure_time[0])
-                .filter(|t| *t > 0.0);
-
-            // The CustomData|AcqTimesCache stream is the authoritative per-plane
-            // DeltaT when it covers every global plane (Java: tsT, used directly as
-            // stampIndex = n when tsT.size() == getImageCount()).
-            let ts_t_global = (self.ts_t.len() == self.image_chunks.len() && !self.ts_t.is_empty())
-                .then_some(self.ts_t.as_slice());
-
-            if self.plane_delta_t.iter().any(Option::is_some)
-                || self.plane_position_z.iter().any(Option::is_some)
-                || ts_t_global.is_some()
-                || plane_pos_x.is_some()
-                || plane_pos_y.is_some()
-                || plane_pos_z_value.is_some()
-                || !self.exposure_time.is_empty()
-            {
-                // Java split mode exposes one logical plane per channel while one
-                // ImageDataSeq chunk stores the interleaved channels for a Z/T plane.
-                let effective_c = if self.split_channels {
-                    meta.size_c.max(1)
-                } else {
-                    1
+            let size_z = meta.size_z.max(1);
+            let size_c = meta.size_c.max(1);
+            let size_t = meta.size_t.max(1);
+            let image_count = meta.image_count;
+            let split = self.split_channels;
+            let order = meta.dimension_order;
+            // FormatTools.getIndex(order, sizeZ, sizeC, sizeT, z, c, t) adapter.
+            let get_index = |z: u32, c: u32, t: u32| -> u32 {
+                let (sizes, vals) = match order {
+                    DimensionOrder::XYZCT => ([size_z, size_c], [z, c, t]),
+                    DimensionOrder::XYZTC => ([size_z, size_t], [z, t, c]),
+                    DimensionOrder::XYCZT => ([size_c, size_z], [c, z, t]),
+                    DimensionOrder::XYCTZ => ([size_c, size_t], [c, t, z]),
+                    DimensionOrder::XYTCZ => ([size_t, size_c], [t, c, z]),
+                    DimensionOrder::XYTZC => ([size_t, size_z], [t, z, c]),
                 };
-                let plane_offset = self.series_plane_offsets.get(series).copied().unwrap_or(0);
-                let source_planes = self.series_source_planes.get(series);
-                img.planes = (0..meta.image_count)
-                    .map(|i| {
-                        let c = i % effective_c;
-                        let z = (i / effective_c) % meta.size_z.max(1);
-                        let t = i / (effective_c * meta.size_z.max(1));
-                        let source_plane = source_planes
-                            .and_then(|planes| {
-                                planes
-                                    .get(if self.split_channels {
-                                        (i / effective_c) as usize
-                                    } else {
-                                        i as usize
-                                    })
-                                    .copied()
-                            })
-                            .unwrap_or_else(|| {
-                                plane_offset
-                                    + if self.split_channels {
-                                        (i / effective_c) as usize
-                                    } else {
-                                        i as usize
-                                    }
-                            });
-                        // Per-channel exposure when the list matches sizeC, else the
-                        // shared single value (ND2Reader:2419-2430).
-                        let exposure_time = if self.exposure_time.len() == meta.size_c as usize {
-                            self.exposure_time
-                                .get((i % meta.size_c.max(1)) as usize)
-                                .copied()
-                                .filter(|t| *t > 0.0)
-                        } else {
-                            shared_exposure
-                        };
-                        let position_z = self
-                            .plane_position_z
-                            .get(source_plane)
-                            .copied()
-                            .flatten()
-                            .or(plane_pos_z_value);
-                        OmePlane {
-                            the_z: z,
-                            the_c: c,
-                            the_t: t,
-                            delta_t: ts_t_global
-                                .and_then(|ts| ts.get(source_plane).copied())
-                                .or_else(|| {
-                                    self.plane_delta_t.get(source_plane).copied().flatten()
-                                }),
-                            position_x: plane_pos_x,
-                            position_y: plane_pos_y,
-                            position_z,
-                            // ND2Reader.java:1558/1569/1580 and ND2Handler.java:515/520/525:
-                            // new Length(number, UNITS.MICROMETER)
-                            position_x_unit: plane_pos_x.map(|_| "µm".to_string()),
-                            position_y_unit: plane_pos_y.map(|_| "µm".to_string()),
-                            position_z_unit: position_z.map(|_| "µm".to_string()),
-                            exposure_time,
-                        }
-                    })
-                    .collect();
-            }
+                vals[0] + sizes[0] * (vals[1] + sizes[1] * vals[2])
+            };
+            let zc_planes = image_count / ((if split { size_c } else { 1 }) * size_t);
+            let plane_offset = self.series_plane_offsets.get(series).copied().unwrap_or(0);
+            let source_planes = self.series_source_planes.get(series);
+            let frame_of = |n: u32| -> usize {
+                let frame = if split { (n / size_c) as usize } else { n as usize };
+                source_planes
+                    .and_then(|planes| planes.get(frame).copied())
+                    .unwrap_or(plane_offset + frame)
+            };
+            let mut planes = Vec::with_capacity(image_count as usize);
+            for n in 0..image_count {
+                let (z, c, t) = crate::common::ome_metadata::zct_coords_from_order(
+                    order, size_z, size_c, size_t, n,
+                );
+                let mut plane = OmePlane {
+                    the_z: z,
+                    the_c: c,
+                    the_t: t,
+                    ..Default::default()
+                };
+                if !self.ts_t.is_empty() {
+                    let mut stamp_index = z as usize;
+                    if !split || series_count == 1 {
+                        stamp_index = get_index(z, if !split { c } else { 0 }, 0) as usize;
+                    }
+                    stamp_index += (t as usize * series_count + series) * zc_planes as usize;
+                    if self.ts_t.len() == image_count as usize {
+                        stamp_index = n as usize;
+                    } else if self.ts_t.len() == size_z as usize {
+                        stamp_index = z as usize;
+                    } else if self.ts_t.len() == (size_z * size_t) as usize {
+                        stamp_index = (n / size_c) as usize;
+                    }
+                    if let Some(&stamp) = self.ts_t.get(stamp_index) {
+                        plane.delta_t = Some(stamp);
+                    }
 
+                    let len = self.exposure_time.len();
+                    let mut index = series * size_c as usize + c as usize;
+                    if len >= size_c as usize && len < size_c as usize * series_count {
+                        index = c as usize;
+                    } else if len == 1 {
+                        // if exposure times are the same for all channels,
+                        // then sometimes only one value is stored
+                        index = 0;
+                    }
+                    plane.exposure_time = self.exposure_time.get(index).copied();
+                }
+
+                let mut index = z as usize + (t as usize * series_count + series) * zc_planes as usize;
+                // posX is the handler's (possibly empty) list, never null here.
+                if index >= self.pos_x.len() {
+                    index = series;
+                }
+                if let Some(&x) = self.pos_x.get(index) {
+                    plane.position_x = Some(x);
+                }
+                if let Some(&y) = self.pos_y.get(index) {
+                    plane.position_y = Some(y);
+                }
+                if let Some(&pz) = self.pos_z.get(index) {
+                    plane.position_z = Some(pz);
+                }
+
+                // Rust-only fallback, kept where Java's sources give nothing: the
+                // per-plane ImageMetadataSeq / old-JP2 text timestamps and Z.
+                let source_plane = frame_of(n);
+                if plane.delta_t.is_none() {
+                    plane.delta_t = self.plane_delta_t.get(source_plane).copied().flatten();
+                }
+                if plane.position_z.is_none() {
+                    plane.position_z = self.plane_position_z.get(source_plane).copied().flatten();
+                }
+                // ND2Reader.java:1558/1569/1580 and ND2Handler.java:515/520/525:
+                // new Length(number, UNITS.MICROMETER)
+                plane.position_x_unit = plane.position_x.map(|_| "µm".to_string());
+                plane.position_y_unit = plane.position_y.map(|_| "µm".to_string());
+                plane.position_z_unit = plane.position_z.map(|_| "µm".to_string());
+                planes.push(plane);
+            }
+            img.planes = planes;
             ome.images.push(img);
         }
 
@@ -7217,5 +7252,89 @@ mod tests {
         assert_eq!(encoding, "chunk_table_le32_per_chunk_zlib");
         assert_eq!(payload_offset, 0);
         assert_eq!(decode_nd2_frame_payload(&frame, 2).unwrap(), vec![17, 23]);
+    }
+
+    #[test]
+    fn nd2_acq_times_cache_reads_last_image_count_doubles() {
+        // ND2Reader java:1790-1795 seeks to fp + (nameLength + dataLength -
+        // imageCount*8) with fp the name start: the payload's last doubles.
+        let path = temp_nd2_path("acqtimes.nd2");
+        let name = "CustomData|AcqTimesCache!";
+        let mut payload = Vec::new();
+        for ms in [111.0f64, 1000.0, 2500.0] {
+            payload.extend_from_slice(&ms.to_le_bytes());
+        }
+        let file = nd2_chunk(name, &payload);
+        std::fs::write(&path, &file).unwrap();
+        let chunk = Nd2Chunk {
+            name: name.into(),
+            block_offset: 0,
+            data_offset: (16 + name.len()) as u64,
+            data_length: payload.len() as u64,
+        };
+        let mut f = BufReader::new(File::open(&path).unwrap());
+        let ts = read_acq_times_cache(&mut f, &chunk, 2).unwrap();
+        assert_eq!(ts, vec![1.0, 2.5]);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    fn plane_reader(order: DimensionOrder, z: u32, c: u32, t: u32, split: bool) -> Nd2Reader {
+        let mut reader = Nd2Reader::new();
+        reader.meta.push(ImageMetadata {
+            size_x: 2,
+            size_y: 2,
+            size_z: z,
+            size_c: c,
+            size_t: t,
+            image_count: z * c * t,
+            dimension_order: order,
+            pixel_type: PixelType::Uint16,
+            is_indexed: true,
+            ..Default::default()
+        });
+        reader.split_channels = split;
+        reader
+    }
+
+    #[test]
+    fn nd2_ome_planes_follow_dimension_order_and_java_stamp_index() {
+        // Unsplit XYCTZ (old JP2 style): getZCTCoords must alternate C.
+        let mut reader = plane_reader(DimensionOrder::XYCTZ, 1, 2, 3, false);
+        reader.pos_z = vec![7.0];
+        let ome = reader.ome_metadata().unwrap();
+        let planes = &ome.images[0].planes;
+        let zct: Vec<_> = planes.iter().map(|p| (p.the_z, p.the_c, p.the_t)).collect();
+        assert_eq!(
+            zct,
+            vec![(0, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1), (0, 0, 2), (0, 1, 2)]
+        );
+        // posX empty ⇒ index reset to the series (java:2445), so posZ[0].
+        assert!(planes.iter().all(|p| p.position_z == Some(7.0)));
+
+        // Split XYCZT, tsT per stored frame (Z*T): stampIndex = n / sizeC; a
+        // single exposure time applies to every plane.
+        let mut reader = plane_reader(DimensionOrder::XYCZT, 2, 2, 2, true);
+        reader.ts_t = vec![0.5, 1.5, 2.5, 3.5];
+        reader.exposure_time = vec![0.2];
+        let ome = reader.ome_metadata().unwrap();
+        let planes = &ome.images[0].planes;
+        let dt: Vec<_> = planes.iter().map(|p| p.delta_t.unwrap()).collect();
+        assert_eq!(dt, vec![0.5, 0.5, 1.5, 1.5, 2.5, 2.5, 3.5, 3.5]);
+        assert!(planes.iter().all(|p| p.exposure_time == Some(0.2)));
+    }
+
+    #[test]
+    fn nd2_lookup_table_uses_channel_color_like_java() {
+        let mut reader = plane_reader(DimensionOrder::XYCZT, 1, 2, 1, true);
+        // BGR-packed colors: channel 0 pure red, channel 1 black (no LUT).
+        reader.colors = vec![0x0000ff, 0];
+        let lut = reader.lookup_table(0).unwrap().expect("16-bit LUT");
+        assert_eq!(lut.red.len(), 65536);
+        assert_eq!(lut.red[255], 255);
+        assert_eq!(lut.red[65535], 65535);
+        assert_eq!(lut.green[65535], 0);
+        assert!(reader.lookup_table(1).unwrap().is_none());
+        reader.meta[0].is_indexed = false;
+        assert!(reader.lookup_table(0).unwrap().is_none());
     }
 }

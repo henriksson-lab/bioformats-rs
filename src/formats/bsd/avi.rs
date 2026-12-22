@@ -1317,18 +1317,22 @@ impl FormatReader for AviReader {
 ///
 /// Supports 8-bit grayscale and 24-bit RGB. Each plane becomes one frame.
 pub struct AviWriter {
-    path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
-    planes: Vec<Vec<u8>>,
+    /// Open output; the header is written in `set_id` and frames are
+    /// streamed in `save_bytes`, as Java AVIWriter does.
+    out: Option<BufWriter<File>>,
+    layout: Option<AviWriterLayout>,
+    frames_written: usize,
     fps: u32,
 }
 
 impl AviWriter {
     pub fn new() -> Self {
         AviWriter {
-            path: None,
             meta: None,
-            planes: Vec::new(),
+            out: None,
+            layout: None,
+            frames_written: 0,
             fps: 10,
         }
     }
@@ -1463,49 +1467,22 @@ impl crate::common::writer::FormatWriter for AviWriter {
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
         validate_avi_writer_metadata(meta)?;
         self.meta = Some(meta.clone());
-        self.planes.clear();
         Ok(())
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        self.path = Some(path.to_path_buf());
-        Ok(())
-    }
-
-    fn save_bytes(&mut self, plane_index: u32, data: &[u8]) -> Result<()> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::validate_next_plane(
-            "AVI",
-            meta,
-            self.planes.len(),
-            plane_index,
-            data.len(),
-        )?;
-        self.planes.push(data.to_vec());
-        Ok(())
-    }
-
-    fn close(&mut self) -> Result<()> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let _path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-
-        let height = meta.size_y;
+        crate::formats::stack_writer::expected_plane_len("AVI", meta)?;
         let is_rgb = validate_avi_writer_metadata(meta)?;
         let bpp: u16 = if is_rgb { 24 } else { 8 };
         let expected_planes = crate::formats::stack_writer::expected_plane_count("AVI", meta)?;
         let layout = avi_writer_layout(meta, is_rgb, expected_planes as usize)?;
-        crate::formats::stack_writer::validate_complete("AVI", meta, self.planes.len())?;
-        let meta = meta.clone();
-        self.meta.take().ok_or(BioFormatsError::NotInitialized)?;
-        let path = self.path.take().ok_or(BioFormatsError::NotInitialized)?;
-        let row_bytes = layout.row_bytes;
-        let padded_row = layout.padded_row;
         let padded_frame = layout.padded_frame;
         let n_frames = layout.n_frames;
         let fps = self.fps;
         let usec_per_frame = if fps > 0 { 1_000_000 / fps } else { 100_000 };
 
-        let f = File::create(&path).map_err(BioFormatsError::Io)?;
+        let f = File::create(path).map_err(BioFormatsError::Io)?;
         let mut w = BufWriter::new(f);
 
         let strf_size = layout.strf_size;
@@ -1589,49 +1566,78 @@ impl crate::common::writer::FormatWriter for AviWriter {
         write_u32_le(&mut w, movi_list_size).map_err(BioFormatsError::Io)?;
         write_fourcc(&mut w, b"movi").map_err(BioFormatsError::Io)?;
 
+        self.out = Some(w);
+        self.layout = Some(layout);
+        self.frames_written = 0;
+        Ok(())
+    }
+
+    fn save_bytes(&mut self, plane_index: u32, data: &[u8]) -> Result<()> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        crate::formats::stack_writer::validate_next_plane(
+            "AVI",
+            meta,
+            self.frames_written,
+            plane_index,
+            data.len(),
+        )?;
+        let layout = self.layout.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let w = self.out.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let is_rgb = meta.is_rgb;
+        let height = meta.size_y;
+        let row_bytes = layout.row_bytes;
+        let padded_row = layout.padded_row;
+        let padded_frame = layout.padded_frame;
         let pad_bytes = padded_row - row_bytes;
         let pad = vec![0u8; pad_bytes];
-
-        for plane in &self.planes {
-            let plane = if is_rgb {
-                crate::common::writer::to_interleaved_samples(&meta, plane)?
+        let plane: std::borrow::Cow<'_, [u8]> = if is_rgb {
+            crate::common::writer::to_interleaved_samples(meta, data)?.into()
+        } else {
+            data.into()
+        };
+        write_fourcc(w, b"00db").map_err(BioFormatsError::Io)?; // uncompressed frame
+        write_u32_le(w, padded_frame).map_err(BioFormatsError::Io)?;
+        // AVI stores rows bottom-up
+        for y in (0..height as usize).rev() {
+            let offset = y * row_bytes;
+            let end = (offset + row_bytes).min(plane.len());
+            if is_rgb {
+                let mut row = vec![0u8; row_bytes];
+                if offset < plane.len() {
+                    row[..end - offset].copy_from_slice(&plane[offset..end]);
+                }
+                for px in row.chunks_mut(3) {
+                    px.swap(0, 2);
+                }
+                w.write_all(&row).map_err(BioFormatsError::Io)?;
+            } else if offset < plane.len() {
+                w.write_all(&plane[offset..end])
+                    .map_err(BioFormatsError::Io)?;
+                if end - offset < row_bytes {
+                    w.write_all(&vec![0u8; row_bytes - (end - offset)])
+                        .map_err(BioFormatsError::Io)?;
+                }
             } else {
-                plane.clone()
-            };
-            write_fourcc(&mut w, b"00db").map_err(BioFormatsError::Io)?; // uncompressed frame
-            write_u32_le(&mut w, padded_frame).map_err(BioFormatsError::Io)?;
-            // AVI stores rows bottom-up
-            for y in (0..height as usize).rev() {
-                let offset = y * row_bytes;
-                let end = (offset + row_bytes).min(plane.len());
-                if is_rgb {
-                    let mut row = vec![0u8; row_bytes];
-                    if offset < plane.len() {
-                        row[..end - offset].copy_from_slice(&plane[offset..end]);
-                    }
-                    for px in row.chunks_mut(3) {
-                        px.swap(0, 2);
-                    }
-                    w.write_all(&row).map_err(BioFormatsError::Io)?;
-                } else if offset < plane.len() {
-                    w.write_all(&plane[offset..end])
-                        .map_err(BioFormatsError::Io)?;
-                    if end - offset < row_bytes {
-                        w.write_all(&vec![0u8; row_bytes - (end - offset)])
-                            .map_err(BioFormatsError::Io)?;
-                    }
-                } else {
-                    w.write_all(&vec![0u8; row_bytes])
-                        .map_err(BioFormatsError::Io)?;
-                }
-                if pad_bytes > 0 {
-                    w.write_all(&pad).map_err(BioFormatsError::Io)?;
-                }
+                w.write_all(&vec![0u8; row_bytes])
+                    .map_err(BioFormatsError::Io)?;
+            }
+            if pad_bytes > 0 {
+                w.write_all(&pad).map_err(BioFormatsError::Io)?;
             }
         }
+        self.frames_written += 1;
+        Ok(())
+    }
 
+    fn close(&mut self) -> Result<()> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let w = self.out.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        crate::formats::stack_writer::validate_complete("AVI", meta, self.frames_written)?;
         w.flush().map_err(BioFormatsError::Io)?;
-        self.planes.clear();
+        self.meta = None;
+        self.out = None;
+        self.layout = None;
+        self.frames_written = 0;
         Ok(())
     }
 

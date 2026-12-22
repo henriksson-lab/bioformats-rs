@@ -1483,6 +1483,7 @@ fn fake_populate_spw(ome: &mut crate::common::ome_metadata::OmeMetadata, meta: &
                 rows,
                 columns: cols,
                 wells,
+                ..Default::default()
             });
         }
     }

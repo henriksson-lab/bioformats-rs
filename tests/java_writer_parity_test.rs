@@ -439,6 +439,30 @@ fn encode_sample(pt: PixelType, val: i64, little_endian: bool) -> Vec<u8> {
                 v.to_be_bytes().to_vec()
             }
         }
+        PixelType::Uint32 | PixelType::Int32 => {
+            let v = (val & 0xffff_ffff) as u32;
+            if little_endian {
+                v.to_le_bytes().to_vec()
+            } else {
+                v.to_be_bytes().to_vec()
+            }
+        }
+        PixelType::Float32 => {
+            let v = val as f32;
+            if little_endian {
+                v.to_le_bytes().to_vec()
+            } else {
+                v.to_be_bytes().to_vec()
+            }
+        }
+        PixelType::Float64 => {
+            let v = val as f64;
+            if little_endian {
+                v.to_le_bytes().to_vec()
+            } else {
+                v.to_be_bytes().to_vec()
+            }
+        }
         other => panic!("test pattern does not support pixel type {other:?}"),
     }
 }
@@ -517,6 +541,43 @@ fn build_expected_region(js: &Json, pt: PixelType, plane: u32, smooth: bool) -> 
     buf
 }
 
+fn zct_coords(order: &str, sz: u32, sc: u32, st: u32, mut no: u32) -> (u32, u32, u32) {
+    let (mut z, mut c, mut t) = (0, 0, 0);
+    for ch in order.chars().skip(2) {
+        match ch {
+            'Z' => {
+                z = no % sz;
+                no /= sz;
+            }
+            'C' => {
+                c = no % sc;
+                no /= sc;
+            }
+            'T' => {
+                t = no % st;
+                no /= st;
+            }
+            _ => {}
+        }
+    }
+    (z, c, t)
+}
+
+fn zct_index(order: &str, sz: u32, sc: u32, st: u32, z: u32, c: u32, t: u32) -> u32 {
+    let mut idx = 0;
+    let mut mul = 1;
+    for ch in order.chars().skip(2) {
+        let (v, n) = match ch {
+            'Z' => (z, sz),
+            'C' => (c, sc),
+            _ => (t, st),
+        };
+        idx += v * mul;
+        mul *= n;
+    }
+    idx
+}
+
 /// A single writer-under-test case.
 struct Case {
     label: &'static str,
@@ -589,7 +650,93 @@ fn rgb8() -> ImageMetadata {
     m
 }
 
+fn case(label: &'static str, file: &'static str, meta: ImageMetadata) -> Case {
+    Case {
+        label,
+        file,
+        meta,
+        write: WriteKind::Image,
+        lossy: false,
+        strict_dims: false,
+        known_bug: None,
+    }
+}
+
+fn strict(mut c: Case) -> Case {
+    c.strict_dims = true;
+    c
+}
+
+fn tzc(pt: PixelType, z: u32, c: u32, t: u32) -> ImageMetadata {
+    let mut m = base_meta(pt);
+    m.size_z = z;
+    m.size_c = c;
+    m.size_t = t;
+    m.image_count = z * c * t;
+    m
+}
+
+fn rgb8_t(t: u32) -> ImageMetadata {
+    let mut m = rgb8();
+    m.size_t = t;
+    m.image_count = t;
+    m
+}
+
+/// Writers beyond the TIFF/PNG/BMP/ICS/JPEG basics. Omitted on purpose:
+/// V3Draw (Java ships no V3DrawReader in readers.txt, so ImageReader cannot
+/// open any .v3draw), JPEG 2000 stacks and DICOM float (Java's writers reject
+/// them too), and OME-XML RGB (Java's OMEXMLWriter also splits RGB samples
+/// into separate non-RGB BinData planes, which this per-plane model does not
+/// describe).
+fn extra_cases() -> Vec<Case> {
+    let mut jpeg_gray = case("JPEG uint8 gray (lossy)", "jpeg_u8.jpg", gray_single(PixelType::Uint8));
+    jpeg_gray.lossy = true;
+    let cellh5_bug = "hdf5-pure-rs leaves childless groups (/definition/object, ...) \
+        with an empty object header (no Link Info/Group Info message), so libhdf5 \
+        cannot open them: 'not a group'";
+    let mut ch5_u8 = case("CellH5 uint8 Z2C2T2", "ch5_u8.ch5", tzc(PixelType::Uint8, 2, 2, 2));
+    ch5_u8.known_bug = Some(cellh5_bug);
+    let mut ch5_u16 = case("CellH5 uint16", "ch5_u16.ch5", tzc(PixelType::Uint16, 1, 1, 1));
+    ch5_u16.known_bug = Some(cellh5_bug);
+    vec![
+        // ICSWriter stores planes in its fixed XYZTC output order; pixels are
+        // compared through Z/C/T coordinates, so dims are informational.
+        case("ICS uint16 Z2C2T2", "ics_u16_zct.ics", tzc(PixelType::Uint16, 2, 2, 2)),
+        case("ICS float32 C=2", "ics_f32_c2.ics", tzc(PixelType::Float32, 1, 2, 1)),
+        case("ICS int16 Z=2", "ics_i16.ics", tzc(PixelType::Int16, 2, 1, 1)),
+        case("ICS rgb8", "ics_rgb8.ics", rgb8()),
+        strict(case("OME-XML uint16 C2T2", "omexml_u16.ome", tzc(PixelType::Uint16, 1, 2, 2))),
+        strict(case("OME-XML float64", "omexml_f64.ome", tzc(PixelType::Float64, 1, 1, 1))),
+        case("AVI uint8 gray T=3", "avi_u8.avi", tzc(PixelType::Uint8, 1, 1, 3)),
+        case("AVI rgb8 T=2", "avi_rgb8.avi", rgb8_t(2)),
+        case("QT uint8 gray T=3", "qt_u8.mov", tzc(PixelType::Uint8, 1, 1, 3)),
+        case("QT rgb8 T=2", "qt_rgb8.mov", rgb8_t(2)),
+        case("EPS uint8 gray", "eps_u8.eps", gray_single(PixelType::Uint8)),
+        case("EPS rgb8", "eps_rgb8.eps", rgb8()),
+        case("JP2 uint8 gray", "jp2_u8.jp2", gray_single(PixelType::Uint8)),
+        case("JP2 uint16 gray", "jp2_u16.jp2", gray_single(PixelType::Uint16)),
+        case("JP2 rgb8", "jp2_rgb8.jp2", rgb8()),
+        case("APNG uint8 T=3", "apng_u8.png", tzc(PixelType::Uint8, 1, 1, 3)),
+        case("APNG rgb8 T=2", "apng_rgb8.png", rgb8_t(2)),
+        case("APNG uint16 T=2", "apng_u16.png", tzc(PixelType::Uint16, 1, 1, 2)),
+        ch5_u8,
+        ch5_u16,
+        case("DICOM uint16 Z=2", "dicom_u16_z2.dcm", tzc(PixelType::Uint16, 2, 1, 1)),
+        case("DICOM rgb8", "dicom_rgb8.dcm", rgb8()),
+        case("DICOM int16", "dicom_i16.dcm", gray_single(PixelType::Int16)),
+        case("DICOM uint8 C=2", "dicom_u8_c2.dcm", tzc(PixelType::Uint8, 1, 2, 1)),
+        jpeg_gray,
+    ]
+}
+
 fn cases() -> Vec<Case> {
+    let mut all = base_cases();
+    all.extend(extra_cases());
+    all
+}
+
+fn base_cases() -> Vec<Case> {
     vec![
         // ---- plain TIFF (single plane; TIFF carries no Z/C/T axis tags) ----
         Case {
@@ -903,7 +1050,26 @@ fn verify_case(cp: &str, case: &Case) -> (Vec<String>, Vec<String>, Vec<String>)
             }
             let p = pj.u("plane") as u32;
             px_total += 1;
-            let expected = build_expected_region(js, m.pixel_type, p, case.smooth());
+            // Writers may legitimately store planes in a different dimension
+            // order (e.g. ICSWriter's fixed XYZTC output order), so map Java's
+            // plane index to our input plane through its Z/C/T coordinates.
+            let src_plane = if js.u("sizeZ") == m.size_z as u64
+                && js.u("sizeT") == m.size_t as u64
+                && js.u("sizeC") == m.size_c as u64
+            {
+                let eff_c = |c: u64| if m.is_rgb { 1 } else { c as u32 };
+                let (z, c, t) = zct_coords(
+                    jdo,
+                    m.size_z,
+                    eff_c(js.u("sizeC")),
+                    m.size_t,
+                    p,
+                );
+                zct_index(dim_order_str(m.dimension_order), m.size_z, eff_c(m.size_c as u64), m.size_t, z, c, t)
+            } else {
+                p
+            };
+            let expected = build_expected_region(js, m.pixel_type, src_plane, case.smooth());
             let jcrc = pj.u("crc");
             let jlen = pj.u("len");
 
@@ -1038,5 +1204,40 @@ fn java_writer_parity() {
             all_fails.len(),
             all_fails.join("\n  - ")
         );
+    }
+}
+
+/// Java OMEXMLWriter serializes the full metadata store, so calibration
+/// reaches the file. The Rust writer used to emit a minimal Pixels element
+/// without physical sizes; Java must now read them back.
+#[test]
+fn java_reads_ome_xml_writer_physical_sizes() {
+    if std::env::var("BIOFORMATS_RS_JAVA_PARITY").as_deref() == Ok("0") {
+        return;
+    }
+    let Some(cp) = oracle_classpath() else { return };
+    let mut meta = gray_zstack(PixelType::Uint8, 2);
+    for (key, value) in [("PhysicalSizeX", 0.75), ("PhysicalSizeY", 0.5), ("PhysicalSizeZ", 2.0)] {
+        meta.series_metadata.insert(
+            key.into(),
+            bioformats::common::metadata::MetadataValue::Float(value),
+        );
+    }
+    let planes: Vec<Vec<u8>> = (0..2).map(|p| build_input_plane(&meta, p, false)).collect();
+    let path = temp_path("ome_calibrated.ome");
+    ImageWriter::save(&path, &meta, &planes).unwrap();
+    let j = run_oracle(cp, &path).expect("oracle output");
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(j.get("ok").and_then(Json::as_bool), Some(true));
+    let image = &j["ome"]["images"].as_array().expect("ome images")[0];
+    for (key, want) in [
+        ("physicalSizeXUm", 0.75),
+        ("physicalSizeYUm", 0.5),
+        ("physicalSizeZUm", 2.0),
+    ] {
+        match image.get(key) {
+            Some(Json::Num(v)) => assert!((v - want).abs() < 1e-9, "{key}: java={v} want={want}"),
+            other => panic!("{key}: java={other:?} want={want}"),
+        }
     }
 }

@@ -1602,7 +1602,7 @@ impl TiffReader {
     /// Read the Canon DNG white-balance RGB coefficients from the EXIF
     /// maker-note, returning `Some([r, g, b])` when present.
     ///
-    /// This is an additive helper for [`crate::formats::extended::DngReader`];
+    /// This is an additive helper for [`crate::formats::extended::DNGReader`];
     /// it does not affect ordinary TIFF parsing. It ports the EXIF/maker-note
     /// traversal in `DNGReader.initStandardMetadata` (Java ~274-336):
     ///

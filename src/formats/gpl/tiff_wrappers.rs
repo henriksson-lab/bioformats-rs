@@ -11829,6 +11829,7 @@ impl FormatReader for MolecularDevicesTiffReader {
             rows: 0,
             columns: 0,
             wells,
+            ..Default::default()
         });
 
         Some(ome)

@@ -467,9 +467,35 @@ pub enum OmeAnnotation {
 pub struct OmePlate {
     pub id: Option<String>,
     pub name: Option<String>,
+    /// OME `Plate/@ExternalIdentifier` (Java `setPlateExternalIdentifier`).
+    #[serde(default)]
+    pub external_identifier: Option<String>,
+    /// OME `Plate/Description` (Java `setPlateDescription`).
+    #[serde(default)]
+    pub description: Option<String>,
     pub rows: u32,
     pub columns: u32,
     pub wells: Vec<OmeWell>,
+    /// OME `Plate/PlateAcquisition` (Java `setPlateAcquisition*`).
+    #[serde(default)]
+    pub plate_acquisitions: Vec<OmePlateAcquisition>,
+}
+
+/// A plate acquisition run (OME `PlateAcquisition`).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct OmePlateAcquisition {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    /// `PlateAcquisition/@StartTime`: ISO 8601 as printed by OME `Timestamp`.
+    pub start_time: Option<String>,
+    /// `PlateAcquisition/@EndTime`: ISO 8601 as printed by OME `Timestamp`.
+    pub end_time: Option<String>,
+    /// `PlateAcquisition/@MaximumFieldCount` (PositiveInteger).
+    pub maximum_field_count: Option<u32>,
+    /// `PlateAcquisition/WellSampleRef/@ID`, in `setPlateAcquisitionWellSampleRef`
+    /// index order.
+    pub well_sample_refs: Vec<String>,
 }
 
 /// A well in an HCS plate.
@@ -576,7 +602,14 @@ impl OmeMetadata {
             if plate.columns > 0 {
                 let _ = write!(xml, r#" Columns="{}""#, plate.columns);
             }
+            if let Some(v) = &plate.external_identifier {
+                let _ = write!(xml, r#" ExternalIdentifier="{}""#, xml_escape(v));
+            }
             xml.push('>');
+            // OME schema order: Description, Well*, AnnotationRef*, PlateAcquisition*.
+            if let Some(v) = &plate.description {
+                let _ = write!(xml, "<Description>{}</Description>", xml_escape(v));
+            }
             for (wi, well) in plate.wells.iter().enumerate() {
                 let default_id = create_lsid("Well", &[pi, wi]);
                 let _ = write!(
@@ -607,6 +640,34 @@ impl OmeMetadata {
                     xml.push_str("</WellSample>");
                 }
                 xml.push_str("</Well>");
+            }
+            for (ai, acquisition) in plate.plate_acquisitions.iter().enumerate() {
+                let default_id = create_lsid("PlateAcquisition", &[pi, ai]);
+                let _ = write!(
+                    xml,
+                    r#"<PlateAcquisition ID="{}""#,
+                    xml_escape(acquisition.id.as_deref().unwrap_or(&default_id))
+                );
+                if let Some(v) = &acquisition.name {
+                    let _ = write!(xml, r#" Name="{}""#, xml_escape(v));
+                }
+                if let Some(v) = &acquisition.end_time {
+                    let _ = write!(xml, r#" EndTime="{}""#, xml_escape(v));
+                }
+                if let Some(v) = &acquisition.start_time {
+                    let _ = write!(xml, r#" StartTime="{}""#, xml_escape(v));
+                }
+                if let Some(v) = acquisition.maximum_field_count {
+                    let _ = write!(xml, r#" MaximumFieldCount="{v}""#);
+                }
+                xml.push('>');
+                if let Some(v) = &acquisition.description {
+                    let _ = write!(xml, "<Description>{}</Description>", xml_escape(v));
+                }
+                for well_sample_ref in &acquisition.well_sample_refs {
+                    let _ = write!(xml, r#"<WellSampleRef ID="{}"/>"#, xml_escape(well_sample_ref));
+                }
+                xml.push_str("</PlateAcquisition>");
             }
             xml.push_str("</Plate>");
         }
@@ -2153,9 +2214,38 @@ impl OmeMetadata {
             .map(|p| {
                 let body = first_xml_block(&xml[p..], "Plate").unwrap_or("");
                 let tag = start_tag_at(xml, p);
+                // Plate/Description precedes Well, AnnotationRef and
+                // PlateAcquisition (which has its own Description).
+                let head_end = ["Well", "AnnotationRef", "PlateAcquisition"]
+                    .iter()
+                    .filter_map(|t| all_tag_positions(body, t).into_iter().next())
+                    .min()
+                    .unwrap_or(body.len());
                 OmePlate {
                     id: xml_attr(tag, "ID"),
                     name: xml_attr(tag, "Name"),
+                    external_identifier: xml_attr(tag, "ExternalIdentifier"),
+                    description: xml_inner_text(&body[..head_end], "Description"),
+                    plate_acquisitions: all_tag_positions(body, "PlateAcquisition")
+                        .into_iter()
+                        .map(|p| {
+                            let acq = first_xml_block(&body[p..], "PlateAcquisition").unwrap_or("");
+                            let tag = start_tag_at(body, p);
+                            OmePlateAcquisition {
+                                id: xml_attr(tag, "ID"),
+                                name: xml_attr(tag, "Name"),
+                                description: xml_inner_text(acq, "Description"),
+                                start_time: xml_attr(tag, "StartTime"),
+                                end_time: xml_attr(tag, "EndTime"),
+                                maximum_field_count: xml_attr(tag, "MaximumFieldCount")
+                                    .and_then(|v| v.parse().ok()),
+                                well_sample_refs: all_tag_positions(acq, "WellSampleRef")
+                                    .into_iter()
+                                    .filter_map(|p| xml_attr(start_tag_at(acq, p), "ID"))
+                                    .collect(),
+                            }
+                        })
+                        .collect(),
                     rows: xml_attr(tag, "Rows")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0),
@@ -4850,7 +4940,7 @@ mod tests {
     #[test]
     fn rich_ome_graph_roundtrip_and_optional_java_schema_validation() {
         // Arbitrary input image IDs ensure HCS refs resolve by ID, not a numeric suffix.
-        let input = r#"<OME><Plate ID="Plate:custom" Name="plate &amp; one" Rows="8" Columns="12"><Well ID="Well:custom" Row="2" Column="3"><WellSample ID="WellSample:custom" Index="7" PositionX="-1.5" PositionY="2.5"><ImageRef ID="Image:second"/></WellSample></Well></Plate><Screen ID="Screen:custom" Name="screen" ProtocolDescription="protocol"/><Instrument ID="Instrument:0"><Microscope Type="Other"/><Laser ID="LightSource:0" Type="Other" LaserMedium="Other"/><Detector ID="Detector:0" Type="PMT" Voltage="100"/><Objective ID="Objective:0" Immersion="Oil" Correction="PlanApo"/><FilterSet ID="FilterSet:0"><ExcitationFilterRef ID="Filter:0"/><DichroicRef ID="Dichroic:0"/><EmissionFilterRef ID="Filter:0"/></FilterSet><Filter ID="Filter:0" Type="BandPass"><TransmittanceRange CutIn="400" CutOut="500"/></Filter><Dichroic ID="Dichroic:0"/></Instrument><Image ID="Image:first"><AcquisitionDate>2026-10-26T12:00:00</AcquisitionDate><Description>description</Description><InstrumentRef ID="Instrument:0"/><ObjectiveSettings ID="Objective:0" RefractiveIndex="1.5"/><ImagingEnvironment Temperature="20"/><StageLabel Name="origin" X="1"/><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="3" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0" SamplesPerPixel="1"><LightSourceSettings ID="LightSource:0"/><DetectorSettings ID="Detector:0"/><FilterSetRef ID="FilterSet:0"/><LightPath><EmissionFilterRef ID="Filter:0"/></LightPath></Channel><MetadataOnly/><Plane TheZ="0" TheC="0" TheT="0"/></Pixels><ROIRef ID="ROI:0"/></Image><Image ID="Image:second"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="4" SizeY="5" SizeZ="2" SizeC="1" SizeT="1"><Channel ID="Channel:1" SamplesPerPixel="1"/><MetadataOnly/></Pixels></Image><StructuredAnnotations><CommentAnnotation ID="Annotation:0"><Value>annotation</Value></CommentAnnotation></StructuredAnnotations><ROI ID="ROI:0"><Union><Rectangle ID="Shape:0" X="1" Y="2" Width="3" Height="4" FontSize="12" StrokeWidth="0.5"><Transform A00="1" A01="0" A02="10" A10="0" A11="1" A12="20"/></Rectangle></Union></ROI></OME>"#;
+        let input = r#"<OME><Plate ID="Plate:custom" Name="plate &amp; one" Rows="8" Columns="12" ExternalIdentifier="ext-1"><Description>plate desc</Description><Well ID="Well:custom" Row="2" Column="3"><WellSample ID="WellSample:custom" Index="7" PositionX="-1.5" PositionY="2.5"><ImageRef ID="Image:second"/></WellSample></Well><PlateAcquisition ID="PlateAcquisition:0:0" Name="run" EndTime="2017-08-08T02:00:00" StartTime="2017-08-08T01:51:39.113" MaximumFieldCount="4"><Description>acq desc</Description><WellSampleRef ID="WellSample:custom"/></PlateAcquisition></Plate><Screen ID="Screen:custom" Name="screen" ProtocolDescription="protocol"/><Instrument ID="Instrument:0"><Microscope Type="Other"/><Laser ID="LightSource:0" Type="Other" LaserMedium="Other"/><Detector ID="Detector:0" Type="PMT" Voltage="100"/><Objective ID="Objective:0" Immersion="Oil" Correction="PlanApo"/><FilterSet ID="FilterSet:0"><ExcitationFilterRef ID="Filter:0"/><DichroicRef ID="Dichroic:0"/><EmissionFilterRef ID="Filter:0"/></FilterSet><Filter ID="Filter:0" Type="BandPass"><TransmittanceRange CutIn="400" CutOut="500"/></Filter><Dichroic ID="Dichroic:0"/></Instrument><Image ID="Image:first"><AcquisitionDate>2026-10-26T12:00:00</AcquisitionDate><Description>description</Description><InstrumentRef ID="Instrument:0"/><ObjectiveSettings ID="Objective:0" RefractiveIndex="1.5"/><ImagingEnvironment Temperature="20"/><StageLabel Name="origin" X="1"/><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="3" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0" SamplesPerPixel="1"><LightSourceSettings ID="LightSource:0"/><DetectorSettings ID="Detector:0"/><FilterSetRef ID="FilterSet:0"/><LightPath><EmissionFilterRef ID="Filter:0"/></LightPath></Channel><MetadataOnly/><Plane TheZ="0" TheC="0" TheT="0"/></Pixels><ROIRef ID="ROI:0"/></Image><Image ID="Image:second"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="4" SizeY="5" SizeZ="2" SizeC="1" SizeT="1"><Channel ID="Channel:1" SamplesPerPixel="1"/><MetadataOnly/></Pixels></Image><StructuredAnnotations><CommentAnnotation ID="Annotation:0"><Value>annotation</Value></CommentAnnotation></StructuredAnnotations><ROI ID="ROI:0"><Union><Rectangle ID="Shape:0" X="1" Y="2" Width="3" Height="4" FontSize="12" StrokeWidth="0.5"><Transform A00="1" A01="0" A02="10" A10="0" A11="1" A12="20"/></Rectangle></Union></ROI></OME>"#;
         let mut ome = OmeMetadata::from_ome_xml(input);
         ome.images[1].modulo_z = Some(crate::metadata::ModuloAnnotation {
             parent_dimension: "Z".into(),
@@ -4866,6 +4956,16 @@ mod tests {
         assert_eq!(parsed.images.len(), 2);
         assert_eq!(parsed.images[1].pixels.as_ref().unwrap().size_x, 4);
         assert_eq!(parsed.plates[0].name.as_deref(), Some("plate & one"));
+        assert_eq!(parsed.plates[0].external_identifier.as_deref(), Some("ext-1"));
+        assert_eq!(parsed.plates[0].description.as_deref(), Some("plate desc"));
+        let acquisition = &parsed.plates[0].plate_acquisitions[0];
+        assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+        assert_eq!(acquisition.name.as_deref(), Some("run"));
+        assert_eq!(acquisition.description.as_deref(), Some("acq desc"));
+        assert_eq!(acquisition.start_time.as_deref(), Some("2017-08-08T01:51:39.113"));
+        assert_eq!(acquisition.end_time.as_deref(), Some("2017-08-08T02:00:00"));
+        assert_eq!(acquisition.maximum_field_count, Some(4));
+        assert_eq!(acquisition.well_sample_refs, ["WellSample:custom"]);
         let well = &parsed.plates[0].wells[0];
         assert_eq!((well.row, well.column), (2, 3));
         let sample = &well.well_samples[0];

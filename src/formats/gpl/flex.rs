@@ -2259,6 +2259,7 @@ impl FormatReader for FlexReader {
             rows: self.well_rows,
             columns: self.well_columns,
             wells: Vec::new(),
+            ..Default::default()
         };
         if let Some(barcode) = &self.plate_barcode {
             plate.name = Some(match &plate.name {

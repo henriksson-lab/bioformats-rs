@@ -1,11 +1,13 @@
-//! Tests for the three extended.rs readers that were faithfully translated from
-//! their Java references (Hamamatsu Aquacosmos NAF, Burleigh SPM, Leica LOF).
+//! Tests for extended.rs readers that were faithfully translated from their
+//! Java references (Hamamatsu Aquacosmos NAF, Burleigh SPM, Leica LOF), plus
+//! OBF routing (Java OBFReader, not ImspectorReader).
 //!
 //! No real sample files exist in-tree for these formats, so these tests use
 //! small synthetic fixtures built to match the on-disk layout that each Java
 //! reader parses.
 
-use bioformats::formats::extended::{BurleighReader, ImspectorReader, LofReader, NafReader};
+use bioformats::formats::extended::{BurleighReader, ImspectorReader, LOFReader, NAFReader};
+use bioformats::formats::misc4::ObfReader;
 use bioformats::{FormatReader, MetadataValue};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,7 +25,7 @@ fn utf16le(s: &str) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
-// Imspector OBF/MSR (Java OBFReader)
+// Imspector OBF (Java OBFReader; Java ImspectorReader reads only CDataStack .msr)
 // ---------------------------------------------------------------------------
 
 const IMSPECTOR_FILE_MAGIC: &[u8; 8] = b"OMAS_BF\n";
@@ -107,17 +109,31 @@ fn imspector_reads_native_v1_zlib_contiguous_stack() {
     )
     .unwrap();
 
-    let mut reader = ImspectorReader::new();
+    // Java ImspectorReader only recognises CDataStack files...
+    let header = std::fs::read(&path).unwrap();
+    assert!(!ImspectorReader::new().is_this_type_by_bytes(&header));
+    // ...but a forced setId parses it as garbage. Bio-Formats 9.0.0 gives a
+    // 1x1x1 UINT16 image with one zero plane and global metadata {"" = "0"}.
+    let mut forced = ImspectorReader::new();
+    forced.set_id(&path).unwrap();
+    let m = forced.metadata();
+    assert_eq!(
+        (m.size_x, m.size_y, m.size_z, m.size_c, m.size_t, m.image_count),
+        (1, 1, 1, 1, 1, 1)
+    );
+    assert!(matches!(
+        m.series_metadata.get(""),
+        Some(MetadataValue::String(v)) if v == "0"
+    ));
+    assert_eq!(forced.open_bytes(0).unwrap(), vec![0, 0]);
+
+    let mut reader = ObfReader::new();
     reader.set_id(&path).unwrap();
     let meta = reader.metadata();
     assert_eq!(meta.size_x, 2);
     assert_eq!(meta.size_y, 2);
     assert_eq!(meta.size_z, 2);
     assert_eq!(meta.image_count, 2);
-    assert!(matches!(
-        meta.series_metadata.get("imspector_version_subset"),
-        Some(MetadataValue::String(value)) if value == "native-v1-zlib-contiguous"
-    ));
 
     assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
     assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 6, 7, 8]);
@@ -136,10 +152,11 @@ fn imspector_rejects_native_v1_zlib_wrong_decompressed_size() {
     )
     .unwrap();
 
-    let mut reader = ImspectorReader::new();
-    let err = reader.set_id(&path).unwrap_err();
-    assert!(format!("{err}").contains("native decompressed payload length 3"));
-    assert!(format!("{err}").contains("declared stack size 4"));
+    // OBFReader decodes planes lazily; a short zlib payload must not open
+    // into valid pixels.
+    let mut reader = ObfReader::new();
+    let ok = reader.set_id(&path).is_ok() && reader.open_bytes(0).is_ok();
+    assert!(!ok, "short zlib OBF payload decoded without error");
 
     let _ = std::fs::remove_file(path);
 }
@@ -243,7 +260,7 @@ fn lof_detects_magic() {
     let pixels = vec![10u8, 20, 30, 40];
     let bytes = build_lof(4, 1, 1, &pixels);
 
-    let reader = LofReader::new();
+    let reader = LOFReader::new();
     assert!(reader.is_this_type_by_bytes(&bytes));
     // A LIF-style file (different type name) is rejected.
     let mut wrong = bytes.clone();
@@ -294,7 +311,7 @@ fn lof_uses_declared_row_stride_and_excludes_xml_from_truncated_planes() {
         ),
     )
     .unwrap();
-    let mut r = LofReader::new();
+    let mut r = LOFReader::new();
     r.set_id(&path).unwrap();
     assert_eq!(r.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
     assert_eq!(r.open_bytes_region(1, 1, 0, 2, 2).unwrap(), [8, 9, 11, 12]);
@@ -309,7 +326,7 @@ fn lof_reads_single_image() {
     let path = temp_path("single.lof");
     std::fs::write(&path, &bytes).unwrap();
 
-    let mut reader = LofReader::new();
+    let mut reader = LOFReader::new();
     reader.set_id(&path).unwrap();
     assert_eq!(reader.series_count(), 1);
     let meta = reader.metadata();
@@ -346,7 +363,7 @@ fn lof_projects_channel_names_lut_and_wavelength_metadata() {
     let path = temp_path("channel_metadata.lof");
     std::fs::write(&path, &bytes).unwrap();
 
-    let mut reader = LofReader::new();
+    let mut reader = LOFReader::new();
     reader.set_id(&path).unwrap();
     let meta = reader.metadata();
     assert_eq!(meta.size_c, 2);
@@ -397,7 +414,7 @@ fn lof_converts_bgr_channel_order_from_channel_offsets_like_java() {
     let path = temp_path("bgr_channel_order.lof");
     std::fs::write(&path, &bytes).unwrap();
 
-    let mut reader = LofReader::new();
+    let mut reader = LOFReader::new();
     reader.set_id(&path).unwrap();
     let meta = reader.metadata();
     assert!(meta.is_rgb);
@@ -443,7 +460,7 @@ fn lof_projects_structured_instrument_detector_roi_and_stage_metadata() {
     let path = temp_path("structured_metadata.lof");
     std::fs::write(&path, &bytes).unwrap();
 
-    let mut reader = LofReader::new();
+    let mut reader = LOFReader::new();
     reader.set_id(&path).unwrap();
     let meta = reader.metadata();
     assert!(matches!(
@@ -494,7 +511,7 @@ fn lof_projects_structured_instrument_detector_roi_and_stage_metadata() {
 fn lof_rejects_non_lof() {
     let path = temp_path("garbage.lof");
     std::fs::write(&path, b"not a leica lof file at all").unwrap();
-    let mut reader = LofReader::new();
+    let mut reader = LOFReader::new();
     assert!(reader.set_id(&path).is_err());
     assert_eq!(reader.series_count(), 0);
     let _ = std::fs::remove_file(path);
@@ -506,7 +523,7 @@ fn lof_rejects_non_lof() {
 
 #[test]
 fn naf_detection_is_extension_only() {
-    let reader = NafReader::new();
+    let reader = NAFReader::new();
     assert!(reader.is_this_type_by_name(std::path::Path::new("image.naf")));
     assert!(reader.is_this_type_by_name(std::path::Path::new("IMAGE.NAF")));
     assert!(!reader.is_this_type_by_name(std::path::Path::new("image.tif")));
@@ -518,8 +535,65 @@ fn naf_detection_is_extension_only() {
 fn naf_rejects_garbage_without_panicking() {
     let path = temp_path("garbage.naf");
     std::fs::write(&path, b"II not really a naf file, just some bytes here").unwrap();
-    let mut reader = NafReader::new();
+    let mut reader = NAFReader::new();
     // The offset-scanning parser must fail cleanly (no panic) on junk input.
     assert!(reader.set_id(&path).is_err());
+    let _ = std::fs::remove_file(path);
+}
+
+/// Synthetic single-series NAF (256x256 uint8, T=2) laid out for Java
+/// `NAFReader.initFile`: description at 192, the core record, the first-series
+/// offset pointer, and the `0xC0 0x2E` sentinel (`+16063`) before the pixels.
+fn naf_fixture() -> Vec<u8> {
+    let mut b = vec![0u8; 263920 + 2];
+    b[0..2].copy_from_slice(b"II");
+    b[98..102].copy_from_slice(&1i32.to_le_bytes());
+    b[192] = 1;
+    b[193..196].copy_from_slice(b"Dx\0");
+    for (i, v) in [256i32, 256, 8, 1, 1, 2].iter().enumerate() {
+        b[196 + i * 4..200 + i * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    b[224..226].copy_from_slice(b"n\0");
+    b[316..320].copy_from_slice(&400i32.to_le_bytes());
+    b[263920] = 0xC0;
+    b[263921] = 0x2E;
+    b.resize(279983, 0);
+    b.extend((0..65536u32).map(|i| ((i * 7) % 251) as u8));
+    b.extend((0..65536u32).map(|i| ((i * 3 + 1) % 253) as u8));
+    b
+}
+
+/// Verified against Bio-Formats 9.0.0 (`NAFReader`): 256x256x1x1x2 uint8,
+/// plane 0 = [0, 7, ..., 168], plane 1 = [1, 4, ..., 25], region (1, 1, 2,
+/// 3, 1) = [22, 25, 28], Description "Dx\0". Planes are read from the file on
+/// demand (the old port read the whole file in `set_id` and reopened it per
+/// plane).
+#[test]
+fn naf_reads_header_and_planes_from_stream_like_java() {
+    let path = temp_path("fixture.naf");
+    let mut bytes = naf_fixture();
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut reader = NAFReader::new();
+    reader.set_id(&path).unwrap();
+    let m = reader.metadata();
+    assert_eq!(
+        (m.size_x, m.size_y, m.size_c, m.size_z, m.size_t, m.image_count),
+        (256, 256, 1, 1, 2, 2)
+    );
+    assert!(matches!(
+        m.series_metadata.get("Description"),
+        Some(MetadataValue::String(v)) if v == "Dx\0"
+    ));
+    let p0 = reader.open_bytes(0).unwrap();
+    assert_eq!((p0[0], p0[1], p0[65535]), (0, 7, 168));
+    let p1 = reader.open_bytes(1).unwrap();
+    assert_eq!((p1[0], p1[1], p1[65535]), (1, 4, 25));
+    assert_eq!(reader.open_bytes_region(1, 1, 2, 3, 1).unwrap(), vec![22, 25, 28]);
+
+    let plane1 = bytes.len() - 65536;
+    bytes[plane1] = 99;
+    std::fs::write(&path, &bytes).unwrap();
+    assert_eq!(reader.open_bytes(1).unwrap()[0], 99);
     let _ = std::fs::remove_file(path);
 }
