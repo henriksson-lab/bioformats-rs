@@ -1904,7 +1904,8 @@ impl FormatReader for GatanReader {
                     the_c: p % c_size,
                     the_t: p / (c_size * z_size),
                     delta_t: None,
-                    exposure_time: self.sample_time,
+                    // GatanReader.sampleTime is a primitive double (0 unless "Exposure").
+                    exposure_time: Some(self.sample_time.unwrap_or(0.0)),
                     position_x: px,
                     position_y: py,
                     position_z: pz,
@@ -3343,6 +3344,9 @@ mod tests {
                 expected
             );
             assert_eq!(plane.position_z_unit.is_some(), index == 3);
+            // GatanReader writes ExposureTime(sampleTime) for every plane; the
+            // primitive sampleTime stays 0 without an "Exposure" tag.
+            assert_eq!(plane.exposure_time, Some(0.0));
         }
     }
 

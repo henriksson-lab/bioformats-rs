@@ -724,11 +724,9 @@ fn parse_nd2_lv(data: &[u8], out: &mut Nd2LvValues) {
                                     out.z_low = Some(v);
                                 }
                             }
-                            "EmWavelength" => {
-                                if !out.emission_wavelengths.contains(&v) {
-                                    out.emission_wavelengths.push(v);
-                                }
-                            }
+                            // textEmissionWavelengths.add(wave), one entry per
+                            // EmWavelength (ND2Reader.iterateIn:2211-2213).
+                            "EmWavelength" => out.emission_wavelengths.push(v),
                             // dExposureTime is milliseconds; Java stores /1000 s
                             // and only when value > 0 (ND2Reader.iterateIn:2206).
                             "dExposureTime" => {
@@ -1741,31 +1739,17 @@ fn parse_nd2_xml_metadata(xml: &str, out: &mut Nd2LvValues) {
         }
     }
 
-    // Objective NA / magnification / model and refractive index
-    // (ND2Handler.parseKeyAndValue:663-694, 669).
-    if out.objective_mag.is_none() {
-        out.objective_mag = nd2_xml_f64_value(xml, "dObjectiveMag");
-    }
+    // Objective NA and refractive index (ND2Handler.parseKeyAndValue). The
+    // XML objective magnification and name reach OME through `Nd2Handler`
+    // (handler.getMagnification; getObjectiveModel is always null in Java).
     if out.lens_na.is_none() {
         out.lens_na = nd2_xml_f64_value(xml, "dObjectiveNA");
     }
     if out.refractive_index.is_none() {
         out.refractive_index = nd2_xml_f64_value(xml, "dRefractIndex1");
     }
-    if out.objective_model.is_none() {
-        out.objective_model = xml_value(xml, "sObjective")
-            .or_else(|| xml_value(xml, "wsObjectiveName"))
-            .filter(|s| !s.is_empty());
-    }
-
-    // dExposureTime (ms → s, value > 0), matching ND2Reader.iterateIn:2206-2209.
-    for exposure in xml_values(xml, "dExposureTime")
-        .into_iter()
-        .filter_map(|value| value.parse::<f64>().ok())
-        .filter(|value| value.is_finite() && *value > 0.0)
-    {
-        out.exposure_time.push(exposure / 1000.0);
-    }
+    // dExposureTime is read only from the binary LV tree
+    // (ND2Reader.iterateIn:2206-2209); XML exposure keys go to `Nd2Handler`.
 
     // Stage position lists (µm), one item per acquired position.
     if out.pos_x.is_empty() {
@@ -1903,6 +1887,541 @@ fn parse_text(text: &str, out: &mut Nd2LvValues) {
         let key = line[..sep].trim();
         let value = line[sep + 1..].trim();
         apply_text_key_value(key, value, out);
+    }
+}
+
+/// Port of `loci.formats.in.ND2Handler` (the SAX handler ND2Reader feeds its
+/// XML and text annotations through).
+///
+/// The handler keeps the Java control flow of `startElement` and
+/// `parseKeyAndValue` branch for branch, including the branches that only
+/// consume an element, because the `else if` chains decide which later
+/// branches a key can reach. Branches that only update `CoreMetadata`
+/// dimensions, pixel sizes, positions, ROIs or global metadata are kept as
+/// consumers: those values are taken from the binary/XML scans in `set_id`.
+/// The fields below are the ones `ND2Reader.populateMetadataStore` reads from
+/// `handler`/`backupHandler` for exposure times and instrument metadata.
+#[derive(Debug, Clone, Default)]
+struct Nd2Handler {
+    prefix: Option<String>,
+    prev_runtype: Option<String>,
+    prev_element: Option<String>,
+
+    pinhole_size: Option<f64>,
+    voltage: Option<f64>,
+    mag: Option<f64>,
+    na: Option<f64>,
+    objective_model: Option<String>,
+    immersion: Option<String>,
+    correction: Option<String>,
+    refractive_index: Option<f64>,
+    channel_names: Vec<String>,
+    modality: Vec<String>,
+    binning: Vec<String>,
+    /// Java `ArrayList<Double> speed`; `DataTools.parseDouble` may add null.
+    speed: Vec<Option<f64>>,
+    gain: Vec<f64>,
+    /// Java `ArrayList<Double> temperature`; may hold null like `speed`.
+    temperature: Vec<Option<f64>>,
+    exposure_time: Vec<f64>,
+
+    camera_model: Option<String>,
+
+    populate_xy: bool,
+    image_metadata_lv_exists: bool,
+}
+
+impl Nd2Handler {
+    /// `ND2Handler(CoreMetadataList core, boolean populateXY, int nImages)`.
+    fn new(populate_xy: bool) -> Self {
+        Nd2Handler {
+            populate_xy,
+            ..Default::default()
+        }
+    }
+
+    /// `ND2Handler.startElement`. `endElement` in Java has an extra
+    /// `Attributes` parameter, so it never overrides the SAX callback: `prefix`
+    /// and `prevElement` are never reset, and there is nothing to port.
+    fn start_element(&mut self, q_name: &str, attributes: &[(String, String)]) {
+        let get_value = |name: &str| {
+            attributes
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        };
+        let runtype = get_value("runtype");
+        if runtype == Some("CLxListVariant") || runtype == Some("RLxIRect") {
+            self.prev_element = Some(q_name.to_string());
+        }
+
+        let value = get_value("value");
+        let prev_element = self.prev_element.as_deref();
+        let prev_runtype = self.prev_runtype.clone();
+        let prev_runtype = prev_runtype.as_deref();
+
+        if q_name == "uiWidth"
+            || q_name == "uiCamPxlCountX"
+            || q_name == "uiCamPxlCountY"
+            || q_name == "iXFields"
+            || q_name == "iYFields"
+        {
+            // sizeX/sizeY and field counts: core metadata only.
+        } else if prev_element == Some("rectSensorUser") && self.populate_xy {
+            // sensor rectangle sizeX/sizeY: core metadata only.
+        } else if prev_element == Some("LoopState") && value.is_some() {
+            // validLoopState: core metadata only.
+        } else if prev_element == Some("LoopSize") && value.is_some() {
+            // sizeT/sizeZ/series from loop sizes: core metadata only.
+        } else if prev_element == Some("pPosName") && value.is_some() {
+            // posNames: taken from the XML scan in set_id.
+        } else if q_name == "FramesBefore"
+            || q_name == "FramesAfter"
+            || q_name == "TimeBefore"
+            || q_name == "TimeAfter"
+            || q_name == "uiMaxDst"
+        {
+            // sizeZ/sizeT/pixel type: core metadata only. (TimeBefore and
+            // TimeAfter also require canAdjustDimensions in Java; when it is
+            // false they fall through to the default branch, whose keys no
+            // parseKeyAndValue branch reads, so consuming them is equivalent.)
+        } else if q_name == "uiWidthBytes"
+            || q_name.starts_with("uiBpcInMemory")
+            || q_name.starts_with("uiBpcSignificant")
+        {
+            // pixel type; the parseKeyAndValue call that follows reaches only
+            // the bitsPerPixel branch.
+        } else if (prev_element == Some("dPosX")
+            || prev_element == Some("dPosY")
+            || prev_element == Some("dPosZ"))
+            && q_name.starts_with("item_")
+        {
+            // stage positions: taken from the XML scan in set_id.
+        } else if q_name.starts_with("item_") {
+            // numSeries.
+        } else if q_name == "uiCompCount" {
+            // sizeC.
+        } else if q_name == "uiHeight" && self.populate_xy {
+            // sizeY.
+        } else if q_name.starts_with("TextInfo") {
+            self.parse_key_and_value(q_name, get_value("Text"), prev_runtype);
+            self.parse_key_and_value(q_name, value, prev_runtype);
+        } else if q_name == "dCompressionParam" {
+            // isLossless; the parseKeyAndValue call reaches no branch.
+        } else if q_name == "CalibrationSeq" || q_name == "MetadataSeq" {
+            self.prefix = Some(format!(
+                "{} {}",
+                q_name,
+                get_value("_SEQUENCE_INDEX").unwrap_or("null")
+            ));
+        } else if q_name == "HorizontalLine" || q_name == "VerticalLine" || q_name == "Text" {
+            // ROIs.
+        } else if q_name == "dPinholeRadius" {
+            self.pinhole_size = value.and_then(parse_double);
+        } else if q_name.ends_with("ChannelColor") || q_name.ends_with("DyeName") {
+            // channel colors and dye names: read from the binary LV tree.
+        } else if q_name == "uiSequenceCount" {
+            // imageCount.
+        } else {
+            let key = match &self.prefix {
+                Some(prefix) => format!("{prefix} {q_name}"),
+                None => q_name.to_string(),
+            };
+            self.parse_key_and_value(&key, value, prev_runtype);
+        }
+
+        self.prev_runtype = runtype.map(str::to_string);
+    }
+
+    /// `ND2Handler.parseKeyAndValue`. A Java `NumberFormatException` or
+    /// `NullPointerException` ends the call; here the branch returns early.
+    fn parse_key_and_value(&mut self, key: &str, value: Option<&str>, runtype: Option<&str>) {
+        let Some(value) = value else {
+            return;
+        };
+
+        if key.ends_with("dCalibration") || key.ends_with("dZStep") {
+            // pixelSizeX/Y/Z: taken from the binary calibration in set_id.
+        } else if key.ends_with("Gain") {
+            if let Some(gain_value) = parse_double(value) {
+                self.gain.push(gain_value);
+            }
+        } else if key.ends_with("dLampVoltage") {
+            self.voltage = parse_double(value);
+        } else if key.ends_with("dObjectiveMag") && self.mag.is_none() {
+            self.mag = parse_double(value);
+        } else if key.ends_with("dObjectiveNA") {
+            self.na = parse_double(value);
+        } else if key.ends_with("dRefractIndex1") {
+            self.refractive_index = parse_double(value);
+        } else if key == "sObjective" || key == "wsObjectiveName" || key == "sOptics" {
+            let tokens = java_split(value, " ");
+            let mag_index = tokens.iter().position(|token| token.contains('x'));
+            let correction_end = mag_index.unwrap_or(0);
+            self.correction = Some(tokens[..correction_end].concat());
+            if let Some(mag_index) = mag_index {
+                let token = tokens[mag_index];
+                self.mag = parse_double(&token[..token.find('x').unwrap_or(0)]);
+            }
+            let immersion_index = mag_index.map_or(0, |index| index + 1);
+            if immersion_index < tokens.len() {
+                self.immersion = Some(tokens[immersion_index].to_string());
+            }
+        } else if key.ends_with("dTimeMSec")
+            || key.ends_with("dZPos")
+            || key.ends_with("uiCount")
+            || key.ends_with("uiBpcSignificant")
+            || key == "VirtualComponents"
+        {
+            // timestamps, Z positions, loop counts, bits per pixel, sizeC.
+        } else if key.starts_with("TextInfoItem") || key.ends_with("TextInfoItem") {
+            let value = value
+                .replace("&#x000d;", "")
+                .replace("#x000d;", "")
+                .replace("&#x000a;", "\n")
+                .replace("#x000a;", "\n");
+            for t in java_split(&value, "\n") {
+                let t = java_trim(t);
+                let v = java_split(t, ":");
+                if v.is_empty() {
+                    continue;
+                } else if v.len() == 2 {
+                    self.parse_key_and_value(java_trim(v[0]), Some(java_trim(v[1])), runtype);
+                } else if v[0] == "Line" {
+                    let colon = t.find(':').map_or(0, |colon| colon + 1);
+                    self.parse_key_and_value(v[0], Some(java_trim(&t[colon..])), runtype);
+                }
+                // v.length > 1 or == 1: global metadata only.
+            }
+        } else if (key.starts_with("Dimensions") || key.starts_with("Abmessungen"))
+            && !self.image_metadata_lv_exists
+        {
+            // isDimensions: core metadata only.
+        } else if key.starts_with("Number of Picture Planes") {
+            // sizeC.
+        } else if key == "Name" {
+            self.channel_names.push(value.to_string());
+        } else if key == "Modality" {
+            self.modality.push(value.to_string());
+        } else if key == "Camera Type" {
+            self.camera_model = Some(value.to_string());
+        } else if key == "Binning" {
+            self.binning.push(value.to_string());
+        } else if key == "Readout Speed" {
+            let value = match value.rfind(' ') {
+                Some(last) => &value[..last],
+                None => value,
+            };
+            self.speed.push(parse_double(value));
+        } else if key == "Temperature" {
+            // value.replaceAll("[\\D&&[^-.]]", "")
+            let temp: String = value
+                .chars()
+                .filter(|c| c.is_ascii_digit() || *c == '-' || *c == '.')
+                .collect();
+            self.temperature.push(parse_double(&temp));
+        }
+        // exposure times are often defined once in a PropertiesFast block,
+        // and again in a PropertiesQuality block
+        else if key == "Exposure"
+            && matches!(
+                self.prev_element.as_deref(),
+                None | Some("no_name") | Some("PropertiesQuality")
+            )
+        {
+            let s = java_split(java_trim(value), " ");
+            if let Some(mut time) = parse_double(s[0]) {
+                // TODO: check for other units
+                if s.len() > 1 {
+                    if s[1] == "ms" {
+                        time /= 1000.0;
+                    }
+                } else {
+                    // assume time is in milliseconds
+                    time /= 1000.0;
+                }
+                self.exposure_time.push(time);
+            }
+        } else if key == "{Pinhole Size}" {
+            self.pinhole_size = parse_double(value);
+        } else if key.starts_with("- Step") {
+            // pixelSizeZ.
+        } else if key == "Line" {
+            for item in java_split(value, ";") {
+                let Some(colon) = item.find(':') else {
+                    continue;
+                };
+                let next_key = java_trim(&item[..colon]);
+                let next_value = java_trim(&item[colon + 1..]);
+                self.parse_key_and_value(next_key, Some(next_value), runtype);
+            }
+        } else if key.eq_ignore_ascii_case("Emission wavelength")
+            || key.eq_ignore_ascii_case("Excitation wavelength")
+            || key == "Power"
+        {
+            // wavelengths/power: taken from the text scan in set_id.
+        } else if key == "CameraUniqueName" {
+            self.camera_model = Some(value.to_string());
+        } else if key == "ExposureTime" {
+            if let Ok(time) = java_trim(value).parse::<f64>() {
+                self.exposure_time.push(time / 1000.0);
+            }
+        }
+        // sDate, Z Stack Loop and Time Loop update the date and core metadata.
+    }
+}
+
+/// The `ND2Handler` half of `ND2Reader.parseText` (java:2656-2706); the
+/// dimension and text-channel half is `parse_text`. The text is parsed as XML
+/// through a new handler; when that fails, the lines are passed to
+/// `parseKeyAndValue` of another new handler. Either handler replaces
+/// `backupHandler` while the latter is unset or has no channel names.
+/// `useDimensions` (Java `validDimensions`) is taken as true, as it is for
+/// every text block after the first two blocks of the file.
+fn parse_text_handler(
+    text_string: &str,
+    image_metadata_lv_processed: bool,
+    backup_handler: &mut Option<Nd2Handler>,
+) {
+    let mut handler = Nd2Handler::new(true);
+    let mut xml_string = sanitize_xml(text_string);
+    if let (Some(start), Some(end)) = (xml_string.find('<'), xml_string.rfind('>')) {
+        if end >= start {
+            xml_string = xml_string[start..=end].to_string();
+        }
+    }
+    if !parse_xml(&xml_string, &mut handler) {
+        handler = Nd2Handler::new(true);
+        handler.image_metadata_lv_exists = image_metadata_lv_processed;
+        for line in text_string.split('\n') {
+            if let Some(separator) = line.find(':') {
+                let key = java_trim(&line[..separator]);
+                let value = java_trim(&line[separator + 1..]);
+                handler.parse_key_and_value(key, Some(value), None);
+            }
+        }
+    }
+    if backup_handler
+        .as_ref()
+        .is_none_or(|backup| backup.channel_names.is_empty())
+    {
+        *backup_handler = Some(handler);
+    }
+}
+
+/// Adapter for `XMLTools.sanitizeXML`: ISO control characters other than LF,
+/// TAB and CR (and undefined characters) become spaces; `&#` loses its `&`.
+fn sanitize_xml(s: &str) -> String {
+    let mut c: Vec<char> = s.chars().collect();
+    for i in 0..c.len() {
+        if (c[i].is_control() && c[i] != '\n' && c[i] != '\t' && c[i] != '\r')
+            || c[i] == '\u{FFFE}'
+            || c[i] == '\u{FFFF}'
+        {
+            c[i] = ' ';
+        }
+        // eliminate invalid &# sequences
+        if i > 0 && c[i - 1] == '&' && c[i] == '#' {
+            c[i - 1] = ' ';
+        }
+    }
+    c.into_iter().collect()
+}
+
+/// Adapter for `XMLTools.parseXML(String, DefaultHandler)` with an
+/// `ND2Handler`: every start (or empty) element is passed to
+/// `start_element` in document order. Like the SAX parser, it stops at the
+/// first well-formedness error (content outside the single root element,
+/// mismatched tags, a second XML declaration) and returns `false`; elements
+/// before the error have already reached the handler.
+fn parse_xml(xml: &str, handler: &mut Nd2Handler) -> bool {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut depth = 0usize;
+    let mut seen_root = false;
+    let mut seen_decl = false;
+    loop {
+        let event = match reader.read_event() {
+            Ok(event) => event,
+            Err(_) => return false,
+        };
+        match event {
+            Event::Start(ref element) | Event::Empty(ref element) => {
+                if depth == 0 && seen_root {
+                    return false;
+                }
+                seen_root = true;
+                let q_name = String::from_utf8_lossy(element.name().as_ref()).into_owned();
+                let mut attributes = Vec::new();
+                for attribute in element.attributes() {
+                    let Ok(attribute) = attribute else {
+                        return false;
+                    };
+                    let name = String::from_utf8_lossy(attribute.key.as_ref()).into_owned();
+                    let Some(value) =
+                        crate::common::xml::decode_xml_attr(attribute, reader.decoder())
+                    else {
+                        return false;
+                    };
+                    attributes.push((name, value));
+                }
+                handler.start_element(&q_name, &attributes);
+                if matches!(event, Event::Start(_)) {
+                    depth += 1;
+                }
+            }
+            Event::End(_) => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Event::Text(ref text) => {
+                if depth == 0 && text.iter().any(|b| !b.is_ascii_whitespace()) {
+                    return false;
+                }
+            }
+            Event::CData(_) | Event::GeneralRef(_) => {
+                if depth == 0 {
+                    return false;
+                }
+            }
+            Event::Decl(_) => {
+                if seen_decl || seen_root {
+                    return false;
+                }
+                seen_decl = true;
+            }
+            Event::Eof => return seen_root && depth == 0,
+            _ => {}
+        }
+    }
+}
+
+/// Adapter for `DataTools.parseDouble`: `,` becomes `.`, the string is
+/// upper-cased and parsed with a `NumberFormat`, which accepts the longest
+/// numeric prefix (`"10 MHz"` gives 10) and rejects leading whitespace.
+fn parse_double(value: &str) -> Option<f64> {
+    let value = value.replace(',', ".").to_uppercase();
+    let bytes = value.as_bytes();
+    let mut end = 0;
+    if bytes.first() == Some(&b'-') {
+        end += 1;
+    }
+    let digits_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    let mut mantissa_digits = end - digits_start;
+    if end < bytes.len() && bytes[end] == b'.' {
+        end += 1;
+        let fraction_start = end;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        mantissa_digits += end - fraction_start;
+    }
+    if mantissa_digits == 0 {
+        return None;
+    }
+    if end < bytes.len() && bytes[end] == b'E' {
+        let mut exponent_end = end + 1;
+        if exponent_end < bytes.len()
+            && (bytes[exponent_end] == b'-' || bytes[exponent_end] == b'+')
+        {
+            exponent_end += 1;
+        }
+        let exponent_digits_start = exponent_end;
+        while exponent_end < bytes.len() && bytes[exponent_end].is_ascii_digit() {
+            exponent_end += 1;
+        }
+        if exponent_end > exponent_digits_start {
+            end = exponent_end;
+        }
+    }
+    value[..end].trim_end_matches('.').parse::<f64>().ok()
+}
+
+/// Adapter for Java `String.split(regex)` with a literal separator: trailing
+/// empty strings are removed, but an input without a match is returned whole.
+fn java_split<'a>(value: &'a str, separator: &str) -> Vec<&'a str> {
+    if value.is_empty() {
+        return vec![value];
+    }
+    let mut parts: Vec<&str> = value.split(separator).collect();
+    while parts.last().is_some_and(|part| part.is_empty()) {
+        parts.pop();
+    }
+    parts
+}
+
+/// Adapter for Java `String.trim()`: strips characters up to U+0020.
+fn java_trim(value: &str) -> &str {
+    value.trim_matches(|c: char| c <= ' ')
+}
+
+/// Adapter for `MetadataTools.getAcquisitionMode` (AcquisitionModeEnumHandler):
+/// exact enum names (case-insensitive, surrounding whitespace allowed), plus
+/// the handler's `.*Widefield.*`, `^Laser Scan Confocal$` and
+/// `^Swept Field Confocal$` aliases; anything else is `Other`.
+fn get_acquisition_mode(value: &str) -> &'static str {
+    const MODES: &[&str] = &[
+        "WideField",
+        "LaserScanningConfocalMicroscopy",
+        "SpinningDiskConfocal",
+        "SlitScanConfocal",
+        "MultiPhotonMicroscopy",
+        "StructuredIllumination",
+        "SingleMoleculeImaging",
+        "TotalInternalReflection",
+        "FluorescenceLifetime",
+        "SpectralImaging",
+        "FluorescenceCorrelationSpectroscopy",
+        "NearFieldScanningOpticalMicroscopy",
+        "SecondHarmonicGenerationImaging",
+        "PALM",
+        "STORM",
+        "STED",
+        "TIRF",
+        "FSM",
+        "LCM",
+        "Other",
+        "BrightField",
+        "SweptFieldConfocal",
+        "SPIM",
+    ];
+    let lower = value.to_lowercase();
+    if let Some(mode) = MODES
+        .iter()
+        .find(|mode| mode.to_lowercase() == lower.trim())
+    {
+        return mode;
+    }
+    if lower.contains("widefield") {
+        "WideField"
+    } else if lower == "laser scan confocal" {
+        "LaserScanningConfocalMicroscopy"
+    } else if lower == "swept field confocal" {
+        "SweptFieldConfocal"
+    } else {
+        "Other"
+    }
+}
+
+/// Adapter for `MetadataTools.getBinning` (BinningEnumHandler): `1x1`, `2x2`,
+/// `4x4`, `8x8` (case-insensitive, spaces ignored); anything else is `Other`.
+fn get_binning(value: &str) -> &'static str {
+    let value: String = value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    match value.as_str() {
+        "1x1" => "1x1",
+        "2x2" => "2x2",
+        "4x4" => "4x4",
+        "8x8" => "8x8",
+        _ => "Other",
     }
 }
 
@@ -3375,6 +3894,13 @@ pub struct Nd2Reader {
     objective_model: Option<String>,
     /// Objective-settings refractive index (Java: refractiveIndex).
     refractive_index: Option<f64>,
+    /// The `ND2Handler` passed to `populateMetadataStore` (Java: `handler`):
+    /// the merged XML blocks in the chunked layout, or the trailing XML of an
+    /// old JPEG 2000 file. `None` when Java's handler is null.
+    handler: Option<Nd2Handler>,
+    /// Java `backupHandler`: chosen among the text-annotation handlers by
+    /// `ND2Reader.parseText`.
+    backup_handler: Option<Nd2Handler>,
     /// Whether pixel data is losslessly compressed (Java: isLossless).
     is_lossless: bool,
     /// PFS focus / state offsets within the file (Java: pfsOffset/pfsStateOffset).
@@ -3416,6 +3942,8 @@ impl Nd2Reader {
             objective_mag: None,
             objective_model: None,
             refractive_index: None,
+            handler: None,
+            backup_handler: None,
             is_lossless: false,
             pfs_offset: 0,
             pfs_state_offset: 0,
@@ -3449,6 +3977,15 @@ impl Nd2Reader {
             .unwrap_or_default();
         let mut metadata_text = old_nd2_metadata_text(&mut reader, last_codestream_offset)
             .map_err(BioFormatsError::Io)?;
+        // ND2Reader.initFile java:1903-1967: the trailing XML goes through one
+        // ND2Handler, which is the handler passed to populateMetadataStore;
+        // there is no backupHandler in this layout.
+        self.handler = (!metadata_text.is_empty()).then(|| {
+            let mut handler = Nd2Handler::new(true);
+            parse_xml(&sanitize_xml(&metadata_text), &mut handler);
+            handler
+        });
+        self.backup_handler = None;
         if old_nd2_component_count(&metadata_text, jp2_bands) <= jp2_bands as u32
             && nd2_xml_ui_count_for_runtype(&metadata_text, "XYPosLoop").unwrap_or(1) <= 1
             && planes.len() > 1
@@ -3722,10 +4259,13 @@ impl Nd2Reader {
         self.pos_z = lv.pos_z;
         self.position_names = old_jp2_position_names;
         self.position_count = lv.position_count;
-        self.lens_na = lv.lens_na;
+        // Java's lensNA/refractiveIndex fields are set only by parseText, which
+        // this layout never calls; populateMetadataStore falls back to the
+        // handler's dObjectiveNA/dRefractIndex1 values.
+        self.lens_na = None;
         self.objective_mag = lv.objective_mag;
         self.objective_model = lv.objective_model;
-        self.refractive_index = lv.refractive_index;
+        self.refractive_index = None;
         self.is_lossless = lv.is_lossless;
         self.n_x_fields = if lv.n_x_fields > 6 { 0 } else { lv.n_x_fields };
         self.old_jp2_planes = plane_series;
@@ -4380,6 +4920,114 @@ impl FormatReader for Nd2Reader {
                 backup = candidate;
             }
         }
+        // ND2Handler inputs, in the order ND2Reader.initFile's block scan meets
+        // them. Blocks named Image*/CustomDataVa* (other than ImageDataSeq,
+        // ImageText and ImageAttribu) whose bytes after the last NUL start with
+        // an XML declaration are appended to one XML document (java:1063-1092,
+        // 1159-1170). ImageText blocks become textStrings (java:766-810): the
+        // raw text when the first non-zero byte is above the LV type codes,
+        // otherwise the first LV entry name and the TextInfoItem strings joined
+        // into one multi-line string. A raw text block is followed by Java's
+        // `skip`, which steps over blocks starting inside it.
+        let mut blocks: Vec<&Nd2Chunk> = chunks.iter().collect();
+        blocks.sort_by_key(|chunk| chunk.block_offset);
+        let mut xml = Vec::new();
+        let mut text_strings: Vec<String> = Vec::new();
+        let mut scan_resume = 0u64;
+        for block in blocks {
+            if block.block_offset < scan_resume {
+                continue;
+            }
+            let block_type: String = block.name.chars().take(12).collect();
+            if block_type.starts_with("ImageDataSeq") {
+                continue;
+            }
+            if block_type.starts_with("ImageText") {
+                let Ok(data) = read_chunk_data(&mut reader, block) else {
+                    continue;
+                };
+                let Some(first) = data.iter().position(|&b| b != 0) else {
+                    continue;
+                };
+                let start_fp = block.data_offset + first as u64;
+                let name_length = block.data_offset - block.block_offset - 16;
+                if data[first] > 11 {
+                    // DataTools.stripString(in.readString(dataLength))
+                    let bytes: Vec<u8> =
+                        data[first..].iter().copied().filter(|&b| b != 0).collect();
+                    let text_string = java_trim(&String::from_utf8_lossy(&bytes)).to_string();
+                    let mut skip = block.data_length as i64 - name_length as i64 - 12;
+                    if skip <= 0 {
+                        skip += name_length as i64 * 2;
+                    }
+                    if !text_string.starts_with('<') {
+                        skip = 0;
+                    }
+                    text_strings.push(text_string);
+                    scan_resume = start_fp + block.data_length + skip.max(0) as u64;
+                } else {
+                    let char_count = data.get(first + 1).copied().unwrap_or(0) as usize;
+                    let name_end = (first + 2 + char_count * 2).min(data.len());
+                    let name_bytes: Vec<u8> = data[(first + 2).min(name_end)..name_end]
+                        .iter()
+                        .copied()
+                        .filter(|&b| b != 0)
+                        .collect();
+                    text_strings.push(java_trim(&String::from_utf8_lossy(&name_bytes)).to_string());
+                    let mut text_values = Nd2LvValues::default();
+                    parse_nd2_lv(&data, &mut text_values);
+                    let mut b = String::new();
+                    for text in &text_values.text_infos {
+                        b.push_str(text);
+                        b.push('\n');
+                    }
+                    text_strings.push(b);
+                    scan_resume = start_fp + block.data_length;
+                }
+            } else if (block_type.starts_with("Image") || block_type.starts_with("CustomDataVa"))
+                && block_type != "ImageAttribu"
+            {
+                let Ok(mut b) = read_chunk_data(&mut reader, block) else {
+                    continue;
+                };
+                // strip out invalid characters: Java tests `(char) b[j]`, a
+                // sign-extended byte, with isISOControl/isDefined.
+                let mut off = 0;
+                for (j, byte) in b.iter_mut().enumerate() {
+                    if *byte == 0 {
+                        off = j + 1;
+                    }
+                    if matches!(*byte, 0x00..=0x1f | 0x7f | 0xbf | 0xc0 | 0xc1 | 0xc8 | 0xc9
+                        | 0xd0 | 0xd1 | 0xd8 | 0xd9 | 0xdd..=0xdf | 0xe7 | 0xef..=0xf8 | 0xfe | 0xff)
+                    {
+                        *byte = b' ';
+                    }
+                }
+                if b.len().saturating_sub(off) >= 5 && b[off..].starts_with(b"<?xml") {
+                    if let Some(end_bracket) = b[off..].iter().position(|&c| c == b'>') {
+                        xml.extend_from_slice(&b[off + end_bracket + 1..]);
+                    }
+                }
+            }
+        }
+        // parse text blocks (java:1146-1149)
+        let mut backup_handler: Option<Nd2Handler> = None;
+        for text_string in &text_strings {
+            parse_text_handler(
+                text_string,
+                image_metadata_lv.processed,
+                &mut backup_handler,
+            );
+        }
+        // parse XML blocks (java:1159-1170)
+        let xml_string = sanitize_xml(&format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ND2>{}</ND2>",
+            String::from_utf8_lossy(&xml)
+        ));
+        let mut handler = Nd2Handler::new(size_x == 0);
+        parse_xml(&xml_string, &mut handler);
+        self.handler = Some(handler);
+        self.backup_handler = backup_handler;
         self.backup_channel_names = backup.channel_names;
         self.backup_emission_wavelengths = backup.emission_wavelengths;
         self.backup_excitation_wavelengths = backup.excitation_wavelengths;
@@ -5950,6 +6598,8 @@ impl FormatReader for Nd2Reader {
         self.lens_na = None;
         self.objective_mag = None;
         self.objective_model = None;
+        self.handler = None;
+        self.backup_handler = None;
         self.refractive_index = None;
         self.is_lossless = false;
         self.pfs_offset = 0;
@@ -6260,6 +6910,39 @@ impl FormatReader for Nd2Reader {
             return None;
         }
         let mut ome = OmeMetadata::default();
+
+        // potentially 3 separate sets of exposure times; attempt to sort out
+        // which one is most correct for OME-XML (ND2Reader.java:2364-2392)
+        let mut exposure_time: &[f64] = &self.exposure_time;
+        if let Some(handler) = self
+            .handler
+            .as_ref()
+            .filter(|handler| !handler.exposure_time.is_empty())
+        {
+            let size_c = self.meta[0].size_c.max(1) as usize;
+            let backup_exposure_time = self
+                .backup_handler
+                .as_ref()
+                .map(|backup| backup.exposure_time.as_slice());
+            if exposure_time.is_empty()
+                || handler.exposure_time.len() == 1
+                || exposure_time.len() % size_c != 0
+            {
+                exposure_time = &handler.exposure_time;
+                if let Some(backup) =
+                    backup_exposure_time.filter(|backup| backup.len() > exposure_time.len())
+                {
+                    exposure_time = backup;
+                }
+            } else if backup_exposure_time.is_none_or(|backup| backup.is_empty()) {
+                exposure_time = &handler.exposure_time;
+            } else if let Some(backup) =
+                backup_exposure_time.filter(|backup| backup.len() == exposure_time.len())
+            {
+                exposure_time = backup;
+            }
+        }
+
         for (series, meta) in self.meta.iter().enumerate() {
             let mut series_ome = OmeMetadata::from_image_metadata(meta);
             let mut img = series_ome.images.pop().unwrap_or_default();
@@ -6291,7 +6974,11 @@ impl FormatReader for Nd2Reader {
             img.instrument_ref = Some(0);
             img.objective_ref = Some(0);
             // ObjectiveSettings RefractiveIndex (ND2Reader.java:2603-2608).
-            img.objective_settings_refractive_index = self.refractive_index;
+            img.objective_settings_refractive_index = self.refractive_index.or_else(|| {
+                self.handler
+                    .as_ref()
+                    .and_then(|handler| handler.refractive_index)
+            });
 
             // Channel names, emission wavelengths and colors. The effective channel
             // count is the per-series channel count.
@@ -6327,7 +7014,6 @@ impl FormatReader for Nd2Reader {
             };
 
             for (c, channel) in img.channels.iter_mut().enumerate() {
-                channel.detector_ref = Some(create_lsid("Detector", &[0, 0]));
                 if let Some(name) = channel_names.get(c) {
                     channel.name = Some(name.clone());
                 }
@@ -6344,6 +7030,12 @@ impl FormatReader for Nd2Reader {
                     let green = (packed >> 8) & 0xff;
                     let blue = (packed >> 16) & 0xff;
                     channel.color = Some((red << 24) | (green << 16) | (blue << 8) | 0xff);
+                }
+                // A channel past the emission list turns white when the list
+                // is not empty (ND2Reader.populateMetadataStore:2527-2529,
+                // after the channel colors of 2303-2313).
+                if c >= emission_wavelengths.len() && !emission_wavelengths.is_empty() {
+                    channel.color = Some(-1);
                 }
             }
 
@@ -6372,7 +7064,11 @@ impl FormatReader for Nd2Reader {
             let plane_offset = self.series_plane_offsets.get(series).copied().unwrap_or(0);
             let source_planes = self.series_source_planes.get(series);
             let frame_of = |n: u32| -> usize {
-                let frame = if split { (n / size_c) as usize } else { n as usize };
+                let frame = if split {
+                    (n / size_c) as usize
+                } else {
+                    n as usize
+                };
                 source_planes
                     .and_then(|planes| planes.get(frame).copied())
                     .unwrap_or(plane_offset + frame)
@@ -6405,7 +7101,7 @@ impl FormatReader for Nd2Reader {
                         plane.delta_t = Some(stamp);
                     }
 
-                    let len = self.exposure_time.len();
+                    let len = exposure_time.len();
                     let mut index = series * size_c as usize + c as usize;
                     if len >= size_c as usize && len < size_c as usize * series_count {
                         index = c as usize;
@@ -6414,10 +7110,11 @@ impl FormatReader for Nd2Reader {
                         // then sometimes only one value is stored
                         index = 0;
                     }
-                    plane.exposure_time = self.exposure_time.get(index).copied();
+                    plane.exposure_time = exposure_time.get(index).copied();
                 }
 
-                let mut index = z as usize + (t as usize * series_count + series) * zc_planes as usize;
+                let mut index =
+                    z as usize + (t as usize * series_count + series) * zc_planes as usize;
                 // posX is the handler's (possibly empty) list, never null here.
                 if index >= self.pos_x.len() {
                     index = series;
@@ -6432,14 +7129,18 @@ impl FormatReader for Nd2Reader {
                     plane.position_z = Some(pz);
                 }
 
-                // Rust-only fallback, kept where Java's sources give nothing: the
-                // per-plane ImageMetadataSeq / old-JP2 text timestamps and Z.
+                // Rust-only fallback for old JPEG 2000 files, kept where Java's
+                // sources give nothing: the per-plane embedded-text timestamps
+                // and Z. The chunked layout follows Java (no fallback).
                 let source_plane = frame_of(n);
-                if plane.delta_t.is_none() {
-                    plane.delta_t = self.plane_delta_t.get(source_plane).copied().flatten();
-                }
-                if plane.position_z.is_none() {
-                    plane.position_z = self.plane_position_z.get(source_plane).copied().flatten();
+                if !self.old_jp2_planes.is_empty() {
+                    if plane.delta_t.is_none() {
+                        plane.delta_t = self.plane_delta_t.get(source_plane).copied().flatten();
+                    }
+                    if plane.position_z.is_none() {
+                        plane.position_z =
+                            self.plane_position_z.get(source_plane).copied().flatten();
+                    }
                 }
                 // ND2Reader.java:1558/1569/1580 and ND2Handler.java:515/520/525:
                 // new Length(number, UNITS.MICROMETER)
@@ -6452,17 +7153,75 @@ impl FormatReader for Nd2Reader {
             ome.images.push(img);
         }
 
-        // Java ND2Reader always creates Detector:0:0 with type Other, then links
-        // every channel's DetectorSettings to it.
+        let Some(handler) = &self.handler else {
+            return Some(ome);
+        };
+
+        // Detector, channel acquisition settings and objective
+        // (ND2Reader.populateMetadataStore java:2478-2597).
+        let detector_id = create_lsid("Detector", &[0, 0]);
+        let modality = &handler.modality;
+        let binning = &handler.binning;
+        let gain = &handler.gain;
+        let temperature = &handler.temperature;
+        let size_c = self.meta[0].size_c.max(1) as usize;
+        for (i, img) in ome.images.iter_mut().enumerate() {
+            for (c, channel) in img.channels.iter_mut().enumerate() {
+                let index = c;
+                if let Some(pinhole_size) = handler.pinhole_size {
+                    channel.pinhole_size = Some(pinhole_size);
+                }
+                if let Some(mode) = modality.get(index) {
+                    channel.acquisition_mode = Some(get_acquisition_mode(mode).to_string());
+                }
+                if let Some(value) = binning.get(index) {
+                    channel.detector_settings_binning = Some(get_binning(value).to_string());
+                }
+                if let Some(&value) = gain.get(index) {
+                    channel.detector_settings_gain = Some(value);
+                }
+                // handler.getSpeeds() -> DetectorSettings ReadOutRate: the OME
+                // model here has no ReadOutRate field yet.
+                channel.detector_ref = Some(detector_id.clone());
+            }
+            if let Some(&Some(temp)) = temperature.get(i * size_c) {
+                img.imaging_environment_temperature = Some(temp);
+            }
+        }
+
+        // populate DetectorSettings
+        if let Some(voltage) = handler.voltage {
+            if let Some(channel) = ome
+                .images
+                .first_mut()
+                .and_then(|img| img.channels.first_mut())
+            {
+                channel.detector_settings_voltage = Some(voltage);
+            }
+        }
+
+        // populate Objective
+        let immersion = handler.immersion.as_deref().unwrap_or("Other");
+        let correction = handler
+            .correction
+            .as_deref()
+            .filter(|correction| !correction.is_empty())
+            .unwrap_or("Other");
         let objective = OmeObjective {
-            calibrated_magnification: self.objective_mag,
-            lens_na: self.lens_na,
-            model: self.objective_model.clone(),
+            calibrated_magnification: self.objective_mag.or(handler.mag),
+            lens_na: self.lens_na.or(handler.na),
+            model: self
+                .objective_model
+                .clone()
+                .or_else(|| handler.objective_model.clone()),
+            immersion: Some(super::leica_lms::metadata_immersion(Some(immersion)).to_string()),
+            correction: Some(super::leica_lms::metadata_correction(Some(correction)).to_string()),
             ..Default::default()
         };
         let instrument = OmeInstrument {
             detectors: vec![OmeDetector {
-                id: Some(create_lsid("Detector", &[0, 0])),
+                id: Some(detector_id),
+                model: handler.camera_model.clone(),
                 detector_type: Some("Other".to_string()),
                 ..Default::default()
             }],
@@ -6664,10 +7423,12 @@ mod tests {
         </root>"#;
         let mut lv = Nd2LvValues::default();
         parse_nd2_xml_metadata(xml, &mut lv);
-        assert_eq!(lv.objective_mag, Some(40.0));
+        // Objective magnification and name in XML belong to ND2Handler, whose
+        // getObjectiveModel() is always null.
+        assert_eq!(lv.objective_mag, None);
         assert_eq!(lv.lens_na, Some(0.95));
         assert_eq!(lv.refractive_index, Some(1.515));
-        assert_eq!(lv.objective_model.as_deref(), Some("Plan Apo 40x"));
+        assert_eq!(lv.objective_model, None);
         assert!(lv.is_lossless);
         assert_eq!(lv.n_x_fields, 2);
     }
@@ -6778,8 +7539,8 @@ mod tests {
         </root>"#;
         let mut lv = Nd2LvValues::default();
         parse_nd2_xml_metadata(xml, &mut lv);
-        // ms → s conversion.
-        assert_eq!(lv.exposure_time, vec![0.05, 0.1]);
+        // Java reads dExposureTime only from the binary LV tree (iterateIn).
+        assert!(lv.exposure_time.is_empty());
         assert_eq!(lv.pos_x, vec![100.0, 200.0]);
         assert_eq!(lv.pos_y, vec![10.0, 20.0]);
         assert_eq!(lv.pos_z, vec![1.0, 2.0]);
@@ -7296,6 +8057,181 @@ mod tests {
         reader
     }
 
+    fn handler_for(xml: &str) -> Nd2Handler {
+        let mut handler = Nd2Handler::new(true);
+        assert!(parse_xml(&sanitize_xml(xml), &mut handler));
+        handler
+    }
+
+    #[test]
+    fn nd2_handler_exposure_follows_prev_element_like_java() {
+        // PropertiesFast and PropertiesQuality both carry Exposure; only the
+        // PropertiesQuality one (or one outside any list) is counted.
+        let handler = handler_for(
+            r#"<ND2><vGrabberCameraSettings runtype="CLxListVariant">
+              <CameraUniqueName runtype="CLxStringW" value="X-7244"/>
+              <PropertiesFast runtype="CLxListVariant">
+                <Exposure runtype="double" value="50"/></PropertiesFast>
+              <PropertiesQuality runtype="CLxListVariant">
+                <Exposure runtype="double" value="40"/>
+                <ExposureTime runtype="double" value="25"/></PropertiesQuality>
+            </vGrabberCameraSettings></ND2>"#,
+        );
+        assert_eq!(handler.exposure_time, vec![0.04, 0.025]);
+        assert_eq!(handler.camera_model.as_deref(), Some("X-7244"));
+    }
+
+    #[test]
+    fn nd2_handler_text_info_item_lines_reach_parse_key_and_value() {
+        // sanitizeXML turns "&#x000a;" into " #x000a;", which ND2Handler maps
+        // back to line breaks before splitting "key: value" lines.
+        let handler = handler_for(
+            r#"<variant><no_name runtype="CLxListVariant"><TextInfoItem_5 runtype="CLxStringW" value="Metadata:&#x000d;&#x000a; Name: GFP&#x000d;&#x000a; Modality: Widefield Fluorescence&#x000d;&#x000a;  Camera Type: CoolSnap HQ2&#x000d;&#x000a;  Binning: 2x2&#x000d;&#x000a;  Exposure: Triggered&#x000d;&#x000a;  Readout Speed: 10 MHz&#x000d;&#x000a;  Calibrated Gain: 1 x&#x000d;&#x000a;  Temperature: -30.3°C&#x000d;&#x000a;  Exposure: 200 ms&#x000d;&#x000a;  Exposure: 3.5"/></no_name></variant>"#,
+        );
+        assert_eq!(handler.channel_names, vec!["GFP"]);
+        assert_eq!(handler.modality, vec!["Widefield Fluorescence"]);
+        assert_eq!(handler.camera_model.as_deref(), Some("CoolSnap HQ2"));
+        assert_eq!(handler.binning, vec!["2x2"]);
+        assert_eq!(handler.speed, vec![Some(10.0)]);
+        // "Calibrated Gain" ends with "Gain"; parseDouble("1 x") is 1.
+        assert_eq!(handler.gain, vec![1.0]);
+        assert_eq!(handler.temperature, vec![Some(-30.3)]);
+        // "Triggered" is not a number; a bare value is taken as milliseconds.
+        assert_eq!(handler.exposure_time, vec![0.2, 0.0035]);
+    }
+
+    #[test]
+    fn nd2_handler_objective_tokens_and_metadata_seq_prefix() {
+        let handler = handler_for(
+            r#"<ND2><sObjective runtype="CLxStringW" value="Plan Apo 100x Oil DIC H"/>
+              <dObjectiveMag runtype="double" value="-1"/>
+              <dLampVoltage runtype="double" value="7.5"/>
+              <dPinholeRadius runtype="double" value="-1"/>
+              <dGain runtype="double" value="1"/></ND2>"#,
+        );
+        assert_eq!(handler.correction.as_deref(), Some("PlanApo"));
+        assert_eq!(handler.immersion.as_deref(), Some("Oil"));
+        // sObjective sets mag unconditionally; dObjectiveMag only while unset.
+        assert_eq!(handler.mag, Some(100.0));
+        assert_eq!(handler.voltage, Some(7.5));
+        assert_eq!(handler.pinhole_size, Some(-1.0));
+        assert_eq!(handler.gain, vec![1.0]);
+
+        // An empty name: correction "", and tokens[0] ("") as immersion.
+        let handler = handler_for(r#"<ND2><wsObjectiveName value=""/></ND2>"#);
+        assert_eq!(handler.correction.as_deref(), Some(""));
+        assert_eq!(handler.immersion.as_deref(), Some(""));
+        assert_eq!(handler.mag, None);
+
+        // Once a MetadataSeq element is seen, keys carry its prefix forever
+        // (endElement never resets it), so wsObjectiveName no longer matches
+        // but suffix keys like dObjectiveMag still do.
+        let handler = handler_for(
+            r#"<NIKON><MetadataSeq _SEQUENCE_INDEX="0"><dObjectiveMag value="-1.000"/></MetadataSeq>
+              <wsObjectiveName value="Plan Fluor 40xC ELWD ADL"/></NIKON>"#,
+        );
+        assert_eq!(handler.mag, Some(-1.0));
+        assert_eq!(handler.correction, None);
+    }
+
+    #[test]
+    fn nd2_parse_double_matches_data_tools_prefix_parse() {
+        assert_eq!(parse_double("10 MHz"), Some(10.0));
+        assert_eq!(parse_double("1,5"), Some(1.5));
+        assert_eq!(parse_double("1.0x"), Some(1.0));
+        assert_eq!(parse_double("1e3"), Some(1000.0));
+        assert_eq!(parse_double("-30.3"), Some(-30.3));
+        assert_eq!(parse_double(" 10"), None);
+        assert_eq!(parse_double(""), None);
+        assert_eq!(parse_double("NaN"), None);
+        assert_eq!(parse_double("Triggered"), None);
+    }
+
+    #[test]
+    fn nd2_parse_text_handler_falls_back_to_lines_and_keeps_named_backup() {
+        let mut backup = None;
+        // Not XML: the line-based handler becomes the backup.
+        parse_text_handler("SLxImageTextInfo", false, &mut backup);
+        assert!(backup.as_ref().unwrap().channel_names.is_empty());
+        parse_text_handler(
+            "Name: DAPI\nCamera Type: Andor\nExposure: 50 ms\n",
+            false,
+            &mut backup,
+        );
+        assert_eq!(backup.as_ref().unwrap().exposure_time, vec![0.05]);
+        // A backup with channel names is kept.
+        parse_text_handler("Name: GFP\nExposure: 10 ms\n", false, &mut backup);
+        assert_eq!(backup.as_ref().unwrap().channel_names, vec!["DAPI"]);
+    }
+
+    #[test]
+    fn nd2_ome_exposure_selection_and_instrument_follow_populate_metadata_store() {
+        // Binary list divisible by sizeC and backup the same length: backup
+        // wins (MeOh_high_fluo: 0.003474 text, 0.0035 secondary XML).
+        let mut reader = plane_reader(DimensionOrder::XYCZT, 1, 2, 1, true);
+        reader.ts_t = vec![0.0];
+        reader.exposure_time = vec![0.003474, 0.003474];
+        let mut handler = Nd2Handler::new(false);
+        handler.exposure_time = vec![0.003474; 3];
+        handler.camera_model = Some("Retiga 2000R Mono".into());
+        handler.correction = Some("PlanFluor".into());
+        handler.immersion = Some("Oil".into());
+        handler.mag = Some(40.0);
+        handler.pinhole_size = Some(0.0);
+        handler.voltage = Some(0.0);
+        handler.gain = vec![-1.0];
+        handler.modality = vec!["Widefield Fluorescence".into()];
+        handler.binning = vec!["2x2".into()];
+        handler.temperature = vec![Some(-30.3)];
+        let mut backup = Nd2Handler::new(true);
+        backup.exposure_time = vec![0.0035, 0.0035];
+        reader.handler = Some(handler);
+        reader.backup_handler = Some(backup);
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert!(image.planes.iter().all(|p| p.exposure_time == Some(0.0035)));
+        assert_eq!(image.imaging_environment_temperature, Some(-30.3));
+        let ch0 = &image.channels[0];
+        assert_eq!(ch0.pinhole_size, Some(0.0));
+        assert_eq!(ch0.acquisition_mode.as_deref(), Some("WideField"));
+        assert_eq!(ch0.detector_settings_binning.as_deref(), Some("2x2"));
+        assert_eq!(ch0.detector_settings_gain, Some(-1.0));
+        assert_eq!(ch0.detector_settings_voltage, Some(0.0));
+        let ch1 = &image.channels[1];
+        assert_eq!(ch1.acquisition_mode, None);
+        assert_eq!(ch1.detector_settings_voltage, None);
+        let instrument = &ome.instruments[0];
+        assert_eq!(
+            instrument.detectors[0].model.as_deref(),
+            Some("Retiga 2000R Mono")
+        );
+        let objective = &instrument.objectives[0];
+        assert_eq!(objective.correction.as_deref(), Some("PlanFluor"));
+        assert_eq!(objective.immersion.as_deref(), Some("Oil"));
+        assert_eq!(objective.calibrated_magnification, Some(40.0));
+        assert_eq!(objective.model, None);
+
+        // No binary list: the primary list, replaced by a longer backup
+        // (header_test2: no dExposureTime, 0.2 in both XML lists).
+        let mut reader = plane_reader(DimensionOrder::XYCZT, 1, 2, 1, true);
+        reader.ts_t = vec![0.0];
+        let mut handler = Nd2Handler::new(false);
+        handler.exposure_time = vec![0.2];
+        let mut backup = Nd2Handler::new(true);
+        backup.exposure_time = vec![0.2, 0.2];
+        reader.handler = Some(handler);
+        reader.backup_handler = Some(backup);
+        let ome = reader.ome_metadata().unwrap();
+        assert!(ome.images[0]
+            .planes
+            .iter()
+            .all(|p| p.exposure_time == Some(0.2)));
+        // Immersion and correction default to Other.
+        let objective = &ome.instruments[0].objectives[0];
+        assert_eq!(objective.immersion.as_deref(), Some("Other"));
+        assert_eq!(objective.correction.as_deref(), Some("Other"));
+    }
+
     #[test]
     fn nd2_ome_planes_follow_dimension_order_and_java_stamp_index() {
         // Unsplit XYCTZ (old JP2 style): getZCTCoords must alternate C.
@@ -7306,7 +8242,14 @@ mod tests {
         let zct: Vec<_> = planes.iter().map(|p| (p.the_z, p.the_c, p.the_t)).collect();
         assert_eq!(
             zct,
-            vec![(0, 0, 0), (0, 1, 0), (0, 0, 1), (0, 1, 1), (0, 0, 2), (0, 1, 2)]
+            vec![
+                (0, 0, 0),
+                (0, 1, 0),
+                (0, 0, 1),
+                (0, 1, 1),
+                (0, 0, 2),
+                (0, 1, 2)
+            ]
         );
         // posX empty ⇒ index reset to the series (java:2445), so posZ[0].
         assert!(planes.iter().all(|p| p.position_z == Some(7.0)));

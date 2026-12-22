@@ -15,7 +15,7 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata};
 use crate::common::ome_metadata::{
     create_lsid, OmeChannel, OmeDetector, OmeImage, OmeInstrument, OmeMetadata, OmeObjective,
-    OmePlane, OmePlate, OmeWell, OmeWellSample,
+    OmePlane, OmePlate, OmePlateAcquisition, OmeWell, OmeWellSample,
 };
 use crate::common::path::confined_join;
 use crate::common::pixel_type::PixelType;
@@ -1626,6 +1626,15 @@ impl FormatReader for InCellReader {
         // Build the Plate -> Wells -> WellSamples structure.
         // Wells are indexed by their ordinal in plate_wells (the populated wells).
         let mut wells: Vec<OmeWell> = Vec::with_capacity(self.plate_wells.len());
+        // InCellReader.java:620-626
+        let mut plate_acquisition = OmePlateAcquisition {
+            id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+            // FormatTools.getMaxFieldCount(fieldCount)
+            maximum_field_count: (self.field_count > 0).then_some(self.field_count as u32),
+            ..Default::default()
+        };
+        // setPlateAcquisitionWellSampleRef(wellSampleID, 0, 0, i), in series order.
+        let mut well_sample_refs: Vec<(usize, String)> = Vec::with_capacity(series_count);
         for (well_ordinal, &(well_row, well_col)) in self.plate_wells.iter().enumerate() {
             let mut well_samples = Vec::with_capacity(field_count * total_timepoints);
             // Each (field, timepoint) maps to one series under oneTimepointPerSeries;
@@ -1637,6 +1646,10 @@ impl FormatReader for InCellReader {
                     if series >= series_count {
                         continue;
                     }
+                    well_sample_refs.push((
+                        series,
+                        create_lsid("WellSample", &[0, well_ordinal, sample]),
+                    ));
                     well_samples.push(OmeWellSample {
                         id: Some(create_lsid("WellSample", &[0, well_ordinal, sample])),
                         index: series as u32,
@@ -1655,6 +1668,9 @@ impl FormatReader for InCellReader {
             });
         }
         let _ = well_cols;
+        well_sample_refs.sort_by_key(|(series, _)| *series);
+        plate_acquisition.well_sample_refs =
+            well_sample_refs.into_iter().map(|(_, id)| id).collect();
 
         let plate = OmePlate {
             id: Some(create_lsid("Plate", &[0])),
@@ -1666,6 +1682,7 @@ impl FormatReader for InCellReader {
             rows: h.well_rows as u32,
             columns: h.well_cols as u32,
             wells,
+            plate_acquisitions: vec![plate_acquisition],
             ..Default::default()
         };
 
@@ -2210,6 +2227,19 @@ mod tests {
         assert_eq!(r.open_bytes(3).unwrap(), vec![0u8; 6]);
 
         let ome = r.ome_metadata().unwrap();
+        // InCellReader.java:620-626 / 719 (checked against bf9 ImageInfo).
+        let acquisition = &ome.plates[0].plate_acquisitions[0];
+        assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+        assert_eq!(acquisition.maximum_field_count, Some(2));
+        assert_eq!(
+            acquisition.well_sample_refs,
+            [
+                "WellSample:0:0:0",
+                "WellSample:0:0:1",
+                "WellSample:0:1:0",
+                "WellSample:0:1:1"
+            ]
+        );
         let img0 = &ome.images[0];
         assert_eq!(img0.imaging_environment_temperature, Some(37.0));
         let p = |i: usize| &img0.planes[i];

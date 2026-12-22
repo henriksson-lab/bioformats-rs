@@ -1934,7 +1934,12 @@ impl OmeMetadata {
             let img_xml = &xml[img_start..img_end];
 
             let description = xml_inner_text(img_xml, "Description");
-            let acquisition_date = xml_inner_text(img_xml, "AcquisitionDate");
+            // Java upgrades older schemas through the ome-xml XSLT chain before
+            // parsing: 2013-06 renamed AcquiredDate to AcquisitionDate, and the
+            // 2003-FC..2008-09 CreationDate became AcquiredDate.
+            let acquisition_date = xml_inner_text(img_xml, "AcquisitionDate")
+                .or_else(|| xml_inner_text(img_xml, "AcquiredDate"))
+                .or_else(|| xml_inner_text(img_xml, "CreationDate"));
             let stage_label = all_tag_positions(img_xml, "StageLabel")
                 .into_iter()
                 .next()
@@ -1976,9 +1981,16 @@ impl OmeMetadata {
             let (physical_size_x, physical_size_y, physical_size_z, time_increment) =
                 if let Some(p) = pixels_pos {
                     let pt = start_tag_at(img_xml, p);
-                    let psx = xml_attr(pt, "PhysicalSizeX").and_then(|s| s.parse::<f64>().ok());
-                    let psy = xml_attr(pt, "PhysicalSizeY").and_then(|s| s.parse::<f64>().ok());
-                    let psz = xml_attr(pt, "PhysicalSizeZ").and_then(|s| s.parse::<f64>().ok());
+                    // 2003-FC kept PixelSize* on <Image>; the upgrade XSLT moves
+                    // them to Pixels PhysicalSize*.
+                    let size = |axis: &str| {
+                        xml_attr(pt, &format!("PhysicalSize{axis}"))
+                            .or_else(|| xml_attr(img_tag, &format!("PixelSize{axis}")))
+                            .and_then(|s| s.parse::<f64>().ok())
+                    };
+                    let psx = size("X");
+                    let psy = size("Y");
+                    let psz = size("Z");
                     let ti = xml_attr(pt, "TimeIncrement").and_then(|s| s.parse::<f64>().ok());
                     let psx_u = xml_attr(pt, "PhysicalSizeXUnit").unwrap_or_else(|| "µm".into());
                     let psy_u = xml_attr(pt, "PhysicalSizeYUnit").unwrap_or_else(|| "µm".into());
@@ -2663,8 +2675,14 @@ fn parse_planes(pixels_xml: &str) -> Vec<OmePlane> {
                 the_t: xml_attr(tag, "TheT")
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0),
-                delta_t: xml_attr(tag, "DeltaT").and_then(|s| s.parse().ok()),
-                exposure_time: xml_attr(tag, "ExposureTime").and_then(|s| s.parse().ok()),
+                // Plane.update: DeltaTUnit / ExposureTimeUnit, else the XSD
+                // default "s"; OmePlane keeps both in seconds.
+                delta_t: xml_attr(tag, "DeltaT")
+                    .and_then(|s| s.parse().ok())
+                    .map(|v| to_seconds(v, &xml_attr(tag, "DeltaTUnit").unwrap_or_default())),
+                exposure_time: xml_attr(tag, "ExposureTime")
+                    .and_then(|s| s.parse().ok())
+                    .map(|v| to_seconds(v, &xml_attr(tag, "ExposureTimeUnit").unwrap_or_default())),
                 // Plane.update: PositionXUnit, else getPositionXUnitXsdDefault()
                 // ("reference frame"); Java's UnitsLength.fromString then throws
                 // on an unknown symbol, which is kept here for the caller to judge
@@ -5414,6 +5432,28 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI"));
         assert_eq!(ome.images[0].channels[1].samples_per_pixel, 1);
         assert_eq!(ome.images[0].channels[2].samples_per_pixel, 1);
+    }
+
+    #[test]
+    fn from_ome_xml_reads_pre_2013_acquisition_dates() {
+        // 2011-06 <AcquiredDate> and 2008-09 <CreationDate> reach Java as
+        // Image AcquisitionDate after the schema upgrade transforms.
+        for tag in ["AcquiredDate", "CreationDate"] {
+            let xml = format!(
+                r#"<OME><Image ID="Image:0"><{tag}>2010-03-02T10:01:15</{tag}><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"/></Image></OME>"#
+            );
+            let ome = OmeMetadata::from_ome_xml(&xml);
+            assert_eq!(
+                ome.images[0].acquisition_date.as_deref(),
+                Some("2010-03-02T10:01:15"),
+                "{tag}"
+            );
+        }
+        let ome = OmeMetadata::from_ome_xml(
+            r#"<OME><Image ID="Image:1-1" PixelSizeX="0.6459" PixelSizeY="0.6459" PixelSizeZ="0"><Pixels ID="Pixels:1-1" DimensionOrder="XYCZT" PixelType="Uint16" SizeX="1" SizeY="1" SizeC="1" SizeZ="1" SizeT="1"/></Image></OME>"#,
+        );
+        assert_eq!(ome.images[0].physical_size_x, Some(0.6459));
+        assert_eq!(ome.images[0].physical_size_z, None);
     }
 
     #[test]

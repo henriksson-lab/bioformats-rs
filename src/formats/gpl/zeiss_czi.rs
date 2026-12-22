@@ -3560,8 +3560,11 @@ impl FormatReader for ZeissCziReader {
                 }
             }
         }
-        let tracks = first_element_body(&self.meta_xml, "HardwareSetting")
-            .and_then(|v| first_element_body(v, "Acquisition"))
+        // translateExperiment: Experiment > ExperimentBlocks > AcquisitionBlock
+        // > MultiTrackSetup (getFirstNode is a descendant search).
+        let tracks = first_element_body(&self.meta_xml, "Experiment")
+            .and_then(|v| first_element_body(v, "ExperimentBlocks"))
+            .and_then(|v| first_element_body(v, "AcquisitionBlock"))
             .and_then(|v| first_element_body(v, "MultiTrackSetup"))
             .map(|v| element_blocks(v, "Track"))
             .unwrap_or_default();
@@ -4105,6 +4108,28 @@ mod tests {
         <AcquisitionBlock><MultiTrackSetup><TrackSetup>\
         <PalmSlider>false</PalmSlider></TrackSetup></MultiTrackSetup>\
         </AcquisitionBlock></ExperimentBlocks></Experiment>";
+
+    #[test]
+    fn czi_track_exposure_comes_from_experiment_acquisition_block() {
+        // translateExperiment reads MultiTrackSetup > Track > Channel >
+        // ExposureTime (ms) under Experiment > ExperimentBlocks >
+        // AcquisitionBlock; with no subblock ExposureTime tag every plane takes
+        // its channel's value. Bio-Formats 9.0.0 on Plate1-Blue-A-25.czi.
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/czi/Plate1-Blue-A-25.czi");
+        if !path.exists() {
+            eprintln!("SKIP {} (not downloaded)", path.display());
+            return;
+        }
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let planes = &ome.images[0].planes;
+        for (plane, expected) in [(0, 0.31999999999874), (31, 0.015), (62, 0.04)] {
+            let got = planes[plane].exposure_time.unwrap();
+            assert!((got - expected).abs() < 1e-12, "plane {plane}: {got}");
+        }
+    }
 
     #[test]
     fn czi_12bit_camera_rejects_truncated_payload() {

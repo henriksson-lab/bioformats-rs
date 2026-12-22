@@ -67,10 +67,12 @@ struct ZviOmeInfo {
     detector_gain: HashMap<u32, f64>,
     /// channel index -> detector offset
     detector_offset: HashMap<u32, f64>,
-    /// image item index -> exposure time (seconds)
-    exposure_time: HashMap<usize, f64>,
-    /// image item index -> camera acquisition timestamp, in Java/ZVI Excel days.
-    camera_time: HashMap<usize, f64>,
+    /// cIndex -> exposure time (seconds), BaseZeissReader.exposureTime.
+    exposure_time: HashMap<i32, f64>,
+    /// BaseZeissReader.timestamps: timepoint -> ISO8601_FORMAT_MS date.
+    timestamps: HashMap<usize, String>,
+    /// BaseZeissReader.timepoint.
+    timepoint: usize,
     /// image item index -> stage X/Y in reference-frame units.
     stage_x: HashMap<usize, f64>,
     stage_y: HashMap<usize, f64>,
@@ -362,8 +364,8 @@ fn harvest_zvi_ome_tags(
     const TAG_EXPOSURE_TIME_MS: u32 = 2564;
     const TAG_ORCA_ANALOG_GAIN: u32 = 65_633;
     const TAG_ORCA_ANALOG_OFFSET: u32 = 65_634;
-    const TAG_STAGE_X: u32 = 16777218;
-    const TAG_STAGE_Y: u32 = 16777219;
+    const TAG_STAGE_X: u32 = 2073;
+    const TAG_STAGE_Y: u32 = 2074;
     const TAG_CHANNEL_INDEX: u32 = 2820;
     const TAG_EXCITATION: u32 = 16_777_488;
     const TAG_EMISSION: u32 = 16_777_489;
@@ -491,13 +493,24 @@ fn harvest_zvi_ome_tags(
                 }
             }
             TAG_EXPOSURE_TIME_MS => {
-                if let (Some(image_num), Some(v)) = (image_num, parse_f64_tag(&value)) {
-                    info.exposure_time.entry(image_num).or_insert(v / 1000.0);
+                if let Some(v) = parse_f64_tag(&value) {
+                    info.exposure_time.entry(*c_index).or_insert(v / 1000.0);
                 }
             }
             TAG_CAMERA_ACQUISITION_TIME => {
-                if let (Some(image_num), Some(v)) = (image_num, parse_f64_tag(&value)) {
-                    info.camera_time.insert(image_num, v);
+                if image_num.is_some() {
+                    let date = date_tools::convert_date(
+                        parse_timestamp(&value),
+                        date_tools::UNIX,
+                        date_tools::ISO8601_FORMAT_MS,
+                    );
+                    // First timepoint is duplicated for some reason.
+                    if info.timepoint != 0 {
+                        info.timestamps.insert(info.timepoint - 1, date);
+                    } else {
+                        info.timestamps.insert(info.timepoint, date);
+                    }
+                    info.timepoint += 1;
                 }
             }
             TAG_STAGE_X => {
@@ -2071,7 +2084,12 @@ impl FormatReader for ZeissZviReader {
         }
 
         img.description = info.image_description.clone();
-        img.acquisition_date = info.acquisition_date.clone();
+        // fillMetadataPass7: timestamps.get(0) if any, else acquisitionDate.
+        img.acquisition_date = if !info.timestamps.is_empty() {
+            info.timestamps.get(&0).cloned()
+        } else {
+            info.acquisition_date.clone()
+        };
         img.physical_size_x = info.physical_size_x;
         img.physical_size_y = info.physical_size_y;
         img.physical_size_z = info.physical_size_z;
@@ -2109,43 +2127,63 @@ impl FormatReader for ZeissZviReader {
         }
 
         img.planes.clear();
-        let base = self.current_series.checked_mul(meta.image_count as usize)?;
-        let first_camera_time = self
-            .planes
-            .get(base)
-            .and_then(|plane| info.camera_time.get(&plane.image_num))
-            .copied()
-            .or_else(|| info.camera_time.values().copied().min_by(f64::total_cmp));
-        for plane_index in 0..meta.image_count {
-            let plane = self.planes.get(base + plane_index as usize)?;
-            let image_num = plane.image_num;
-            let exposure_time = info.exposure_time.get(&image_num).copied();
-            let delta_t = match (info.camera_time.get(&image_num).copied(), first_camera_time) {
-                (Some(stamp), Some(first)) => Some((stamp - first) * 86_400.0),
-                _ => None,
-            };
-            let position_x = info.stage_x.get(&image_num).copied();
-            let position_y = info.stage_y.get(&image_num).copied();
-            if exposure_time.is_some()
-                || delta_t.is_some()
-                || position_x.is_some()
-                || position_y.is_some()
-            {
-                img.planes.push(OmePlane {
-                    the_z: plane.z,
-                    the_c: plane.c,
-                    the_t: plane.t,
-                    delta_t,
-                    exposure_time,
-                    // BaseZeissReader.java:999/1004: new Length(number, UNITS.REFERENCEFRAME)
-                    position_x_unit: position_x.map(|_| "reference frame".to_string()),
-                    position_y_unit: position_y.map(|_| "reference frame".to_string()),
-                    position_z_unit: None,
-                    position_x,
-                    position_y,
-                    position_z: None,
-                });
+        let mut channel_name_keys: Vec<u32> = info.channel_names.keys().copied().collect();
+        channel_name_keys.sort_unstable();
+        let first_stamp = info
+            .timestamps
+            .get(&0)
+            .map(|t| date_tools::get_time(t, date_tools::ISO8601_FORMAT_MS, None));
+        for plane in 0..meta.image_count {
+            // FormatTools.getZCTCoords(plane)
+            let (size_z, size_c, size_t) =
+                (meta.size_z.max(1), meta.size_c.max(1), meta.size_t.max(1));
+            let mut zct = [0u32; 3];
+            let mut rem = plane;
+            for axis in format!("{:?}", meta.dimension_order)[2..].chars() {
+                let (slot, size) = match axis {
+                    'Z' => (0, size_z),
+                    'C' => (1, size_c),
+                    _ => (2, size_t),
+                };
+                zct[slot] = rem % size;
+                rem /= size;
             }
+            let mut exp_index = zct[1] as i32;
+            if let Some(&first) = channel_name_keys.first() {
+                exp_index += first as i32;
+            }
+            let mut exposure = info.exposure_time.get(&exp_index).copied();
+            if exposure.is_none() && info.exposure_time.len() == 1 {
+                exposure = info.exposure_time.values().next().copied();
+            }
+            let pos_index = self.current_series * meta.image_count as usize + plane as usize;
+            let mut delta_t = None;
+            if pos_index < info.timestamps.len() {
+                if let (Some(first), Some(stamp)) = (
+                    first_stamp,
+                    info.timestamps
+                        .get(&pos_index)
+                        .map(|t| date_tools::get_time(t, date_tools::ISO8601_FORMAT_MS, None)),
+                ) {
+                    delta_t = Some((stamp - first) as f64 / 1000.0);
+                }
+            }
+            let position_x = info.stage_x.get(&pos_index).copied();
+            let position_y = info.stage_y.get(&pos_index).copied();
+            img.planes.push(OmePlane {
+                the_z: zct[0],
+                the_c: zct[1],
+                the_t: zct[2],
+                delta_t,
+                exposure_time: Some(exposure.unwrap_or(0.0)),
+                // BaseZeissReader.java:999/1004: new Length(number, UNITS.REFERENCEFRAME)
+                position_x_unit: position_x.map(|_| "reference frame".to_string()),
+                position_y_unit: position_y.map(|_| "reference frame".to_string()),
+                position_z_unit: None,
+                position_x,
+                position_y,
+                position_z: None,
+            });
         }
 
         let has_objective = info.objective_magnification.is_some()
@@ -2559,6 +2597,43 @@ mod tests {
     }
 
     #[test]
+    fn zvi_real_fixture_planes_match_java() {
+        // Bio-Formats 9.0.0 on fig3d_wt_sting_cd31.zvi (XYCZT, C=3; raw channel
+        // indices 0, 2, 3): TheC 0..2, DeltaT from Camera Acquisition Time,
+        // stage positions, and the first timestamp as acquisition date.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/zvi/fig3d_wt_sting_cd31.zvi");
+        if !path.exists() {
+            eprintln!("SKIP {} (not downloaded)", path.display());
+            return;
+        }
+        let mut reader = ZeissZviReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(
+            img.acquisition_date.as_deref(),
+            Some("2022-05-02T13:33:03.668")
+        );
+        let planes = &img.planes;
+        assert_eq!(planes.len(), 3);
+        assert_eq!(
+            planes.iter().map(|p| p.the_c).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        assert_eq!(planes[0].delta_t, Some(0.0));
+        assert_eq!(planes[1].delta_t, Some(1.014));
+        assert_eq!(planes[2].delta_t, None);
+        assert_eq!(planes[0].exposure_time, Some(0.116));
+        assert_eq!(planes[1].exposure_time, Some(0.0));
+        assert_eq!(planes[2].exposure_time, Some(0.489));
+        for p in planes {
+            assert!((p.position_x.unwrap() - 5704.94).abs() < 1e-9);
+            assert!((p.position_y.unwrap() + 2095.264).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn zvi_ome_metadata_projects_java_parse_main_tags_subset() {
         let path = temp_path("ome_tag_projection");
         {
@@ -2584,8 +2659,8 @@ mod tests {
                     tag_i32(1282, 0x00_22_44_66), // MultiChannel Color
                     tag_f64(1025, 43831.5),       // Camera Acquisition Time
                     tag_f64(2564, 12.5),          // Exposure Time [ms]
-                    tag_f64(16_777_218, 123.0),   // Stage Position X
-                    tag_f64(16_777_219, 456.0),   // Stage Position Y
+                    tag_f64(2073, 123.0),         // Stage Position X
+                    tag_f64(2074, 456.0),         // Stage Position Y
                     tag_f64(65_633, 1.25),        // Orca Analog Gain
                     tag_f64(65_634, -3.5),        // Orca Analog Offset
                 ]))
@@ -2641,16 +2716,24 @@ mod tests {
         );
         assert_eq!(img.channels[1].detector_settings_gain, None);
         assert_eq!(img.channels[1].detector_settings_offset, None);
-        assert_eq!(img.planes.len(), 1);
+        // fillMetadataPass7 writes every plane: TheC from getZCTCoords, the
+        // exposure of cIndex zct[1] + channelKeys[0] (or the only one), DeltaT
+        // from timestamps[posIndex], and stage X/Y keyed by Item number but
+        // looked up by posIndex (so Item(1)'s position lands on plane 1).
+        assert_eq!(img.planes.len(), 2);
+        assert_eq!(img.planes[1].the_c, 1);
         assert_eq!(img.planes[0].delta_t, Some(0.0));
+        assert_eq!(img.planes[1].delta_t, None);
         assert_eq!(img.planes[0].exposure_time, Some(0.0125));
-        assert_eq!(img.planes[0].position_x, Some(123.0));
-        assert_eq!(img.planes[0].position_y, Some(456.0));
+        assert_eq!(img.planes[1].exposure_time, Some(0.0125));
+        assert_eq!(img.planes[0].position_x, None);
+        assert_eq!(img.planes[1].position_x, Some(123.0));
+        assert_eq!(img.planes[1].position_y, Some(456.0));
         assert_eq!(
-            img.planes[0].position_y_unit.as_deref(),
+            img.planes[1].position_y_unit.as_deref(),
             Some("reference frame")
         );
-        assert_eq!(img.planes[0].position_z_unit, None);
+        assert_eq!(img.planes[1].position_z_unit, None);
 
         assert_eq!(ome.instruments.len(), 1);
         assert_eq!(ome.instruments[0].detectors.len(), 2);

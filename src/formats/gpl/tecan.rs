@@ -547,7 +547,9 @@ fn flatten(meta: &HashMap<String, MetaEntry>) -> HashMap<String, MetadataValue> 
 mod imp {
     use super::*;
     use crate::common::metadata::DimensionOrder;
-    use crate::common::ome_metadata::{create_lsid, OmePlane, OmePlate, OmeWell, OmeWellSample};
+    use crate::common::ome_metadata::{
+        create_lsid, OmePlane, OmePlate, OmePlateAcquisition, OmeWell, OmeWellSample,
+    };
     use crate::formats::gpl::leica_lms::{parse_dom, XmlNode};
     use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 
@@ -665,8 +667,12 @@ mod imp {
                 ..Default::default()
             };
 
-            // PlateAcquisition (ID, MaximumFieldCount, WellSampleRefs) has no
-            // counterpart in the Rust OME model.
+            // TecanReader.java:321-324
+            let mut plate_acquisition = OmePlateAcquisition {
+                id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+                maximum_field_count: Some(self.max_field as u32),
+                ..Default::default()
+            };
 
             let mut next_well = 0usize;
             let mut next_image = 0usize;
@@ -688,6 +694,10 @@ mod imp {
 
                     for field in 0..self.max_field as usize {
                         let well_sample_id = create_lsid("WellSample", &[0, next_well, field]);
+                        // TecanReader.java:352
+                        plate_acquisition
+                            .well_sample_refs
+                            .push(well_sample_id.clone());
                         well.well_samples.push(OmeWellSample {
                             id: Some(well_sample_id),
                             index: next_image as u32,
@@ -706,6 +716,7 @@ mod imp {
                     next_well += 1;
                 }
             }
+            plate.plate_acquisitions.push(plate_acquisition);
             store.plates.push(plate);
 
             if self.metadata_options.level != MetadataLevel::Minimal {
@@ -1631,6 +1642,14 @@ mod tests {
             .map(|w| w.well_samples.len())
             .sum();
         assert_eq!(samples, 2);
+        // TecanReader.java:321-352
+        let acquisition = &ome.plates[0].plate_acquisitions[0];
+        assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+        assert_eq!(acquisition.maximum_field_count, Some(1));
+        assert_eq!(
+            acquisition.well_sample_refs,
+            ["WellSample:0:0:0", "WellSample:0:1:0"]
+        );
 
         let global = reader.global_metadata();
         assert_eq!(
@@ -1691,9 +1710,8 @@ mod tests {
     #[test]
     fn tecan_date_tools_format_date_matches_java() {
         // Values observed from loci.common.DateTools with the bundled jar.
-        let date_tools_format_date = |date| {
-            crate::common::date_tools::format_date(date, "yyyy-MM-dd HH:mm:ss.SSSSSS", None)
-        };
+        let date_tools_format_date =
+            |date| crate::common::date_tools::format_date(date, "yyyy-MM-dd HH:mm:ss.SSSSSS", None);
         assert_eq!(
             date_tools_format_date("2025-02-26 12:08:05.160627").as_deref(),
             Some("2025-02-26T12:08:05.160")

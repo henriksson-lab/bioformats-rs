@@ -252,6 +252,11 @@ fn external_nd2_smoke_set_opens_and_reads_all_planes() {
         return;
     };
 
+    // Sizes, image counts and bits-per-pixel match Bio-Formats 9.0.0
+    // (.tmp/bf9.jar ND2Reader: BF007 16, Exception_2 14, MeOh_high_fluo_003 12,
+    // header_test2 14 significant bits; plane 0 FNV-1a64 identical to Rust).
+    // `nd2_chunks` is a Rust-only diagnostic (chunk-map entries plus the
+    // pre-image prefix scan added in 70d754f) with no Java counterpart.
     let fixtures = [
         (
             "nd2/downloads.openmicroscopy.org/maxime/BF007.nd2",
@@ -261,37 +266,37 @@ fn external_nd2_smoke_set_opens_and_reads_all_planes() {
             16,
             1,
             51_168,
-            35,
+            34,
         ),
         (
             "nd2/downloads.openmicroscopy.org/jonas/jonas_nd2Test/Exception_2.nd2",
             696,
             520,
             1,
-            16,
+            14,
             31,
             723_840,
-            41,
+            44,
         ),
         (
             "nd2/downloads.openmicroscopy.org/aryeh/MeOh_high_fluo_003.nd2",
             800,
             600,
             1,
-            16,
+            12,
             13,
             960_000,
-            48,
+            47,
         ),
         (
             "nd2/downloads.openmicroscopy.org/jonas/header_test2.nd2",
             696,
             520,
             1,
-            16,
+            14,
             20,
             723_840,
-            34,
+            33,
         ),
     ];
 
@@ -383,7 +388,11 @@ fn external_old_nd2_jp2_candidates_open_with_nd2_metadata() {
             1,
             2,
             2_895_360,
-            0xdd72_ef46_45f1_5e54,
+            // Java ND2Reader marks old JP2-backed ND2 as big-endian
+            // (littleEndian=false) and Rust now does too, returning the same
+            // raw bytes: bf9.jar (9.0.0) plane 0 FNV-1a64 = 0xef3630ad38628e8a.
+            // (The old 0xdd72ef4645f15e54 was the byte-swapped little-endian view.)
+            0xef36_30ad_3862_8e8a,
         ),
     ];
 
@@ -571,11 +580,13 @@ fn external_nd2_modern_uicomp_candidate_reads_sample_planes() {
     assert_eq!(meta.size_x, 277, "wrong width for {}", path.display());
     assert_eq!(meta.size_y, 311, "wrong height for {}", path.display());
     assert_eq!(meta.size_c, 2, "wrong channel count for {}", path.display());
-    assert_eq!(meta.size_z, 725, "wrong Z count for {}", path.display());
-    assert_eq!(meta.size_t, 1, "wrong T count for {}", path.display());
+    // Bio-Formats 9.0.0 (.tmp/bf9.jar): 277x311, Z=29 C=2 T=25, 1450 planes,
+    // uint16 with 14 significant bits, XYCZT, non-RGB 172294-byte planes.
+    assert_eq!(meta.size_z, 29, "wrong Z count for {}", path.display());
+    assert_eq!(meta.size_t, 25, "wrong T count for {}", path.display());
     assert_eq!(
         meta.bits_per_pixel,
-        16,
+        14,
         "wrong bit depth for {}",
         path.display()
     );
@@ -587,14 +598,14 @@ fn external_nd2_modern_uicomp_candidate_reads_sample_planes() {
     );
     assert_eq!(
         meta.image_count,
-        725,
+        1450,
         "wrong plane count for {}",
         path.display()
     );
     assert!(
         matches!(
             meta.series_metadata.get("nd2_chunks"),
-            Some(MetadataValue::Int(actual)) if *actual == 740
+            Some(MetadataValue::Int(actual)) if *actual == 739
         ),
         "wrong ND2 chunk count for {}: {:?}",
         path.display(),
@@ -602,9 +613,10 @@ fn external_nd2_modern_uicomp_candidate_reads_sample_planes() {
     );
 
     for (plane_index, expected_hash) in [
-        (0, 0x3ce2_526c_db73_5e32),
-        (1, 0x74b6_9e64_f7ed_96f6),
-        (724, 0x9dea_5ee3_ddfa_194c),
+        // FNV-1a64 of the Java 9.0.0 openBytes output for the same planes.
+        (0, 0xf677_4d68_4459_1bbc),
+        (1, 0xf8bc_6e6c_1033_e3aa),
+        (724, 0x07c6_8f0f_407a_0d4c),
     ] {
         let plane = reader.open_bytes(plane_index).unwrap_or_else(|err| {
             panic!(
@@ -614,7 +626,7 @@ fn external_nd2_modern_uicomp_candidate_reads_sample_planes() {
         });
         assert_eq!(
             plane.len(),
-            344_588,
+            172_294,
             "wrong plane {plane_index} byte length for {}",
             path.display()
         );
@@ -1364,9 +1376,11 @@ fn external_mrc_emdb_small_and_feature_sets_record_axis_metadata() {
         if let Some(column_start) = column_start {
             assert_metadata_int(&meta.series_metadata, "ColumnStart", column_start);
         }
-        if mapr != 2 {
-            assert_metadata_bool(&meta.series_metadata, "FlipY", false);
-        }
+        // Java MRCReader.openBytes always reverses the row order (lower-left
+        // origin) regardless of MAPC/MAPR/MAPS, and the Rust port mirrors that,
+        // so FlipY is true for every file. Oracle: bf9.jar (9.0.0) plane 0 of
+        // EMD-3001.map (MAPR=1) hashes to 0xc447ab5259378c1a, as Rust does.
+        assert_metadata_bool(&meta.series_metadata, "FlipY", true);
 
         let plane = reader.open_bytes(0).unwrap_or_else(|err| {
             panic!(
@@ -1378,6 +1392,18 @@ fn external_mrc_emdb_small_and_feature_sets_record_axis_metadata() {
             plane.len(),
             size_x as usize * size_y as usize * 4,
             "wrong first MRC plane byte length for {}",
+            path.display()
+        );
+        // Plane 0 FNV-1a64 from the Bio-Formats 9.0.0 oracle (.tmp/bf9.jar).
+        let java_plane0_hash = if relative.ends_with("EMD-3197.map") {
+            0x2f9c_5004_124a_a4d9u64
+        } else {
+            0xc447_ab52_5937_8c1a
+        };
+        assert_eq!(
+            fnv1a64(&plane),
+            java_plane0_hash,
+            "first MRC plane differs from Java for {}",
             path.display()
         );
 
@@ -1566,13 +1592,13 @@ fn external_nikon_nef_34713_reports_explicit_unsupported_decoder_contract() {
                             if relative.ends_with("D70/20170902_0047.NEF") {
                                 assert_eq!(meta.size_x, 3040);
                                 assert_eq!(meta.size_y, 2014);
-                                assert_eq!(plane.len(), 9_183_840);
-                                let mut hash = 1_469_598_103_934_665_603u64;
-                                for byte in &plane {
-                                    hash ^= u64::from(*byte);
-                                    hash = hash.wrapping_mul(1_099_511_628_211);
-                                }
-                                assert_eq!(hash, 3_264_415_168_095_907_119);
+                                // The reader now mirrors Java NikonReader.openBytes
+                                // (interpolated 3-channel interleaved uint16, big-endian),
+                                // not the packed 12-bit NikonCodec output. Bio-Formats
+                                // 9.0.0 and 8.5.0 both give 36735360 bytes with
+                                // FNV-1a64 0xa47feb80c769f651 for this plane.
+                                assert_eq!(plane.len(), 36_735_360);
+                                assert_eq!(fnv1a64(&plane), 0xa47f_eb80_c769_f651);
                             }
                         }
                     }
@@ -1605,7 +1631,7 @@ fn external_nikon_nef_34713_reports_explicit_unsupported_decoder_contract() {
 }
 
 #[test]
-fn external_nikon_d70_34713_matches_java_nikon_codec_packed_output_if_tools_present() {
+fn external_nikon_d70_34713_matches_java_nikon_reader_output_if_tools_present() {
     let Some(root) = external_root() else {
         eprintln!("set BIOFORMATS_RS_EXTERNAL_FIXTURES to run external Nikon RAW fixture tests");
         return;
@@ -1618,11 +1644,17 @@ fn external_nikon_d70_34713_matches_java_nikon_codec_packed_output_if_tools_pres
         eprintln!("skipping missing external fixture {}", path.display());
         return;
     }
-    let jar = PathBuf::from("bioformats_package.jar");
-    if !jar.exists() {
-        eprintln!("skipping Nikon Java parity test; bioformats_package.jar is absent");
+    // The Rust reader mirrors Java NikonReader.openBytes (CFA interpolation to
+    // interleaved RGB uint16), so the oracle is the Java reader itself rather than
+    // the packed NikonCodec stream this test originally compared against.
+    let Some(jar) = [".tmp/bf9.jar", "bioformats_package.jar"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|jar| jar.exists())
+    else {
+        eprintln!("skipping Nikon Java parity test; no Bio-Formats package jar is present");
         return;
-    }
+    };
     if Command::new("javac").arg("-version").output().is_err() {
         eprintln!("skipping Nikon Java parity test; javac is not available");
         return;
@@ -1652,8 +1684,8 @@ fn external_nikon_d70_34713_matches_java_nikon_codec_packed_output_if_tools_pres
     let rust_plane = rust_plane.expect("D70 Nikon RAW series was not exposed");
     let rust_crc = crc32_ieee(&rust_plane);
 
-    let oracle = java_nikon_codec_oracle(&path, &jar)
-        .unwrap_or_else(|err| panic!("failed to run Java NikonCodec oracle: {err}"));
+    let oracle = java_nikon_reader_oracle(&path, &jar)
+        .unwrap_or_else(|err| panic!("failed to run Java NikonReader oracle: {err}"));
     assert_eq!(oracle.width, 3040);
     assert_eq!(oracle.height, 2014);
     assert_eq!(oracle.bits_per_sample, 12);
@@ -1662,7 +1694,7 @@ fn external_nikon_d70_34713_matches_java_nikon_codec_packed_output_if_tools_pres
 }
 
 #[derive(Debug)]
-struct NikonCodecOracle {
+struct NikonReaderOracle {
     width: u32,
     height: u32,
     bits_per_sample: u16,
@@ -1670,12 +1702,12 @@ struct NikonCodecOracle {
     crc32: u32,
 }
 
-fn java_nikon_codec_oracle(path: &Path, jar: &Path) -> std::io::Result<NikonCodecOracle> {
+fn java_nikon_reader_oracle(path: &Path, jar: &Path) -> std::io::Result<NikonReaderOracle> {
     let dir =
-        std::env::temp_dir().join(format!("bioformats-rs-nikon-oracle-{}", std::process::id()));
+        std::env::temp_dir().join(format!("bioformats-rs-nikon-reader-oracle-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
-    let source = dir.join("NikonCodecPackedOracle.java");
-    fs::write(&source, NIKON_CODEC_PACKED_ORACLE_JAVA)?;
+    let source = dir.join("NikonReaderOracle.java");
+    fs::write(&source, NIKON_READER_ORACLE_JAVA)?;
 
     let compile = Command::new("javac")
         .arg("-cp")
@@ -1692,7 +1724,7 @@ fn java_nikon_codec_oracle(path: &Path, jar: &Path) -> std::io::Result<NikonCode
     let output = Command::new("java")
         .arg("-cp")
         .arg(classpath)
-        .arg("NikonCodecPackedOracle")
+        .arg("NikonReaderOracle")
         .arg(path)
         .output()?;
     let _ = fs::remove_dir_all(&dir);
@@ -1701,14 +1733,14 @@ fn java_nikon_codec_oracle(path: &Path, jar: &Path) -> std::io::Result<NikonCode
         return Err(std::io::Error::new(std::io::ErrorKind::Other, message));
     }
 
-    parse_nikon_codec_oracle_output(&String::from_utf8_lossy(&output.stdout))
+    parse_nikon_reader_oracle_output(&String::from_utf8_lossy(&output.stdout))
         .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "unparseable oracle output"))
 }
 
-fn parse_nikon_codec_oracle_output(output: &str) -> Option<NikonCodecOracle> {
+fn parse_nikon_reader_oracle_output(output: &str) -> Option<NikonReaderOracle> {
     let line = output
         .lines()
-        .find(|line| line.starts_with("nikon-codec "))?;
+        .find(|line| line.starts_with("nikon-reader "))?;
     let mut width = None;
     let mut height = None;
     let mut bits_per_sample = None;
@@ -1725,7 +1757,7 @@ fn parse_nikon_codec_oracle_output(output: &str) -> Option<NikonCodecOracle> {
             _ => {}
         }
     }
-    Some(NikonCodecOracle {
+    Some(NikonReaderOracle {
         width: width?,
         height: height?,
         bits_per_sample: bits_per_sample?,
@@ -1734,125 +1766,34 @@ fn parse_nikon_codec_oracle_output(output: &str) -> Option<NikonCodecOracle> {
     })
 }
 
-const NIKON_CODEC_PACKED_ORACLE_JAVA: &str = r#"
-import java.io.ByteArrayOutputStream;
-import java.util.Arrays;
+const NIKON_READER_ORACLE_JAVA: &str = r#"
 import java.util.zip.CRC32;
 
-import loci.common.ByteArrayHandle;
-import loci.common.Constants;
-import loci.common.RandomAccessInputStream;
-import loci.formats.codec.NikonCodec;
-import loci.formats.codec.NikonCodecOptions;
-import loci.formats.tiff.IFD;
-import loci.formats.tiff.TiffCompression;
-import loci.formats.tiff.TiffParser;
+import loci.formats.FormatTools;
+import loci.formats.ImageReader;
 
-public class NikonCodecPackedOracle {
+public class NikonReaderOracle {
   public static void main(String[] args) throws Exception {
-    String path = args[0];
-    try (RandomAccessInputStream in = new RandomAccessInputStream(path)) {
-      TiffParser parser = new TiffParser(in);
-      IFD raw = null;
-      for (Object entry : parser.getIFDs()) {
-        IFD ifd = (IFD) entry;
-        parser.fillInIFD(ifd);
-        if (ifd.getCompression() == TiffCompression.NIKON &&
-          ifd.getImageWidth() >= 3000 && ifd.getImageLength() >= 2000) {
-          raw = ifd;
-          break;
+    ImageReader reader = new ImageReader();
+    try {
+      reader.setId(args[0]);
+      for (int s = 0; s < reader.getSeriesCount(); s++) {
+        reader.setSeries(s);
+        if (reader.getSizeX() == 3040 && reader.getSizeY() == 2014) {
+          byte[] plane = reader.openBytes(0);
+          CRC32 crc = new CRC32();
+          crc.update(plane);
+          System.out.println("nikon-reader width=" + reader.getSizeX() +
+            " height=" + reader.getSizeY() + " bps=" + reader.getBitsPerPixel() +
+            " bytes=" + plane.length + " crc32=" + Long.toHexString(crc.getValue()));
+          return;
         }
       }
-      if (raw == null) throw new IllegalStateException("no Nikon raw IFD");
-
-      IFD note = null;
-      for (Object entry : parser.getExifIFDs()) {
-        IFD exif = (IFD) entry;
-        parser.fillInIFD(exif);
-        byte[] maker = (byte[]) exif.get(IFD.MAKER_NOTE);
-        if (maker == null) continue;
-        int extra = new String(maker, 0, Math.min(10, maker.length), Constants.ENCODING)
-          .startsWith("Nikon") ? 10 : 0;
-        byte[] nested = new byte[maker.length];
-        System.arraycopy(maker, extra, nested, 0, maker.length - extra);
-        try (RandomAccessInputStream makerNote =
-          new RandomAccessInputStream(new ByteArrayHandle(nested))) {
-          note = new TiffParser(makerNote).getFirstIFD();
-        }
-        if (note != null) break;
-      }
-      if (note == null) throw new IllegalStateException("no Nikon maker note");
-
-      NikonCodecOptions options = optionsFromMakerNote((byte[]) note.get(150), raw);
-      int[] basePredictor = Arrays.copyOf(options.vPredictor, options.vPredictor.length);
-      ByteArrayOutputStream out = new ByteArrayOutputStream();
-      NikonCodec codec = new NikonCodec();
-      long[] offsets = raw.getStripOffsets();
-      long[] byteCounts = raw.getStripByteCounts();
-      for (int i = 0; i < byteCounts.length; i++) {
-        byte[] compressed = new byte[(int) byteCounts[i]];
-        in.seek(offsets[i]);
-        in.read(compressed);
-        options.maxBytes = (int) byteCounts[i];
-        options.vPredictor = Arrays.copyOf(basePredictor, basePredictor.length);
-        out.write(codec.decompress(compressed, options));
-      }
-
-      byte[] decoded = out.toByteArray();
-      CRC32 crc = new CRC32();
-      crc.update(decoded);
-      System.out.println("nikon-codec width=" + options.width +
-        " height=" + options.height + " bps=" + options.bitsPerSample +
-        " bytes=" + decoded.length + " crc32=" + Long.toHexString(crc.getValue()));
+      throw new IllegalStateException("no 3040x2014 Nikon series");
     }
-  }
-
-  private static NikonCodecOptions optionsFromMakerNote(byte[] tag150, IFD raw)
-    throws Exception {
-    RandomAccessInputStream s =
-      new RandomAccessInputStream(new ByteArrayHandle(tag150));
-    byte check1 = s.readByte();
-    byte check2 = s.readByte();
-    boolean lossyCompression = check1 != 0x46;
-    int[] vPredictor = new int[4];
-    for (int i = 0; i < vPredictor.length; i++) vPredictor[i] = s.readShort();
-    int[] curve = new int[16385];
-    int bps = raw.getBitsPerSample()[0];
-    int max = 1 << bps & 0x7fff;
-    int step = 0;
-    int csize = s.readShort();
-    int split = -1;
-    if (csize > 1) step = max / (csize - 1);
-    if (check1 == 0x44 && check2 == 0x20 && step > 0) {
-      for (int i = 0; i < csize; i++) curve[i * step] = s.readShort();
-      for (int i = 0; i < max; i++) {
-        int n = i % step;
-        curve[i] = (curve[i - n] * (step - n) + curve[i - n + step] * n) / step;
-      }
-      s.seek(562);
-      split = s.readShort();
+    finally {
+      reader.close();
     }
-    else {
-      Arrays.fill(curve, (int) Math.pow(2, bps) - 1);
-      int nElements = (int) (s.length() - s.getFilePointer()) / 2;
-      if (nElements < 100) {
-        for (int i = 0; i < curve.length; i++) curve[i] = (short) i;
-      }
-      else {
-        for (int i = 0; i < nElements; i++) curve[i] = s.readShort();
-      }
-    }
-    s.close();
-
-    NikonCodecOptions options = new NikonCodecOptions();
-    options.width = (int) raw.getImageWidth();
-    options.height = (int) raw.getImageLength();
-    options.bitsPerSample = bps;
-    options.curve = curve;
-    options.vPredictor = vPredictor;
-    options.lossless = !lossyCompression;
-    options.split = split;
-    return options;
   }
 }
 "#;

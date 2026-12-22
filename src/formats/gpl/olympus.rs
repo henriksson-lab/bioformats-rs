@@ -229,6 +229,8 @@ fn is_preview_name(name: &str) -> bool {
 #[derive(Default, Clone)]
 struct PlaneData {
     delta_t: Option<f64>,
+    position_x: Option<f64>,
+    position_y: Option<f64>,
     position_z: Option<f64>,
 }
 
@@ -714,6 +716,14 @@ impl Fv1000Reader {
                             .get("AbsPositionValue")
                             .and_then(|s| parse_fv1000_double(s))
                             .map(|v| v / 1000.0);
+                    }
+                    7 => {
+                        plane.position_x = axis
+                            .get("AbsPositionValueX")
+                            .and_then(|s| parse_fv1000_double(s));
+                        plane.position_y = axis
+                            .get("AbsPositionValueY")
+                            .and_then(|s| parse_fv1000_double(s));
                     }
                     _ => {}
                 }
@@ -1224,7 +1234,7 @@ fn fv1000_zct_coords(meta: &ImageMetadata, plane_index: u32) -> (u32, u32, u32) 
     let mut z = 0;
     let mut c = 0;
     let mut t = 0;
-    for axis in axes.iter().rev() {
+    for axis in axes.iter() {
         match axis {
             'Z' => {
                 z = rem % size_z;
@@ -1426,6 +1436,21 @@ impl FormatReader for Fv1000Reader {
         img.time_increment = Some(time_increment);
         if img.planes.is_empty() {
             img.planes = fv1000_default_ome_planes(meta, time_increment);
+        }
+        // "Populate metadata for the planes" (FV1000Reader.initFile end).
+        for (i, plane) in self.planes.iter().enumerate() {
+            let Some(p) = img.planes.get_mut(i) else {
+                break;
+            };
+            if plane.delta_t.is_some() {
+                p.delta_t = plane.delta_t;
+            }
+            p.position_x = plane.position_x;
+            p.position_y = plane.position_y;
+            p.position_z = plane.position_z;
+            p.position_x_unit = plane.position_x.map(|_| "reference frame".into());
+            p.position_y_unit = plane.position_y.map(|_| "reference frame".into());
+            p.position_z_unit = plane.position_z.map(|_| "reference frame".into());
         }
         img.instrument_ref = Some(0);
         img.objective_ref = Some(0);
@@ -2370,6 +2395,29 @@ mod tests {
     }
 
     #[test]
+    fn fv1000_zct_coords_follow_dimension_order_like_get_zct_coords() {
+        // FormatTools.getZCTCoords: the first axis after XY varies fastest.
+        // "Source Data Figure S5c-d CTRL.oif" (XYCZT, Z=18, C=4): plane 36 is
+        // Z=9, C=0, which drives both OME Plane TheZ/TheC and the plane LUT.
+        let meta = ImageMetadata {
+            size_z: 18,
+            size_c: 4,
+            size_t: 1,
+            image_count: 72,
+            dimension_order: DimensionOrder::XYCZT,
+            ..Default::default()
+        };
+        assert_eq!(fv1000_zct_coords(&meta, 36), (9, 0, 0));
+        assert_eq!(fv1000_zct_coords(&meta, 71), (17, 3, 0));
+        assert_eq!(fv1000_plane_channel(&meta, 5), 1);
+        let meta = ImageMetadata {
+            dimension_order: DimensionOrder::XYZTC,
+            ..meta
+        };
+        assert_eq!(fv1000_zct_coords(&meta, 36), (0, 2, 0));
+    }
+
+    #[test]
     fn parse_fv1000_double_accepts_java_legacy_decimal_text() {
         assert_eq!(parse_fv1000_double("0,207.0"), Some(0.207));
         assert_eq!(parse_fv1000_double("211,761.0"), Some(211761.0));
@@ -2572,6 +2620,32 @@ mod tests {
 
         let _ = std::fs::remove_file(root);
         let _ = std::fs::remove_dir_all(companion);
+    }
+
+    #[test]
+    fn oib_planes_carry_pty_positions_and_delta_t() {
+        // FV1000Reader.initFile ends by copying each .pty PlaneData into the
+        // store: DeltaT (AbsPositionValue of axis 4, ms -> s) overrides the
+        // default pixelSizeT * p, and PositionX/Y/Z are reference-frame Lengths.
+        // Values from Bio-Formats 9.0.0 on cry11_colocalization.oib.
+        let oib = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("testdata/oib/cry11_colocalization.oib");
+        if !oib.exists() {
+            eprintln!("SKIP {} (not downloaded)", oib.display());
+            return;
+        }
+        let mut reader = Fv1000Reader::new();
+        reader.set_id(&oib).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let planes = &ome.images[0].planes;
+        for i in [0, 2, 3] {
+            let p = &planes[i];
+            assert_eq!(p.delta_t, Some(0.0), "plane {i}");
+            assert_eq!(p.position_x, Some(0.0), "plane {i}");
+            assert_eq!(p.position_y, Some(0.0), "plane {i}");
+            assert_eq!(p.position_z, Some(-3710.0), "plane {i}");
+            assert_eq!(p.position_z_unit.as_deref(), Some("reference frame"));
+        }
     }
 
     #[test]

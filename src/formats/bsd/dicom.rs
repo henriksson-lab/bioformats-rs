@@ -4365,12 +4365,15 @@ impl FormatReader for DicomReader {
         // Length keeps the raw millimetre value (DicomReader.getPixelSize*).
         if self.pixel_size_x.is_some() {
             img.physical_size_x = self.pixel_size_x;
+            img.physical_size_x_unit = Some("mm".into());
         }
         if self.pixel_size_y.is_some() {
             img.physical_size_y = self.pixel_size_y;
+            img.physical_size_y_unit = Some("mm".into());
         }
         if self.pixel_size_z.is_some() {
             img.physical_size_z = self.pixel_size_z;
+            img.physical_size_z_unit = Some("mm".into());
         }
         // Acquisition date: DicomReader.getTimestamp() on Content Date
         // (0008,0023) and Content Time (0008,0033).
@@ -6111,6 +6114,13 @@ mod tests {
         assert_eq!(plane.position_x, Some(1.5));
         assert_eq!(plane.position_x_unit.as_deref(), Some("mm"));
         assert_eq!(plane.position_z_unit.as_deref(), Some("mm"));
+        // DicomReader.getPixelSize*: FormatTools.getPhysicalSize*(v, UNITS.MILLIMETER),
+        // so Pixel Spacing stays in millimetres (not micrometres).
+        let image = &ome.images[0];
+        assert_eq!(image.physical_size_x, Some(0.25));
+        assert_eq!(image.physical_size_x_unit.as_deref(), Some("mm"));
+        assert_eq!(image.physical_size_y_unit.as_deref(), Some("mm"));
+        assert_eq!(image.physical_size_z_unit.as_deref(), Some("mm"));
 
         let _ = std::fs::remove_file(&path);
 

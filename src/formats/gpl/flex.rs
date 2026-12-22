@@ -31,7 +31,7 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::ImageMetadata;
 use crate::common::ome_metadata::{
     create_lsid, OmeDetector, OmeDichroic, OmeFilter, OmeInstrument, OmeLightSource, OmeMetadata,
-    OmeObjective, OmePlate, OmeWell, OmeWellSample,
+    OmeObjective, OmePlate, OmePlateAcquisition, OmeWell, OmeWellSample,
 };
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
@@ -81,6 +81,11 @@ pub struct FlexReader {
     /// Plate name / barcode parsed from XML.
     plate_name: Option<String>,
     plate_barcode: Option<String>,
+    /// `store.setPlateExternalIdentifier(value, nextPlate - 1)` from the
+    /// FlexHandler `Barcode` element (populateCore only), for plate 0.
+    plate_external_identifier: Option<String>,
+    /// Absolute path of the file passed to `setId` (Java `getCurrentFile()`).
+    current_file: Option<PathBuf>,
     /// True when running in single-file fallback mode.
     single_file: bool,
     /// Channel names parsed from the FLEX `<Array Name=...>` elements (one per
@@ -172,6 +177,8 @@ impl FlexReader {
             plate_acq_start_time: None,
             plate_name: None,
             plate_barcode: None,
+            plate_external_identifier: None,
+            current_file: None,
             single_file: true,
             channel_names: Vec::new(),
             physical_size: None,
@@ -425,6 +432,7 @@ impl FlexReader {
     /// Port of `FlexReader.initFile`: dispatch on the file suffix to the
     /// matching initializer, mirroring Java's delegation.
     fn init_file(&mut self, id: &Path) -> Result<()> {
+        self.current_file = Some(std::path::absolute(id).unwrap_or_else(|_| id.to_path_buf()));
         let ext = id
             .extension()
             .and_then(|e| e.to_str())
@@ -1104,6 +1112,10 @@ impl FlexReader {
                         "Barcode" => {
                             if self.plate_barcode.is_none() {
                                 self.plate_barcode = Some(value.clone());
+                            }
+                            // FlexReader.java:1548-1550 (only plate 0 is stored).
+                            if populate_core && next_plate == 1 {
+                                self.plate_external_identifier = Some(value.clone());
                             }
                         }
                         "OffsetX" => {
@@ -1975,6 +1987,8 @@ impl FormatReader for FlexReader {
         self.plate_acq_start_time = None;
         self.plate_name = None;
         self.plate_barcode = None;
+        self.plate_external_identifier = None;
+        self.current_file = None;
         self.series = 0;
         self.single_file = true;
         self.channel_names.clear();
@@ -2108,12 +2122,20 @@ impl FormatReader for FlexReader {
                     img.objective_ref = Some(0);
                 }
                 self.apply_channel_instrument(img, 0);
+                // populateMetadataStore runs for the lone file too
+                // (groupFiles puts it in well 0,0): FlexReader.java:577-579.
+                let (row, col) = self.well_number.first().copied().unwrap_or((0, 0));
+                img.name = Some(format!("Well {}-{}; Field #1", well_row_name(row), col + 1));
+                img.instrument_ref = Some(0);
             }
-            return Some(ome);
         }
 
         // Build one Image per series; one Plate with Wells/WellSamples.
-        let series_count = self.series_meta.len();
+        let series_count = if self.single_file {
+            ome.images.len()
+        } else {
+            self.series_meta.len()
+        };
         let field_count = self.field_count.max(1) as usize;
         let well_count = self.well_count.max(1) as usize;
         let plate_count = self.plate_count.max(1) as usize;
@@ -2128,77 +2150,75 @@ impl FormatReader for FlexReader {
             .first()
             .map(|m| m.size_c.max(1) as usize)
             .unwrap_or(1);
-        ome.images = (0..series_count)
-            .map(|i| {
-                let pos = raster_to_position(&lengths, i);
-                let (row, col) = self.well_number.get(pos[1]).copied().unwrap_or((0, 0));
-                let mut img = crate::common::ome_metadata::OmeImage {
-                    name: Some(format!(
-                        "Well {}-{}; Field #{}",
-                        well_row_name(row),
-                        col + 1,
-                        pos[0] + 1
-                    )),
-                    ..Default::default()
-                };
-                // Per-Image physical size: Java prefers the per-series xSizes/
-                // ySizes (indexed by series*imageCount); fall back to the first
-                // physical_size.
-                let series_index = i * self.image_count.max(1) as usize;
-                if let Some(&sx) = self.x_sizes.get(series_index) {
-                    img.physical_size_x = Some(sx);
-                } else if let Some((px, _)) = self.physical_size {
-                    img.physical_size_x = Some(px);
-                }
-                if let Some(&sy) = self.y_sizes.get(series_index) {
-                    img.physical_size_y = Some(sy);
-                } else if let Some((_, py)) = self.physical_size {
-                    img.physical_size_y = Some(py);
-                }
-                // Acquisition date for this series.
-                if let Some(date) = self.acquisition_dates.get(&i) {
-                    img.acquisition_date = Some(date.clone());
-                }
-                // Instrument + objective settings ref (objectiveRefs[series*imageCount]).
-                img.instrument_ref = Some(0);
-                if self.objective_refs.get(series_index).is_some() {
-                    img.objective_ref = Some(0);
-                }
-                img.channels = (0..eff_size_c)
-                    .map(|c| {
-                        // Mirror Java's channelIndex selection.
-                        let mut idx = i * self.image_count.max(1) as usize + c;
-                        if self.channel_names.len() == eff_size_c * series_count {
-                            idx = i * eff_size_c + c;
-                        }
-                        if idx >= self.channel_names.len() {
-                            idx = c;
-                        }
-                        crate::common::ome_metadata::OmeChannel {
-                            name: self.channel_names.get(idx).cloned(),
-                            samples_per_pixel: 1,
-                            ..Default::default()
-                        }
-                    })
-                    .collect();
-                // Detector/binning/light-path settings per channel.
-                self.apply_channel_instrument(&mut img, i);
-                // Per-plane positions / times.
-                img.planes =
-                    self.build_series_planes(i, self.image_count.max(1), eff_size_c as u32);
-                img
-            })
-            .collect();
+        if !self.single_file {
+            ome.images = (0..series_count)
+                .map(|i| {
+                    let pos = raster_to_position(&lengths, i);
+                    let (row, col) = self.well_number.get(pos[1]).copied().unwrap_or((0, 0));
+                    let mut img = crate::common::ome_metadata::OmeImage {
+                        name: Some(format!(
+                            "Well {}-{}; Field #{}",
+                            well_row_name(row),
+                            col + 1,
+                            pos[0] + 1
+                        )),
+                        ..Default::default()
+                    };
+                    // Per-Image physical size: Java prefers the per-series xSizes/
+                    // ySizes (indexed by series*imageCount); fall back to the first
+                    // physical_size.
+                    let series_index = i * self.image_count.max(1) as usize;
+                    if let Some(&sx) = self.x_sizes.get(series_index) {
+                        img.physical_size_x = Some(sx);
+                    } else if let Some((px, _)) = self.physical_size {
+                        img.physical_size_x = Some(px);
+                    }
+                    if let Some(&sy) = self.y_sizes.get(series_index) {
+                        img.physical_size_y = Some(sy);
+                    } else if let Some((_, py)) = self.physical_size {
+                        img.physical_size_y = Some(py);
+                    }
+                    // Acquisition date for this series.
+                    if let Some(date) = self.acquisition_dates.get(&i) {
+                        img.acquisition_date = Some(date.clone());
+                    }
+                    // Instrument + objective settings ref (objectiveRefs[series*imageCount]).
+                    img.instrument_ref = Some(0);
+                    if self.objective_refs.get(series_index).is_some() {
+                        img.objective_ref = Some(0);
+                    }
+                    img.channels = (0..eff_size_c)
+                        .map(|c| {
+                            // Mirror Java's channelIndex selection.
+                            let mut idx = i * self.image_count.max(1) as usize + c;
+                            if self.channel_names.len() == eff_size_c * series_count {
+                                idx = i * eff_size_c + c;
+                            }
+                            if idx >= self.channel_names.len() {
+                                idx = c;
+                            }
+                            crate::common::ome_metadata::OmeChannel {
+                                name: self.channel_names.get(idx).cloned(),
+                                samples_per_pixel: 1,
+                                ..Default::default()
+                            }
+                        })
+                        .collect();
+                    // Detector/binning/light-path settings per channel.
+                    self.apply_channel_instrument(&mut img, i);
+                    // Per-plane positions / times.
+                    img.planes =
+                        self.build_series_planes(i, self.image_count.max(1), eff_size_c as u32);
+                    img
+                })
+                .collect();
+        }
 
         let filter_ids = self.filter_ids.clone();
         let mut dichroic_ids: Vec<String> = self.dichroic_map.values().cloned().collect();
         dichroic_ids.sort();
         dichroic_ids.dedup();
-        if !self.objective_ids.is_empty()
-            || !self.camera_ids.is_empty()
-            || !self.light_source_ids.is_empty()
-            || !filter_ids.is_empty()
-            || !dichroic_ids.is_empty()
+        // FlexReader.java:608-609: Instrument:0 is always stored.
         {
             ome.instruments = vec![OmeInstrument {
                 id: Some(create_lsid("Instrument", &[0])),
@@ -2250,17 +2270,34 @@ impl FormatReader for FlexReader {
             }];
         }
 
+        // FlexReader.java:611: plateName falls back to the parent directory name.
+        let parent_name = self
+            .current_file
+            .as_deref()
+            .and_then(Path::parent)
+            .and_then(Path::file_name)
+            .map(|n| n.to_string_lossy().into_owned());
         let mut plate = OmePlate {
             id: Some(create_lsid("Plate", &[0])),
-            name: self
-                .plate_name
-                .clone()
-                .or_else(|| Some("Plate".to_string())),
+            name: self.plate_name.clone().or(parent_name),
+            external_identifier: self.plate_external_identifier.clone(),
             rows: self.well_rows,
             columns: self.well_columns,
             wells: Vec::new(),
             ..Default::default()
         };
+        // FlexReader.java:542-556
+        let mut plate_acquisition = OmePlateAcquisition {
+            id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+            // FormatTools.getMaxFieldCount(fieldCount)
+            maximum_field_count: Some(field_count as u32),
+            ..Default::default()
+        };
+        // DateTools.formatDate(plateAcqStartTime, "dd.MM.yyyy  HH:mm:ss")
+        plate_acquisition.start_time = self
+            .plate_acq_start_time
+            .as_deref()
+            .and_then(|t| crate::common::date_tools::format_date(t, "dd.MM.yyyy  HH:mm:ss", None));
         if let Some(barcode) = &self.plate_barcode {
             plate.name = Some(match &plate.name {
                 Some(n) => format!("{barcode} {n}"),
@@ -2276,6 +2313,15 @@ impl FormatReader for FlexReader {
             let pos = raster_to_position(&lengths, i);
             let (row, col) = self.well_number.get(pos[1]).copied().unwrap_or((0, 0));
             let field = pos[0] as u32;
+            // FlexReader.java:604
+            plate_acquisition.well_sample_refs.push(create_lsid(
+                "WellSample",
+                &[
+                    pos[2],
+                    (row * self.well_columns + col) as usize,
+                    field as usize,
+                ],
+            ));
             well_map.entry((row, col)).or_default().push(OmeWellSample {
                 id: Some(create_lsid(
                     "WellSample",
@@ -2322,6 +2368,7 @@ impl FormatReader for FlexReader {
             }
         }
 
+        plate.plate_acquisitions.push(plate_acquisition);
         ome.plates = vec![plate];
         Some(ome)
     }

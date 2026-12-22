@@ -1075,6 +1075,69 @@ fn write_flex_planes(path: &Path, xml: &str, planes: &[u8]) {
 }
 
 #[test]
+fn flex_plate_external_identifier_and_acquisition_match_java() {
+    // Java FlexReader.populateMetadataStore (oracle: bf9.jar ImageInfo -omexml):
+    // ExternalIdentifier from the populateCore Barcode, PlateAcquisition with
+    // MaximumFieldCount and the .res start time ("dd.MM.yyyy  HH:mm:ss").
+    let dir = isolated_tmp_dir("flex_plate_acquisition");
+    let xml = r#"<Root><Plate><Barcode>BC-123</Barcode><PlateName>MyPlateName</PlateName><XSize>2</XSize><YSize>3</YSize></Plate><Arrays><Array Name="Exp1Cam1" Factor="1"/></Arrays></Root>"#;
+    write_flex_planes(&dir.join("001001001.flex"), xml, &[7]);
+    write_flex_planes(&dir.join("001002001.flex"), xml, &[8]);
+    std::fs::write(
+        dir.join("meas.res"),
+        r#"<?xml version="1.0"?><AnalysisResults date="03.04.2013  09:16:35"></AnalysisResults>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("meas.mea"),
+        r#"<?xml version="1.0"?><Measurement/>"#,
+    )
+    .unwrap();
+
+    let mut reader = bioformats::formats::gpl::flex::FlexReader::new();
+    reader.set_id(&dir.join("001001001.flex")).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    let plate = &ome.plates[0];
+    assert_eq!(plate.name.as_deref(), Some("BC-123 MyPlateName"));
+    assert_eq!(plate.external_identifier.as_deref(), Some("BC-123"));
+    let acquisition = &plate.plate_acquisitions[0];
+    assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+    assert_eq!(acquisition.maximum_field_count, Some(1));
+    assert_eq!(
+        acquisition.start_time.as_deref(),
+        Some("2013-04-03T09:16:35")
+    );
+    assert_eq!(
+        acquisition.well_sample_refs,
+        ["WellSample:0:0:0", "WellSample:0:1:0"]
+    );
+
+    // A lone non-nnnnnnnnn.flex file still gets the plate (groupFiles puts it
+    // in well 0,0); without PlateName the plate is named after the directory.
+    let single_dir = isolated_tmp_dir("flex_plate_single");
+    let xml = r#"<Root><Arrays><Array Name="Exp1Cam1" Factor="1"/></Arrays></Root>"#;
+    write_flex_planes(&single_dir.join("single.flex"), xml, &[7]);
+    reader.set_id(&single_dir.join("single.flex")).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    let plate = &ome.plates[0];
+    let dir_name = single_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert_eq!(plate.name.as_deref(), Some(dir_name.as_str()));
+    assert_eq!(plate.external_identifier, None);
+    assert_eq!(
+        plate.plate_acquisitions[0].well_sample_refs,
+        ["WellSample:0:0:0"]
+    );
+    assert_eq!(ome.images[0].name.as_deref(), Some("Well A-1; Field #1"));
+
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(single_dir);
+}
+
+#[test]
 fn flex_single_file_wells_with_in_file_fields_read_each_wells_fields() {
     // Two wells, one file each, two in-file fields of two channels. Java
     // FlexReader.openBytes reads IFD imageCount * pos[0] + no of the well's
@@ -13543,10 +13606,13 @@ fn nd2_records_bounded_image_data_and_metadata_sequence_diagnostics() {
 
     let ome = reader.ome_metadata().unwrap();
     assert_eq!(ome.images[0].planes.len(), 2);
-    assert_eq!(ome.images[0].planes[0].delta_t, Some(0.25));
-    assert_eq!(ome.images[0].planes[1].delta_t, Some(0.5));
-    assert_eq!(ome.images[0].planes[0].position_z, Some(1.5));
-    assert_eq!(ome.images[0].planes[1].position_z, Some(2.5));
+    // Java has no per-plane ImageMetadataSeq DeltaT/Z in the chunked layout
+    // (only AcqTimesCache tsT and posX/Y/Z lists); the Rust-only fallback
+    // applies to old JPEG 2000 files only.
+    assert_eq!(ome.images[0].planes[0].delta_t, None);
+    assert_eq!(ome.images[0].planes[1].delta_t, None);
+    assert_eq!(ome.images[0].planes[0].position_z, None);
+    assert_eq!(ome.images[0].planes[1].position_z, None);
 }
 
 #[test]
@@ -13811,9 +13877,12 @@ fn nd2_splits_xy_position_full_series_in_java_raster_order_despite_interleaved_z
     assert_eq!(reader.open_bytes(0).unwrap(), vec![10]);
     assert_eq!(reader.open_bytes(1).unwrap(), vec![20]);
     let ome0 = reader.ome_metadata().unwrap();
-    assert_eq!(ome0.images[0].planes[0].position_z, Some(0.0));
-    assert_eq!(ome0.images[0].planes[1].position_z, Some(1.0));
-    assert_eq!(ome0.images[0].planes[1].delta_t, Some(0.1));
+    // Java has no per-plane ImageMetadataSeq DeltaT/Z in the chunked layout
+    // (only AcqTimesCache tsT and posX/Y/Z lists); the Rust-only fallback
+    // applies to old JPEG 2000 files only.
+    assert_eq!(ome0.images[0].planes[0].position_z, None);
+    assert_eq!(ome0.images[0].planes[1].position_z, None);
+    assert_eq!(ome0.images[0].planes[1].delta_t, None);
 
     reader.set_series(1).unwrap();
     assert_eq!(reader.metadata().size_z, 2);
@@ -13830,9 +13899,12 @@ fn nd2_splits_xy_position_full_series_in_java_raster_order_despite_interleaved_z
     assert_eq!(reader.open_bytes(1).unwrap(), vec![21]);
     // The OME store holds every series; series 1 is images[1].
     let ome1 = reader.ome_metadata().unwrap();
-    assert_eq!(ome1.images[1].planes[0].position_z, Some(2.0));
-    assert_eq!(ome1.images[1].planes[1].position_z, Some(3.0));
-    assert_eq!(ome1.images[1].planes[1].delta_t, Some(0.3));
+    // Java has no per-plane ImageMetadataSeq DeltaT/Z in the chunked layout
+    // (only AcqTimesCache tsT and posX/Y/Z lists); the Rust-only fallback
+    // applies to old JPEG 2000 files only.
+    assert_eq!(ome1.images[1].planes[0].position_z, None);
+    assert_eq!(ome1.images[1].planes[1].position_z, None);
+    assert_eq!(ome1.images[1].planes[1].delta_t, None);
 }
 
 #[test]
@@ -13892,8 +13964,11 @@ fn nd2_splits_contiguous_xy_position_full_series_when_z_metadata_disambiguates()
     assert_eq!(reader.open_bytes(0).unwrap(), vec![10]);
     assert_eq!(reader.open_bytes(1).unwrap(), vec![11]);
     let ome0 = reader.ome_metadata().unwrap();
-    assert_eq!(ome0.images[0].planes[0].position_z, Some(0.0));
-    assert_eq!(ome0.images[0].planes[1].position_z, Some(1.0));
+    // Java has no per-plane ImageMetadataSeq DeltaT/Z in the chunked layout
+    // (only AcqTimesCache tsT and posX/Y/Z lists); the Rust-only fallback
+    // applies to old JPEG 2000 files only.
+    assert_eq!(ome0.images[0].planes[0].position_z, None);
+    assert_eq!(ome0.images[0].planes[1].position_z, None);
 
     reader.set_series(1).unwrap();
     assert!(matches!(
@@ -13907,8 +13982,11 @@ fn nd2_splits_contiguous_xy_position_full_series_when_z_metadata_disambiguates()
     assert_eq!(reader.open_bytes(1).unwrap(), vec![21]);
     // The OME store holds every series; series 1 is images[1].
     let ome1 = reader.ome_metadata().unwrap();
-    assert_eq!(ome1.images[1].planes[0].position_z, Some(0.0));
-    assert_eq!(ome1.images[1].planes[1].position_z, Some(1.0));
+    // Java has no per-plane ImageMetadataSeq DeltaT/Z in the chunked layout
+    // (only AcqTimesCache tsT and posX/Y/Z lists); the Rust-only fallback
+    // applies to old JPEG 2000 files only.
+    assert_eq!(ome1.images[1].planes[0].position_z, None);
+    assert_eq!(ome1.images[1].planes[1].position_z, None);
 }
 
 #[test]

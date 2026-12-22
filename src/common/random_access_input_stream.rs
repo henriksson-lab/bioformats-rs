@@ -1,0 +1,576 @@
+//! Adapter for ome-common `loci.common.RandomAccessInputStream`.
+//!
+//! Java Bio-Formats readers do almost all of their I/O through
+//! `RandomAccessInputStream`, backed by an `IRandomAccess` handle: a
+//! `NIOFileHandle` for `new RandomAccessInputStream(String file)` (and for
+//! `Location.getHandle(file)`), or a `ByteArrayHandle` for
+//! `new RandomAccessInputStream(byte[])`. This module is the single Rust
+//! replacement for that library class (the CLAUDE.md "replaced Java library
+//! call" adapter exception): method names map one-to-one onto the Java API
+//! and the two handles' end-of-file behaviour is preserved:
+//!
+//! * file handle (`NIOFileHandle`): a typed read (`readByte`, `readShort`,
+//!   `readInt`, ...) past the end fails with `EOFException` *after* advancing
+//!   the file pointer by the value's width; `read(byte[])` / `readFully`
+//!   read what is available and never fail at end of file (`readFully`
+//!   silently leaves the tail of the buffer untouched); `skipBytes(n)`
+//!   advances by `min(n, length())` (not by the bytes remaining); seeking past
+//!   the end is allowed;
+//! * byte handle (`ByteArrayHandle`): typed reads and `readFully` past the end
+//!   fail without moving the pointer; `skipBytes(n)` is clamped to the bytes
+//!   remaining; seeking past the end grows the array with zero bytes.
+//!
+//! Strings are decoded as UTF-8 (`Constants.ENCODING`) with replacement
+//! characters for malformed input, like Java's `new String(bytes, "UTF-8")`.
+//! `findString` matches on bytes rather than on decoded characters, so it is
+//! exact for ASCII terminators and ASCII/ISO-8859-1 data; Java's
+//! `InputStreamReader` read-ahead (which can leave the file pointer up to one
+//! decoder buffer past the bytes examined when no terminator is found) is not
+//! modelled: an unsuccessful search leaves the pointer at the end of the bytes
+//! read.
+//!
+//! The file handle reads through a 64 KiB window buffer, so files are never
+//! held in memory; reads of at least one window bypass the buffer.
+
+use crate::common::error::{BioFormatsError, Result};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
+
+/// Read-buffer size of the file handle.
+const BUFFER_SIZE: usize = 1 << 16;
+
+/// `RandomAccessInputStream.DEFAULT_BLOCK_SIZE` (256 KiB), the `findString`
+/// block size.
+pub(crate) const DEFAULT_BLOCK_SIZE: i32 = 256 * 1024;
+
+/// `RandomAccessInputStream.MAX_SEARCH_SIZE` (512 MiB).
+const MAX_SEARCH_SIZE: i64 = 512 * 1024 * 1024;
+
+/// `IRandomAccess` implementations backing the stream.
+enum Handle {
+    /// `NIOFileHandle`, read through a window buffer.
+    File {
+        file: File,
+        buf: Vec<u8>,
+        buf_start: u64,
+    },
+    /// `ByteArrayHandle`.
+    Bytes(Vec<u8>),
+}
+
+/// Adapter for `loci.common.RandomAccessInputStream` (see the module docs for
+/// the end-of-file semantics of each handle).
+pub(crate) struct RandomAccessInputStream {
+    handle: Handle,
+    length: u64,
+    fp: u64,
+    little_endian: bool,
+}
+
+fn eof() -> BioFormatsError {
+    BioFormatsError::Io(std::io::Error::new(
+        std::io::ErrorKind::UnexpectedEof,
+        "Attempting to read beyond end of file.",
+    ))
+}
+
+#[allow(dead_code)]
+impl RandomAccessInputStream {
+    /// `new RandomAccessInputStream(String file)` (`NIOFileHandle`):
+    /// big-endian by default.
+    pub(crate) fn new(path: &Path) -> Result<Self> {
+        let file = File::open(path).map_err(BioFormatsError::Io)?;
+        let length = file.metadata().map_err(BioFormatsError::Io)?.len();
+        Ok(RandomAccessInputStream {
+            handle: Handle::File {
+                file,
+                buf: Vec::new(),
+                buf_start: 0,
+            },
+            length,
+            fp: 0,
+            little_endian: false,
+        })
+    }
+
+    /// `new RandomAccessInputStream(byte[] array)` (`ByteArrayHandle`):
+    /// big-endian by default.
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
+        let length = bytes.len() as u64;
+        RandomAccessInputStream {
+            handle: Handle::Bytes(bytes),
+            length,
+            fp: 0,
+            little_endian: false,
+        }
+    }
+
+    fn is_file(&self) -> bool {
+        matches!(self.handle, Handle::File { .. })
+    }
+
+    /// `order(boolean little)`.
+    pub(crate) fn order(&mut self, little: bool) {
+        self.little_endian = little;
+    }
+
+    /// `isLittleEndian()`.
+    pub(crate) fn is_little_endian(&self) -> bool {
+        self.little_endian
+    }
+
+    /// `length()`.
+    pub(crate) fn length(&self) -> i64 {
+        self.length as i64
+    }
+
+    /// `getFilePointer()`.
+    pub(crate) fn get_file_pointer(&self) -> i64 {
+        self.fp as i64
+    }
+
+    /// `seek(long pos)`. A negative position fails (Java's
+    /// `IllegalArgumentException` from the NIO buffer). Seeking past the end
+    /// is allowed; on a byte handle it grows the array (`setLength`).
+    pub(crate) fn seek(&mut self, pos: i64) -> Result<()> {
+        if pos < 0 {
+            return Err(BioFormatsError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("Attempting to seek to negative position {pos}"),
+            )));
+        }
+        if let Handle::Bytes(bytes) = &mut self.handle {
+            if pos as u64 > self.length {
+                bytes.resize(pos as usize, 0);
+                self.length = pos as u64;
+            }
+        }
+        self.fp = pos as u64;
+        Ok(())
+    }
+
+    /// `skipBytes(long n)`: `NIOFileHandle` advances by `min(n, length())`
+    /// for `n >= 1`; `ByteArrayHandle` by `min(n, length() - getFilePointer())`
+    /// when positive. Returns the number of bytes skipped.
+    pub(crate) fn skip_bytes(&mut self, n: i64) -> i64 {
+        if self.is_file() {
+            if n < 1 {
+                return 0;
+            }
+            let old = self.fp;
+            self.fp = old.saturating_add((n as u64).min(self.length));
+            (self.fp - old) as i64
+        } else {
+            let n = n.min(self.length as i64 - self.fp as i64);
+            if n <= 0 {
+                return 0;
+            }
+            self.fp += n as u64;
+            n
+        }
+    }
+
+    /// `available()`: `min(length() - getFilePointer(), Integer.MAX_VALUE)`
+    /// (negative when the pointer is past the end).
+    pub(crate) fn available(&self) -> i32 {
+        (self.length as i64 - self.fp as i64).min(i32::MAX as i64) as i32
+    }
+
+    /// Copy `b.len()` bytes at the file pointer (known to be within the
+    /// file) and advance; `IRandomAccess.read` once the length is clamped.
+    fn handle_read(&mut self, b: &mut [u8]) -> Result<()> {
+        match &mut self.handle {
+            Handle::Bytes(bytes) => {
+                let start = self.fp as usize;
+                b.copy_from_slice(&bytes[start..start + b.len()]);
+                self.fp += b.len() as u64;
+            }
+            Handle::File {
+                file,
+                buf,
+                buf_start,
+            } => {
+                let mut done = 0usize;
+                while done < b.len() {
+                    let buf_end = *buf_start + buf.len() as u64;
+                    if self.fp < *buf_start || self.fp >= buf_end {
+                        let remaining = (self.length - self.fp) as usize;
+                        let wanted = b.len() - done;
+                        if wanted >= BUFFER_SIZE {
+                            // Large reads (pixel planes) bypass the window.
+                            file.seek(SeekFrom::Start(self.fp))
+                                .map_err(BioFormatsError::Io)?;
+                            file.read_exact(&mut b[done..])
+                                .map_err(BioFormatsError::Io)?;
+                            self.fp += wanted as u64;
+                            return Ok(());
+                        }
+                        let fill = BUFFER_SIZE.min(remaining);
+                        buf.resize(fill, 0);
+                        *buf_start = self.fp;
+                        file.seek(SeekFrom::Start(self.fp))
+                            .map_err(BioFormatsError::Io)?;
+                        file.read_exact(buf).map_err(BioFormatsError::Io)?;
+                    }
+                    let off = (self.fp - *buf_start) as usize;
+                    let n = (b.len() - done).min(buf.len() - off);
+                    b[done..done + n].copy_from_slice(&buf[off..off + n]);
+                    done += n;
+                    self.fp += n as u64;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `read(byte[] b)` (also `read(b, off, len)` on a sub-slice): reads up
+    /// to `b.len()` bytes and returns how many were read, or `-1` when
+    /// nothing was read and the pointer is at (or one byte before) the end.
+    pub(crate) fn read_bytes(&mut self, b: &mut [u8]) -> Result<i32> {
+        let n = (b.len() as i64).min(self.length as i64 - self.fp as i64);
+        let n = if n < 0 {
+            // NIOFileHandle returns -1; ByteArrayHandle cannot be past its end.
+            -1
+        } else {
+            self.handle_read(&mut b[..n as usize])?;
+            n as i32
+        };
+        if n == 0 && self.fp as i64 >= self.length as i64 - 1 {
+            return Ok(-1);
+        }
+        Ok(n)
+    }
+
+    /// `readFully(byte[] b)`. `NIOFileHandle` reads what is available
+    /// without failing; `ByteArrayHandle` fails with `EOFException` when
+    /// fewer than `b.len()` bytes remain.
+    pub(crate) fn read_fully(&mut self, b: &mut [u8]) -> Result<()> {
+        if self.is_file() {
+            let n = (b.len() as i64).min(self.length as i64 - self.fp as i64);
+            if n > 0 {
+                self.handle_read(&mut b[..n as usize])?;
+            }
+            Ok(())
+        } else {
+            if self.fp + b.len() as u64 > self.length {
+                return Err(eof());
+            }
+            self.handle_read(b)
+        }
+    }
+
+    /// Typed-read primitive: `NIOFileHandle` advances the pointer by `N`
+    /// before failing at end of file, `ByteArrayHandle` fails in place.
+    fn read_n<const N: usize>(&mut self) -> Result<[u8; N]> {
+        let mut b = [0u8; N];
+        if self.fp + N as u64 > self.length {
+            if self.is_file() {
+                self.fp += N as u64;
+            }
+            return Err(eof());
+        }
+        self.handle_read(&mut b)?;
+        Ok(b)
+    }
+
+    /// `readByte()`.
+    pub(crate) fn read_byte(&mut self) -> Result<i8> {
+        Ok(self.read_n::<1>()?[0] as i8)
+    }
+
+    /// `readUnsignedByte()`.
+    pub(crate) fn read_unsigned_byte(&mut self) -> Result<i32> {
+        Ok(self.read_byte()? as i32 & 0xff)
+    }
+
+    /// `readBoolean()`: `readByte() == 1`.
+    pub(crate) fn read_boolean(&mut self) -> Result<bool> {
+        Ok(self.read_byte()? == 1)
+    }
+
+    /// `read()`: Java returns `readByte()` (signed), except that a final
+    /// `0xFF` byte at the end of the file reads as 0.
+    pub(crate) fn read(&mut self) -> Result<i32> {
+        let b = self.read_byte()? as i32;
+        if b == -1 && self.fp >= self.length {
+            return Ok(0);
+        }
+        Ok(b)
+    }
+
+    /// `readShort()`.
+    pub(crate) fn read_short(&mut self) -> Result<i16> {
+        let b = self.read_n::<2>()?;
+        Ok(if self.little_endian {
+            i16::from_le_bytes(b)
+        } else {
+            i16::from_be_bytes(b)
+        })
+    }
+
+    /// `readUnsignedShort()`.
+    pub(crate) fn read_unsigned_short(&mut self) -> Result<i32> {
+        Ok(self.read_short()? as i32 & 0xffff)
+    }
+
+    /// `readChar()`.
+    pub(crate) fn read_char(&mut self) -> Result<u16> {
+        Ok(self.read_short()? as u16)
+    }
+
+    /// `readInt()`.
+    pub(crate) fn read_int(&mut self) -> Result<i32> {
+        let b = self.read_n::<4>()?;
+        Ok(if self.little_endian {
+            i32::from_le_bytes(b)
+        } else {
+            i32::from_be_bytes(b)
+        })
+    }
+
+    /// `readUnsignedInt()`.
+    pub(crate) fn read_unsigned_int(&mut self) -> Result<i64> {
+        Ok(self.read_int()? as i64 & 0xffff_ffff)
+    }
+
+    /// `readLong()`.
+    pub(crate) fn read_long(&mut self) -> Result<i64> {
+        let b = self.read_n::<8>()?;
+        Ok(if self.little_endian {
+            i64::from_le_bytes(b)
+        } else {
+            i64::from_be_bytes(b)
+        })
+    }
+
+    /// `readFloat()`.
+    pub(crate) fn read_float(&mut self) -> Result<f32> {
+        let b = self.read_n::<4>()?;
+        Ok(if self.little_endian {
+            f32::from_le_bytes(b)
+        } else {
+            f32::from_be_bytes(b)
+        })
+    }
+
+    /// `readDouble()`.
+    pub(crate) fn read_double(&mut self) -> Result<f64> {
+        let b = self.read_n::<8>()?;
+        Ok(if self.little_endian {
+            f64::from_le_bytes(b)
+        } else {
+            f64::from_be_bytes(b)
+        })
+    }
+
+    /// `readString(int n)`: `n` is clamped to `available()`; a negative
+    /// length fails like Java's `NegativeArraySizeException`. (Java's `n` is
+    /// an `int`; it is taken as `i64` here so callers need not narrow.)
+    pub(crate) fn read_string(&mut self, n: i64) -> Result<String> {
+        let avail = self.available() as i64;
+        let n = if n > avail { avail } else { n };
+        if n < 0 {
+            return Err(BioFormatsError::Format(format!(
+                "Cannot read a string of negative length {n}"
+            )));
+        }
+        let mut b = vec![0u8; n as usize];
+        self.read_fully(&mut b)?;
+        Ok(String::from_utf8_lossy(&b).into_owned())
+    }
+
+    /// `readCString()`: `findString("\0")`, i.e. the bytes up to and
+    /// including the NUL terminator (or to the end of the file); `None` when
+    /// that is empty.
+    pub(crate) fn read_c_string(&mut self) -> Result<Option<String>> {
+        let s = self.find_string(&["\0"])?;
+        Ok(if s.is_empty() { None } else { Some(s) })
+    }
+
+    /// `readLine()`: `findString("\n")`; `None` when empty.
+    pub(crate) fn read_line(&mut self) -> Result<Option<String>> {
+        let s = self.find_string(&["\n"])?;
+        Ok(if s.is_empty() { None } else { Some(s) })
+    }
+
+    /// `findString(String... terminators)`:
+    /// `findString(true, DEFAULT_BLOCK_SIZE, terminators)`.
+    pub(crate) fn find_string(&mut self, terminators: &[&str]) -> Result<String> {
+        Ok(self
+            .find_string_full(true, DEFAULT_BLOCK_SIZE, terminators)?
+            .unwrap_or_default())
+    }
+
+    /// `findString(boolean saveString, int blockSize, String... terminators)`:
+    /// read blocks until one of the terminators is found, leaving the file
+    /// pointer just after it. With `save_string` the text read up to and
+    /// including the terminator is returned (all text read when none is
+    /// found) and the search is capped at `MAX_SEARCH_SIZE` bytes ("Maximum
+    /// search length reached." when the cap is hit); otherwise `None` is
+    /// returned and only the overlap needed for matching is kept.
+    pub(crate) fn find_string_full(
+        &mut self,
+        save_string: bool,
+        block_size: i32,
+        terminators: &[&str],
+    ) -> Result<Option<String>> {
+        let mut out: Vec<u8> = Vec::new();
+        let start_pos = self.fp as i64;
+        let mut bytes_dropped: i64 = 0;
+        let mut max_len = self.length as i64 - start_pos;
+        let too_long = save_string && max_len > MAX_SEARCH_SIZE;
+        if too_long {
+            max_len = MAX_SEARCH_SIZE;
+        }
+        let mut match_found = false;
+        let max_term_len = terminators.iter().map(|t| t.len()).max().unwrap_or(0);
+        let mut block = vec![0u8; block_size.max(0) as usize];
+        let mut loc: i64 = 0;
+        while loc < max_len && (self.fp as i64) < self.length as i64 - 1 {
+            // if we're not saving the string, drop any old, unnecessary output
+            if !save_string {
+                let out_len = out.len();
+                if out_len >= max_term_len {
+                    let drop_len = out_len - max_term_len + 1;
+                    out.drain(..drop_len);
+                    bytes_dropped += drop_len as i64;
+                }
+            }
+
+            // read block from stream
+            let r = self.read_bytes(&mut block)?;
+            if r <= 0 {
+                return Err(BioFormatsError::Io(std::io::Error::other(format!(
+                    "Cannot read from stream: {r}"
+                ))));
+            }
+
+            // append block to output
+            out.extend_from_slice(&block[..r as usize]);
+
+            // check output, returning smallest possible string
+            let mut min = usize::MAX;
+            let mut tag_len = 0usize;
+            for t in terminators {
+                let t = t.as_bytes();
+                let len = t.len();
+                let start = loc - bytes_dropped - len as i64;
+                let start = if start < 0 { 0 } else { start as usize };
+                let value = if t.is_empty() {
+                    Some(start.min(out.len()))
+                } else if start >= out.len() {
+                    None
+                } else {
+                    out[start..]
+                        .windows(len)
+                        .position(|w| w == t)
+                        .map(|p| p + start)
+                };
+                if let Some(value) = value {
+                    if value < min {
+                        match_found = true;
+                        min = value;
+                        tag_len = len;
+                    }
+                }
+            }
+
+            if match_found {
+                self.seek(start_pos + bytes_dropped + min as i64 + tag_len as i64)?;
+                if save_string {
+                    out.truncate(min + tag_len);
+                    return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
+                }
+                return Ok(None);
+            }
+
+            loc += r as i64;
+        }
+
+        // no match
+        if too_long {
+            return Err(BioFormatsError::Io(std::io::Error::other(
+                "Maximum search length reached.",
+            )));
+        }
+        Ok(if save_string {
+            Some(String::from_utf8_lossy(&out).into_owned())
+        } else {
+            None
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_handle_typed_reads_and_eof() {
+        let mut s = RandomAccessInputStream::from_bytes(vec![0, 1, 2, 3, 0xff]);
+        assert_eq!(s.read_short().unwrap(), 1);
+        s.order(true);
+        assert_eq!(s.read_short().unwrap(), 0x0302);
+        assert_eq!(s.read().unwrap(), 0); // final 0xFF reads as 0
+        assert!(s.read_byte().is_err());
+        assert_eq!(s.get_file_pointer(), 5);
+        s.seek(3).unwrap();
+        assert!(s.read_int().is_err());
+        assert_eq!(s.get_file_pointer(), 3); // ByteArrayHandle: no advance
+        let mut b = [0u8; 4];
+        assert!(s.read_fully(&mut b).is_err());
+        assert_eq!(s.read_bytes(&mut b).unwrap(), 2);
+        assert_eq!(s.read_bytes(&mut b).unwrap(), -1);
+        s.seek(1).unwrap();
+        assert_eq!(s.skip_bytes(10), 4);
+    }
+
+    #[test]
+    fn find_string_and_c_string() {
+        let mut s = RandomAccessInputStream::from_bytes(b"abc\0def<?xml rest\0".to_vec());
+        assert_eq!(s.read_c_string().unwrap().as_deref(), Some("abc\0"));
+        assert_eq!(s.find_string(&["<?xml"]).unwrap(), "def<?xml");
+        assert_eq!(s.get_file_pointer(), 12);
+        assert_eq!(s.find_string_full(false, 4, &["\0"]).unwrap(), None);
+        assert_eq!(s.get_file_pointer(), 18);
+        assert_eq!(s.read_c_string().unwrap(), None);
+        s.seek(13).unwrap();
+        assert_eq!(s.read_string(100).unwrap(), "rest\0");
+    }
+
+    #[test]
+    fn file_handle_semantics() {
+        let dir = std::env::temp_dir().join(format!("bf-rais-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rais.bin");
+        let mut data = vec![0u8; 3 * BUFFER_SIZE + 7];
+        for (i, v) in data.iter_mut().enumerate() {
+            *v = i as u8;
+        }
+        std::fs::write(&path, &data).unwrap();
+        let mut s = RandomAccessInputStream::new(&path).unwrap();
+        assert_eq!(s.length(), data.len() as i64);
+        s.seek(BUFFER_SIZE as i64 - 2).unwrap();
+        s.order(true);
+        let v = s.read_int().unwrap();
+        assert_eq!(v.to_le_bytes(), [0xfe, 0xff, 0x00, 0x01]);
+        let mut big = vec![0u8; BUFFER_SIZE + 10];
+        s.seek(5).unwrap();
+        s.read_fully(&mut big).unwrap();
+        assert_eq!(&big[..], &data[5..5 + BUFFER_SIZE + 10]);
+        // typed read past the end advances (NIOFileHandle) and fails
+        s.seek(data.len() as i64 - 2).unwrap();
+        assert!(s.read_int().is_err());
+        assert_eq!(s.get_file_pointer(), data.len() as i64 + 2);
+        // readFully reads what is available without failing
+        s.seek(data.len() as i64 - 2).unwrap();
+        let mut b = [9u8; 4];
+        s.read_fully(&mut b).unwrap();
+        assert_eq!(b, [data[data.len() - 2], data[data.len() - 1], 9, 9]);
+        // skipBytes is clamped to length(), not to the bytes remaining
+        s.seek(10).unwrap();
+        assert_eq!(s.skip_bytes(i64::MAX), data.len() as i64);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

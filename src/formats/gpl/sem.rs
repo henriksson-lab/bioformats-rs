@@ -2077,6 +2077,45 @@ impl LeoReader {
         }
     }
 
+    /// Adapter for `tiffParser.setEncoding(TAG_ENCODING)` (ISO-8859-1): the
+    /// shared TIFF parser decodes ASCII tags as UTF-8, which turns the LEO
+    /// "µm" (0xB5) into U+FFFD and loses the unit. Re-read the first IFD's
+    /// LEO tag bytes as Latin-1. `None` (fall back to the parsed tag) for
+    /// anything but a classic TIFF holding an ASCII LEO tag.
+    fn read_leo_tag_latin1(path: &Path) -> Option<String> {
+        let data = std::fs::read(path).ok()?;
+        let little = match data.get(..2)? {
+            b"II" => true,
+            b"MM" => false,
+            _ => return None,
+        };
+        let u16_at = |o: usize| -> Option<u16> {
+            let b: [u8; 2] = data.get(o..o + 2)?.try_into().ok()?;
+            Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+        };
+        let u32_at = |o: usize| -> Option<u32> {
+            let b: [u8; 4] = data.get(o..o + 4)?.try_into().ok()?;
+            Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+        };
+        if u16_at(2)? != 42 {
+            return None;
+        }
+        let ifd = u32_at(4)? as usize;
+        let entries = u16_at(ifd)? as usize;
+        for i in 0..entries {
+            let entry = ifd + 2 + i * 12;
+            if u16_at(entry)? != Self::LEO_TAG || u16_at(entry + 2)? != 2 {
+                continue;
+            }
+            let count = u32_at(entry + 4)? as usize;
+            let start = if count <= 4 { entry + 8 } else { u32_at(entry + 8)? as usize };
+            let bytes = data.get(start..start.checked_add(count)?)?;
+            let text: String = bytes.iter().map(|&b| b as char).collect();
+            return Some(text.trim_end_matches('\0').to_string());
+        }
+        None
+    }
+
     fn parse_value_line(line: &str, time_or_date: bool) -> Option<(&str, &str)> {
         if time_or_date {
             let colon = line.find(':')?;
@@ -2175,7 +2214,9 @@ impl FormatReader for LeoReader {
         let mut working_distance: Option<f64> = None;
         let mut time: Option<String> = None;
         let mut date: Option<String> = None;
-        if let Some(tag_text) = first.get_str(Self::LEO_TAG) {
+        let tag_text = Self::read_leo_tag_latin1(path)
+            .or_else(|| first.get_str(Self::LEO_TAG).map(str::to_string));
+        if let Some(tag_text) = tag_text {
             let lines: Vec<&str> = tag_text.split('\n').collect();
             let mut i = 36usize;
             while i < lines.len() {
@@ -3415,7 +3456,8 @@ mod inr_tests {
         tag: Option<(u16, &str)>,
     ) {
         let mut tag_bytes = tag.map(|(_, value)| {
-            let mut bytes = value.as_bytes().to_vec();
+            // LEO tag text is ISO-8859-1 (LEOReader TAG_ENCODING).
+            let mut bytes: Vec<u8> = value.chars().map(|c| c as u32 as u8).collect();
             bytes.push(0);
             bytes
         });
@@ -3555,6 +3597,21 @@ mod inr_tests {
         reader.set_id(&path).unwrap();
         let ome = reader.ome_metadata().unwrap();
         assert!((ome.images[0].physical_size_x.unwrap() - 0.25).abs() < 1e-12);
+        let _ = std::fs::remove_file(&path);
+
+        // "Image Pixel Size = 1.595 µm" with µm as Latin-1 0xB5 (LEOReader
+        // TAG_ENCODING), as in zenodo-16760282 "Wrong_Scale_Bar.tif": Java
+        // 9.0.0 gives 1.595 µm, not the line-3 fallback.
+        lines.insert(36, "AP_IMAGE_PIXEL_SIZE".to_string());
+        lines.insert(37, "Image Pixel Size = 1.595 \u{b5}m".to_string());
+        write_minimal_tiff_with_optional_ascii_tag(
+            &path,
+            Some((LeoReader::LEO_TAG, &lines.join("\n"))),
+        );
+        let mut reader = LeoReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert!((ome.images[0].physical_size_x.unwrap() - 1.595).abs() < 1e-12);
         let _ = std::fs::remove_file(&path);
         let format_date = |value| date_tools::format_date_formats(value, &LeoReader::DATE_FORMATS, None);
         assert_eq!(format_date(" 14:05 30-Sep-2010").as_deref(), Some("2010-09-30T14:05:00"));

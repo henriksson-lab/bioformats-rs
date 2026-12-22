@@ -261,14 +261,35 @@ fn apply_sdt_incr(buf: &mut [u8], incr: u16) {
     }
 }
 
+/// `ZipInputStream.skip(len)` as used by SDTReader.openBytes: skipping past
+/// the end of the decompressed entry is not an error, it just skips less.
 fn read_exact_discard<R: Read>(reader: &mut R, mut len: usize, context: &str) -> Result<()> {
     let mut buf = [0u8; 65536];
     while len > 0 {
         let n = len.min(buf.len());
-        reader
-            .read_exact(&mut buf[..n])
+        let got = reader
+            .read(&mut buf[..n])
             .map_err(|e| BioFormatsError::Codec(format!("SDT ZIP {context} skip failed: {e}")))?;
-        len -= n;
+        if got == 0 {
+            break;
+        }
+        len -= got;
+    }
+    Ok(())
+}
+
+/// SDTReader.readPixels (ZIP branch): read until `rowBuf` is full or the
+/// entry ends. Bytes past the end keep their previous contents.
+fn read_pixels<R: Read>(reader: &mut R, row_buf: &mut [u8]) -> Result<()> {
+    let mut nread = 0;
+    while nread < row_buf.len() {
+        let n = reader
+            .read(&mut row_buf[nread..])
+            .map_err(|e| BioFormatsError::Codec(format!("SDT ZIP region decode failed: {e}")))?;
+        if n == 0 {
+            break;
+        }
+        nread += n;
     }
     Ok(())
 }
@@ -341,9 +362,7 @@ fn read_sdt_zip_region_window(
 
     for row_idx in 0..h {
         read_exact_discard(&mut decoder, in_row_offset, "row prefix")?;
-        decoder
-            .read_exact(&mut row)
-            .map_err(|e| BioFormatsError::Codec(format!("SDT ZIP region decode failed: {e}")))?;
+        read_pixels(&mut decoder, &mut row)?;
         copy_time_bin_window_row(
             &row,
             &mut out,
@@ -2389,6 +2408,31 @@ mod sdt_tests {
         zip.extend_from_slice(name);
         zip.extend_from_slice(&compressed);
         zip
+    }
+
+    #[test]
+    fn sdt_zip_region_past_end_of_entry_reads_zeros_like_java() {
+        // SDTReader.openBytes skips `channel * planeSize` in the ZipInputStream
+        // and readPixels stops at the end of the entry, so a channel the
+        // compressed block does not hold reads as zeros (FocalCheck.sdt: the
+        // ZIP entry carries channel 0 only). It must not fail.
+        let (w, h, times) = (4usize, 2usize, 3usize);
+        let channel0: Vec<u8> = (0..w * h * times * 2).map(|i| (i % 251) as u8 + 1).collect();
+        let path = temp_sdt_path("zip_short_entry.sdt");
+        fs::write(&path, zip_deflate_local_file(&channel0)).unwrap();
+        let block = SdtBlock {
+            data_offset: 0,
+            next_block_offset: 0,
+        };
+        let mut f = File::open(&path).unwrap();
+        let c0 = read_sdt_zip_region_window(&mut f, &block, h, 0, 0, w, h, times, 1, 1, 0, w)
+            .unwrap();
+        assert_eq!(&c0[..2], &channel0[2..4]);
+        let mut f = File::open(&path).unwrap();
+        let c1 = read_sdt_zip_region_window(&mut f, &block, h, 0, 0, w, h, times, 1, 1, 1, w)
+            .unwrap();
+        assert_eq!(c1, vec![0u8; w * h * 2]);
+        fs::remove_file(&path).ok();
     }
 
     fn zip_local_file_with_method(method: u16, name: &[u8], payload: &[u8]) -> Vec<u8> {

@@ -13,6 +13,7 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::io::read_bytes_at;
 use crate::common::metadata::{ImageMetadata, MetadataValue, ModuloAnnotation};
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::common::region::crop_full_plane;
 use crate::tiff::ifd::{tag, Ifd};
@@ -31,6 +32,8 @@ use crate::common::compressed::{
 use crate::common::metadata::{DimensionOrder, MetadataLevel, MetadataOptions};
 #[cfg(feature = "gpl")]
 use crate::tiff::ifd::{Compression, IfdValue};
+#[cfg(feature = "gpl")]
+use crate::common::random_access_input_stream::DEFAULT_BLOCK_SIZE;
 #[cfg(feature = "gpl")]
 use std::collections::HashSet;
 #[cfg(feature = "gpl")]
@@ -1173,42 +1176,32 @@ enum Im3State {
     Native(Im3NativeState),
 }
 
-/// Adapter for Java's `IRandomAccess` in IM3Reader: record bytes are read
-/// from the file on demand instead of loading the whole file into memory.
-struct Im3Source {
-    file: std::cell::RefCell<BufReader<File>>,
-    len: usize,
+fn im3_read_u32_le(
+    bytes: &mut RandomAccessInputStream,
+    offset: usize,
+    context: &str,
+) -> Result<u32> {
+    // is.seek(offset); is.readInt() (little-endian handle).
+    bytes.seek(offset as i64)?;
+    bytes
+        .read_int()
+        .map(|v| v as u32)
+        .map_err(|_| BioFormatsError::Format(format!("IM3 native {context} is truncated")))
 }
 
-impl Im3Source {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn get(&self, range: std::ops::Range<usize>) -> Option<Vec<u8>> {
-        if range.start > range.end || range.end > self.len {
-            return None;
-        }
-        read_bytes_at(&mut *self.file.borrow_mut(), range.start as u64, range.len()).ok()
-    }
-}
-
-fn im3_read_u32_le(bytes: &Im3Source, offset: usize, context: &str) -> Result<u32> {
-    let raw = bytes
-        .get(offset..offset + 4)
-        .ok_or_else(|| BioFormatsError::Format(format!("IM3 native {context} is truncated")))?;
-    Ok(u32::from_le_bytes(raw.try_into().unwrap()))
-}
-
-fn im3_parse_record(bytes: &Im3Source, pos: &mut usize, end: usize) -> Result<Option<Im3Record>> {
+fn im3_parse_record(bytes: &mut RandomAccessInputStream, pos: &mut usize, end: usize) -> Result<Option<Im3Record>> {
     if *pos + 4 > end {
         return Ok(None);
     }
     let name_len = im3_read_u32_le(bytes, *pos, "record name length")? as usize;
     *pos += 4;
-    let name_bytes = bytes
-        .get(*pos..pos.saturating_add(name_len))
-        .ok_or_else(|| BioFormatsError::Format("IM3 native record name is truncated".into()))?;
+    // parseString: byte[] buf = new byte[nameLength]; is.read(buf).
+    if pos.saturating_add(name_len) > bytes.length() as usize {
+        return Err(BioFormatsError::Format("IM3 native record name is truncated".into()));
+    }
+    let mut name_bytes = vec![0u8; name_len];
+    bytes.seek(*pos as i64)?;
+    bytes.read_fully(&mut name_bytes)?;
     let name = std::str::from_utf8(&name_bytes)
         .map_err(|_| BioFormatsError::Format("IM3 native record name is not UTF-8".into()))?
         .to_string();
@@ -1227,7 +1220,7 @@ fn im3_parse_record(bytes: &Im3Source, pos: &mut usize, end: usize) -> Result<Op
     let next = payload_offset
         .checked_add(payload_len)
         .ok_or_else(|| BioFormatsError::Format("IM3 native record offset overflows".into()))?;
-    if next > end || next > bytes.len() {
+    if next > end || next > bytes.length() as usize {
         return Err(BioFormatsError::Format(format!(
             "IM3 native record {name} payload is truncated"
         )));
@@ -1241,7 +1234,7 @@ fn im3_parse_record(bytes: &Im3Source, pos: &mut usize, end: usize) -> Result<Op
     }))
 }
 
-fn im3_container_children(bytes: &Im3Source, rec: &Im3Record) -> Result<Vec<Im3Record>> {
+fn im3_container_children(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Result<Vec<Im3Record>> {
     if rec.rec_type != 0 {
         return Ok(Vec::new());
     }
@@ -1263,7 +1256,7 @@ fn im3_container_children(bytes: &Im3Source, rec: &Im3Record) -> Result<Vec<Im3R
     Ok(children)
 }
 
-fn im3_int_entries(bytes: &Im3Source, rec: &Im3Record) -> Result<Vec<u32>> {
+fn im3_int_entries(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Result<Vec<u32>> {
     if rec.rec_type != 6 {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "IM3 native {} record is not an integer array",
@@ -1295,13 +1288,15 @@ fn im3_int_entries(bytes: &Im3Source, rec: &Im3Record) -> Result<Vec<u32>> {
             rec.name
         )));
     }
-    let values = bytes
-        .get(values_offset..values_offset + byte_len)
-        .ok_or_else(|| BioFormatsError::Format("IM3 native integer array value is truncated".into()))?;
-    Ok(values
-        .chunks_exact(4)
-        .map(|v| u32::from_le_bytes(v.try_into().unwrap()))
-        .collect())
+    // IntIM3Record.getEntry: is.seek(offset + 8 + 4 * index); is.readInt().
+    bytes.seek(values_offset as i64)?;
+    let mut values = Vec::with_capacity(count);
+    for _ in 0..count {
+        values.push(bytes.read_int().map_err(|_| {
+            BioFormatsError::Format("IM3 native integer array value is truncated".into())
+        })? as u32);
+    }
+    Ok(values)
 }
 
 fn im3_metadata_key(name: &str) -> Option<String> {
@@ -1321,11 +1316,14 @@ fn im3_metadata_key(name: &str) -> Option<String> {
     }
 }
 
-fn im3_string_entry(bytes: &Im3Source, rec: &Im3Record) -> Option<String> {
+fn im3_string_entry(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Option<String> {
     let raw = match rec.rec_type {
         // Compatibility with earlier synthetic fixtures.
         2 if rec.payload_len > 0 && rec.payload_len <= 512 => {
-            bytes.get(rec.payload_offset..rec.payload_offset + rec.payload_len)?
+            let mut raw = vec![0u8; rec.payload_len];
+            bytes.seek(rec.payload_offset as i64).ok()?;
+            bytes.read_fully(&mut raw).ok()?;
+            raw
         }
         // Java IM3Reader StringIM3Record: skip 4 bytes, then parseString()
         // (u32 byte length followed by UTF-8 bytes).
@@ -1335,7 +1333,10 @@ fn im3_string_entry(bytes: &Im3Source, rec: &Im3Record) -> Option<String> {
             if len == 0 || len > 512 || 8 + len > rec.payload_len {
                 return None;
             }
-            bytes.get(rec.payload_offset + 8..rec.payload_offset + 8 + len)?
+            let mut raw = vec![0u8; len];
+            bytes.seek((rec.payload_offset + 8) as i64).ok()?;
+            bytes.read_fully(&mut raw).ok()?;
+            raw
         }
         _ => return None,
     };
@@ -1351,16 +1352,16 @@ fn im3_string_entry(bytes: &Im3Source, rec: &Im3Record) -> Option<String> {
     Some(text.to_string())
 }
 
-fn im3_float_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<f64>> {
+fn im3_float_entries(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Option<Vec<f64>> {
     match (rec.rec_type, rec.payload_len) {
         (3, 4) => {
-            let raw = bytes.get(rec.payload_offset..rec.payload_offset + 4)?;
-            let value = f32::from_le_bytes(raw.try_into().ok()?) as f64;
+            bytes.seek(rec.payload_offset as i64).ok()?;
+            let value = bytes.read_float().ok()? as f64;
             value.is_finite().then_some(vec![value])
         }
         (4, 8) => {
-            let raw = bytes.get(rec.payload_offset..rec.payload_offset + 8)?;
-            let value = f64::from_le_bytes(raw.try_into().ok()?);
+            bytes.seek(rec.payload_offset as i64).ok()?;
+            let value = bytes.read_double().ok()?;
             value.is_finite().then_some(vec![value])
         }
         // Java IM3Reader FloatIM3Record: int32 code, int32 count, then f32s.
@@ -1368,8 +1369,8 @@ fn im3_float_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<f64>> {
         (7, len) if len >= 8 => {
             let code = im3_read_u32_le(bytes, rec.payload_offset, "float record code").ok()?;
             if code == 0 {
-                let raw = bytes.get(rec.payload_offset + 4..rec.payload_offset + 8)?;
-                let value = f32::from_le_bytes(raw.try_into().ok()?) as f64;
+                bytes.seek((rec.payload_offset + 4) as i64).ok()?;
+                let value = bytes.read_float().ok()? as f64;
                 return value.is_finite().then_some(vec![value]);
             }
             let count =
@@ -1381,8 +1382,8 @@ fn im3_float_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<f64>> {
             let mut values = Vec::with_capacity(count);
             for index in 0..count {
                 let start = rec.payload_offset + 8 + index * 4;
-                let raw = bytes.get(start..start + 4)?;
-                let value = f32::from_le_bytes(raw.try_into().ok()?) as f64;
+                bytes.seek(start as i64).ok()?;
+                let value = bytes.read_float().ok()? as f64;
                 if !value.is_finite() {
                     return None;
                 }
@@ -1394,7 +1395,7 @@ fn im3_float_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<f64>> {
     }
 }
 
-fn im3_float_entry(bytes: &Im3Source, rec: &Im3Record) -> Option<f64> {
+fn im3_float_entry(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Option<f64> {
     let values = im3_float_entries(bytes, rec)?;
     (values.len() == 1).then_some(values[0])
 }
@@ -1404,7 +1405,7 @@ fn im3_float_entry(bytes: &Im3Source, rec: &Im3Record) -> Option<f64> {
 /// Mirrors the Java `BooleanIM3Record.getNumEntries`/`getEntry` accessors: the
 /// count is stored as an int32 at `offset + 4`, and each value is a single
 /// non-zero byte starting at `offset + 8`.
-fn im3_bool_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<bool>> {
+fn im3_bool_entries(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Option<Vec<bool>> {
     if rec.rec_type != 9 || rec.payload_len < 8 {
         return None;
     }
@@ -1414,7 +1415,8 @@ fn im3_bool_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<bool>> {
     }
     let mut values = Vec::with_capacity(count);
     for index in 0..count {
-        let byte = bytes.get(rec.payload_offset + 8 + index..rec.payload_offset + 9 + index)?[0];
+        bytes.seek((rec.payload_offset + 8 + index) as i64).ok()?;
+        let byte = bytes.read_byte().ok()?;
         values.push(byte != 0);
     }
     Some(values)
@@ -1426,7 +1428,7 @@ fn im3_bool_entries(bytes: &Im3Source, rec: &Im3Record) -> Option<Vec<bool>> {
 /// The container groups a `Name` string record and a `Spectrum` container
 /// record; the latter is walked by `im3_parse_spectrum_record` for the
 /// per-bin wavelengths and magnitudes.
-fn im3_parse_spectrum(bytes: &Im3Source, rec: &Im3Record) -> Result<Im3Spectrum> {
+fn im3_parse_spectrum(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Result<Im3Spectrum> {
     let mut spectrum = Im3Spectrum {
         name: None,
         wavelengths: None,
@@ -1446,7 +1448,7 @@ fn im3_parse_spectrum(bytes: &Im3Source, rec: &Im3Record) -> Result<Im3Spectrum>
 /// `IM3Reader.Spectrum.parseSpectrumRecord` method: one level of unnamed
 /// container nesting holds the `Wavelengths` and `Magnitudes` float records.
 fn im3_parse_spectrum_record(
-    bytes: &Im3Source,
+    bytes: &mut RandomAccessInputStream,
     rec: &Im3Record,
     spectrum: &mut Im3Spectrum,
 ) -> Result<()> {
@@ -1465,7 +1467,7 @@ fn im3_parse_spectrum_record(
     Ok(())
 }
 
-fn im3_scalar_metadata_value(bytes: &Im3Source, rec: &Im3Record) -> Result<Option<MetadataValue>> {
+fn im3_scalar_metadata_value(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Result<Option<MetadataValue>> {
     if rec.rec_type == 6 && rec.name != "Shape" {
         let values = im3_int_entries(bytes, rec)?;
         if values.len() == 1 {
@@ -1510,7 +1512,7 @@ fn im3_scalar_metadata_value(bytes: &Im3Source, rec: &Im3Record) -> Result<Optio
     }
 }
 
-fn im3_metadata_number(bytes: &Im3Source, rec: &Im3Record) -> Result<Option<f64>> {
+fn im3_metadata_number(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Result<Option<f64>> {
     if rec.rec_type == 6 && rec.name != "Shape" {
         let values = im3_int_entries(bytes, rec)?;
         Ok((values.len() == 1).then_some(values[0] as f64))
@@ -1530,7 +1532,7 @@ fn im3_channel_labels(value: &str, size_c: u32) -> Option<Vec<String>> {
 }
 
 fn im3_insert_interpreted_metadata(
-    bytes: &Im3Source,
+    bytes: &mut RandomAccessInputStream,
     children: &[Im3Record],
     meta: &mut ImageMetadata,
 ) -> Result<()> {
@@ -1613,7 +1615,7 @@ fn im3_insert_interpreted_metadata(
 }
 
 fn im3_insert_container_scalar_metadata(
-    bytes: &Im3Source,
+    bytes: &mut RandomAccessInputStream,
     container: &Im3Record,
     meta: &mut ImageMetadata,
 ) -> Result<()> {
@@ -1651,7 +1653,7 @@ fn im3_insert_container_scalar_metadata(
     Ok(())
 }
 
-fn im3_unsupported_metadata_record(bytes: &Im3Source, rec: &Im3Record) -> Result<Option<String>> {
+fn im3_unsupported_metadata_record(bytes: &mut RandomAccessInputStream, rec: &Im3Record) -> Result<Option<String>> {
     if matches!(rec.name.as_str(), "Shape" | "Data") || rec.rec_type == 1 {
         return Ok(None);
     }
@@ -1677,7 +1679,7 @@ fn im3_unsupported_metadata_record(bytes: &Im3Source, rec: &Im3Record) -> Result
 }
 
 fn im3_collect_dataset_candidates(
-    bytes: &Im3Source,
+    bytes: &mut RandomAccessInputStream,
     rec: &Im3Record,
     out: &mut Vec<Im3DatasetCandidate>,
 ) -> Result<()> {
@@ -1712,17 +1714,19 @@ fn im3_collect_dataset_candidates(
 }
 
 fn parse_im3_native(path: &Path) -> Result<Im3NativeState> {
-    let file = File::open(path).map_err(BioFormatsError::Io)?;
-    let len = usize::try_from(file.metadata().map_err(BioFormatsError::Io)?.len())
+    // IRandomAccess is = Location.getHandle(id, false);
+    // is.setOrder(ByteOrder.LITTLE_ENDIAN);
+    let mut bytes = RandomAccessInputStream::new(path)?;
+    bytes.order(true);
+    let len = usize::try_from(bytes.length())
         .map_err(|_| BioFormatsError::Format("IM3 file is too large".into()))?;
-    let bytes = Im3Source {
-        file: std::cell::RefCell::new(BufReader::new(file)),
-        len,
-    };
-    if !bytes.get(0..4).is_some_and(|cookie| im3_native_cookie(&cookie)) {
+    // final int cookie = is.readInt(); (a short file reads as no cookie)
+    let mut cookie = [0u8; 4];
+    bytes.read_fully(&mut cookie)?;
+    if !im3_native_cookie(&cookie) {
         return Err(synthetic_raw_unsupported(Im3Reader::spec()));
     }
-    if bytes.len() < 4 {
+    if len < 4 {
         return Err(BioFormatsError::Format(
             "IM3 native header is truncated".into(),
         ));
@@ -1730,17 +1734,17 @@ fn parse_im3_native(path: &Path) -> Result<Im3NativeState> {
 
     let mut pos = 4;
     let mut top_records = Vec::new();
-    while pos < bytes.len().saturating_sub(8) {
-        match im3_parse_record(&bytes, &mut pos, bytes.len())? {
+    while pos < len.saturating_sub(8) {
+        match im3_parse_record(&mut bytes, &mut pos, len)? {
             Some(record) => top_records.push(record),
             None => {
-                if pos > bytes.len().saturating_sub(16) {
+                if pos > len.saturating_sub(16) {
                     break;
                 }
                 let chunk_end = pos.checked_add(16).ok_or_else(|| {
                     BioFormatsError::Format("IM3 native chunk offset overflows".into())
                 })?;
-                if chunk_end > bytes.len() {
+                if chunk_end > len {
                     break;
                 }
                 pos = chunk_end;
@@ -1751,27 +1755,27 @@ fn parse_im3_native(path: &Path) -> Result<Im3NativeState> {
     let mut datasets = Vec::new();
     let mut spectra: Vec<Im3Spectrum> = Vec::new();
     for rec in top_records.iter().filter(|rec| rec.rec_type == 0) {
-        im3_collect_dataset_candidates(&bytes, rec, &mut datasets)?;
+        im3_collect_dataset_candidates(&mut bytes, rec, &mut datasets)?;
         // Mirror the SpectralLibrary branch of Java IM3Reader.initFile: for each
         // top-level container, locate the SpectralLibrary container, then descend
         // the unnamed container / Spectra / Values nesting to its Spectrum records.
-        for sub_ds in im3_container_children(&bytes, rec)? {
+        for sub_ds in im3_container_children(&mut bytes, rec)? {
             if sub_ds.rec_type == 0 && sub_ds.name == "SpectralLibrary" {
-                for sl_container in im3_container_children(&bytes, &sub_ds)? {
+                for sl_container in im3_container_children(&mut bytes, &sub_ds)? {
                     if sl_container.rec_type != 0 {
                         continue;
                     }
-                    for sl_spectra in im3_container_children(&bytes, &sl_container)? {
+                    for sl_spectra in im3_container_children(&mut bytes, &sl_container)? {
                         if sl_spectra.rec_type != 0 || sl_spectra.name != "Spectra" {
                             continue;
                         }
-                        for sl_rec in im3_container_children(&bytes, &sl_spectra)? {
+                        for sl_rec in im3_container_children(&mut bytes, &sl_spectra)? {
                             if sl_rec.name != "Values" || sl_rec.rec_type != 0 {
                                 continue;
                             }
-                            for spectrum_rec in im3_container_children(&bytes, &sl_rec)? {
+                            for spectrum_rec in im3_container_children(&mut bytes, &sl_rec)? {
                                 if spectrum_rec.rec_type == 0 {
-                                    spectra.push(im3_parse_spectrum(&bytes, &spectrum_rec)?);
+                                    spectra.push(im3_parse_spectrum(&mut bytes, &spectrum_rec)?);
                                 }
                             }
                         }
@@ -1789,7 +1793,7 @@ fn parse_im3_native(path: &Path) -> Result<Im3NativeState> {
     let mut native_datasets = Vec::with_capacity(dataset_count);
     for (dataset_index, dataset) in datasets.iter().enumerate() {
         native_datasets.push(parse_im3_native_dataset(
-            &bytes,
+            &mut bytes,
             dataset,
             dataset_count,
             dataset_index,
@@ -1804,7 +1808,7 @@ fn parse_im3_native(path: &Path) -> Result<Im3NativeState> {
 }
 
 fn parse_im3_native_dataset(
-    bytes: &Im3Source,
+    bytes: &mut RandomAccessInputStream,
     dataset: &Im3DatasetCandidate,
     dataset_count: usize,
     dataset_index: usize,
@@ -1852,7 +1856,7 @@ fn parse_im3_native_dataset(
         .checked_add(16)
         .ok_or_else(|| BioFormatsError::Format("IM3 native data offset overflows".into()))?;
     if data_offset + interleaved_len > data_rec.payload_offset + data_rec.payload_len
-        || data_offset + interleaved_len > bytes.len()
+        || data_offset + interleaved_len > bytes.length() as usize
     {
         return Err(BioFormatsError::InvalidData(format!(
             "IM3 native Data payload is {}, expected at least {interleaved_len}",
@@ -12820,141 +12824,46 @@ impl Default for OirReader {
     }
 }
 
-/// Minimal forward cursor over an in-memory file buffer with little-endian
-/// readers, mirroring the subset of `RandomAccessInputStream` the Java reader
-/// uses. All reads are bounds-checked and return `None` past EOF (the Java code
-/// relies on `EOFException` to terminate some scan loops).
-#[cfg(feature = "gpl")]
-struct OirCursor {
-    /// Adapter for Java's `RandomAccessInputStream`: buffered positioned
-    /// reads, so scanning a multi-GB OIR file never holds it in memory.
-    file: BufReader<File>,
-    /// Position of the underlying buffered reader.
-    file_pos: usize,
-    len: usize,
-    pos: usize,
-}
-
-#[cfg(feature = "gpl")]
-impl OirCursor {
-    fn new(file: File) -> std::io::Result<Self> {
-        let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
-        Ok(OirCursor {
-            file: BufReader::with_capacity(1 << 16, file),
-            file_pos: 0,
-            len,
-            pos: 0,
-        })
-    }
-    fn len(&self) -> usize {
-        self.len
-    }
-    fn tell(&self) -> usize {
-        self.pos
-    }
-    fn seek(&mut self, p: usize) {
-        self.pos = p;
-    }
-    fn skip(&mut self, n: usize) {
-        self.pos = self.pos.saturating_add(n);
-    }
-    /// Read `n` bytes at the current position (caller clamps to EOF).
-    fn read_at_pos(&mut self, n: usize) -> Option<Vec<u8>> {
-        if self.file_pos != self.pos {
-            let delta = self.pos as i64 - self.file_pos as i64;
-            self.file.seek_relative(delta).ok()?;
-            self.file_pos = self.pos;
-        }
-        let mut buf = vec![0u8; n];
-        self.file.read_exact(&mut buf).ok()?;
-        self.file_pos += n;
-        self.pos += n;
-        Some(buf)
-    }
-    fn read_u32(&mut self) -> Option<u32> {
-        if self.pos.saturating_add(4) > self.len {
-            self.pos = self.len;
-            return None;
-        }
-        let b = self.read_at_pos(4)?;
-        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    /// Read `n` bytes as a UTF-8 (lossy) string, clamped to EOF.
-    fn read_string(&mut self, n: usize) -> String {
-        let end = self.pos.saturating_add(n).min(self.len);
-        let n = end.saturating_sub(self.pos);
-        let s = self
-            .read_at_pos(n)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .unwrap_or_default();
-        self.pos = end;
-        s
-    }
-    /// Seek forward to the next `<?xml` marker (ASCII), positioning just after
-    /// the matched bytes (mirrors `findString("<?xml")`).
-    fn find_xml(&mut self) -> bool {
-        const NEEDLE: &[u8] = b"<?xml";
-        const CHUNK: usize = 1 << 16;
-        while self.pos < self.len {
-            let start = self.pos;
-            let n = CHUNK.min(self.len - start);
-            let Some(chunk) = self.read_at_pos(n) else {
-                break;
-            };
-            if let Some(rel) = chunk.windows(NEEDLE.len()).position(|w| w == NEEDLE) {
-                self.pos = start + rel + NEEDLE.len();
-                return true;
-            }
-            if start + n >= self.len {
-                break;
-            }
-            // Overlap so a marker spanning two chunks is still found.
-            self.pos = start + n - (NEEDLE.len() - 1);
-        }
-        self.pos = self.len;
-        false
-    }
-}
-
 /// Parse pixel blocks (and collect XML strings) from one OIR file buffer,
 /// porting `OIRReader.readPixelsFile` / `skipPixelBlock`.
 #[cfg(feature = "gpl")]
 fn oir_scan_file(
     file: &Path,
-    s: &mut OirCursor,
+    s: &mut RandomAccessInputStream,
     is_current: bool,
     pixel_blocks: &mut Vec<(String, OirPixelBlock)>,
     xml_blocks: &mut Vec<String>,
     blocks_per_plane: &mut i32,
 ) {
-    if s.len() < 20 {
+    s.order(true);
+    if s.length() < 20 {
         return;
     }
     // Seek past the leading 16-byte identifier and the framing that follows,
     // up to the 0xffffffff terminator.
-    s.seek(16);
+    let _ = s.seek(16);
     loop {
-        match s.read_u32() {
+        match s.read_int().ok().map(|v| v as u32) {
             Some(0xffff_ffff) => break,
             Some(_) => {}
             None => return,
         }
     }
-    s.skip(4);
+    s.skip_bytes(4);
 
-    let pixel_start = s.tell();
+    let pixel_start = s.get_file_pointer() as usize;
     // Skip reference image blocks (not stored).
     while oir_skip_pixel_block(file, s, false, pixel_blocks, blocks_per_plane) {}
 
-    if s.tell() == pixel_start && !is_current {
+    if (s.get_file_pointer() as usize) == pixel_start && !is_current {
         loop {
-            match s.read_u32() {
+            match s.read_int().ok().map(|v| v as u32) {
                 Some(0xffff_ffff) => break,
                 Some(_) => {}
                 None => return,
             }
         }
-        s.skip(4);
+        s.skip_bytes(4);
     }
 
     oir_read_xml_block(s, is_current, xml_blocks);
@@ -12963,28 +12872,35 @@ fn oir_scan_file(
 
     oir_read_xml_block(s, is_current, xml_blocks);
 
-    while s.tell() + 16 < s.len() {
-        if !s.find_xml() {
+    while (s.get_file_pointer() as usize) + 16 < (s.length() as usize) {
+        // findNextXMLBlock: s.findString("<?xml") in ASCII. The match is
+        // unused, so the string is not saved (no MAX_SEARCH_SIZE cap); stop
+        // when no further XML block exists.
+        if s
+            .find_string_full(false, DEFAULT_BLOCK_SIZE, &["<?xml"])
+            .is_err()
+            || s.get_file_pointer() >= s.length()
+        {
             break;
         }
         // back up to the 4-byte length that precedes "<?xml" (5 bytes) by 9
-        let mark = s.tell();
+        let mark = s.get_file_pointer() as usize;
         if mark < 9 {
             break;
         }
-        s.seek(mark - 9);
-        let length = match s.read_u32() {
+        let _ = s.seek((mark - 9) as i64);
+        let length = match s.read_int().ok().map(|v| v as u32) {
             Some(v) => v as i64,
             None => break,
         };
-        if length <= 0 || (length as usize) + s.tell() > s.len() {
+        if length <= 0 || (length as usize) + (s.get_file_pointer() as usize) > (s.length() as usize) {
             break;
         }
-        let fp = s.tell();
-        let xml = s.read_string(length as usize);
+        let fp = s.get_file_pointer() as usize;
+        let xml = s.read_string(length).unwrap_or_default();
         if !xml.starts_with("<?xml") {
             // resync: step back two bytes and keep scanning
-            s.seek(fp.saturating_sub(2));
+            let _ = s.seek((fp.saturating_sub(2)) as i64);
             continue;
         }
         let xml = xml.trim().to_string();
@@ -13003,51 +12919,51 @@ fn oir_scan_file(
 #[cfg(feature = "gpl")]
 fn oir_skip_pixel_block(
     file: &Path,
-    s: &mut OirCursor,
+    s: &mut RandomAccessInputStream,
     store: bool,
     pixel_blocks: &mut Vec<(String, OirPixelBlock)>,
     blocks_per_plane: &mut i32,
 ) -> bool {
-    let offset = s.tell();
-    if offset + 8 >= s.len() {
+    let offset = s.get_file_pointer() as usize;
+    if offset + 8 >= (s.length() as usize) {
         return false;
     }
-    let check_length = match s.read_u32() {
+    let check_length = match s.read_int().ok().map(|v| v as u32) {
         Some(v) => v,
         None => return false,
     };
-    let check = match s.read_u32() {
+    let check = match s.read_int().ok().map(|v| v as u32) {
         Some(v) => v,
         None => return false,
     };
     if check != 3 {
-        s.seek(offset);
+        let _ = s.seek(offset as i64);
         if check == 2 {
-            s.seek(offset + check_length as usize + 8);
+            let _ = s.seek((offset + check_length as usize + 8) as i64);
             return true;
         }
         return false;
     }
 
-    s.skip(8);
-    let uid_length = match s.read_u32() {
+    s.skip_bytes(8);
+    let uid_length = match s.read_int().ok().map(|v| v as u32) {
         Some(v) => v,
         None => return false,
     };
     if check_length != uid_length.wrapping_add(12) {
-        s.seek(offset);
+        let _ = s.seek(offset as i64);
         return false;
     }
-    let uid = s.read_string(uid_length as usize);
-    if s.tell() + 4 >= s.len() {
+    let uid = s.read_string(uid_length as i64).unwrap_or_default();
+    if (s.get_file_pointer() as usize) + 4 >= (s.length() as usize) {
         return false;
     }
-    let pixel_bytes = match s.read_u32() {
+    let pixel_bytes = match s.read_int().ok().map(|v| v as u32) {
         Some(v) => v,
         None => return false,
     };
-    s.skip(4);
-    let data_offset = s.tell() as u64;
+    s.skip_bytes(4);
+    let data_offset = s.get_file_pointer() as u64;
 
     if store && pixel_bytes > 0 {
         if let Some(block_index) = uid.rsplit('_').next().and_then(|t| t.parse::<i32>().ok()) {
@@ -13068,52 +12984,56 @@ fn oir_skip_pixel_block(
     } else if pixel_bytes == 0 {
         return false;
     }
-    s.skip(pixel_bytes as usize);
+    s.skip_bytes(pixel_bytes as i64);
     true
 }
 
 /// Port of `OIRReader.readXMLBlock`: a length-prefixed container holding one or
 /// more XML strings. Extracted XML is appended to `xml_blocks` when current.
 #[cfg(feature = "gpl")]
-fn oir_read_xml_block(s: &mut OirCursor, is_current: bool, xml_blocks: &mut Vec<String>) {
-    let offset = s.tell();
-    if offset + 8 >= s.len() {
+fn oir_read_xml_block(
+    s: &mut RandomAccessInputStream,
+    is_current: bool,
+    xml_blocks: &mut Vec<String>,
+) {
+    let offset = s.get_file_pointer() as usize;
+    if offset + 8 >= (s.length() as usize) {
         return;
     }
-    let total_block_length = match s.read_u32() {
+    let total_block_length = match s.read_int().ok().map(|v| v as u32) {
         Some(v) => v as usize,
         None => return,
     };
     if total_block_length < 4 {
-        s.seek(offset);
+        let _ = s.seek(offset as i64);
         return;
     }
-    let end = s.tell() + total_block_length - 4;
-    s.skip(4);
+    let end = (s.get_file_pointer() as usize) + total_block_length - 4;
+    s.skip_bytes(4);
 
     let default_skip = 36usize;
-    while s.tell() < end {
-        s.skip(default_skip);
-        let mut xml_length = match s.read_u32() {
+    while (s.get_file_pointer() as usize) < end {
+        s.skip_bytes(default_skip as i64);
+        let mut xml_length = match s.read_int().ok().map(|v| v as u32) {
             Some(v) => v as i64,
             None => return,
         };
         if xml_length <= 32 {
             // small value: skip an embedded UID then read the real length
-            let n = match s.read_u32() {
+            let n = match s.read_int().ok().map(|v| v as u32) {
                 Some(v) => v as usize,
                 None => return,
             };
-            let _uid = s.read_string(n);
-            xml_length = match s.read_u32() {
+            let _uid = s.read_string(n as i64).unwrap_or_default();
+            xml_length = match s.read_int().ok().map(|v| v as u32) {
                 Some(v) => v as i64,
                 None => return,
             };
         }
-        if xml_length <= 32 || s.tell() + xml_length as usize > end + 8 {
+        if xml_length <= 32 || (s.get_file_pointer() as usize) + xml_length as usize > end + 8 {
             break;
         }
-        let xml = s.read_string(xml_length as usize);
+        let xml = s.read_string(xml_length).unwrap_or_default();
         let xml = xml.trim().to_string();
         if !xml.starts_with("<?xml") {
             break;
@@ -13266,9 +13186,8 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
     let mut channel_ids: Vec<String> = Vec::new();
 
     for (i, file) in files.iter().enumerate() {
-        let mut cursor = OirCursor::new(File::open(file).map_err(BioFormatsError::Io)?)
-            .map_err(BioFormatsError::Io)?;
-        if i == 0 && cursor.read_string(OIR_IDENTIFIER.len()).as_bytes() != OIR_IDENTIFIER {
+        let mut cursor = RandomAccessInputStream::new(file)?;
+        if i == 0 && cursor.read_string(OIR_IDENTIFIER.len() as i64)?.as_bytes() != OIR_IDENTIFIER {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Not an OLYMPUSRAWFORMAT Olympus OIR file".into(),
             ));

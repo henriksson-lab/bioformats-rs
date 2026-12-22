@@ -11,6 +11,7 @@ pub mod ome_metadata;
 pub mod orientation;
 pub mod path;
 pub mod pixel_type;
+pub(crate) mod random_access_input_stream;
 pub mod reader;
 pub mod region;
 pub mod thumbnail;

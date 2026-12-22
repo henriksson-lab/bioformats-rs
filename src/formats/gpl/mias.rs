@@ -13,7 +13,8 @@ use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::ome_metadata::{
-    create_lsid, OmeDetector, OmeInstrument, OmeMetadata, OmePlate, OmeROI, OmeWell, OmeWellSample,
+    create_lsid, OmeDetector, OmeInstrument, OmeMetadata, OmePlate, OmePlateAcquisition, OmeROI,
+    OmeWell, OmeWellSample,
 };
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
@@ -82,6 +83,8 @@ pub struct CellWorxReader {
     /// Selected wells in row-major order; index = well index.
     selected_wells: Vec<(usize, usize)>,
     field_count: usize,
+    /// Java `fieldMap` (`[yFields][xFields]` selected-site grid).
+    field_map: Vec<Vec<bool>>,
     n_wavelengths: usize,
     n_timepoints: u32,
     z_steps: u32,
@@ -98,9 +101,16 @@ pub struct CellWorxReader {
     /// `field * imageCount + no`, mirroring `CellWorxReader.getFile`. Defaults to
     /// `false`, so the normal CellWorx/ScanR/Operetta path is unaffected.
     subdirectories: bool,
+    /// `false` for the MetaxpressTiffReader subclass, whose
+    /// `parseWellLogFile` override is empty (MetaxpressTiffReader.java).
+    pub(crate) parse_well_logs: bool,
     tiff_reader: crate::tiff::TiffReader,
     tiff_loaded: bool,
     ome_template: Option<OmeMetadata>,
+    /// CellWorxReader.initFile "check for stage positions in each file": plane 0
+    /// position of the first existing file of each series (helper reader's
+    /// `s % helper.getSeriesCount()`), applied to every plane of that series.
+    series_positions: Vec<Option<crate::common::ome_metadata::OmePlane>>,
 }
 
 impl CellWorxReader {
@@ -112,6 +122,7 @@ impl CellWorxReader {
             well_files: Vec::new(),
             selected_wells: Vec::new(),
             field_count: 0,
+            field_map: Vec::new(),
             n_wavelengths: 0,
             n_timepoints: 1,
             z_steps: 1,
@@ -119,9 +130,11 @@ impl CellWorxReader {
             serial_number: None,
             z_map_file: None,
             subdirectories: false,
+            parse_well_logs: true,
             tiff_reader: crate::tiff::TiffReader::new(),
             tiff_loaded: false,
             ome_template: None,
+            series_positions: Vec::new(),
         }
     }
 
@@ -194,7 +207,7 @@ impl CellWorxReader {
     fn set_id_impl(
         &mut self,
         path: &Path,
-        mut resolver: Option<&mut dyn FnMut(usize, usize, &WellResolveDims) -> Vec<PathBuf>>,
+        mut resolver: Option<&mut dyn FnMut(usize, usize, &WellResolveDims, &mut bool) -> Vec<PathBuf>>,
     ) -> Result<()> {
         self.close()?;
 
@@ -224,13 +237,16 @@ impl CellWorxReader {
         let mut well_files: Vec<Vec<Option<Vec<PathBuf>>>> =
             vec![vec![None; info.x_wells]; info.y_wells];
         let mut selected_wells: Vec<(usize, usize)> = Vec::new();
+        // Java field `subdirectories`: set by the subclass getTiffFiles only when
+        // it falls back to the TimePoint_<t>/ZStep_<z> directory walk.
+        let mut subdirectories = false;
         for row in 0..info.y_wells {
             for col in 0..info.x_wells {
                 if info.well_selected[row][col] {
                     let files = match resolver.as_mut() {
                         // Subclass-supplied list (e.g. MetaXpress nested-dir walk),
                         // mirroring the overridden getTiffFiles result.
-                        Some(f) => f(row, col, &dims),
+                        Some(f) => f(row, col, &dims, &mut subdirectories),
                         // Flat `<plate><well>_s_w_t.tif` naming (normal CellWorx).
                         None => build_well_files(
                             &plate,
@@ -262,13 +278,14 @@ impl CellWorxReader {
         self.well_files = well_files;
         self.selected_wells = selected_wells;
         self.field_count = field_count;
+        self.field_map = info.field_map.clone();
         self.n_wavelengths = channels;
         self.n_timepoints = info.n_timepoints;
         self.z_steps = info.z_steps;
         self.do_channels = info.do_channels;
         // ZCT-coordinate indexing in get_file only when a resolver supplied the
         // (nested-directory) lists; the flat path keeps the original behavior.
-        self.subdirectories = resolver.is_some();
+        self.subdirectories = subdirectories;
 
         // Find the first companion TIFF that actually exists on disk.
         let planes_per = (info.z_steps as usize) * (info.n_timepoints as usize) * channels;
@@ -356,7 +373,9 @@ impl CellWorxReader {
             // metadata (Java parseWellLogFile -> addSeriesMeta). The log file is
             // "<plate><well>_scan.log".
             let well_log = PathBuf::from(format!("{}{}_scan.log", plate, well_name(row, col)));
-            parse_cellworx_well_log_structured(&well_log, &mut md, size_x, size_y, image_count);
+            if self.parse_well_logs {
+                parse_cellworx_well_log_structured(&well_log, &mut md, size_x, size_y, image_count);
+            }
             for (i, w) in info.wavelengths.iter().enumerate() {
                 if let Some(name) = w {
                     md.insert(
@@ -394,6 +413,27 @@ impl CellWorxReader {
         self.current_series = 0;
         self.tiff_loaded = false;
         self.ome_template = ome_template;
+
+        // check for stage positions in each file
+        self.series_positions = Vec::with_capacity(self.series.len());
+        for s in 0..self.series.len() {
+            let image_count = self.series[s].image_count;
+            let mut first_file: Option<PathBuf> = None;
+            let mut plane = 0u32;
+            while first_file.as_ref().map_or(true, |f| !f.exists()) && plane < image_count {
+                first_file = self.get_file(s, plane);
+                plane += 1;
+            }
+            let position = first_file.filter(|f| f.exists()).and_then(|f| {
+                let meta = cellworx_companion_ome_template(&f)?;
+                if meta.images.is_empty() {
+                    return None;
+                }
+                let reader_series = s % meta.images.len();
+                meta.images[reader_series].planes.first().cloned()
+            });
+            self.series_positions.push(position);
+        }
         Ok(())
     }
 
@@ -413,7 +453,7 @@ impl CellWorxReader {
     pub(crate) fn set_id_with_resolver(
         &mut self,
         path: &Path,
-        resolver: &mut dyn FnMut(usize, usize, &WellResolveDims) -> Vec<PathBuf>,
+        resolver: &mut dyn FnMut(usize, usize, &WellResolveDims, &mut bool) -> Vec<PathBuf>,
     ) -> Result<()> {
         self.set_id_impl(path, Some(resolver))
     }
@@ -993,6 +1033,28 @@ fn renumber_roi(roi: &mut OmeROI, index: usize) {
     roi.id = Some(create_lsid("ROI", &[index]));
 }
 
+/// Java `CellWorxReader.foundHTDFile` (isGroupFiles() defaults to true).
+fn cellworx_found_htd_file(path: &Path) -> bool {
+    let current = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let Some(parent) = current.parent() else {
+        return false;
+    };
+    let mut htd_name = current
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    while htd_name.find('_').is_some_and(|i| i > 0) {
+        let cut = htd_name.rfind('_').unwrap_or(0);
+        htd_name.truncate(cut);
+        if parent.join(format!("{htd_name}.htd")).exists()
+            || parent.join(format!("{htd_name}.HTD")).exists()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn cellworx_plate_name(htd_path: Option<&Path>) -> Option<String> {
     let stem = htd_path?.file_stem()?.to_str()?;
     Some(stem.to_string())
@@ -1006,6 +1068,18 @@ fn add_cellworx_spw_metadata(ome: &mut OmeMetadata, reader: &CellWorxReader) {
     let cols = reader.well_files.first().map(|r| r.len()).unwrap_or(0);
     if rows == 0 || cols == 0 {
         return;
+    }
+
+    // CellWorxReader.java:494-502
+    let mut plate_acquisition = OmePlateAcquisition {
+        id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+        ..Default::default()
+    };
+    // FormatTools.getMaxFieldCount(fieldMap.length * fieldMap[0].length)
+    let field_map_size =
+        reader.field_map.len() * reader.field_map.first().map(|r| r.len()).unwrap_or(0);
+    if field_map_size > 0 {
+        plate_acquisition.maximum_field_count = Some(field_map_size as u32);
     }
 
     let mut wells = Vec::with_capacity(rows * cols);
@@ -1040,6 +1114,10 @@ fn add_cellworx_spw_metadata(ome: &mut OmeMetadata, reader: &CellWorxReader) {
                                 )
                             })
                             .unwrap_or((None, None));
+                        // CellWorxReader.java:525
+                        plate_acquisition
+                            .well_sample_refs
+                            .push(create_lsid("WellSample", &[0, well_index, field]));
                         well_samples.push(OmeWellSample {
                             id: Some(create_lsid("WellSample", &[0, well_index, field])),
                             index: image_index as u32,
@@ -1063,22 +1141,46 @@ fn add_cellworx_spw_metadata(ome: &mut OmeMetadata, reader: &CellWorxReader) {
         }
     }
 
+    // CellWorxReader.java:547-551: `timestamps` is a HashMap keyed by image
+    // index, filled by parseWellLogFile for every field of a well whose log
+    // has a parseable Date; Java reads keys 0 and size() - 1.
+    let timestamps: HashMap<usize, String> = reader
+        .series
+        .iter()
+        .enumerate()
+        .filter_map(|(image_index, meta)| {
+            metadata_string(&meta.series_metadata, "acquisition_datetime_iso8601")
+                .map(|date| (image_index, date))
+        })
+        .collect();
+    if !timestamps.is_empty() {
+        plate_acquisition.start_time = timestamps.get(&0).cloned();
+        plate_acquisition.end_time = timestamps.get(&(timestamps.len() - 1)).cloned();
+    }
+
     ome.plates.push(OmePlate {
         id: Some(create_lsid("Plate", &[0])),
         name: cellworx_plate_name(reader.htd_path.as_deref()),
         rows: rows as u32,
         columns: cols as u32,
         wells,
+        plate_acquisitions: vec![plate_acquisition],
         ..Default::default()
     });
 }
 
 fn add_cellworx_populated_planes(ome: &mut OmeMetadata, series: &[ImageMetadata]) {
     for (image, meta) in ome.images.iter_mut().zip(series) {
-        if !image.planes.is_empty() {
-            continue;
+        // MetadataTools.populatePixels(store, this, true): TheZ/TheC/TheT for
+        // every plane, keeping whatever the converted Image already carried.
+        image.planes.truncate(meta.image_count as usize);
+        for (plane_index, plane) in image.planes.iter_mut().enumerate() {
+            let (the_z, the_c, the_t) = zct_coords(meta, plane_index as u32);
+            plane.the_z = the_z;
+            plane.the_c = the_c;
+            plane.the_t = the_t;
         }
-        for plane_index in 0..meta.image_count {
+        for plane_index in image.planes.len() as u32..meta.image_count {
             let (the_z, the_c, the_t) = zct_coords(meta, plane_index);
             image.planes.push(crate::common::ome_metadata::OmePlane {
                 the_z,
@@ -1110,9 +1212,16 @@ fn cellworx_companion_ome_template(path: &Path) -> Option<OmeMetadata> {
 }
 
 fn add_cellworx_template_metadata(ome: &mut OmeMetadata, template: Option<&OmeMetadata>) {
-    let template_image = template.and_then(|template| template.images.first());
-    for image in &mut ome.images {
+    for (i, image) in ome.images.iter_mut().enumerate() {
+        // convertRoot holds the reader's Image list repeated core.size()/images.size()
+        // times; MetadataConverter.convertMetadata copies each Image (acquisition
+        // date and Plane timing included) onto series i.
+        let template_image = template
+            .filter(|template| !template.images.is_empty())
+            .map(|template| &template.images[i % template.images.len()]);
         if let Some(template) = template_image {
+            image.acquisition_date = template.acquisition_date.clone();
+            image.planes = template.planes.clone();
             image.physical_size_x = template.physical_size_x;
             image.physical_size_y = template.physical_size_y;
             image.physical_size_z = template.physical_size_z;
@@ -1195,12 +1304,22 @@ fn add_mias_spw_metadata(ome: &mut OmeMetadata, reader: &MiasReader) {
         .as_deref()
         .and_then(parse_mias_template_file)
         .unwrap_or_default();
+    // MIASReader.java:826-828
+    let mut plate_acquisition = OmePlateAcquisition {
+        id: Some(create_lsid("PlateAcquisition", &[0, 0])),
+        maximum_field_count: Some(1),
+        ..Default::default()
+    };
     let mut wells = Vec::with_capacity(reader.wells.len());
     for (well, mias_well) in reader.wells.iter().enumerate() {
         let well_index = mias_well.well_number.max(0) as u32;
         let row = well_index / well_columns;
         let column = well_index % well_columns;
         let well_sample_id = create_lsid("WellSample", &[0, well, 0]);
+        // MIASReader.java:857
+        plate_acquisition
+            .well_sample_refs
+            .push(well_sample_id.clone());
         if let Some(image) = ome.images.get_mut(well) {
             image.name = Some(format!("Well {}{}", mias_well_row_name(row), column + 1));
         }
@@ -1223,11 +1342,18 @@ fn add_mias_spw_metadata(ome: &mut OmeMetadata, reader: &MiasReader) {
             .plate_name
             .as_deref()
             .and_then(mias_java_plate_label)
-            .or(template_meta.plate_name)
+            .or(template_meta.plate_name),
+        // parseTemplateFile sets the Barcode (MIASReader.java:1094), then
+        // MIASReader.java:876 overwrites it with the plate directory label.
+        external_identifier: reader
+            .plate_name
+            .as_deref()
+            .and_then(mias_java_plate_label)
             .or(template_meta.plate_external_id),
         rows,
         columns: well_columns,
         wells,
+        plate_acquisitions: vec![plate_acquisition],
         ..Default::default()
     });
 }
@@ -1306,7 +1432,29 @@ impl FormatReader for CellWorxReader {
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
-        matches!(ext.as_deref(), Some("htd") | Some("pnl"))
+        match ext.as_deref() {
+            Some("pnl") => true,
+            // CellWorxReader.isThisType: an .htd is only CellWorX when a
+            // selected well has a `<plate><well>.pnl`; HTD + TIFF plates
+            // belong to MetaxpressTiffReader.
+            Some("htd") => {
+                let Ok(info) = parse_htd(path) else {
+                    return false;
+                };
+                let plate = plate_base(path);
+                for (row, selected) in info.well_selected.iter().enumerate() {
+                    for (col, &is_selected) in selected.iter().enumerate() {
+                        if is_selected
+                            && Path::new(&format!("{}{}.pnl", plate, well_name(row, col))).exists()
+                        {
+                            return true;
+                        }
+                    }
+                }
+                cellworx_found_htd_file(path)
+            }
+            _ => false,
+        }
     }
 
     fn is_this_type_by_bytes(&self, _header: &[u8]) -> bool {
@@ -1326,6 +1474,7 @@ impl FormatReader for CellWorxReader {
         self.well_files.clear();
         self.selected_wells.clear();
         self.field_count = 0;
+        self.field_map.clear();
         self.n_wavelengths = 0;
         self.n_timepoints = 1;
         self.z_steps = 1;
@@ -1334,6 +1483,7 @@ impl FormatReader for CellWorxReader {
         self.z_map_file = None;
         self.subdirectories = false;
         self.ome_template = None;
+        self.series_positions.clear();
         if self.tiff_loaded {
             let _ = self.tiff_reader.close();
             self.tiff_loaded = false;
@@ -1439,6 +1589,23 @@ impl FormatReader for CellWorxReader {
         let mut ome = ome_from_all_mias_series(&self.series);
         add_cellworx_template_metadata(&mut ome, self.ome_template.as_ref());
         add_cellworx_populated_planes(&mut ome, &self.series);
+        for (image, position) in ome.images.iter_mut().zip(&self.series_positions) {
+            let Some(position) = position else { continue };
+            for plane in &mut image.planes {
+                if position.position_x.is_some() {
+                    plane.position_x = position.position_x;
+                    plane.position_x_unit = position.position_x_unit.clone();
+                }
+                if position.position_y.is_some() {
+                    plane.position_y = position.position_y;
+                    plane.position_y_unit = position.position_y_unit.clone();
+                }
+                if position.position_z.is_some() {
+                    plane.position_z = position.position_z;
+                    plane.position_z_unit = position.position_z_unit.clone();
+                }
+            }
+        }
         add_cellworx_spw_metadata(&mut ome, self);
         Some(ome)
     }
@@ -3846,7 +4013,10 @@ impl MiasReader {
                 crate::common::metadata::MetadataValue::Int(w.well_number),
             );
             for (k, v) in &result_meta {
-                meta_map.insert(k.clone(), crate::common::metadata::MetadataValue::String(v.clone()));
+                meta_map.insert(
+                    k.clone(),
+                    crate::common::metadata::MetadataValue::String(v.clone()),
+                );
             }
             add_mias_companion_metadata(
                 &mut meta_map,
@@ -4911,6 +5081,63 @@ mod cellworx_log_tests {
     }
 
     #[test]
+    fn cellworx_ome_plate_acquisition_matches_java() {
+        let mut reader = CellWorxReader::new();
+        reader.htd_path = Some(PathBuf::from("/tmp/PlateAlpha.HTD"));
+        reader.well_files = vec![
+            vec![None, Some(vec![PathBuf::from("A02_w1.TIF")])],
+            vec![Some(vec![PathBuf::from("B01_w1.TIF")]), None],
+        ];
+        reader.selected_wells = vec![(0, 1), (1, 0)];
+        reader.field_count = 2;
+        // 2x2 site grid with two selected sites: MaximumFieldCount is the grid size.
+        reader.field_map = vec![vec![true, false], vec![false, true]];
+        reader.series = (0..4)
+            .map(|index| {
+                let mut series_metadata = HashMap::new();
+                let date = if index < 2 {
+                    "2010-01-02T03:04:05"
+                } else {
+                    "2010-01-02T04:00:00"
+                };
+                series_metadata.insert(
+                    "acquisition_datetime_iso8601".into(),
+                    MetadataValue::String(date.into()),
+                );
+                ImageMetadata {
+                    size_x: 10,
+                    size_y: 10,
+                    size_z: 1,
+                    size_c: 1,
+                    size_t: 1,
+                    image_count: 1,
+                    series_metadata,
+                    ..ImageMetadata::default()
+                }
+            })
+            .collect();
+
+        let ome = reader.ome_metadata().unwrap();
+        let acquisition = &ome.plates[0].plate_acquisitions[0];
+        assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+        assert_eq!(acquisition.maximum_field_count, Some(4));
+        assert_eq!(
+            acquisition.well_sample_refs,
+            [
+                "WellSample:0:1:0",
+                "WellSample:0:1:1",
+                "WellSample:0:2:0",
+                "WellSample:0:2:1"
+            ]
+        );
+        assert_eq!(
+            acquisition.start_time.as_deref(),
+            Some("2010-01-02T03:04:05")
+        );
+        assert_eq!(acquisition.end_time.as_deref(), Some("2010-01-02T04:00:00"));
+    }
+
+    #[test]
     fn cellworx_ome_inherits_metamorph_tiff_template_metadata() {
         let mut reader = CellWorxReader::new();
         reader.htd_path = Some(PathBuf::from("/tmp/PlateAlpha.HTD"));
@@ -4930,6 +5157,23 @@ mod cellworx_log_tests {
         let mut template = OmeMetadata::from_image_metadata(&reader.series[0]);
         template.images[0].physical_size_x = Some(1.72);
         template.images[0].physical_size_y = Some(1.72);
+        // MetadataConverter.convertMetadata copies the whole Image: date and
+        // plane timing come along (idr0005 MetaXpress: exp 0.013, dt 0).
+        template.images[0].acquisition_date = Some("2011-04-19T11:54:58".into());
+        template.images[0].planes = vec![crate::common::ome_metadata::OmePlane {
+            delta_t: Some(0.0),
+            exposure_time: Some(0.013),
+            position_x: Some(1.0),
+            position_x_unit: Some("reference frame".into()),
+            ..Default::default()
+        }];
+        reader.series_positions = vec![Some(crate::common::ome_metadata::OmePlane {
+            position_x: Some(45108.9),
+            position_y: Some(6885.94),
+            position_x_unit: Some("reference frame".into()),
+            position_y_unit: Some("reference frame".into()),
+            ..Default::default()
+        })];
         template.instruments.push(OmeInstrument {
             id: Some(create_lsid("Instrument", &[0])),
             detectors: vec![OmeDetector {
@@ -4947,6 +5191,11 @@ mod cellworx_log_tests {
         assert_eq!(ome.images[0].instrument_ref, Some(0));
         assert_eq!(ome.instruments.len(), 1);
         assert_eq!(ome.instruments[0].detectors.len(), 1);
+        assert_eq!(ome.images[0].acquisition_date.as_deref(), Some("2011-04-19T11:54:58"));
+        let plane = &ome.images[0].planes[0];
+        assert_eq!((plane.delta_t, plane.exposure_time), (Some(0.0), Some(0.013)));
+        assert_eq!((plane.position_x, plane.position_y), (Some(45108.9), Some(6885.94)));
+        assert_eq!(plane.position_y_unit.as_deref(), Some("reference frame"));
     }
 
     #[test]
@@ -5000,6 +5249,18 @@ mod cellworx_log_tests {
         assert_eq!(ome.images[0].name.as_deref(), Some("Well A1"));
         assert_eq!(ome.images[1].name.as_deref(), Some("Well B1"));
         assert_eq!(plate.name.as_deref(), Some("BarcodeFromDirectory"));
+        assert_eq!(
+            plate.external_identifier.as_deref(),
+            Some("BarcodeFromDirectory")
+        );
+        assert_eq!(plate.plate_acquisitions.len(), 1);
+        let acquisition = &plate.plate_acquisitions[0];
+        assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
+        assert_eq!(acquisition.maximum_field_count, Some(1));
+        assert_eq!(
+            acquisition.well_sample_refs,
+            ["WellSample:0:0:0", "WellSample:0:1:0"]
+        );
     }
 
     #[test]

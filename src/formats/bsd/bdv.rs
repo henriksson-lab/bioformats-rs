@@ -1177,22 +1177,16 @@ impl BdvReader {
             HyperslabDim::new(x as u64, 1, w as u64, 1),
         ]);
 
+        // BDVReader.getImageData: jhdf.readIntBlockArray (the stored integer
+        // converted to int, so int16 data is sign-extended rather than clamped),
+        // then cast to byte/short per element size.
+        let words: Vec<i32> = ds
+            .read_slice::<i32, _>(sel)
+            .map_err(|e| BioFormatsError::Format(format!("HDF5 read: {e}")))?;
         let raw: Vec<u8> = match bps {
-            1 => ds
-                .read_slice::<u8, _>(sel)
-                .map_err(|e| BioFormatsError::Format(format!("HDF5 read: {e}")))?,
-            2 => {
-                let words: Vec<u16> = ds
-                    .read_slice::<u16, _>(sel)
-                    .map_err(|e| BioFormatsError::Format(format!("HDF5 read: {e}")))?;
-                words.iter().flat_map(|w| w.to_le_bytes()).collect()
-            }
-            4 => {
-                let words: Vec<i32> = ds
-                    .read_slice::<i32, _>(sel)
-                    .map_err(|e| BioFormatsError::Format(format!("HDF5 read: {e}")))?;
-                words.iter().flat_map(|w| w.to_le_bytes()).collect()
-            }
+            1 => words.iter().map(|&v| v as u8).collect(),
+            2 => words.iter().flat_map(|&v| (v as i16).to_le_bytes()).collect(),
+            4 => words.iter().flat_map(|v| v.to_le_bytes()).collect(),
             other => {
                 return Err(BioFormatsError::Format(format!(
                     "BDV unsupported bytes-per-sample {other}"
@@ -1502,6 +1496,57 @@ mod tests {
             [(-1i32).to_le_bytes(), 0x0102_0304i32.to_le_bytes()].concat()
         );
 
+        let _ = std::fs::remove_file(&xml_path);
+        let _ = std::fs::remove_file(&h5_path);
+    }
+
+    #[test]
+    fn bdv_int16_cells_keep_raw_bits_above_32767() {
+        // BDV stores uint16 voxels in int16 datasets. Java readIntBlockArray +
+        // (short) cast keeps the bits, so bright voxels (stored negative) read
+        // as 41049 etc. A clamping int16 -> uint16 conversion turned them into 0
+        // (drosophila.h5, last plane of setups 0/1/4).
+        let h5_path = temp_bdv_path("int16_bits", "h5");
+        let xml_path = h5_path.with_extension("xml");
+        let h5_name = h5_path.file_name().unwrap().to_string_lossy();
+        let mut file = hdf5_pure_rust::WritableFile::create(&h5_path).unwrap();
+        {
+            let mut t0 = file.create_group("t00000").unwrap();
+            let mut s0 = t0.create_group("s00").unwrap();
+            let mut level0 = s0.create_group("0").unwrap();
+            level0
+                .new_dataset_builder("cells")
+                .shape(&[1, 1, 3])
+                .write::<i16>(&[-24487, 7, -1])
+                .unwrap();
+        }
+        file.flush().unwrap();
+        std::fs::write(
+            &xml_path,
+            format!(
+                r#"<SpimData>
+  <SequenceDescription>
+    <ImageLoader><hdf5>{h5_name}</hdf5></ImageLoader>
+    <ViewSetups><ViewSetup><id>0</id></ViewSetup></ViewSetups>
+    <Timepoints type="range"><first>0</first><last>0</last></Timepoints>
+  </SequenceDescription>
+</SpimData>"#
+            ),
+        )
+        .unwrap();
+
+        let mut r = BdvReader::new();
+        r.set_id(&xml_path).unwrap();
+        assert_eq!(r.metadata().pixel_type, PixelType::Uint16);
+        assert_eq!(
+            r.open_bytes(0).unwrap(),
+            [
+                (-24487i16).to_le_bytes(),
+                7i16.to_le_bytes(),
+                (-1i16).to_le_bytes()
+            ]
+            .concat()
+        );
         let _ = std::fs::remove_file(&xml_path);
         let _ = std::fs::remove_file(&h5_path);
     }

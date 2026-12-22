@@ -7108,6 +7108,9 @@ pub struct Jpeg2000Reader {
     /// A main-header COD/COC selects the 9/7 wavelet: regions are cropped
     /// from a cached whole-level decode (see open_bytes_region).
     irreversible: bool,
+    /// FormatReader.hasFlattenedResolutions: JPEG2000Reader adds one
+    /// CoreMetadata per resolution level, so flattened levels are series.
+    flattened: bool,
 }
 
 impl Jpeg2000Reader {
@@ -7120,6 +7123,7 @@ impl Jpeg2000Reader {
             current_resolution: 0,
             pixel_cache: None,
             irreversible: false,
+            flattened: true,
         }
     }
 
@@ -7246,11 +7250,18 @@ impl FormatReader for Jpeg2000Reader {
     }
 
     fn series_count(&self) -> usize {
-        usize::from(!self.metas.is_empty())
+        if self.flattened {
+            self.metas.len()
+        } else {
+            usize::from(!self.metas.is_empty())
+        }
     }
 
     fn set_series(&mut self, s: usize) -> Result<()> {
-        if !self.metas.is_empty() && s == 0 {
+        if self.flattened && s < self.metas.len() {
+            self.current_resolution = s;
+            Ok(())
+        } else if !self.metas.is_empty() && s == 0 {
             Ok(())
         } else {
             Err(BioFormatsError::SeriesOutOfRange(s))
@@ -7258,7 +7269,52 @@ impl FormatReader for Jpeg2000Reader {
     }
 
     fn series(&self) -> usize {
-        0
+        if self.flattened {
+            self.current_resolution
+        } else {
+            0
+        }
+    }
+
+    fn has_flattened_resolutions(&self) -> bool {
+        self.flattened
+    }
+
+    fn set_flattened_resolutions(&mut self, flattened: bool) -> Result<()> {
+        self.flattened = flattened;
+        Ok(())
+    }
+
+    /// JPEG2000Reader.initFile: MetadataTools.populatePixels(store, this, true)
+    /// over every (flattened) series, naming each "<file> #<n>" when there
+    /// is more than one.
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        use crate::common::ome_metadata::{OmeMetadata, OmePlane};
+        if self.metas.is_empty() {
+            return None;
+        }
+        let series_count = self.series_count();
+        let file_name = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned());
+        let mut ome = OmeMetadata::default();
+        for i in 0..series_count {
+            let meta = &self.metas[if self.flattened { i } else { 0 }];
+            ome.populate_pixels(meta, i).ok()?;
+            let image = ome.images.get_mut(i)?;
+            image.name = file_name.as_ref().map(|name| {
+                if series_count > 1 {
+                    format!("{name} #{}", i + 1)
+                } else {
+                    name.clone()
+                }
+            });
+            // doPlane: Plane TheZ/TheC/TheT for each image plane.
+            image.planes = (0..meta.image_count).map(|_| OmePlane::default()).collect();
+        }
+        Some(ome)
     }
 
     fn metadata(&self) -> &ImageMetadata {
@@ -7359,10 +7415,22 @@ impl FormatReader for Jpeg2000Reader {
     }
 
     fn resolution_count(&self) -> usize {
-        self.metas.len().max(1)
+        if self.flattened {
+            1
+        } else {
+            self.metas.len().max(1)
+        }
     }
 
     fn set_resolution(&mut self, level: usize) -> Result<()> {
+        if self.flattened {
+            if level == 0 {
+                return Ok(());
+            }
+            return Err(BioFormatsError::Format(format!(
+                "resolution level {level} out of range (resolutions are flattened)"
+            )));
+        }
         if level >= self.metas.len() {
             return Err(BioFormatsError::Format(format!(
                 "resolution level {} out of range (max {})",
@@ -7375,7 +7443,11 @@ impl FormatReader for Jpeg2000Reader {
     }
 
     fn resolution(&self) -> usize {
-        self.current_resolution
+        if self.flattened {
+            0
+        } else {
+            self.current_resolution
+        }
     }
 }
 
@@ -7596,6 +7668,7 @@ mod jpeg2000_tests {
         writer.close().unwrap();
 
         let mut reader = Jpeg2000Reader::new();
+        reader.set_flattened_resolutions(false).unwrap();
         reader.set_id(&path).unwrap();
         assert!(reader.resolution_count() > 1);
         assert_eq!(
@@ -7649,6 +7722,7 @@ mod jpeg2000_tests {
                     (0, 0, 2, 3),
                 ];
                 let mut reader = Jpeg2000Reader::new();
+                reader.set_flattened_resolutions(false).unwrap();
                 reader.set_id(&path).unwrap();
                 reader.set_resolution(level).unwrap();
                 let (sx, sy) = (reader.metadata().size_x, reader.metadata().size_y);
@@ -7694,6 +7768,7 @@ mod jpeg2000_tests {
         bytes.splice(sot..sot, segment);
         std::fs::write(&path, &bytes).unwrap();
         let mut reader = Jpeg2000Reader::new();
+        reader.set_flattened_resolutions(false).unwrap();
         reader.set_id(&path).unwrap();
         assert_eq!(
             reader.metadata().series_metadata["instrument"].to_string(),
@@ -7724,6 +7799,7 @@ mod jpeg2000_tests {
         // OpenJPEG 2.5.2, opj_compress -n 3 -d 3,5 on 17 x 13 grayscale.
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jpeg2000/shift.j2k");
         let mut reader = Jpeg2000Reader::new();
+        reader.set_flattened_resolutions(false).unwrap();
         reader.set_id(&path).unwrap();
         assert!(reader.pixel_cache.is_none());
         let pixels: Vec<u8> = (0..17 * 13)
@@ -7746,6 +7822,34 @@ mod jpeg2000_tests {
                 168, 118, 154, 123, 74, 68, 159, 105, 140, 98, 125, 145, 111
             ]
         );
+    }
+
+    #[test]
+    fn jpeg2000_flattened_resolutions_are_series() {
+        // JPEG2000Reader.initFile adds resolutionLevels extra CoreMetadata, so
+        // with the default flattened resolutions Bio-Formats 9.0.0 reports
+        // three series for shift.j2k (opj_compress -n 3).
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/jpeg2000/shift.j2k");
+        let mut reader = Jpeg2000Reader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 3);
+        assert_eq!(reader.resolution_count(), 1);
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.series(), 1);
+        assert!(reader.metadata().thumbnail);
+        let mut unflattened = Jpeg2000Reader::new();
+        unflattened.set_flattened_resolutions(false).unwrap();
+        unflattened.set_id(&path).unwrap();
+        unflattened.set_resolution(1).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), unflattened.open_bytes(0).unwrap());
+        assert_eq!(
+            (reader.metadata().size_x, reader.metadata().size_y),
+            (unflattened.metadata().size_x, unflattened.metadata().size_y)
+        );
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 3);
+        assert_eq!(ome.images[0].name.as_deref(), Some("shift.j2k #1"));
+        assert_eq!(ome.images[2].planes.len(), 1);
     }
 
     #[test]

@@ -6403,9 +6403,6 @@ struct ObfOmePixels {
     size_c: u32,
     size_t: u32,
     dimension_order: DimensionOrder,
-    physical_size_x: Option<f64>,
-    physical_size_y: Option<f64>,
-    physical_size_z: Option<f64>,
 }
 
 /// True if `label` is a FLIM (SPCM-prefixed) dimension label.
@@ -6528,9 +6525,6 @@ fn obf_pixels_from_xml_event(e: &quick_xml::events::BytesStart<'_>) -> Option<Ob
         size_c: obf_xml_event_attr(e, b"SizeC")?.parse().ok()?,
         size_t: obf_xml_event_attr(e, b"SizeT")?.parse().ok()?,
         dimension_order: obf_dimension_order(&obf_xml_event_attr(e, b"DimensionOrder")?)?,
-        physical_size_x: obf_xml_event_attr(e, b"PhysicalSizeX").and_then(|v| v.parse().ok()),
-        physical_size_y: obf_xml_event_attr(e, b"PhysicalSizeY").and_then(|v| v.parse().ok()),
-        physical_size_z: obf_xml_event_attr(e, b"PhysicalSizeZ").and_then(|v| v.parse().ok()),
     })
 }
 
@@ -7069,13 +7063,9 @@ impl ObfReader {
             let value = Self::read_obf_string(input)?;
             if key == "ome_xml" {
                 self.ome_pixels = obf_parse_ome_pixels(&value);
-                let mut embedded = OmeMetadata::from_ome_xml(&value);
-                for (image, pixels) in embedded.images.iter_mut().zip(self.ome_pixels.iter()) {
-                    image.physical_size_x = pixels.physical_size_x;
-                    image.physical_size_y = pixels.physical_size_y;
-                    image.physical_size_z = pixels.physical_size_z;
-                }
-                self.embedded_ome = Some(embedded);
+                // OBFReader: service.convertMetadata(ome_xml, store) keeps each
+                // PhysicalSize with its unit; from_ome_xml converts it to µm.
+                self.embedded_ome = Some(OmeMetadata::from_ome_xml(&value));
                 break;
             }
         }
@@ -8150,9 +8140,15 @@ mod pds_tests {
             Some("Abberior STAR RED.Confocal")
         );
         assert_eq!(ome.images[0].channels.len(), 1);
-        assert_eq!(ome.images[0].physical_size_x, Some(2.001747353e-7));
-        assert_eq!(ome.images[0].physical_size_y, Some(2.000149434e-7));
-        assert_eq!(ome.images[0].physical_size_z, Some(5e-7));
+        // PhysicalSizeX="2.001747353e-07" PhysicalSizeXUnit="m" is 0.2 µm.
+        let image = &ome.images[0];
+        assert!((image.physical_size_x.unwrap() - 0.2001747353).abs() < 1e-12);
+        assert!((image.physical_size_y.unwrap() - 0.2000149434).abs() < 1e-12);
+        assert!((image.physical_size_z.unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(image.physical_size_x_unit, None);
+        // DeltaT="101" DeltaTUnit="ms", ExposureTime="3066.0" ExposureTimeUnit="ms".
+        assert!((image.planes[0].delta_t.unwrap() - 0.101).abs() < 1e-12);
+        assert!((image.planes[0].exposure_time.unwrap() - 3.066).abs() < 1e-12);
     }
 
     #[test]
