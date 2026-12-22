@@ -86,15 +86,12 @@ impl PackedLayout {
     }
 }
 
-// Keep the backing TIFF alive until its reader closes, including on
-// platforms which do not allow deleting open files.
 struct TiffPreview {
     reader: Box<crate::tiff::TiffReader>,
     samples: u32,
     native_fourth_sample: bool,
     #[cfg(test)]
     region_reads: usize,
-    _path: tempfile::TempPath,
 }
 impl TiffPreview {
     fn region(&mut self, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
@@ -185,6 +182,7 @@ impl EpsReader {
     /// `Ok(None)` if no valid TIFF preview is present.
     fn try_tiff_preview(
         &self,
+        path: &Path,
         source: &mut fs::File,
         header: &[u8; 30],
     ) -> Result<Option<(ImageMetadata, TiffPreview)>> {
@@ -201,17 +199,16 @@ impl EpsReader {
         }
 
         // DOS EPS files can contain large, unrelated PostScript and metafile
-        // sections. Stream only the TIFF preview to the path-based reader.
-        let mut file = tempfile::Builder::new().suffix(".tif").tempfile()?;
-        file.write_all(&signature)?;
-        let copied = std::io::copy(&mut source.take(len - 4), &mut file)?;
-        if copied != len - 4 {
+        // sections. Java reads only the TIFF preview into `byte[] b` and
+        // parses `new RandomAccessInputStream(b)`.
+        let mut b = signature.to_vec();
+        let copied = Read::take(&mut *source, len - 4).read_to_end(&mut b)?;
+        if copied as u64 != len - 4 {
             return Err(BioFormatsError::InvalidData(
                 "EPS: truncated TIFF preview".into(),
             ));
         }
-        let (file, tmp) = file.into_parts();
-        let mut reader = match crate::tiff::TiffReader::from_first_ifd(file, tmp.as_ref()) {
+        let mut reader = match crate::tiff::TiffReader::from_first_ifd(b, path) {
             Ok(reader) => reader,
             Err(error) => {
                 // A damaged optional preview must not hide a usable inline image.
@@ -244,6 +241,7 @@ impl EpsReader {
         }
         let mut meta = reader.metadata().clone();
         let samples = meta.size_c;
+        meta.false_color = false;
         if meta.is_rgb {
             meta.is_interleaved = true;
         }
@@ -280,7 +278,6 @@ impl EpsReader {
                 native_fourth_sample,
                 #[cfg(test)]
                 region_reads: 0,
-                _path: tmp,
             },
         )))
     }
@@ -470,8 +467,8 @@ impl FormatReader for EpsReader {
         let n = size.min(header.len() as u64) as usize;
         source.read_exact(&mut header[..n])?;
         let (start, len) = if n == 30 && header.starts_with(&[0xC5, 0xD0, 0xD3, 0xC6]) {
-            if let Some((mut meta, preview)) = self.try_tiff_preview(&mut source, &header)? {
-                // Report the EPS basename, independent of the temporary file.
+            if let Some((mut meta, preview)) = self.try_tiff_preview(path, &mut source, &header)? {
+                // Report the EPS basename.
                 if let Some(name) = path.file_name() {
                     meta.series_metadata.insert(
                         "image_name".into(),
@@ -898,6 +895,7 @@ impl FormatReader for EpsReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: metadata,
             lookup_table: None,
             modulo_z: None,
@@ -1990,11 +1988,9 @@ mod tests {
             path.file_name().unwrap().to_str()
         );
         assert!(reader.pixels.is_empty());
-        let tmp = reader.preview.as_ref().unwrap()._path.to_path_buf();
         assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
         assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [4, 5, 6]);
         reader.close().unwrap();
-        assert!(!tmp.exists());
         assert!(reader.ome_metadata().is_none());
         fs::remove_file(path).unwrap();
     }

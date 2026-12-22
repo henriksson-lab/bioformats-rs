@@ -5152,6 +5152,7 @@ impl SlideBook7Reader {
             ..ImageMetadata::default()
         };
         meta.series_metadata = slidebook7_image_record_metadata(&record);
+        meta.false_color = false;
         // Project the typed CImageRecord70 fields (and its chained lens / optovar
         // / main-view sub-records) when the record file used the StartClass layout.
         if typed.width.is_some() {
@@ -7319,8 +7320,11 @@ impl IvisionAcquisitionMetadata {
         }
 
         // creationDate → store.setImageAcquisitionDate(...).
-        if let Some(date) = self.creation_date.as_ref().filter(|s| !s.trim().is_empty()) {
-            let date = date.trim().to_string();
+        // Java: date = DateTools.formatDate(creationDate, DATE_FORMAT) with
+        // IvisionReader.DATE_FORMAT = "yyyy-MM-dd'T'HH:mm:ss'Z'".
+        if let Some(date) = self.creation_date.as_ref().and_then(|creation_date| {
+            crate::common::date_tools::format_date(creation_date, "yyyy-MM-dd'T'HH:mm:ss'Z'", None)
+        }) {
             ome.images[0].acquisition_date = Some(date.clone());
             meta.series_metadata
                 .insert("acquisition_date".into(), MetadataValue::String(date));
@@ -8586,7 +8590,13 @@ impl FormatReader for ImarisTiffReader {
             && ((header[0..2] == [0x49, 0x49] && header[2..4] == [42, 0])
                 || (header[0..2] == [0x4d, 0x4d] && header[2..4] == [0, 42]))
     }
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.path = Some(path.to_path_buf());
         self.reshape_ifds();
@@ -8838,6 +8848,7 @@ impl ImarisReader {
         self.meta.is_interleaved = false;
         self.meta.is_little_endian = Self::IS_LITTLE;
         self.meta.is_indexed = false;
+        self.meta.false_color = false;
         self.meta.pixel_type = PixelType::Uint8;
         self.meta.bits_per_pixel = 8;
 
@@ -15464,29 +15475,6 @@ fn cellsens_binning(m: &VsiPyramidMeta) -> Option<String> {
     (x > 0 && y > 0).then(|| format!("{x}x{y}"))
 }
 
-#[cfg(feature = "gpl")]
-fn cellsens_unix_seconds_to_iso8601(unix_seconds: i64) -> String {
-    let mut days = unix_seconds.div_euclid(86_400);
-    let secs = unix_seconds.rem_euclid(86_400);
-    let hour = secs / 3600;
-    let minute = (secs % 3600) / 60;
-    let second = secs % 60;
-
-    // Civil-from-days algorithm, days since 1970-01-01.
-    days += 719_468;
-    let era = days.div_euclid(146_097);
-    let doe = days.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-}
-
 // ---- VSI proprietary tag-tree parser (CellSensReader.java:1589-2079) --------
 //
 // The base `.vsi` is a TIFF whose first IFD also points (at byte offset 8) to a
@@ -15932,6 +15920,20 @@ impl<'a> VsiTagParser<'a> {
                 // metadataIndex >= 0 (per-pyramid `addMetaList`) branch is the one
                 // surfaced into series_metadata; the global branch (< 0) gates out
                 // the bare VALUE tag exactly like Java.
+                // Java: if (tag == DOCUMENT_TIME || tag == CREATION_TIME) value =
+                // DateTools.convertDate(Long.parseLong(value) * 1000, DateTools.UNIX);
+                let value = if tag == 14 || tag == VSI_CREATION_TIME {
+                    value.map(|v| match v.trim().parse::<i64>() {
+                        Ok(seconds) => crate::common::date_tools::convert_date(
+                            seconds.wrapping_mul(1000),
+                            crate::common::date_tools::UNIX,
+                            crate::common::date_tools::ISO8601_FORMAT,
+                        ),
+                        Err(_) => v,
+                    })
+                } else {
+                    value
+                };
                 if populate {
                     if let (Some(name), Some(v)) = (cellsens_tag_name(tag), &value) {
                         let key = format!("{tag_prefix}{name}");
@@ -17202,6 +17204,7 @@ impl CellSensReader {
             CellSensTarget::Tiff(ts) => {
                 let mut meta = self.inner.series_list().get(ts)?.metadata.clone();
                 meta.is_interleaved = false;
+                meta.false_color = false;
                 Some(meta)
             }
             CellSensTarget::Ets { volume, resolution } => {
@@ -17366,7 +17369,12 @@ impl CellSensReader {
                 image.physical_size_z = Some(z);
             }
             if let Some(acq) = meta.acquisition_time {
-                image.acquisition_date = Some(cellsens_unix_seconds_to_iso8601(acq));
+                // acquisition time is stored in seconds
+                image.acquisition_date = Some(crate::common::date_tools::convert_date(
+                    acq.wrapping_mul(1000),
+                    crate::common::date_tools::UNIX,
+                    crate::common::date_tools::ISO8601_FORMAT,
+                ));
             }
         }
 
@@ -17622,6 +17630,8 @@ impl FormatReader for CellSensReader {
                 // (planar) with dimensionOrder XYCZT (CellSensReader.java:845, 851).
                 let mut om = self.inner.metadata().clone();
                 om.is_interleaved = false;
+                // CellSensReader.initFile: ms.falseColor = false (TIFF-backed series).
+                om.false_color = false;
                 self.ets_meta = Some(om);
                 self.current = s;
                 Ok(())
@@ -19397,6 +19407,10 @@ impl FormatReader for SlidebookTiffReader {
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
         slidebook_tiff_matches_header(header)
     }
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         if !slidebook_tiff_matches_path(path)? {
@@ -19404,6 +19418,8 @@ impl FormatReader for SlidebookTiffReader {
                 "SlideBook TIFF: missing SlideBook software/private tags".into(),
             ));
         }
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.files = Self::discover_files(path)?;
         self.init_readers()?;
@@ -19818,6 +19834,7 @@ impl SpcReader {
         m.is_little_endian = true;
         m.image_count = m.size_z * m.size_c * m.size_t;
         m.is_indexed = false;
+        m.false_color = false;
         if let Some(name) = spc_name.file_name().and_then(|name| name.to_str()) {
             m.series_metadata.insert(
                 "image_name".to_string(),
@@ -23151,7 +23168,8 @@ theUnknownAnnotation70ListSize: 0
         let image = ome.images.first().expect("OME image");
         assert_eq!(
             image.acquisition_date.as_deref(),
-            Some("2018-04-12T09:08:07Z")
+            // Java DateTools.formatDate(creationDate, DATE_FORMAT) prints ISO8601_FORMAT.
+            Some("2018-04-12T09:08:07")
         );
         assert!(matches!(image.time_increment, Some(v) if (v - 2.0).abs() < 1e-9));
 

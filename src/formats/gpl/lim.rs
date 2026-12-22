@@ -127,6 +127,7 @@ fn load_lim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata: HashMap::new(),
         lookup_table: None,
         modulo_z: None,
@@ -359,6 +360,12 @@ const TILLVISION_MARKER_2: &[u8] = &[0x43, 0x49, 0x6d, 0x61, 0x67, 0x65, 0x03, 0
 const TILLVISION_MARKER_3: &[u8] = &[0x83, 3, 0];
 
 impl TillVisionReader {
+    /// Java `TillVisionReader.DATE_FORMATS` is {"mm/dd/yy HH:mm:ss aa",
+    /// "mm/dd/yy HH:mm:ss aa", "mm/dd/yy", "HH:mm:ss aa", "HH:mm:ss aa"}
+    /// (mm = minutes and HH with an AM/PM marker, both bugs); corrected to MM
+    /// and hh. The duplicated entries are dropped.
+    const DATE_FORMATS: [&'static str; 3] = ["MM/dd/yy hh:mm:ss aa", "MM/dd/yy", "hh:mm:ss aa"];
+
     pub fn new() -> Self {
         TillVisionReader {
             series: Vec::new(),
@@ -549,7 +556,6 @@ impl FormatReader for TillVisionReader {
         let mut ome = OmeMetadata::from_image_metadata(meta);
         let acquisition_date =
             tillvision_metadata_text(meta, "tillvision.acquisition_datetime_iso8601")
-                .or_else(|| tillvision_metadata_text(meta, "tillvision.acquisition_datetime"))
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string);
@@ -994,6 +1000,7 @@ fn load_tillvision_inf(path: &Path) -> Result<ImageMetadata> {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -1149,6 +1156,7 @@ fn load_tillvision_embedded_strict_raw(path: &Path) -> Result<Option<TillVisionS
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: HashMap::from([(
             "Info embedded_vws_fallback".to_string(),
             MetadataValue::String("strict-raw".to_string()),
@@ -1437,6 +1445,7 @@ fn load_tillvision_embedded_native_vws(path: &Path) -> Result<Option<Vec<TillVis
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata,
                 lookup_table: None,
                 modulo_z: None,
@@ -2386,16 +2395,24 @@ fn add_tillvision_normalized_metadata(
         if !acquisition.is_empty() {
             series_metadata.insert(
                 "tillvision.acquisition_datetime".to_string(),
-                MetadataValue::String(acquisition),
+                MetadataValue::String(acquisition.clone()),
             );
         }
-        if let Some(date) = date {
-            if let Some(normalized) = normalize_tillvision_acquisition_datetime(date, start) {
-                series_metadata.insert(
-                    "tillvision.acquisition_datetime_iso8601".to_string(),
-                    MetadataValue::String(normalized),
-                );
-            }
+        // Java TillVisionReader: dateTime = date + " " + start, then
+        // `dateTime = DateTools.formatDate(dateTime, format, ".")` for every
+        // DATE_FORMATS entry in turn. Each pass feeds on the previous result,
+        // so Java always ends with null (a bug); corrected to the first
+        // pattern that parses the original string.
+        let date_time = crate::common::date_tools::format_date_formats(
+            acquisition.trim(),
+            &TillVisionReader::DATE_FORMATS,
+            Some("."),
+        );
+        if let Some(date_time) = date_time.filter(|d| !d.is_empty()) {
+            series_metadata.insert(
+                "tillvision.acquisition_datetime_iso8601".to_string(),
+                MetadataValue::String(date_time),
+            );
         }
     }
 
@@ -2497,83 +2514,6 @@ fn add_tillvision_channel_metadata(
         }
     }
     Ok(())
-}
-
-fn normalize_tillvision_acquisition_datetime(date: &str, start: Option<&str>) -> Option<String> {
-    let (year, month, day) = parse_tillvision_date(date)?;
-    let Some(start) = start else {
-        return Some(format!("{year:04}-{month:02}-{day:02}"));
-    };
-    let (hour, minute, second) = parse_tillvision_time(start)?;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
-}
-
-fn parse_tillvision_date(date: &str) -> Option<(u32, u32, u32)> {
-    let parts = date
-        .trim()
-        .split(['/', '-', '.'])
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>();
-    if parts.len() != 3 {
-        return None;
-    }
-    let month = parts[0].trim().parse::<u32>().ok()?;
-    let day = parts[1].trim().parse::<u32>().ok()?;
-    let raw_year = parts[2].trim();
-    let mut year = raw_year.parse::<u32>().ok()?;
-    if raw_year.len() == 2 {
-        year = if year <= 69 { 2000 + year } else { 1900 + year };
-    }
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    Some((year, month, day))
-}
-
-fn parse_tillvision_time(time: &str) -> Option<(u32, u32, u32)> {
-    let mut parts = time.split_whitespace();
-    let clock = parts.next()?;
-    let am_pm = parts.next().map(|value| value.to_ascii_lowercase());
-    let clock_parts = clock
-        .split(':')
-        .filter(|part| !part.trim().is_empty())
-        .collect::<Vec<_>>();
-    if !(2..=3).contains(&clock_parts.len()) {
-        return None;
-    }
-    let mut hour = clock_parts[0].trim().parse::<u32>().ok()?;
-    let minute = clock_parts[1].trim().parse::<u32>().ok()?;
-    let second = if clock_parts.len() == 3 {
-        clock_parts[2].trim().parse::<u32>().ok()?
-    } else {
-        0
-    };
-    if minute > 59 || second > 59 {
-        return None;
-    }
-    match am_pm.as_deref() {
-        Some("am") => {
-            if hour == 12 {
-                hour = 0;
-            } else if hour == 0 || hour > 12 {
-                return None;
-            }
-        }
-        Some("pm") => {
-            if hour == 0 || hour > 12 {
-                return None;
-            }
-            if hour != 12 {
-                hour += 12;
-            }
-        }
-        Some(_) => return None,
-        None if hour > 23 => return None,
-        None => {}
-    }
-    Some((hour, minute, second))
 }
 
 #[derive(Clone, Copy)]

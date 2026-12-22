@@ -741,6 +741,7 @@ impl FormatReader for Ecat7Reader {
             is_little_endian: false, // ECAT7 is big-endian
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -1521,6 +1522,7 @@ impl FormatReader for InveonReader {
             is_little_endian: header.little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -2070,6 +2072,7 @@ impl FormatReader for VarianFdfReader {
             is_little_endian: header.little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,

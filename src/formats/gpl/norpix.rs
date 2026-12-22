@@ -474,6 +474,7 @@ impl FormatReader for NorpixReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -1170,6 +1171,7 @@ impl FormatReader for IplabReader {
             is_little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -1635,12 +1637,18 @@ impl FormatReader for SeqReader {
         Self::is_this_type_from_bytes(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.ips_files = None;
         if Self::is_ips_path(path) {
             self.init_ips_file(path)?;
         } else {
+            // Java: SEQReader extends BaseTiffReader.
+            self.inner.set_base_tiff_metadata(true);
             self.inner.set_id(path)?;
             self.init_standard_metadata();
         }

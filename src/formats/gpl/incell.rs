@@ -27,6 +27,15 @@ use crate::common::region::crop_full_plane;
 struct ImagePlane {
     filename: Option<PathBuf>,
     is_tiff: bool,
+    /// True when Java would hold a non-null `Image` in this slot (it was
+    /// listed by an <Identifier> or synthesized from the filter names), even
+    /// if the file itself does not exist.
+    in_index: bool,
+    /// Java `Image.deltaT` (seconds), `Image.exposure` (seconds) and
+    /// `Image.zPosition` (reference frame), filled by `InCellHandler`.
+    delta_t: Option<f64>,
+    exposure: Option<f64>,
+    z_position: Option<f64>,
 }
 
 pub struct InCellReader {
@@ -78,6 +87,8 @@ struct HcsMeta {
     creation_date: Option<String>,
     pos_x: HashMap<usize, f64>,
     pos_y: HashMap<usize, f64>,
+    refractive: Option<f64>,
+    temperature: Option<f64>,
 }
 
 impl InCellReader {
@@ -295,6 +306,14 @@ fn parse_incell_xml(path: &Path) -> Result<InCellMeta> {
     let mut channels_per_timepoint: Vec<u32> = Vec::new();
     let mut n_channels: u32 = 0;
     let mut allocated = false;
+    // InCellHandler state: timestamp / exposure / zPosition (Java keeps them
+    // in fields, so they carry over to later <Image>s that omit them), plus
+    // the imageFiles slot the current <Image>'s <Identifier> resolved to.
+    let mut timestamp: Option<f64> = None;
+    let mut exposure: Option<f64> = None;
+    let mut z_position: Option<f64> = None;
+    let mut open_image = false;
+    let mut current_slot: Option<(usize, usize, usize, usize)> = None;
 
     let mut reader = XmlReader::from_str(&content);
     reader.config_mut().trim_text(false);
@@ -344,6 +363,13 @@ fn parse_incell_xml(path: &Path) -> Result<InCellMeta> {
                     b"Image" => {
                         m.total_images += 1;
                         current_image_file = None;
+                        // Java InCellHandler: openImage = true;
+                        // timestamp = acquisition_time_ms / 1000.
+                        open_image = true;
+                        current_slot = None;
+                        if let Some(time) = attr_f64(e, reader.decoder(), "acquisition_time_ms") {
+                            timestamp = Some(time / 1000.0);
+                        }
                         if let Some(file) = attr_val(e, reader.decoder(), "filename") {
                             current_image_file =
                                 Some(confined_join(&dir, &file).ok_or_else(|| {
@@ -383,6 +409,8 @@ fn parse_incell_xml(path: &Path) -> Result<InCellMeta> {
                         let plane = ImagePlane {
                             filename: if exists { filename } else { None },
                             is_tiff,
+                            in_index: true,
+                            ..Default::default()
                         };
 
                         if !allocated {
@@ -395,6 +423,7 @@ fn parse_incell_xml(path: &Path) -> Result<InCellMeta> {
                                 if let Some(tp) = f.get_mut(t) {
                                     if let Some(slot) = tp.get_mut(index) {
                                         *slot = Some(plane);
+                                        current_slot = Some((well, field, t, index));
                                     }
                                 }
                             }
@@ -568,6 +597,18 @@ fn parse_incell_xml(path: &Path) -> Result<InCellMeta> {
                         // Java InCellHandler: gain = parseDouble(value).
                         m.gain = attr_f64(e, reader.decoder(), "value");
                     }
+                    b"FocusPosition" => {
+                        // Java InCellHandler: zPosition = new Length(z, REFERENCEFRAME).
+                        if let Some(z) = attr_f64(e, reader.decoder(), "z") {
+                            z_position = Some(z);
+                        }
+                    }
+                    b"Exposure" if open_image => {
+                        // Java InCellHandler: exposure = time / 1000.
+                        if let Some(t) = attr_f64(e, reader.decoder(), "time") {
+                            exposure = Some(t / 1000.0);
+                        }
+                    }
                     b"PlateTemperature" => {
                         // Java InCellHandler: temperature = parseDouble(value).
                         m.temperature = attr_f64(e, reader.decoder(), "value");
@@ -580,6 +621,7 @@ fn parse_incell_xml(path: &Path) -> Result<InCellMeta> {
                     match qname {
                         b"Image" => {
                             current_image_file = None;
+                            open_image = false;
                         }
                         b"PlateMap" => {
                             if m.size_t == 0 {
@@ -616,6 +658,29 @@ fn parse_incell_xml(path: &Path) -> Result<InCellMeta> {
                 match qname.as_ref() {
                     b"Image" => {
                         current_image_file = None;
+                        // Java InCellHandler.endElement("Image"): img.deltaT =
+                        // timestamp; img.exposure = exposure. Java writes these
+                        // (and zPosition, at <Identifier>) to slot
+                        // [t][z * sizeC + c], which disagrees with the
+                        // [t][z + c * sizeZ] slot MinimalInCellHandler stored the
+                        // image in, and sets zPosition before the image's own
+                        // <FocusPosition> when that follows <Identifier>. Use the
+                        // image's own slot and FocusPosition instead of copying
+                        // those mismatches.
+                        open_image = false;
+                        if let Some((well, field, t, index)) = current_slot.take() {
+                            if let Some(Some(plane)) = m
+                                .image_files
+                                .get_mut(well)
+                                .and_then(|w| w.get_mut(field))
+                                .and_then(|f| f.get_mut(t))
+                                .and_then(|tp| tp.get_mut(index))
+                            {
+                                plane.delta_t = timestamp;
+                                plane.exposure = exposure;
+                                plane.z_position = z_position;
+                            }
+                        }
                     }
                     b"PlateMap" => {
                         // End of the plate map: allocate the imageFiles array now,
@@ -785,6 +850,8 @@ fn synthesize_incell_image_files(m: &mut InCellMeta, dir: &Path) {
                         let plane = ImagePlane {
                             filename: path.exists().then_some(path),
                             is_tiff: true,
+                            in_index: true,
+                            ..Default::default()
                         };
                         for z in 0..size_z {
                             let index = (z + c * size_z) as usize;
@@ -830,31 +897,9 @@ fn validate_incell_companions(m: &InCellMeta) -> Result<()> {
             "InCell XML/XDCE does not reference any existing companion image files; no TIFF image files found referenced in index".into(),
         ));
     }
-    if has_tiff_companion {
-        for plane in iter_image_planes(m) {
-            if !plane.is_tiff {
-                continue;
-            }
-            let Some(path) = &plane.filename else {
-                continue;
-            };
-            let mut tr = crate::tiff::TiffReader::new();
-            tr.set_id(path).map_err(|e| {
-                BioFormatsError::Format(format!(
-                    "InCell companion TIFF {} could not be initialized: {e}",
-                    path.display()
-                ))
-            })?;
-            let meta = tr.metadata();
-            if meta.size_x == 0 || meta.size_y == 0 || meta.image_count == 0 {
-                return Err(BioFormatsError::Format(format!(
-                    "InCell companion TIFF {} has invalid image metadata",
-                    path.display()
-                )));
-            }
-            let _ = tr.close();
-        }
-    }
+    // Java opens only the first TIFF (in initFile) and never validates every
+    // companion at open; build() reads the first TIFF's dimensions, and each
+    // remaining file is opened lazily in open_bytes.
     if has_im_companion {
         if m.image_width == 0 || m.image_height == 0 {
             return Err(BioFormatsError::Format(
@@ -979,19 +1024,24 @@ impl InCellReader {
                     for p in tp.iter().flatten() {
                         if let Some(fname) = &p.filename {
                             if p.is_tiff {
+                                // Java: tiffReader.setId(first file) -- a
+                                // failure aborts initFile.
                                 let mut tr = crate::tiff::TiffReader::new();
-                                if tr.set_id(fname).is_ok() {
-                                    let tm = tr.metadata();
-                                    size_x = tm.size_x;
-                                    size_y = tm.size_y;
-                                    pixel_type = tm.pixel_type;
-                                    bits = tm.bits_per_pixel;
-                                    little_endian = tm.is_little_endian;
-                                    is_tiff_first = true;
-                                    let _ = tr.close();
-                                    break 'find;
-                                }
+                                tr.set_id(fname).map_err(|e| {
+                                    BioFormatsError::Format(format!(
+                                        "InCell companion TIFF {} could not be initialized: {e}",
+                                        fname.display()
+                                    ))
+                                })?;
+                                let tm = tr.metadata();
+                                size_x = tm.size_x;
+                                size_y = tm.size_y;
+                                pixel_type = tm.pixel_type;
+                                bits = tm.bits_per_pixel;
+                                little_endian = tm.is_little_endian;
+                                is_tiff_first = true;
                                 let _ = tr.close();
+                                break 'find;
                             }
                         }
                     }
@@ -1098,6 +1148,7 @@ impl InCellReader {
                 is_little_endian: little_endian,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: meta_map,
                 lookup_table: None,
                 modulo_z: None,
@@ -1154,6 +1205,8 @@ impl InCellReader {
             creation_date: m.creation_date.clone(),
             pos_x: m.pos_x.clone(),
             pos_y: m.pos_y.clone(),
+            refractive: m.refractive,
+            temperature: m.temperature,
         };
 
         self.series = series;
@@ -1312,7 +1365,9 @@ impl FormatReader for InCellReader {
         // Resolve the plane to read. When the requested plane is missing and it
         // is a Z>0 section, duplicate the corresponding Z=0 plane (Java
         // InCellReader.java:208-213, duplicatePlanes() defaults to true).
-        let plane = if plane.filename.is_none() {
+        // Java checks `imageFiles[...] == null`: a listed image whose file is
+        // missing returns the blank buffer rather than the Z=0 section.
+        let plane = if !plane.in_index {
             let z = plane_index % size_z;
             if z > 0 {
                 let z0_index = plane_index - z;
@@ -1449,7 +1504,12 @@ impl FormatReader for InCellReader {
             // Well label, mirroring the Java row/column naming logic.
             let row_label = format_well_label(&h.row_name, well_row);
             let col_label = format_well_label(&h.col_name, well_col);
-            let name = format!("Well {}-{}, Field #{}", row_label, col_label, field + 1);
+            let mut name = format!("Well {}-{}, Field #{}", row_label, col_label, field + 1);
+            // Java: timepoint = oneTimepointPerSeries ? (i % totalTimepoints) + 1
+            // : -1; appended to the image name when >= 0.
+            if self.one_timepoint_per_series {
+                name.push_str(&format!(", Timepoint #{}", s % total_timepoints + 1));
+            }
 
             // Per-series channel count (varies under oneTimepointPerSeries).
             let size_c = self.series.get(s).map(|m| m.size_c).unwrap_or(1) as usize;
@@ -1510,12 +1570,38 @@ impl FormatReader for InCellReader {
                             plane_index % meta.size_t.max(1),
                         ),
                     };
-                    planes.push(OmePlane {
+                    let mut plane = OmePlane {
                         the_z,
                         the_c,
                         the_t,
                         ..Default::default()
-                    });
+                    };
+                    // Java PlaneTiming loop: for each non-null Image set
+                    // DeltaT/ExposureTime (seconds) and PositionX/Y (posX/posY of
+                    // the field) and PositionZ, all in reference-frame units.
+                    if let Some(img) = self
+                        .image_files
+                        .get(s)
+                        .and_then(|p| p.get(plane_index as usize))
+                        .filter(|img| img.in_index)
+                    {
+                        plane.delta_t = img.delta_t;
+                        plane.exposure_time = img.exposure;
+                        plane.position_x = h.pos_x.get(&field).copied();
+                        plane.position_y = h.pos_y.get(&field).copied();
+                        plane.position_z = img.z_position;
+                        let rf = || Some("reference frame".to_string());
+                        if plane.position_x.is_some() {
+                            plane.position_x_unit = rf();
+                        }
+                        if plane.position_y.is_some() {
+                            plane.position_y_unit = rf();
+                        }
+                        if plane.position_z.is_some() {
+                            plane.position_z_unit = rf();
+                        }
+                    }
+                    planes.push(plane);
                 }
             }
 
@@ -1529,6 +1615,10 @@ impl FormatReader for InCellReader {
                 planes,
                 instrument_ref: if has_instrument { Some(0) } else { None },
                 objective_ref: if has_objective { Some(0) } else { None },
+                // Java: setObjectiveSettingsRefractiveIndex(refractive, i) and
+                // setImagingEnvironmentTemperature(temperature, i).
+                objective_settings_refractive_index: h.refractive,
+                imaging_environment_temperature: h.temperature,
                 ..Default::default()
             });
         }
@@ -1688,6 +1778,7 @@ mod tests {
             image_files: vec![vec![vec![vec![Some(ImagePlane {
                 filename: Some(im),
                 is_tiff: false,
+                ..Default::default()
             })]]]],
             ..Default::default()
         };
@@ -2043,5 +2134,96 @@ mod tests {
 
         assert!(!reader.is_this_type_by_bytes(b"<InCell Width=\"2\" Height=\"2\"/>"));
         assert!(!reader.is_this_type_by_bytes(b"xdce"));
+    }
+
+    /// Two wells x two fields x two channels x two Z, one TIFF per plane,
+    /// <FocusPosition> after <Identifier> (layout checked against the Java
+    /// 9.x InCellReader). Java's InCellHandler writes DeltaT/Exposure to slot
+    /// z*sizeC+c (C/Z swapped) and lags PositionZ one image behind; we store
+    /// each image's own values in its own plane.
+    #[test]
+    fn incell_plane_timing_positions_and_lazy_companions() {
+        let dir = temp_dir("plane_timing");
+        let tiff = |path: &Path, v: u8| {
+            let mut w = crate::tiff::TiffWriter::new();
+            let meta = ImageMetadata {
+                size_x: 3,
+                size_y: 2,
+                size_z: 1,
+                size_c: 1,
+                size_t: 1,
+                pixel_type: PixelType::Uint8,
+                bits_per_pixel: 8,
+                image_count: 1,
+                ..Default::default()
+            };
+            crate::common::writer::FormatWriter::set_metadata(&mut w, &meta).unwrap();
+            crate::common::writer::FormatWriter::set_id(&mut w, path).unwrap();
+            crate::common::writer::FormatWriter::save_bytes(&mut w, 0, &[v; 6]).unwrap();
+            crate::common::writer::FormatWriter::close(&mut w).unwrap();
+        };
+        let mut images = String::new();
+        let mut k = 0u32;
+        for col in 1..=2u32 {
+            for f in 0..2u32 {
+                for wv in 0..2u32 {
+                    for z in 0..2u32 {
+                        let name = format!("A - {col}(fld {} w{wv} z{z}).tif", f + 1);
+                        // Leave one file missing: it must not fail set_id.
+                        if k != 15 {
+                            tiff(&dir.join(&name), k as u8);
+                        }
+                        images.push_str(&format!(
+                            r#"<Image filename="{name}" acquisition_time_ms="{}"><Row number="1"/><Column number="{col}"/><Identifier field_index="{f}" z_index="{z}" wave_index="{wv}" time_index="0"/><FocusPosition z="{}"/><Exposure time="{}" unit="ms"/></Image>"#,
+                            1000 * k + 500,
+                            10.5 + z as f64 + k as f64,
+                            100 + k
+                        ));
+                        k += 1;
+                    }
+                }
+            }
+        }
+        let xml = format!(
+            r#"<ImageStack><Plate rows="8" columns="12"/>
+            <Wavelength fusion_wave="false" imaging_mode="3-D"><ExcitationFilter name="UV" wavelength="350"/><EmissionFilter name="DAPI" wavelength="455"/></Wavelength>
+            <Wavelength fusion_wave="false" imaging_mode="3-D"><ExcitationFilter name="Blue" wavelength="490"/><EmissionFilter name="FITC" wavelength="525"/></Wavelength>
+            <ZDimensionParameters number_of_slices="2"/>
+            <offset_point index="0" x="1.0" y="2.0"/><offset_point index="1" x="3.0" y="4.0"/>
+            <TimeSchedule enabled="false"/><Times></Times>
+            <PlateMap><Well><Row number="1"/><Column number="1"/></Well><Well><Row number="1"/><Column number="2"/></Well></PlateMap>
+            <Images number="16">{images}</Images><PlateTemperature value="37"/></ImageStack>"#
+        );
+        let xdce = dir.join("plate.xdce");
+        std::fs::write(&xdce, xml).unwrap();
+
+        let mut r = InCellReader::new();
+        r.set_id(&xdce).unwrap();
+        assert_eq!(r.series_count(), 4);
+        assert_eq!(r.metadata().size_z, 2);
+        assert_eq!(r.metadata().size_c, 2);
+        // XYZCT plane 2 = (z0, c1) = k 2.
+        assert_eq!(r.open_bytes(2).unwrap(), vec![2u8; 6]);
+        r.set_series(3).unwrap();
+        // Listed-but-missing image (k 15 = z1,c1): blank, not the Z=0 plane.
+        assert_eq!(r.open_bytes(3).unwrap(), vec![0u8; 6]);
+
+        let ome = r.ome_metadata().unwrap();
+        let img0 = &ome.images[0];
+        assert_eq!(img0.imaging_environment_temperature, Some(37.0));
+        let p = |i: usize| &img0.planes[i];
+        // plane 1 = (z1, c0) = k 1; plane 2 = (z0, c1) = k 2.
+        assert_eq!((p(1).the_z, p(1).the_c), (1, 0));
+        assert_eq!(p(1).delta_t, Some(1.5));
+        assert_eq!(p(1).exposure_time, Some(0.101));
+        assert_eq!(p(1).position_z, Some(12.5));
+        assert_eq!(p(2).delta_t, Some(2.5));
+        assert_eq!(p(2).position_z, Some(12.5));
+        assert_eq!(p(0).position_z, Some(10.5));
+        assert_eq!(p(0).position_x, Some(1.0));
+        assert_eq!(p(0).position_y, Some(-2.0));
+        assert_eq!(p(0).position_x_unit.as_deref(), Some("reference frame"));
+        assert_eq!(ome.images[1].planes[0].position_x, Some(3.0));
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -286,6 +286,7 @@ fn load_pcx(path: &Path) -> Result<(ImageMetadata, PcxRaster)> {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table,
         modulo_z: None,

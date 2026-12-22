@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -34,6 +35,7 @@ fn default_meta(w: u32, h: u32, pt: PixelType) -> ImageMetadata {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: HashMap::new(),
         lookup_table: None,
         modulo_z: None,
@@ -124,6 +126,9 @@ pub struct PerkinElmerReader {
 }
 
 impl PerkinElmerReader {
+    /// Java `PerkinElmerReader.DATE_FORMAT`.
+    const DATE_FORMAT: &'static str = "HH:mm:ss (MM/dd/yyyy)";
+
     pub fn new() -> Self {
         PerkinElmerReader {
             path: None,
@@ -535,68 +540,6 @@ fn pe_parse_zpo(m: &mut PeMeta, content: &str) {
     }
 }
 
-/// Convert a PerkinElmer `Finish Time:` string formatted as DATE_FORMAT
-/// (`HH:mm:ss (MM/dd/yyyy)`) into OME ISO8601 (`yyyy-MM-ddTHH:mm:ss`), mirroring
-/// Java's `Timestamp.valueOf(DateTools.formatDate(finishTime, DATE_FORMAT))`.
-/// Returns `None` when the string does not match, matching Java's null result.
-fn pe_finish_time_to_iso8601(s: &str) -> Option<String> {
-    let s = s.trim();
-    // Expect "HH:mm:ss (MM/dd/yyyy)".
-    let (time_part, rest) = s.split_once(' ')?;
-    let date_part = rest.trim().trim_start_matches('(').trim_end_matches(')');
-    let mut tparts = time_part.split(':');
-    let hh = tparts.next()?;
-    let mm = tparts.next()?;
-    let ss = tparts.next()?;
-    if tparts.next().is_some() {
-        return None;
-    }
-    let mut dparts = date_part.split('/');
-    let month = dparts.next()?;
-    let day = dparts.next()?;
-    let year = dparts.next()?;
-    if dparts.next().is_some() {
-        return None;
-    }
-    // Validate numerics so a malformed header yields None (Java returns null).
-    for p in [hh, mm, ss, month, day, year] {
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-    }
-    Some(format!(
-        "{:0>4}-{:0>2}-{:0>2}T{:0>2}:{:0>2}:{:0>2}",
-        year, month, day, hh, mm, ss
-    ))
-}
-
-/// Convert an ISO8601 `yyyy-MM-ddTHH:mm:ss` string into Unix epoch
-/// milliseconds (UTC). Mirrors Java's `DateTools.getTime`, used only to compute
-/// the relative per-plane DeltaT spacing, so absolute timezone is irrelevant.
-fn pe_iso8601_to_unix_millis(iso: &str) -> Option<i64> {
-    let (date, time) = iso.split_once('T')?;
-    let mut d = date.split('-');
-    let year: i64 = d.next()?.parse().ok()?;
-    let month: i64 = d.next()?.parse().ok()?;
-    let day: i64 = d.next()?.parse().ok()?;
-    let mut t = time.split(':');
-    let hh: i64 = t.next()?.parse().ok()?;
-    let mm: i64 = t.next()?.parse().ok()?;
-    let ss: i64 = t.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    // Days since 1970-01-01 via a civil-date algorithm (Howard Hinnant).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = (month + 9) % 12;
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some((days * 86400 + hh * 3600 + mm * 60 + ss) * 1000)
-}
-
 fn parse_pe_dataset(id: &Path) -> Result<(PeMeta, Vec<PixelsFile>, usize, bool)> {
     // Always initialise from the .htm file; locate it if id is something else.
     let dir = id.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -949,7 +892,7 @@ impl FormatReader for PerkinElmerReader {
         self.exposure_times = m.exposure_times.clone();
         self.z_positions = m.z_positions.clone();
 
-        let meta = ImageMetadata {
+        let mut meta = ImageMetadata {
             size_x,
             size_y,
             size_z,
@@ -965,12 +908,15 @@ impl FormatReader for PerkinElmerReader {
             is_little_endian: little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: m.metadata,
             lookup_table: None,
             modulo_z: None,
             modulo_c: None,
             modulo_t: None,
         };
+        // PerkinElmerReader.initFile: ms0.falseColor = false
+        meta.false_color = false;
 
         self.path = Some(path.to_path_buf());
         self.meta = Some(meta);
@@ -1107,7 +1053,7 @@ impl FormatReader for PerkinElmerReader {
         if let Some(date) = self
             .finish_time
             .as_deref()
-            .and_then(pe_finish_time_to_iso8601)
+            .and_then(|finish| date_tools::format_date(finish, PerkinElmerReader::DATE_FORMAT, None))
         {
             img.acquisition_date = Some(date);
         }
@@ -1137,21 +1083,20 @@ impl FormatReader for PerkinElmerReader {
 
         // start/finish time -> per-plane DeltaT (Java initFile, line 647-659):
         // secondsPerPlane = (end - start) / imageCount; planeDeltaT = i * spp.
-        let start = self
-            .start_time
-            .as_deref()
-            .and_then(pe_finish_time_to_iso8601)
-            .and_then(|iso| pe_iso8601_to_unix_millis(&iso));
-        let end = self
-            .finish_time
-            .as_deref()
-            .and_then(pe_finish_time_to_iso8601)
-            .and_then(|iso| pe_iso8601_to_unix_millis(&iso));
-        let seconds_per_plane = match (start, end) {
-            (Some(s), Some(e)) if meta.image_count > 0 => {
-                Some((e - s) as f64 / meta.image_count as f64 / 1000.0)
+        // Java parses finishTime with ISO8601_FORMAT (-1 for the usual
+        // "HH:mm:ss (MM/dd/yyyy)" value, a bug that yields garbage DeltaT);
+        // corrected to DATE_FORMAT for both, keeping the real start-to-finish
+        // interval, and DeltaT 0 when either time is missing or unparsable.
+        let parse = |t: &Option<String>| {
+            t.as_deref()
+                .map(|t| date_tools::get_time(t, PerkinElmerReader::DATE_FORMAT, None))
+                .filter(|&ms| ms != -1)
+        };
+        let seconds_per_plane = match (parse(&self.start_time), parse(&self.finish_time)) {
+            (Some(start), Some(end)) if meta.image_count > 0 => {
+                (end - start) as f64 / meta.image_count as f64 / 1000.0
             }
-            _ => None,
+            _ => 0.0,
         };
 
         // Java initFile plane loop (XYCTZ): DeltaT i * secondsPerPlane, the
@@ -1168,7 +1113,7 @@ impl FormatReader for PerkinElmerReader {
                     the_z: z,
                     the_c: c,
                     the_t: t,
-                    delta_t: Some(i as f64 * seconds_per_plane.unwrap_or(0.0)),
+                    delta_t: Some(i as f64 * seconds_per_plane),
                     exposure_time: self.exposure_times.get(c as usize).copied(),
                     position_x: position,
                     position_y: position,
@@ -1276,6 +1221,7 @@ fn parse_openlab(path: &Path) -> Result<(ImageMetadata, OpenlabRawLayout)> {
             DimensionOrder::XYZTC
         };
         meta.is_little_endian = false;
+        meta.false_color = false;
         meta.series_metadata
             .insert("Width".into(), MetadataValue::Int(width as i64));
         meta.series_metadata
@@ -1289,13 +1235,22 @@ fn parse_openlab(path: &Path) -> Result<(ImageMetadata, OpenlabRawLayout)> {
         meta.series_metadata
             .insert("Image name".into(), MetadataValue::String(image_name));
         if timestamp_raw > 0 {
-            let timestamp_unix_seconds =
-                timestamp_raw / 1_000_000 - (67.0 * 365.25 * 24.0 * 60.0 * 60.0) as i64;
+            // Java: stampMs /= 1000000; stampMs -= (67 * 365.25 * 24 * 60 * 60);
+            // stamp = DateTools.convertDate(stampMs, DateTools.UNIX). The value
+            // is in seconds after the 1904->1970 shift but convertDate wants
+            // milliseconds (a unit bug); corrected by scaling to milliseconds.
+            let stamp_seconds =
+                (((timestamp_raw / 1_000_000) as f64) - 67.0 * 365.25 * 24.0 * 60.0 * 60.0) as i64;
+            let stamp_ms = stamp_seconds.saturating_mul(1000);
             meta.series_metadata
                 .insert("Timestamp raw".into(), MetadataValue::Int(timestamp_raw));
             meta.series_metadata.insert(
                 "Timestamp".into(),
-                MetadataValue::Int(timestamp_unix_seconds),
+                MetadataValue::String(date_tools::convert_date(
+                    stamp_ms,
+                    date_tools::UNIX,
+                    date_tools::ISO8601_FORMAT,
+                )),
             );
         }
 
@@ -2302,6 +2257,7 @@ mod perkinelmer_metadata_tests {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -2394,22 +2350,11 @@ mod perkinelmer_metadata_tests {
 
     #[test]
     fn finish_time_converts_to_iso8601() {
-        assert_eq!(
-            pe_finish_time_to_iso8601("09:31:05 (01/02/2020)").as_deref(),
-            Some("2020-01-02T09:31:05")
-        );
+        let format = |s| date_tools::format_date(s, PerkinElmerReader::DATE_FORMAT, None);
+        assert_eq!(format("09:31:05 (01/02/2020)").as_deref(), Some("2020-01-02T09:31:05"));
         // Malformed strings yield None (Java returns null).
-        assert_eq!(pe_finish_time_to_iso8601("not a date"), None);
-        assert_eq!(pe_finish_time_to_iso8601("9:31 (1/2/2020)"), None);
-    }
-
-    #[test]
-    fn iso8601_to_unix_millis_spacing_is_one_minute() {
-        let start = pe_iso8601_to_unix_millis("2020-01-02T09:30:00").unwrap();
-        let end = pe_iso8601_to_unix_millis("2020-01-02T09:31:00").unwrap();
-        assert_eq!(end - start, 60_000);
-        // Known epoch anchor: 1970-01-01T00:00:00 == 0 ms.
-        assert_eq!(pe_iso8601_to_unix_millis("1970-01-01T00:00:00"), Some(0));
+        assert_eq!(format("not a date"), None);
+        assert_eq!(format("9:31 (1/2/2020)"), None);
     }
 
     #[test]
@@ -2484,6 +2429,12 @@ mod perkinelmer_metadata_tests {
         );
 
         assert_eq!(img.planes[0].delta_t, Some(0.0));
+        // Corrected DATE_FORMAT parse of both times: 60 s start-to-finish.
+        assert_eq!(
+            date_tools::get_time("09:31:00 (01/02/2020)", PerkinElmerReader::DATE_FORMAT, None)
+                - date_tools::get_time("09:30:00 (01/02/2020)", PerkinElmerReader::DATE_FORMAT, None),
+            60_000
+        );
 
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{
     DimensionOrder, ImageMetadata, MetadataLevel, MetadataOptions, MetadataValue,
@@ -296,47 +297,29 @@ fn parse_zvi_objective_name(value: &str) -> (Option<String>, Option<f64>, Option
     (None, None, None)
 }
 
-fn zvi_timestamp_to_iso8601(value: &str) -> Option<String> {
-    let dstamp = value.trim().parse::<f64>().ok()?;
-    if !dstamp.is_finite() {
-        return None;
+/// Java `BaseZeissReader.parseTimestamp`: days since the ZVI epoch
+/// (1900-01-01, Excel leap-year quirk) to UNIX milliseconds; non-numeric
+/// values fall back to the US date format.
+fn parse_timestamp(s: &str) -> i64 {
+    match s.trim().parse::<f64>() {
+        Ok(dstamp) => {
+            // new DateTime(1900, 1, 1, 0, 0, DateTimeZone.UTC)
+            let epoch: i64 = -2_208_988_800_000;
+            let millis_in_day: i64 = 24 * 60 * 60 * 1000;
+            let mut days = dstamp.floor() as i32;
+            let millis = ((dstamp - f64::from(days)) * millis_in_day as f64 + 0.5) as i32;
+            days -= 1; // We start on day 1
+            if days > 60 {
+                // Date prior to 1900-03-01
+                days -= 1; // 1900-02-29 is considered a valid date by Excel; correct for this.
+            }
+            epoch + i64::from(days) * millis_in_day + i64::from(millis)
+        }
+        Err(_) => {
+            let us_format = "MM/dd/yyyy hh:mm:ss aa";
+            date_tools::get_time(s, us_format, None)
+        }
     }
-
-    let mut days = dstamp.floor() as i64 - 1;
-    if days > 60 {
-        // Match BaseZeissReader.parseTimestamp's Excel leap-year correction.
-        days -= 1;
-    }
-    let millis_in_day = 24.0 * 60.0 * 60.0 * 1000.0;
-    let mut millis = ((dstamp - dstamp.floor()) * millis_in_day + 0.5).floor() as i64;
-    if millis >= 86_400_000 {
-        days += 1;
-        millis -= 86_400_000;
-    }
-
-    let (year, month, day) = civil_from_days(days);
-    let hour = millis / 3_600_000;
-    let minute = (millis / 60_000) % 60;
-    let second = (millis / 1000) % 60;
-    let millis = millis % 1000;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}"
-    ))
-}
-
-fn civil_from_days(days_since_1900_01_01: i64) -> (i64, u32, u32) {
-    // Howard Hinnant's civil-from-days algorithm, with Unix day 0 shifted to
-    // Java's ZVI epoch of 1900-01-01.
-    let z = days_since_1900_01_01 - 25_567 + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    (y + if m <= 2 { 1 } else { 0 }, m as u32, d as u32)
 }
 
 /// Harvest OME-relevant tags from one Tags stream, mirroring
@@ -443,7 +426,13 @@ fn harvest_zvi_ome_tags(
                 }
             }
             TAG_ACQUISITION_DATE => {
-                info.acquisition_date = zvi_timestamp_to_iso8601(&value);
+                // Java: new Timestamp(DateTools.convertDate(parseTimestamp(value),
+                // DateTools.UNIX, DateTools.ISO8601_FORMAT_MS)).
+                info.acquisition_date = Some(date_tools::convert_date(
+                    parse_timestamp(&value),
+                    date_tools::UNIX,
+                    date_tools::ISO8601_FORMAT_MS,
+                ));
             }
             TAG_USER_NAME => {
                 let parts: Vec<&str> = value.split_whitespace().collect();
@@ -1748,6 +1737,7 @@ fn parse_zvi(
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -2423,14 +2413,12 @@ mod tests {
 
     #[test]
     fn zvi_timestamp_conversion_matches_java_excel_epoch() {
-        assert_eq!(
-            zvi_timestamp_to_iso8601("1.0").as_deref(),
-            Some("1900-01-01T00:00:00.000")
-        );
-        assert_eq!(
-            zvi_timestamp_to_iso8601("43831.5").as_deref(),
-            Some("2020-01-01T12:00:00.000")
-        );
+        let convert = |value| {
+            date_tools::convert_date(parse_timestamp(value), date_tools::UNIX, date_tools::ISO8601_FORMAT_MS)
+        };
+        assert_eq!(convert("1.0"), "1900-01-01T00:00:00.000");
+        assert_eq!(convert("43831.5"), "2020-01-01T12:00:00.000");
+        assert_eq!(convert("03/05/2009 02:07:33 PM"), "2009-03-05T14:07:33.000");
     }
 
     #[test]

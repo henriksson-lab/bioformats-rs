@@ -612,7 +612,13 @@ impl FormatReader for DngReader {
         Self::is_canon_dng_tiff(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         for series in self.inner.series_list_mut() {
             series.metadata.series_metadata.insert(
@@ -679,10 +685,9 @@ impl FormatReader for DngReader {
                     is_little_endian: base.is_little_endian,
                     resolution_count: 1,
                     thumbnail: false,
-                    series_metadata: HashMap::from([(
-                        "format".to_string(),
-                        MetadataValue::String("DNG".to_string()),
-                    )]),
+                    false_color: true,
+                    // Keeps the BaseTiffReader keys and "format" = "DNG".
+                    series_metadata: base.series_metadata.clone(),
                     lookup_table: None,
                     modulo_z: None,
                     modulo_c: None,
@@ -933,6 +938,7 @@ impl VectraReader {
             meta.bits_per_pixel = (first_bits).into();
             meta.is_rgb = is_rgb;
             meta.is_interleaved = false;
+            meta.false_color = false;
             meta.is_little_endian = true;
             meta.dimension_order = DimensionOrder::XYCZT;
             meta.resolution_count = if core_index == 0 {
@@ -2008,12 +2014,18 @@ impl FormatReader for VectraReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.inner
             .set_flattened_resolutions(self.flattened_resolutions)?;
         // VectraReader(): noSubresolutions = true.
         self.inner.set_no_subresolutions(true);
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         let software = self
             .inner
@@ -7477,6 +7489,7 @@ impl FormatReader for HamamatsuVmsReader {
                 is_little_endian: false,
                 resolution_count: pyramid_sizes.len() as u32,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: metadata,
                 lookup_table: None,
                 modulo_z: None,
@@ -7590,6 +7603,7 @@ impl FormatReader for HamamatsuVmsReader {
                 is_little_endian: false,
                 resolution_count: 1,
                 thumbnail: true,
+                false_color: true,
                 series_metadata,
                 lookup_table: None,
                 modulo_z: None,
@@ -11108,6 +11122,7 @@ impl FormatReader for CellomicsReader {
                     is_little_endian: true,
                     resolution_count: 1,
                     thumbnail: false,
+                    false_color: true,
                     series_metadata,
                     lookup_table: None,
                     modulo_z: None,
@@ -11157,6 +11172,7 @@ impl FormatReader for CellomicsReader {
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata,
                 lookup_table: None,
                 modulo_z: None,
@@ -11754,6 +11770,7 @@ impl FormatReader for MrwReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -13489,6 +13506,7 @@ fn lof_translate_metadata(xml: &str) -> Result<LofImageInfo> {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -14422,6 +14440,7 @@ impl ApngReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: HashMap::new(),
             lookup_table,
             modulo_z: None,
@@ -15313,6 +15332,7 @@ impl FormatReader for PovrayReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -15717,6 +15737,7 @@ impl FormatReader for NafReader {
                 is_little_endian: little,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: HashMap::new(),
                 lookup_table: None,
                 modulo_z: None,
@@ -15981,6 +16002,7 @@ impl FormatReader for BurleighReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,

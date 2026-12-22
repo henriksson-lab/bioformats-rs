@@ -772,15 +772,20 @@ impl FormatReader for BdvReader {
                 Some(s) => format!("P_t{first_timepoint:05}, W_s{:02}_{}", s.id, ri.level),
                 None => format!("P_t{first_timepoint:05}, W_s{:02}_{}", si.setup, ri.level),
             };
+            // Java: FormatTools.getPhysicalSize(value, voxelUnit) per axis, then
+            // getScaledPhysicalSize(size, core[0].sizeN, core[series].sizeN).
+            let unit = setup.and_then(|s| s.voxel_unit.as_deref());
+            let original = &self.series.first()?.resolutions.first()?.meta;
+            let scaled = |value: f64, original_size: u32, size: u32| {
+                crate::common::ome_metadata::get_physical_size(value, unit)
+                    .map(|(v, u)| (v * original_size as f64 / size as f64, u))
+            };
             let (psx, psy, psz) = match si.voxel_size {
-                Some((x, y, z)) => {
-                    let original = &self.series.first()?.resolutions.first()?.meta;
-                    (
-                        Some(x * original.size_x as f64 / ri.meta.size_x as f64),
-                        Some(y * original.size_y as f64 / ri.meta.size_y as f64),
-                        Some(z * original.size_z as f64 / ri.meta.size_z as f64),
-                    )
-                }
+                Some((x, y, z)) => (
+                    scaled(x, original.size_x, ri.meta.size_x),
+                    scaled(y, original.size_y, ri.meta.size_y),
+                    scaled(z, original.size_z, ri.meta.size_z),
+                ),
                 None => (None, None, None),
             };
             let base_meta = &ri.meta;
@@ -792,9 +797,12 @@ impl FormatReader for BdvReader {
                 .collect();
             ome.images.push(OmeImage {
                 name: Some(name),
-                physical_size_x: psx,
-                physical_size_y: psy,
-                physical_size_z: psz,
+                physical_size_x: psx.as_ref().map(|p| p.0),
+                physical_size_y: psy.as_ref().map(|p| p.0),
+                physical_size_z: psz.as_ref().map(|p| p.0),
+                physical_size_x_unit: psx.and_then(|p| p.1),
+                physical_size_y_unit: psy.and_then(|p| p.1),
+                physical_size_z_unit: psz.and_then(|p| p.1),
                 channels,
                 ..Default::default()
             });
@@ -979,6 +987,7 @@ impl BdvReader {
                     is_little_endian: true,
                     resolution_count: 1,
                     thumbnail: false,
+                    false_color: true,
                     series_metadata: meta_map,
                     lookup_table: None,
                     modulo_z: None,
@@ -1382,6 +1391,7 @@ mod tests {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -1491,6 +1501,66 @@ mod tests {
             r.open_bytes(0).unwrap(),
             [(-1i32).to_le_bytes(), 0x0102_0304i32.to_le_bytes()].concat()
         );
+
+        let _ = std::fs::remove_file(&xml_path);
+        let _ = std::fs::remove_file(&h5_path);
+    }
+
+    #[test]
+    fn bdv_voxel_size_unit_is_converted_like_java_get_physical_size() {
+        // Java: FormatTools.getPhysicalSize(value, voxelUnit) keeps the unit
+        // (oracle: "value[0.73], unit[nm]"), then getScaledPhysicalSize per
+        // resolution. Here 500 nm == 0.5 um; level 1 has half the X/Y size.
+        let h5_path = temp_bdv_path("voxel_unit", "h5");
+        let xml_path = h5_path.with_extension("xml");
+        let h5_name = h5_path.file_name().unwrap().to_string_lossy();
+
+        let mut file = hdf5_pure_rust::WritableFile::create(&h5_path).unwrap();
+        {
+            let mut t0 = file.create_group("t00000").unwrap();
+            let mut s0 = t0.create_group("s00").unwrap();
+            let mut level0 = s0.create_group("0").unwrap();
+            level0
+                .new_dataset_builder("cells")
+                .shape(&[2, 2, 4])
+                .write::<u16>(&[0; 16])
+                .unwrap();
+            let mut level1 = s0.create_group("1").unwrap();
+            level1
+                .new_dataset_builder("cells")
+                .shape(&[1, 1, 2])
+                .write::<u16>(&[0; 2])
+                .unwrap();
+        }
+        file.flush().unwrap();
+
+        std::fs::write(
+            &xml_path,
+            format!(
+                r#"<SpimData>
+  <SequenceDescription>
+    <ImageLoader><hdf5>{h5_name}</hdf5></ImageLoader>
+    <ViewSetups><ViewSetup><id>0</id>
+      <voxelSize><unit>nm</unit><size>500 250 2000</size></voxelSize>
+    </ViewSetup></ViewSetups>
+    <Timepoints type="range"><first>0</first><last>0</last></Timepoints>
+  </SequenceDescription>
+</SpimData>"#
+            ),
+        )
+        .unwrap();
+
+        let mut r = BdvReader::new();
+        r.set_id(&xml_path).unwrap();
+        let ome = r.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 2);
+        assert_eq!(ome.images[0].physical_size_x, Some(0.5));
+        assert_eq!(ome.images[0].physical_size_y, Some(0.25));
+        assert_eq!(ome.images[0].physical_size_z, Some(2.0));
+        assert_eq!(ome.images[0].physical_size_x_unit, None);
+        assert_eq!(ome.images[1].physical_size_x, Some(1.0));
+        assert_eq!(ome.images[1].physical_size_y, Some(0.5));
+        assert_eq!(ome.images[1].physical_size_z, Some(4.0));
 
         let _ = std::fs::remove_file(&xml_path);
         let _ = std::fs::remove_file(&h5_path);

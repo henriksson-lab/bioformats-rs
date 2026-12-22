@@ -1089,7 +1089,10 @@ fn volocity_timestamps_from_stream(bytes: &[u8], size_t: u32, little_endian: boo
     timestamps
 }
 
-fn volocity_native_stream_clue(bytes: &[u8]) -> Option<VolocityNativeStreamClue> {
+fn volocity_native_stream_clue(
+    bytes: &[u8],
+    stream_len: usize,
+) -> Option<VolocityNativeStreamClue> {
     let little_endian = bytes.first().copied() == Some(b'I');
     let size_x = volocity_read_stream_i32(bytes, 22, little_endian)?;
     let size_y = volocity_read_stream_i32(bytes, 26, little_endian)?;
@@ -1097,7 +1100,7 @@ fn volocity_native_stream_clue(bytes: &[u8]) -> Option<VolocityNativeStreamClue>
     let pixels = i64::from(size_x)
         .checked_mul(i64::from(size_y))?
         .checked_mul(i64::from(size_z))?;
-    if pixels <= 0 || pixels >= (bytes.len() as i64).checked_mul(3)? {
+    if pixels <= 0 || pixels >= (stream_len as i64).checked_mul(3)? {
         return None;
     }
     Some(VolocityNativeStreamClue {
@@ -1105,7 +1108,7 @@ fn volocity_native_stream_clue(bytes: &[u8]) -> Option<VolocityNativeStreamClue>
         size_x,
         size_y,
         size_z,
-        stream_len: bytes.len(),
+        stream_len,
     })
 }
 
@@ -1128,6 +1131,32 @@ fn volocity_get_stream(row: &VolocitySampleRow, data_dir: Option<&Path>) -> Opti
         }
         // No external link (or no known data dir) → inline sampleData.
         _ => row.inline_data.clone(),
+    }
+}
+
+/// Java `getStream(row)` as used for header probes: Java's
+/// RandomAccessInputStream reads lazily (seek(22) + three ints, plus
+/// `length()`), so an external `.dat` holding a whole pixel stack is never
+/// loaded. Returns at most `max` leading bytes and the full stream length.
+fn volocity_get_stream_head(
+    row: &VolocitySampleRow,
+    data_dir: Option<&Path>,
+    max: usize,
+) -> Option<(Vec<u8>, usize)> {
+    use std::io::Read;
+    let external = row.external_data.filter(|value| *value != 0);
+    match (external, data_dir) {
+        (Some(file_link), Some(dir)) => {
+            let path = dir.join(format!("{file_link}.dat"));
+            let file = std::fs::File::open(&path).ok()?;
+            let len = file.metadata().ok()?.len() as usize;
+            let mut head = Vec::with_capacity(max.min(len));
+            file.take(max as u64).read_to_end(&mut head).ok()?;
+            Some((head, len))
+        }
+        _ => row.inline_data.as_ref().map(|bytes| {
+            (bytes[..bytes.len().min(max)].to_vec(), bytes.len())
+        }),
     }
 }
 
@@ -1191,8 +1220,14 @@ fn volocity_stack_candidates(
             // data_dir through so external-stream stacks are validated against the
             // real `.dat` like Java; when no data_dir is known (the isThisType
             // probe) external rows fall back to inline bytes.
-            let row_stream = volocity_get_stream(row, data_dir);
-            let native_stream_clue = row_stream.as_deref().and_then(volocity_native_stream_clue);
+            let row_stream = if channel_child.is_none() {
+                volocity_get_stream_head(row, data_dir, 64)
+            } else {
+                None
+            };
+            let native_stream_clue = row_stream
+                .as_ref()
+                .and_then(|(head, len)| volocity_native_stream_clue(head, *len));
             // Java line 301-316: the x*y*z sanity check is a REJECTION filter that
             // only fires when getStream(i) actually yields readable bytes. If a
             // stream is readable but its x*y*z is out of the sane range, the stack
@@ -1203,7 +1238,7 @@ fn volocity_stack_candidates(
             // stack has still qualified via the predicate above and must be KEPT —
             // there is nothing to validate, so Java would not reach the rejection
             // branch with usable dimensions.
-            let stream_readable = row_stream.as_ref().is_some_and(|bytes| !bytes.is_empty());
+            let stream_readable = row_stream.as_ref().is_some_and(|(_, len)| *len > 0);
             if channel_child.is_none() && stream_readable && native_stream_clue.is_none() {
                 return None;
             }
@@ -1218,10 +1253,13 @@ fn volocity_stack_candidates(
                 .flat_map(|child| volocity_children(samples, child.id))
                 .map(|child| {
                     // Java getStream(channels[c]): external `.dat` when linked.
-                    let child_stream = volocity_get_stream(child, data_dir);
-                    let stream_len = child_stream.as_ref().map_or(0, Vec::len);
+                    let child_stream = volocity_get_stream_head(child, data_dir, 64);
+                    let stream_len = child_stream.as_ref().map_or(0, |(_, len)| *len);
                     let (aisf_id, pixels_dat) = if stream_len > 22 {
-                        (volocity_channel_aisf_id(child_stream.as_deref()), None)
+                        (
+                            volocity_channel_aisf_id(child_stream.as_ref().map(|(h, _)| h.as_slice())),
+                            None,
+                        )
                     } else {
                         let first_child = volocity_children(samples, child.id).next().map(|c| c.id);
                         (
@@ -1620,10 +1658,35 @@ impl VolocityPixels {
         }
     }
 
-    fn read_all(&self) -> Result<Vec<u8>> {
+    /// Java `RandomAccessInputStream.length()`.
+    fn len(&self) -> Result<u64> {
         match self {
-            VolocityPixels::File(path) => std::fs::read(path).map_err(BioFormatsError::Io),
-            VolocityPixels::Embedded(bytes) => Ok(bytes.clone()),
+            VolocityPixels::File(path) => Ok(std::fs::metadata(path)
+                .map_err(BioFormatsError::Io)?
+                .len()),
+            VolocityPixels::Embedded(bytes) => Ok(bytes.len() as u64),
+        }
+    }
+
+    /// Java `seek(offset)` + `read(len)`: at most `len` bytes from `offset`
+    /// (fewer at end of stream), without loading the rest of the file.
+    fn read_range(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        match self {
+            VolocityPixels::File(path) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+                f.seek(SeekFrom::Start(offset)).map_err(BioFormatsError::Io)?;
+                let mut out = Vec::with_capacity(len);
+                f.take(len as u64)
+                    .read_to_end(&mut out)
+                    .map_err(BioFormatsError::Io)?;
+                Ok(out)
+            }
+            VolocityPixels::Embedded(bytes) => {
+                let start = (offset as usize).min(bytes.len());
+                let end = start.saturating_add(len).min(bytes.len());
+                Ok(bytes[start..end].to_vec())
+            }
         }
     }
 
@@ -1952,8 +2015,10 @@ fn volocity_init_core_metadata(stack: &mut VolocityStack) -> Result<()> {
         .ok_or(BioFormatsError::NotInitialized)?;
     let is_aisf = base.is_aisf();
     let embedded = matches!(base, VolocityPixels::Embedded(_));
-    let bytes = base.read_all()?;
-    let file_len = bytes.len() as i64;
+    // Only the header is parsed (offsets < 80); the length comes from the
+    // file size, as Java's `s.length()`.
+    let file_len = base.len()? as i64;
+    let bytes = base.read_range(0, 256)?;
 
     if is_aisf {
         volocity_init_core_aisf(stack, &bytes, file_len)?;
@@ -2284,8 +2349,8 @@ fn volocity_open_plane(stack: &VolocityStack, no: u32) -> Result<Vec<u8>> {
         // Java fills with the fill color (0 by default).
         return Ok(buf);
     }
-    let data = pixels.read_all()?;
-    let pix_len = data.len() as i64;
+    // Java seeks within the stream; read only the plane (or the LZO blocks).
+    let pix_len = pixels.len()? as i64;
 
     let mut padding = (zct[2] as usize) * stack.plane_padding;
     let planes_in_file = if plane_size > 0 {
@@ -2312,14 +2377,28 @@ fn volocity_open_plane(stack: &VolocityStack, no: u32) -> Result<Vec<u8>> {
     }
 
     if stack.clipping_data {
-        volocity_read_clipping_plane(stack, &data, offset, &mut buf)?;
+        // Java decodes LZO blocks from offset - 3 until a full plane is
+        // produced. Read a window starting there (LZO1X worst case is
+        // n + n/16 + 64 + 3 per block) and grow it only if the window ran out
+        // before the plane was complete.
+        let start = (offset - 3).max(0) as u64;
+        let available = (pix_len as u64).saturating_sub(start) as usize;
+        let mut window = (plane_size + plane_size / 16 + 4096).min(available);
+        loop {
+            let data = pixels.read_range(start, window)?;
+            let produced =
+                volocity_read_clipping_plane(stack, &data, offset - start as i64, &mut buf)?;
+            if produced >= plane_size || window >= available {
+                break;
+            }
+            window = window.saturating_mul(2).min(available);
+        }
     } else {
-        let start = offset as usize;
-        let end = start.saturating_add(plane_size);
-        if end > data.len() {
+        if offset as u64 + plane_size as u64 > pix_len as u64 {
             return Ok(buf);
         }
-        buf.copy_from_slice(&data[start..end]);
+        let data = pixels.read_range(offset as u64, plane_size)?;
+        buf.copy_from_slice(&data);
     }
 
     // RGBA swap (Java lines 207-216): stored ARGB → RGBA.
@@ -2357,7 +2436,7 @@ fn volocity_read_clipping_plane(
     data: &[u8],
     offset: i64,
     buf: &mut [u8],
-) -> Result<()> {
+) -> Result<usize> {
     let plane_size = volocity_plane_size(stack);
     let mut pos = (offset - 3).max(0) as usize;
     let mut out: Vec<u8> = Vec::with_capacity(plane_size);
@@ -2385,7 +2464,7 @@ fn volocity_read_clipping_plane(
 
     let copy_len = out.len().min(buf.len());
     buf[..copy_len].copy_from_slice(&out[..copy_len]);
-    Ok(())
+    Ok(out.len())
 }
 
 pub struct VolocityReader {
@@ -3320,6 +3399,81 @@ mod tests {
         assert_eq!(ome.images[0].planes[0].position_y, Some(20.0));
         assert_eq!(ome.images[0].planes[0].position_z, Some(30.0));
         assert_eq!(ome.images[0].planes[0].delta_t, Some(0.0));
+    }
+
+    /// .aisf header parsing and plane reads seek within the file (Java
+    /// RandomAccessInputStream) instead of loading the whole pixel file, and
+    /// LZO clipping planes larger than the first read window still decode.
+    #[test]
+    fn volocity_file_backed_planes_read_by_seek_and_clipping_window_grows() {
+        let dir = temp_dir("volocity_seek");
+        std::fs::create_dir_all(&dir).unwrap();
+        // .aisf: blockSize short at 18 (x256), ints at 25: x,y,zStart,w,h, zEnd.
+        let aisf = dir.join("7.aisf");
+        let mut bytes = vec![0u8; 256];
+        bytes[0] = b'I';
+        bytes[18..20].copy_from_slice(&1i16.to_le_bytes());
+        for (i, v) in [0i32, 0, 0, 4, 3, 2].iter().enumerate() {
+            bytes[25 + 4 * i..29 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend((0..24u8).map(|v| v + 1));
+        std::fs::write(&aisf, &bytes).unwrap();
+        let mut stack = VolocityStack {
+            pixels_files: vec![VolocityPixels::File(aisf)],
+            timestamp_file: None,
+            plane_padding: 0,
+            block_size: 0,
+            clipping_data: false,
+            channel_names: vec!["c".into()],
+            name: "s".into(),
+            description: None,
+            physical_x: None,
+            physical_y: None,
+            physical_z: None,
+            magnification: None,
+            detector: None,
+            x_location: 0.0,
+            y_location: 0.0,
+            z_location: 0.0,
+            timestamps: Vec::new(),
+            size_x: 0,
+            size_y: 0,
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            image_count: 0,
+            pixel_type: PixelType::Uint8,
+            rgb: false,
+            little_endian: true,
+        };
+        volocity_init_core_metadata(&mut stack).unwrap();
+        assert_eq!((stack.size_x, stack.size_y, stack.size_z), (4, 3, 2));
+        assert_eq!(stack.block_size, 256);
+        assert_eq!(volocity_open_plane(&stack, 1).unwrap(), (13..=24).collect::<Vec<u8>>());
+
+        // Clipping (LZO) plane of 64x64 bytes stored as one-literal LZO1X
+        // blocks (18, byte, 0x11 0 0) each followed by 4 skipped bytes: the
+        // encoded plane is 9x the plane size, beyond the first read window.
+        let dat = dir.join("9.dat");
+        let block = 100usize;
+        let mut data = vec![0u8; block - 3];
+        let plane: Vec<u8> = (0..4096u32).map(|i| (i % 251) as u8).collect();
+        for b in &plane {
+            data.extend_from_slice(&[18, *b, 0x11, 0, 0, 0, 0, 0, 0]);
+        }
+        std::fs::write(&dat, &data).unwrap();
+        let mut clip = stack.clone();
+        clip.pixels_files = vec![VolocityPixels::File(dat)];
+        clip.clipping_data = true;
+        clip.block_size = block;
+        clip.size_x = 64;
+        clip.size_y = 64;
+        clip.size_z = 1;
+        clip.size_c = 1;
+        clip.image_count = 1;
+        clip.plane_padding = 0;
+        assert_eq!(volocity_open_plane(&clip, 0).unwrap(), plane);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

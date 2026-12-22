@@ -5,7 +5,7 @@
 //! `MinMaxCalculator`.
 
 use crate::common::error::{BioFormatsError, Result};
-use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
+use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable};
 use crate::common::ome_metadata::OmeMetadata;
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
@@ -107,13 +107,6 @@ fn effective_size_c(meta: &ImageMetadata) -> u32 {
     } else {
         meta.size_c.max(1)
     }
-}
-
-fn is_false_color(meta: &ImageMetadata) -> bool {
-    matches!(
-        meta.series_metadata.get("falseColor"),
-        Some(MetadataValue::Bool(true))
-    )
 }
 
 fn wrapper_ome_metadata(
@@ -1952,6 +1945,8 @@ mod tests {
         meta.bits_per_pixel = 8;
         meta.is_indexed = true;
         meta.is_interleaved = false;
+        // A reader that clears Java's falseColor flag (e.g. GIFReader).
+        meta.false_color = false;
 
         let lut = LookupTable {
             red: vec![10, 20],
@@ -1996,6 +1991,7 @@ mod tests {
         let pixels = vec![0, 1, 2, 3, 100, 128, 200, 255];
         let inner = Box::new(MockReader::new(meta, vec![pixels]).with_luts(vec![lut]));
         let mut filler = ChannelFiller::new(inner);
+        filler.set_filled(true);
         filler.rebuild_meta().expect("filler metadata");
         assert_eq!(
             filler.open_bytes(0).unwrap(),
@@ -2016,6 +2012,7 @@ mod tests {
         meta.pixel_type = PixelType::Uint8;
         meta.bits_per_pixel = 1;
         meta.is_indexed = true;
+        meta.false_color = false;
 
         let lut = LookupTable {
             red: vec![10, 20],
@@ -2042,8 +2039,7 @@ mod tests {
         meta.pixel_type = PixelType::Uint8;
         meta.bits_per_pixel = 8;
         meta.is_indexed = true;
-        meta.series_metadata
-            .insert("falseColor".into(), MetadataValue::Bool(true));
+        assert!(meta.false_color, "CoreMetadata.falseColor defaults to true");
 
         let lut = LookupTable {
             red: vec![10, 20],
@@ -2060,6 +2056,101 @@ mod tests {
         assert!(filler.metadata().is_indexed);
         assert_eq!(filler.open_bytes(0).unwrap(), vec![0, 1]);
     }
+
+    #[test]
+    fn channel_filler_leaves_default_false_color_indexed_data_unexpanded_like_java() {
+        // Java CoreMetadata.falseColor defaults to true, so a plain palette
+        // TIFF (TiffReader never clears it) is not expanded by ChannelFiller.
+        let mut meta = ImageMetadata::default();
+        meta.size_x = 2;
+        meta.size_y = 1;
+        meta.size_c = 1;
+        meta.image_count = 1;
+        meta.pixel_type = PixelType::Uint8;
+        meta.bits_per_pixel = 8;
+        meta.is_indexed = true;
+        let lut = LookupTable {
+            red: vec![10, 20],
+            green: vec![30, 40],
+            blue: vec![50, 60],
+        };
+        meta.lookup_table = Some(lut.clone());
+        let inner = Box::new(MockReader::new(meta.clone(), vec![vec![0, 1]]).with_luts(vec![lut.clone()]));
+        let mut filler = ChannelFiller::new(inner);
+        filler.rebuild_meta().expect("filler metadata");
+        assert_eq!(filler.metadata().size_c, 1);
+        assert!(filler.metadata().is_indexed);
+        assert_eq!(filler.open_bytes(0).unwrap(), vec![0, 1]);
+
+        // Java ChannelFiller.setFilled(true) overrides the falseColor default.
+        let inner = Box::new(MockReader::new(meta, vec![vec![0, 1]]).with_luts(vec![lut]));
+        let mut filler = ChannelFiller::new(inner);
+        filler.set_filled(true);
+        filler.rebuild_meta().expect("filler metadata");
+        assert_eq!(filler.metadata().size_c, 3);
+        assert_eq!(filler.open_bytes(0).unwrap(), vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn channel_filler_palette_tiff_and_gif_follow_java_false_color() {
+        use crate::formats::raster::gif_reader;
+        use crate::tiff::TiffReader;
+        let dir = tempfile::tempdir().unwrap();
+        // 2x1 palette (PhotometricInterpretation=3) TIFF.
+        let tif = dir.path().join("pal.tif");
+        let mut d = Vec::new();
+        d.extend_from_slice(b"II");
+        d.extend_from_slice(&42u16.to_le_bytes());
+        d.extend_from_slice(&8u32.to_le_bytes());
+        let entries: u16 = 9;
+        let ifd_end = 8 + 2 + entries as u32 * 12 + 4;
+        let cmap_off = ifd_end;
+        let px_off = cmap_off + 3 * 256 * 2;
+        d.extend_from_slice(&entries.to_le_bytes());
+        let mut entry = |tag: u16, kind: u16, count: u32, value: u32| {
+            d.extend_from_slice(&tag.to_le_bytes());
+            d.extend_from_slice(&kind.to_le_bytes());
+            d.extend_from_slice(&count.to_le_bytes());
+            d.extend_from_slice(&value.to_le_bytes());
+        };
+        entry(256, 3, 1, 2); // ImageWidth
+        entry(257, 3, 1, 1); // ImageLength
+        entry(258, 3, 1, 8); // BitsPerSample
+        entry(259, 3, 1, 1); // Compression
+        entry(262, 3, 1, 3); // Photometric = palette
+        entry(273, 4, 1, px_off); // StripOffsets
+        entry(277, 3, 1, 1); // SamplesPerPixel
+        entry(279, 4, 1, 2); // StripByteCounts
+        entry(320, 3, 3 * 256, cmap_off); // ColorMap
+        d.extend_from_slice(&0u32.to_le_bytes());
+        for c in 0..3u16 {
+            for i in 0..256u16 {
+                d.extend_from_slice(&((i * (c + 1)) % 256 * 256).to_le_bytes());
+            }
+        }
+        d.extend_from_slice(&[1, 2]);
+        std::fs::write(&tif, &d).unwrap();
+
+        let mut filler = ChannelFiller::new(Box::new(TiffReader::new()));
+        filler.set_id(&tif).unwrap();
+        assert!(filler.metadata().is_indexed);
+        assert_eq!(filler.metadata().size_c, 1);
+
+        // GIFReader sets falseColor = false, so its palette is expanded.
+        let gif = dir.path().join("pal.gif");
+        let img = image::RgbImage::from_fn(2, 1, |x, _| {
+            if x == 0 {
+                image::Rgb([255, 0, 0])
+            } else {
+                image::Rgb([0, 0, 255])
+            }
+        });
+        img.save(&gif).unwrap();
+        let mut filler = ChannelFiller::new(Box::new(gif_reader()));
+        filler.set_id(&gif).unwrap();
+        assert!(!filler.metadata().is_indexed);
+        assert_eq!(filler.metadata().size_c, 3);
+    }
 }
 
 // ── ChannelFiller ───────────────────────────────────────────────────────────
@@ -2074,6 +2165,9 @@ pub struct ChannelFiller {
     fill_to: Option<u32>,
     adjusted_meta: Option<ImageMetadata>,
     lut_channels: Option<u32>,
+    /// Java `ChannelFiller.filled`: by default (None) indices are filled iff
+    /// the data is not false color.
+    filled: Option<bool>,
 }
 
 impl ChannelFiller {
@@ -2083,7 +2177,14 @@ impl ChannelFiller {
             fill_to: None,
             adjusted_meta: None,
             lut_channels: None,
+            filled: None,
         }
+    }
+
+    /// Java `ChannelFiller.setFilled`: toggles whether the indices should be
+    /// factored out. Takes effect at the next `set_id`/`set_series`.
+    pub fn set_filled(&mut self, filled: bool) {
+        self.filled = Some(filled);
     }
 
     /// Force output to have exactly `n` interleaved channels, zero-padding extras.
@@ -2094,7 +2195,13 @@ impl ChannelFiller {
 
     fn rebuild_meta(&mut self) -> Result<()> {
         self.lut_channels = None;
-        if self.inner.metadata().is_indexed && !is_false_color(self.inner.metadata()) {
+        // Java ChannelFiller.isFilled: indexed, LUT present, and
+        // `filled == null ? !reader.isFalseColor() : filled`.
+        if self.inner.metadata().is_indexed
+            && self
+                .filled
+                .unwrap_or_else(|| !self.inner.metadata().false_color)
+        {
             if let Some(lut) = self.inner.lookup_table(0)? {
                 let target_c = lut_component_count(&lut);
                 if target_c > 0 {

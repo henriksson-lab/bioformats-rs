@@ -3160,6 +3160,7 @@ fn parse_quicktime_track(
                 is_little_endian: false,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: HashMap::new(),
                 lookup_table: None,
                 modulo_z: None,
@@ -3185,6 +3186,7 @@ fn parse_quicktime_track(
                 is_little_endian: false,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: HashMap::new(),
                 lookup_table: None,
                 modulo_z: None,
@@ -3210,6 +3212,7 @@ fn parse_quicktime_track(
                 is_little_endian: false,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: HashMap::new(),
                 lookup_table: None,
                 modulo_z: None,
@@ -3484,6 +3487,7 @@ fn parse_quicktime_track(
         is_little_endian: false,
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata: metadata,
         lookup_table: None,
         modulo_z: None,
@@ -4177,6 +4181,7 @@ impl MngReader {
                 is_interleaved: false,
                 is_indexed: false,
                 is_little_endian: false,
+                false_color: false,
                 ..ImageMetadata::default()
             };
             series.push(MngSeries {
@@ -4779,6 +4784,7 @@ impl SlidebookReader {
                 is_interleaved: false,
                 is_indexed: false,
                 is_little_endian: little,
+                false_color: false,
                 ..ImageMetadata::default()
             };
             series.push(SlideBookSeries {
@@ -5347,6 +5353,7 @@ impl MincReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -5650,6 +5657,7 @@ impl FormatReader for MincReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: minc_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -6174,6 +6182,7 @@ impl OpenlabReader {
             meta.size_y = first.height;
             meta.image_count = list.len() as u32;
             meta.size_c = 1;
+            meta.false_color = false;
             let mut bits = 8u8;
             match first.volume_type {
                 v if v == OL_MAC_1_BIT || v == OL_MAC_4_GREYS || v == OL_MAC_256_GREYS => {
@@ -6923,6 +6932,7 @@ impl FormatReader for Jpeg2000Reader {
             is_little_endian: false,
             resolution_count: resolution_count as u32,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -7747,6 +7757,7 @@ impl FormatReader for SmCameraReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -7902,6 +7913,7 @@ impl FormatReader for TextReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: metadata,
             lookup_table: None,
             modulo_z: None,

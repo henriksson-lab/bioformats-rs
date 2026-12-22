@@ -635,9 +635,18 @@ fn parse_lsm_recording(data: &HashMap<i32, LsmScanValue>) -> LsmRecording {
         name: non_empty_string(scan_text(data, RECORDING_NAME)),
         description: non_empty_string(scan_text(data, RECORDING_DESCRIPTION)),
         binning,
+        // Java: stamp = (long) (getDoubleValue(RECORDING_SAMPLE_0TIME) * 86400000);
+        // if (stamp > 0) startTime = DateTools.convertDate(stamp, DateTools.MICROSOFT).
         start_time: scan_float(data, RECORDING_SAMPLE_0TIME)
-            .filter(|v| *v > 0.0)
-            .and_then(microsoft_days_to_iso8601),
+            .map(|days| (days * 86_400_000.0) as i64)
+            .filter(|stamp| *stamp > 0)
+            .map(|stamp| {
+                crate::common::date_tools::convert_date(
+                    stamp,
+                    crate::common::date_tools::MICROSOFT,
+                    crate::common::date_tools::ISO8601_FORMAT,
+                )
+            }),
         user_name: non_empty_string(scan_text(data, RECORDING_USER)),
         objective_model,
         iris: Some(iris),
@@ -917,37 +926,6 @@ fn lsm_scan_blocks_for_java_population(scan_info: &LsmScanInfo) -> Vec<LsmScanBl
     }
     acquired.extend(non_acquired);
     acquired
-}
-
-fn microsoft_days_to_iso8601(days: f64) -> Option<String> {
-    let seconds = (days * 86_400.0).round() as i64 - 2_209_161_600;
-    unix_seconds_to_iso8601(seconds)
-}
-
-fn unix_seconds_to_iso8601(seconds: i64) -> Option<String> {
-    let days = seconds.div_euclid(86_400);
-    let sod = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    let hour = sod / 3_600;
-    let minute = (sod % 3_600) / 60;
-    let second = sod % 60;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
-}
-
-fn civil_from_days(days_since_unix_epoch: i64) -> (i32, u32, u32) {
-    let z = days_since_unix_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = mp + if mp < 10 { 3 } else { -9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    (year as i32, m as u32, d as u32)
 }
 
 /// Parses the per-channel names from the channel-colours sub-block, mirroring
@@ -2502,6 +2480,7 @@ impl FormatReader for ZeissLsmReader {
             is_little_endian: le,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table,
             // ZeissLSMReader.java:1000-1025 maps Rotations/Illuminations/Phases

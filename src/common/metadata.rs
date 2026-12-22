@@ -117,6 +117,13 @@ pub struct ImageMetadata {
     /// (exposed via [`crate::common::reader::FormatReader::is_thumbnail_series`]).
     /// Set e.g. by the Imaris reader on collapsed sub-resolution series.
     pub thumbnail: bool,
+    /// True if the lookup table (if any) is a false-colour mapping rather than
+    /// the image's real colours. Mirrors Bio-Formats `CoreMetadata.falseColor`
+    /// (exposed via `IFormatReader.isFalseColor()`), which defaults to true;
+    /// readers with real-colour palettes set it false. `ChannelFiller` expands
+    /// indexed data only when this is false (or filling is forced).
+    #[serde(default = "default_false_color")]
+    pub false_color: bool,
     pub series_metadata: HashMap<String, MetadataValue>,
     pub lookup_table: Option<LookupTable>,
     /// Modulo annotation for Z dimension (sub-dimensions within Z).
@@ -125,6 +132,11 @@ pub struct ImageMetadata {
     pub modulo_c: Option<ModuloAnnotation>,
     /// Modulo annotation for T dimension (sub-dimensions within T).
     pub modulo_t: Option<ModuloAnnotation>,
+}
+
+/// Java `CoreMetadata.falseColor` defaults to true.
+fn default_false_color() -> bool {
+    true
 }
 
 impl Default for ImageMetadata {
@@ -145,6 +157,7 @@ impl Default for ImageMetadata {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,

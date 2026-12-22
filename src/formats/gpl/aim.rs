@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata};
 use crate::common::pixel_type::PixelType;
@@ -139,7 +140,7 @@ fn load_aim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
 
                 match key {
                     "Original Creation-Date" => {
-                        date = format_aim_date(value);
+                        date = date_tools::format_date(value, "dd-MMM-yyyy HH:mm:ss", Some("."));
                     }
                     "Orig-ISQ-Dim-p" => {
                         voxel_counts = parse_first_three_f64(value);
@@ -174,58 +175,6 @@ fn load_aim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
     }
 
     Ok((meta, pixel_offset))
-}
-
-fn format_aim_date(value: &str) -> Option<String> {
-    let mut parts = value.split_whitespace();
-    let date = parts.next()?;
-    let time = parts.next()?;
-    if parts.next().is_some() {
-        return None;
-    }
-
-    let mut date_parts = date.split('-');
-    let day: u32 = date_parts.next()?.parse().ok()?;
-    let month = aim_month_number(date_parts.next()?)?;
-    let year: i32 = date_parts.next()?.parse().ok()?;
-    if date_parts.next().is_some() {
-        return None;
-    }
-
-    let mut time_parts = time.split(':');
-    let hour: u32 = time_parts.next()?.parse().ok()?;
-    let minute: u32 = time_parts.next()?.parse().ok()?;
-    let second: u32 = time_parts.next()?.parse().ok()?;
-    if time_parts.next().is_some()
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
-}
-
-fn aim_month_number(month: &str) -> Option<u32> {
-    match month.to_ascii_lowercase().as_str() {
-        "jan" => Some(1),
-        "feb" => Some(2),
-        "mar" => Some(3),
-        "apr" => Some(4),
-        "may" => Some(5),
-        "jun" => Some(6),
-        "jul" => Some(7),
-        "aug" => Some(8),
-        "sep" => Some(9),
-        "oct" => Some(10),
-        "nov" => Some(11),
-        "dec" => Some(12),
-        _ => None,
-    }
 }
 
 fn parse_first_three_f64(value: &str) -> [Option<f64>; 3] {
@@ -292,6 +241,7 @@ fn aim_metadata(width: u32, height: u32, depth: u32) -> ImageMetadata {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: HashMap::new(),
         lookup_table: None,
         modulo_z: None,

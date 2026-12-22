@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -469,7 +470,8 @@ impl SimplePciTiffReader {
             }
             None => return,
         };
-        let date = simplepci_format_date(&date);
+        // Java SimplePCITiffReader.DATE_FORMAT.
+        let date = date_tools::format_date(&date, "EEE, dd MMM yyyy HH:mm:ss z", None);
 
         // Java: data.replaceAll("ReadFromDoc", "")
         data = data.replace("ReadFromDoc", "");
@@ -719,42 +721,6 @@ fn simplepci_parse_ini(data: &str) -> SimplePciIni {
     SimplePciIni { tables }
 }
 
-/// Reformat the SimplePCI acquisition-date string (`EEE, dd MMM yyyy HH:mm:ss z`)
-/// into ISO-8601 (`yyyy-MM-dd'T'HH:mm:ss`), mirroring
-/// `DateTools.formatDate(date, DATE_FORMAT)`. Returns `None` if it cannot be
-/// parsed (Java also returns null in that case).
-fn simplepci_format_date(date: &str) -> Option<String> {
-    // Expected: "Wed, 21 Mar 2007 14:05:09 GMT"
-    let date = date.trim();
-    let rest = date.split_once(',').map(|(_, r)| r.trim()).unwrap_or(date);
-    let mut parts = rest.split_whitespace();
-    let day: u32 = parts.next()?.parse().ok()?;
-    let month = match parts.next()? {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: u32 = parts.next()?.parse().ok()?;
-    let time = parts.next()?;
-    let mut tparts = time.split(':');
-    let h: u32 = tparts.next()?.parse().ok()?;
-    let mi: u32 = tparts.next()?.parse().ok()?;
-    let s: u32 = tparts.next()?.parse().ok()?;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{h:02}:{mi:02}:{s:02}"
-    ))
-}
-
 impl Default for SimplePciTiffReader {
     fn default() -> Self {
         Self::new()
@@ -774,8 +740,14 @@ impl FormatReader for SimplePciTiffReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         for series in self.inner.series_list_mut() {
             series.metadata.series_metadata.insert(
@@ -1632,6 +1604,7 @@ impl IonpathMibiTiffReader {
                 m.image_count = channel_count;
             }
             m.dimension_order = DimensionOrder::XYCZT;
+            m.false_color = false;
 
             // Image name: "<file> <type>" (initMetadataStore).
             m.series_metadata.insert(
@@ -1732,8 +1705,14 @@ impl FormatReader for IonpathMibiTiffReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         // Only attempt the Ionpath regroup if the SOFTWARE tag matches; for a
         // plain TIFF that lacks the JSON descriptions we leave the default
@@ -2010,6 +1989,7 @@ impl TrestleReader {
             s.metadata.is_rgb = level.is_rgb;
             s.metadata.image_count = 1;
             s.metadata.is_interleaved = false;
+            s.metadata.false_color = false;
             s.metadata.dimension_order = DimensionOrder::XYCZT;
             s.metadata.resolution_count = 1;
             s.metadata.series_metadata.insert(
@@ -2064,12 +2044,18 @@ impl FormatReader for TrestleReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.overlaps.clear();
         self.level_ifd.clear();
         self.level_metadata.clear();
         self.current_metadata = None;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         for series in self.inner.series_list_mut() {
             series.metadata.series_metadata.insert(
@@ -3916,9 +3902,15 @@ impl FormatReader for MikroscanTiffReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.inner.set_no_subresolutions(true);
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         // SVSReader stores its pyramid as the main IFD chain; regroup into a
         // single multi-resolution series (+ label/macro), mirroring SVSReader.
@@ -4719,6 +4711,7 @@ fn make_series_meta(
         is_little_endian: little_endian,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: meta_map,
         lookup_table: None,
         modulo_z: None,
@@ -5175,6 +5168,7 @@ impl FormatReader for InCell3000Reader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,

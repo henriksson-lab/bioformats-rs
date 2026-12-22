@@ -597,6 +597,7 @@ impl FormatReader for DcimgReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,

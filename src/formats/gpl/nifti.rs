@@ -338,6 +338,7 @@ fn build_metadata(hdr: &NiftiHeader) -> Result<ImageMetadata> {
         is_little_endian: hdr.little_endian,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: meta_map,
         lookup_table: None,
         modulo_z: None,

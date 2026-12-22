@@ -12,10 +12,10 @@
 //! parity rule): `rusqlite` replaces JDBC/`SQLiteConfig`, `crate::tiff::TiffReader`
 //! replaces `MinimalTiffReader`, `leica_lms::parse_dom` replaces
 //! `XMLTools.parseDOM`, the `zip` crate replaces `ZipInputStream`/`ZipHandle`,
-//! and `get_elements_by_tag_name`, `date_tools_format_date`,
-//! `get_physical_size_nm`, `get_zct_coords`, `add_meta` and
-//! `update_metadata_lists` mirror the Java DOM / `DateTools` / `FormatTools` /
-//! `FormatReader` calls of the same names.
+//! and `get_elements_by_tag_name`, `get_physical_size_nm`, `get_zct_coords`,
+//! `add_meta` and `update_metadata_lists` mirror the Java DOM / `FormatTools` /
+//! `FormatReader` calls of the same names (`DateTools` is
+//! `crate::common::date_tools`).
 //!
 //! The SQLite-backed body is compiled only with the `tecan` cargo feature
 //! (default on). Without it, `set_id` reports `UnsupportedFormat`.
@@ -737,7 +737,11 @@ mod imp {
                     if let Some(timestamp) = &first_image.timestamp {
                         // new Timestamp(DateTools.formatDate(...)); Java throws on a
                         // null formatted date, Rust leaves the date unset instead.
-                        store.images[i].acquisition_date = date_tools_format_date(timestamp);
+                        store.images[i].acquisition_date = crate::common::date_tools::format_date(
+                            timestamp,
+                            "yyyy-MM-dd HH:mm:ss.SSSSSS",
+                            None,
+                        );
                     }
 
                     for p in 0..self.core[i].image_count as usize {
@@ -1446,36 +1450,6 @@ mod imp {
         }
     }
 
-    /// Adapter for `DateTools.formatDate(date, "yyyy-MM-dd HH:mm:ss.SSSSSS")`.
-    /// Joda parses the fraction as fraction-of-second truncated to
-    /// milliseconds; the ISO-8601 output omits zero milliseconds; an
-    /// unparseable date yields null.
-    pub(super) fn date_tools_format_date(date: &str) -> Option<String> {
-        let (day, time) = date.split_once(' ')?;
-        let (hms, fraction) = time.split_once('.')?;
-        let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
-        let d: Vec<&str> = day.split('-').collect();
-        let t: Vec<&str> = hms.split(':').collect();
-        if d.len() != 3 || !digits(d[0], 4) || !digits(d[1], 2) || !digits(d[2], 2) {
-            return None;
-        }
-        if t.len() != 3 || !t.iter().all(|p| digits(p, 2)) {
-            return None;
-        }
-        if fraction.is_empty()
-            || fraction.len() > 9
-            || !fraction.bytes().all(|b| b.is_ascii_digit())
-        {
-            return None;
-        }
-        let millis: String = format!("{fraction:0<3}").chars().take(3).collect();
-        if millis == "000" {
-            Some(format!("{day}T{hms}"))
-        } else {
-            Some(format!("{day}T{hms}.{millis}"))
-        }
-    }
-
     /// Adapter for `FormatTools.getZCTCoords(this, no)`.
     fn get_zct_coords(m: &ImageMetadata, no: u32) -> (u32, u32, u32) {
         let size_z = m.size_z.max(1);
@@ -1516,7 +1490,6 @@ fn make_well_label(row: i32, col: i32) -> String {
 
 #[cfg(all(test, feature = "tecan"))]
 mod tests {
-    use super::imp::date_tools_format_date;
     use super::*;
     use crate::common::metadata::DimensionOrder;
     use crate::common::pixel_type::PixelType;
@@ -1717,6 +1690,9 @@ mod tests {
     #[test]
     fn tecan_date_tools_format_date_matches_java() {
         // Values observed from loci.common.DateTools with the bundled jar.
+        let date_tools_format_date = |date| {
+            crate::common::date_tools::format_date(date, "yyyy-MM-dd HH:mm:ss.SSSSSS", None)
+        };
         assert_eq!(
             date_tools_format_date("2025-02-26 12:08:05.160627").as_deref(),
             Some("2025-02-26T12:08:05.160")

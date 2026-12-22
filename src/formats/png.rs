@@ -953,12 +953,14 @@ impl FormatReader for PngReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let (meta, pixels) = if let Some(apng) = load_apng(path)? {
+        let (mut meta, pixels) = if let Some(apng) = load_apng(path)? {
             apng
         } else {
             let (meta, pixels) = load_png(path)?;
             (meta, vec![pixels])
         };
+        // APNGReader.initFile: m.falseColor = false
+        meta.false_color = false;
         self.path = Some(path.to_path_buf());
         self.meta = Some(meta);
         self.pixels = Some(pixels);

@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -127,78 +128,6 @@ fn get_physical_size(value: f64) -> Option<f64> {
     } else {
         None
     }
-}
-
-/// Port of `DateTools.formatDate(date, ["MM/dd/yy HH:mm:ss",
-/// "MM/dd/yyyy HH:mm:ss"])` (Java L185-186): produce an ISO-8601 timestamp, or
-/// `None` when the raw string matches neither pattern.
-fn format_topometrix_date(date: &str) -> Option<String> {
-    let date = date.trim();
-    let (d, t) = date.split_once(' ')?;
-    let date_parts: Vec<&str> = d.split('/').collect();
-    if date_parts.len() != 3 {
-        return None;
-    }
-    let month: u32 = date_parts[0].parse().ok()?;
-    let day: u32 = date_parts[1].parse().ok()?;
-    // Accept both 2-digit ("MM/dd/yy") and 4-digit ("MM/dd/yyyy") years.
-    let year_raw = date_parts[2];
-    let year: i32 = match year_raw.len() {
-        // Java SimpleDateFormat "yy" maps into the 100-year window beginning
-        // 80 years before formatter creation. DateTools constructs the
-        // formatter at parse time, so mirror that rolling window.
-        2 => java_simple_date_format_two_digit_year(year_raw.parse::<i32>().ok()?),
-        4 => year_raw.parse::<i32>().ok()?,
-        _ => return None,
-    };
-    let time_parts: Vec<&str> = t.split(':').collect();
-    if time_parts.len() != 3 {
-        return None;
-    }
-    let hour: u32 = time_parts[0].parse().ok()?;
-    let minute: u32 = time_parts[1].parse().ok()?;
-    let second: u32 = time_parts[2].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
-}
-
-fn java_simple_date_format_two_digit_year(two_digit_year: i32) -> i32 {
-    let start = current_utc_year().unwrap_or(2026) - 80;
-    let century = (start / 100) * 100;
-    let mut year = century + two_digit_year;
-    if year < start {
-        year += 100;
-    }
-    year
-}
-
-fn current_utc_year() -> Option<i32> {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    Some(gregorian_year_from_days((secs / 86_400) as i64))
-}
-
-fn gregorian_year_from_days(days_since_unix_epoch: i64) -> i32 {
-    let z = days_since_unix_epoch + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    (y + i64::from(month <= 2)) as i32
 }
 
 struct TopoMetrixHeader {
@@ -404,7 +333,11 @@ fn parse_topometrix(path: &Path) -> Result<TopoMetrixHeader> {
     let physical_size_y = get_physical_size(y_size / height as f64);
 
     // Acquisition date parsed via DateTools.formatDate (Java L185-189).
-    let acquisition_date = format_topometrix_date(&date);
+    let acquisition_date = date_tools::format_date_formats(
+        &date,
+        &["MM/dd/yy HH:mm:ss", "MM/dd/yyyy HH:mm:ss"],
+        None,
+    );
     let description = if comment.is_empty() {
         None
     } else {
@@ -451,6 +384,7 @@ fn parse_topometrix(path: &Path) -> Result<TopoMetrixHeader> {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -759,7 +693,7 @@ fn parse_unisoku_hdr(path: &Path) -> Result<UnisokuHeader> {
                 width = tokens[0].parse::<u32>().ok();
                 height = tokens[1].parse::<u32>().ok();
             } else if key == ":date; time" {
-                acquisition_date = format_topometrix_date(&value);
+                acquisition_date = date_tools::format_date(&value, "MM/dd/yy HH:mm:ss", None);
             } else if key.starts_with(":ascii flag; data type") {
                 let type_token = tokens
                     .last()
@@ -876,6 +810,7 @@ fn parse_unisoku_hdr(path: &Path) -> Result<UnisokuHeader> {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -1173,6 +1108,13 @@ mod tests {
 
     #[test]
     fn topometrix_date_parsing() {
+        let format_topometrix_date = |date| {
+            date_tools::format_date_formats(
+                date,
+                &["MM/dd/yy HH:mm:ss", "MM/dd/yyyy HH:mm:ss"],
+                None,
+            )
+        };
         assert_eq!(
             format_topometrix_date("05/29/26 12:00:00"),
             Some("2026-05-29T12:00:00".to_string())

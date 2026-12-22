@@ -34,6 +34,7 @@ use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -208,6 +209,9 @@ pub struct BrukerReader {
 }
 
 impl BrukerReader {
+    /// Java `BrukerReader.DATE_FORMAT`.
+    const DATE_FORMAT: &'static str = "HH:mm:ss  d MMM yyyy";
+
     pub fn new() -> Self {
         BrukerReader {
             pixels_files: Vec::new(),
@@ -663,7 +667,17 @@ impl FormatReader for BrukerReader {
                     .timestamps
                     .get(i)
                     .and_then(|t| t.as_deref())
-                    .and_then(format_bruker_date);
+                    // Java only tries DATE_FORMAT, whose double space fits a
+                    // space-padded one-digit day ("  5 Jan") but rejects the
+                    // single space before a two-digit day ("12 Dec"), a bug;
+                    // corrected by also trying the single-space form.
+                    .and_then(|t| {
+                        date_tools::format_date_formats(
+                            t,
+                            &[Self::DATE_FORMAT, "HH:mm:ss d MMM yyyy"],
+                            None,
+                        )
+                    });
                 OmeImage {
                     name: Some(format!("{} #{}", base, i + 1)),
                     acquisition_date,
@@ -702,11 +716,10 @@ impl FormatReader for BrukerReader {
 //
 // The public flim2::MicroCtReader delegates to this implementation.
 
-/// `EEE, MMM dd, yyyy HH:mm:ss a` — the Java `MicroCTReader.DATE_FORMAT`.
-/// Mirrored as a named constant for parity; the parse in `format_microct_date`
-/// implements exactly this pattern.
-#[allow(dead_code)]
-const MICROCT_DATE_FORMAT: &str = "EEE, MMM dd, yyyy HH:mm:ss a";
+/// Java `MicroCTReader.DATE_FORMAT` is "EEE, MMM dd, yyyy HH:mm:ss a" (HH with
+/// an AM/PM marker, a bug: Joda keeps HH and ignores PM); corrected to hh so
+/// 12-hour times are honoured.
+const MICROCT_DATE_FORMAT: &str = "EEE, MMM dd, yyyy hh:mm:ss a";
 
 /// VFF header magic (`MicroCTReader.VFF_MAGIC`).
 const VFF_MAGIC: &[u8] = b"ncaa";
@@ -715,100 +728,6 @@ const VFF_MAGIC: &[u8] = b"ncaa";
 /// the Java helper does for unparseable input).
 fn parse_double(value: &str) -> Option<f64> {
     value.trim().replace(',', ".").parse::<f64>().ok()
-}
-
-/// Port of `DateTools.formatDate(date + " " + time, DATE_FORMAT)` for the
-/// MicroCT `EEE, MMM dd, yyyy HH:mm:ss a` pattern, e.g.
-/// `"Mon, Jan 05, 2015 03:14:00 PM"` → `"2015-01-05T15:14:00"`. Returns `None`
-/// if unparseable (Java returns null and the date is then skipped).
-fn format_microct_date(date: &str, time: &str) -> Option<String> {
-    let combined = format!("{date} {time}");
-    // Tokens: <weekday,> <month> <day,> <year> <HH:mm:ss> <AM|PM>
-    let tokens: Vec<&str> = combined.split_whitespace().collect();
-    if tokens.len() != 6 {
-        return None;
-    }
-    let month = match tokens[1] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let day: u32 = tokens[2].trim_end_matches(',').parse().ok()?;
-    let year: i32 = tokens[3].parse().ok()?;
-    let time_parts: Vec<&str> = tokens[4].split(':').collect();
-    if time_parts.len() != 3 {
-        return None;
-    }
-    let mut hour: u32 = time_parts[0].parse().ok()?;
-    let minute: u32 = time_parts[1].parse().ok()?;
-    let second: u32 = time_parts[2].parse().ok()?;
-    match tokens[5].to_ascii_uppercase().as_str() {
-        "PM" => {
-            if hour != 12 {
-                hour += 12;
-            }
-        }
-        "AM" => {
-            if hour == 12 {
-                hour = 0;
-            }
-        }
-        _ => return None,
-    }
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
-}
-
-/// Convert a Bruker `##$ACQ_time` string into an OME ISO-8601 timestamp.
-///
-/// Java `BrukerReader.DATE_FORMAT = "HH:mm:ss  d MMM yyyy"`, e.g.
-/// `"15:14:00  5 Jan 2015"` -> `"2015-01-05T15:14:00"`. Returns `None` when the
-/// string does not match (mirrors `DateTools.formatDate` returning null).
-fn format_bruker_date(raw: &str) -> Option<String> {
-    // Tokens: <HH:mm:ss> <day> <month> <year>. Collapsing whitespace handles the
-    // double-space the Java pattern uses between seconds and the day.
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    if tokens.len() != 4 {
-        return None;
-    }
-    let time_parts: Vec<&str> = tokens[0].split(':').collect();
-    if time_parts.len() != 3 {
-        return None;
-    }
-    let hour: u32 = time_parts[0].parse().ok()?;
-    let minute: u32 = time_parts[1].parse().ok()?;
-    let second: u32 = time_parts[2].parse().ok()?;
-    let day: u32 = tokens[1].parse().ok()?;
-    let month = match tokens[2] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let year: i32 = tokens[3].parse().ok()?;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
 }
 
 /// GE MicroCT VFF reader (`.vff` datasets). Faithful port of Java
@@ -1240,7 +1159,9 @@ impl FormatReader for MicroCtVffReader {
         use crate::common::ome_metadata::{OmeImage, OmeMetadata, OmePlane};
 
         let acquisition_date = match (&self.date, &self.time) {
-            (Some(d), Some(t)) => format_microct_date(d, t),
+            (Some(d), Some(t)) => {
+                date_tools::format_date(&format!("{d} {t}"), MICROCT_DATE_FORMAT, None)
+            }
             _ => None,
         };
 
@@ -1397,14 +1318,26 @@ mod tests {
 
     #[test]
     fn bruker_date_parsing() {
-        // Java DATE_FORMAT "HH:mm:ss  d MMM yyyy" (double space collapses).
+        // Java DATE_FORMAT "HH:mm:ss  d MMM yyyy" plus the corrected
+        // single-space form (Java gives null for "09:05:01 12 Dec 1999").
+        let format_bruker_date = |t| {
+            date_tools::format_date_formats(t, &[BrukerReader::DATE_FORMAT, "HH:mm:ss d MMM yyyy"], None)
+        };
         assert_eq!(
             format_bruker_date("15:14:00  5 Jan 2015").as_deref(),
             Some("2015-01-05T15:14:00")
         );
         assert_eq!(
+            format_bruker_date("09:05:01  12 Dec 1999").as_deref(),
+            Some("1999-12-12T09:05:01")
+        );
+        assert_eq!(
             format_bruker_date("09:05:01 12 Dec 1999").as_deref(),
             Some("1999-12-12T09:05:01")
+        );
+        assert_eq!(
+            format_bruker_date("15:14:00  5 jan 2015").as_deref(),
+            Some("2015-01-05T15:14:00")
         );
         // Malformed strings yield None (DateTools.formatDate returns null).
         assert_eq!(format_bruker_date("garbage"), None);
@@ -1443,6 +1376,10 @@ mod tests {
 
     #[test]
     fn microct_date_format() {
+        // Java uses "HH:mm:ss a" (PM ignored, a bug); corrected to hh.
+        let format_microct_date = |d: &str, t: &str| {
+            date_tools::format_date(&format!("{d} {t}"), MICROCT_DATE_FORMAT, None)
+        };
         assert_eq!(
             format_microct_date("Mon, Jan 05, 2015", "03:14:00 PM"),
             Some("2015-01-05T15:14:00".to_string())
@@ -1531,6 +1468,7 @@ mod tests {
         let img = &ome.images[0];
         assert_eq!(img.description.as_deref(), Some("test microCT scan"));
         assert_eq!(img.physical_size_x, Some(25.0)); // 0.025 mm * 1000
+        // Corrected hh pattern honours PM (Java's HH pattern would give 03:14).
         assert_eq!(img.acquisition_date.as_deref(), Some("2015-01-05T15:14:00"));
         assert!(!img.planes.is_empty());
         assert_eq!(img.planes[0].exposure_time, Some(0.5)); // 500 ms -> 0.5 s

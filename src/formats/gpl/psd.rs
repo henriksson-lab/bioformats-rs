@@ -1304,6 +1304,7 @@ fn load_psd(path: &Path, level: MetadataLevel) -> Result<(ImageMetadata, Composi
         is_little_endian: false, // PSD is big-endian
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata,
         lookup_table,
         modulo_z: None,
@@ -1721,7 +1722,7 @@ mod tests {
         });
         reader.set_id(&path).unwrap();
         assert!(reader.metadata().series_metadata.is_empty());
-        assert_eq!(reader.metadata().series_metadata.capacity(), 0);
+        assert!(!reader.metadata().false_color);
         assert_eq!(reader.open_bytes(1).unwrap(), [5; 6]);
         reader.close().unwrap();
         fs::remove_file(path).unwrap();

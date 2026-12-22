@@ -2761,6 +2761,7 @@ impl FormatReader for ZeissCziReader {
             is_little_endian: !camera_packed_12bit,
             resolution_count: init_res_count as u32,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: parsed.modulo_z,
@@ -3656,10 +3657,17 @@ impl FormatReader for ZeissCziReader {
                     continue;
                 }
                 let mut image = template.clone();
+                // Java: else if (planes.get(0).timestamp != null) { long timestamp =
+                // (long) (planes.get(0).timestamp * 1000);
+                // DateTools.convertDate(timestamp, DateTools.UNIX) }
                 image.acquisition_date = acquired_date.clone().or_else(|| {
-                    self.entries
-                        .first()
-                        .and_then(|v| v.acquisition_time.clone())
+                    self.entries.first().and_then(|v| v.timestamp).map(|timestamp| {
+                        crate::common::date_tools::convert_date(
+                            (timestamp * 1000.0) as i64,
+                            crate::common::date_tools::UNIX,
+                            crate::common::date_tools::ISO8601_FORMAT,
+                        )
+                    })
                 });
                 if let Some(settings) = objective_settings {
                     image.objective_settings_refractive_index =

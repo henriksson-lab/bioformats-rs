@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -33,6 +34,7 @@ fn placeholder_meta_u16() -> ImageMetadata {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: HashMap::new(),
         lookup_table: None,
         modulo_z: None,
@@ -422,6 +424,19 @@ pub struct PcoRawReader {
     inner: crate::tiff::TiffReader,
     image_file: Option<PathBuf>,
     param_file: Option<PathBuf>,
+    /// Values Java stores from the `.rec` parameter file (see `initFile`).
+    rec: PcoRecStore,
+}
+
+/// MetadataStore values set by Java `PCORAWReader.initFile` from the `.rec`
+/// parameter file.
+#[derive(Default)]
+struct PcoRecStore {
+    /// `Exposure / Delay` (ms) -> seconds; `Some(None)` when unparseable.
+    exposure_time: Option<Option<f64>>,
+    serial_number: Option<String>,
+    binning: Option<String>,
+    description: Option<String>,
 }
 
 impl PcoRawReader {
@@ -430,6 +445,7 @@ impl PcoRawReader {
             inner: crate::tiff::TiffReader::new(),
             image_file: None,
             param_file: None,
+            rec: PcoRecStore::default(),
         }
     }
 
@@ -449,17 +465,48 @@ impl PcoRawReader {
             .is_some_and(|e| e.eq_ignore_ascii_case("pcoraw"))
     }
 
-    fn parse_rec_metadata(path: &Path) -> Result<HashMap<String, MetadataValue>> {
-        let text = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+    /// Port of the `.rec` parsing loop in Java `initFile`: every `key: value`
+    /// line becomes global metadata until `Comment`, whose following non-empty
+    /// lines form the image description.
+    fn parse_rec_metadata(
+        path: &Path,
+        rec: &mut PcoRecStore,
+    ) -> Result<HashMap<String, MetadataValue>> {
+        let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
+        let lines: Vec<&str> = text.split('\n').collect();
         let mut values = HashMap::new();
-        for line in text.lines() {
+        for (i, line) in lines.iter().enumerate() {
             let Some((key, value)) = line.split_once(':') else {
                 continue;
             };
-            values.insert(
-                key.trim().to_owned(),
-                MetadataValue::String(value.trim().to_owned()),
-            );
+            let (key, value) = (key.trim(), value.trim());
+            values.insert(key.to_owned(), MetadataValue::String(value.to_owned()));
+            match key {
+                "Exposure / Delay" => {
+                    let exp = value.split(' ').next().unwrap_or(value);
+                    rec.exposure_time =
+                        Some(exp.trim().replace(',', ".").parse::<f64>().ok().map(|v| v / 1000.0));
+                }
+                "Camera serial number" => rec.serial_number = Some(value.to_owned()),
+                "Binning horz./vert." => {
+                    // Java: value = value.charAt(1) + value; substring(0, 3).
+                    let mut chars = value.chars();
+                    if let Some(second) = chars.nth(1) {
+                        let b: String = std::iter::once(second).chain(value.chars()).take(3).collect();
+                        rec.binning = Some(b);
+                    }
+                }
+                "Comment" => {
+                    let description: Vec<&str> = lines[i + 1..]
+                        .iter()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    rec.description = Some(description.join(" "));
+                    break;
+                }
+                _ => {}
+            }
         }
         Ok(values)
     }
@@ -499,8 +546,31 @@ impl FormatReader for PcoRawReader {
 
         self.inner.set_id(&image_file)?;
 
+        // Java: files >= 4 GiB still record 32-bit strip offsets, so restore
+        // the high word whenever an offset wraps below its predecessor.
+        if std::fs::metadata(&image_file)?.len() >= 1 << 32 {
+            use crate::tiff::ifd::{tag, IfdValue};
+            let mut add = 0u64;
+            let mut prev_offset = 0u64;
+            for i in 0..self.inner.ifd_count() {
+                let Some(ifd) = self.inner.ifd_mut(i) else {
+                    continue;
+                };
+                let mut offsets = ifd.get_vec_u64(tag::STRIP_OFFSETS);
+                for offset in &mut offsets {
+                    *offset += add;
+                    if *offset < prev_offset {
+                        add += 1 << 32;
+                        *offset += 1 << 32;
+                    }
+                    prev_offset = *offset;
+                }
+                ifd.entries.insert(tag::STRIP_OFFSETS, IfdValue::Long8(offsets));
+            }
+        }
+
         if let Some(param) = &param_file {
-            let metadata = Self::parse_rec_metadata(param)?;
+            let metadata = Self::parse_rec_metadata(param, &mut self.rec)?;
             for series in self.inner.series_list_mut() {
                 for (key, value) in &metadata {
                     series
@@ -520,6 +590,7 @@ impl FormatReader for PcoRawReader {
         self.inner.close()?;
         self.image_file = None;
         self.param_file = None;
+        self.rec = PcoRecStore::default();
         Ok(())
     }
 
@@ -585,7 +656,61 @@ impl FormatReader for PcoRawReader {
     }
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
-        self.inner.ome_metadata()
+        use crate::common::ome_metadata::{create_lsid, OmeDetector, OmeInstrument, OmePlane};
+        let mut ome = self.inner.ome_metadata()?;
+        if self.param_file.is_none() {
+            return Some(ome);
+        }
+        let detector = create_lsid("Detector", &[0, 0]);
+        if ome.instruments.is_empty() {
+            ome.instruments.push(OmeInstrument {
+                id: Some(create_lsid("Instrument", &[0])),
+                ..Default::default()
+            });
+        }
+        ome.instruments[0].detectors.push(OmeDetector {
+            id: Some(detector.clone()),
+            serial_number: self.rec.serial_number.clone(),
+            ..Default::default()
+        });
+        let meta = self.inner.series_list().first()?.metadata.clone();
+        let image = ome.images.get_mut(0)?;
+        if let Some(exposure) = self.rec.exposure_time {
+            image.planes = (0..meta.image_count)
+                .map(|i| {
+                    let (z, c, t) = crate::common::ome_metadata::zct_coords_from_order(
+                        meta.dimension_order,
+                        meta.size_z.max(1),
+                        if meta.is_rgb { 1 } else { meta.size_c.max(1) },
+                        meta.size_t.max(1),
+                        i,
+                    );
+                    OmePlane {
+                        the_z: z,
+                        the_c: c,
+                        the_t: t,
+                        exposure_time: exposure,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+        }
+        if let Some(binning) = &self.rec.binning {
+            if let Some(channel) = image.channels.get_mut(0) {
+                channel.detector_ref = Some(detector);
+                channel.detector_settings_binning = Some(
+                    match binning.as_str() {
+                        "1x1" | "2x2" | "4x4" | "8x8" => binning.as_str(),
+                        _ => "Other",
+                    }
+                    .to_string(),
+                );
+            }
+        }
+        if let Some(description) = &self.rec.description {
+            image.description = Some(description.clone());
+        }
+        Some(ome)
     }
 }
 
@@ -782,6 +907,11 @@ pub struct BioRadGelReader {
     little_endian: bool,
     /// Java `diff = BASE_OFFSET - baseFP`, used to pick the pixel offset.
     diff: i64,
+    /// Java `setImageAcquisitionDate` value (`dd-MMM-yyyy HH:mm`).
+    acquisition_date: Option<String>,
+    /// Java `setPixelsPhysicalSizeX/Y` values in micrometres.
+    physical_size_x: Option<f64>,
+    physical_size_y: Option<f64>,
 }
 
 const BRG_MAGIC: u16 = 0xafaf;
@@ -796,6 +926,9 @@ impl BioRadGelReader {
             meta: None,
             little_endian: false,
             diff: 0,
+            acquisition_date: None,
+            physical_size_x: None,
+            physical_size_y: None,
         }
     }
 
@@ -970,15 +1103,47 @@ impl FormatReader for BioRadGelReader {
 
         let metadata_anchor = base_fp + skip;
         let mut series_metadata = HashMap::new();
+
+        // Java: physical image area from the third C string at baseFP+skip-8187.
+        let (mut physical_width, mut physical_height) = (0f64, 0f64);
+        if metadata_anchor - 8187 > 0 && ((metadata_anchor - 8187) as u64) < file_size {
+            f.seek(SeekFrom::Start((metadata_anchor - 8187) as u64))
+                .map_err(BioFormatsError::Io)?;
+            let _scanner_name = read_c_string(&mut f, 4096)?;
+            f.seek(SeekFrom::Current(8)).map_err(BioFormatsError::Io)?;
+            read_c_string(&mut f, 4096)?;
+            f.seek(SeekFrom::Current(8)).map_err(BioFormatsError::Io)?;
+            let image_area = read_c_string(&mut f, 4096)?;
+            let image_area = image_area[image_area.find(':').map_or(0, |i| i + 1)..].trim();
+            if let Some(x_index) = image_area.find('x').filter(|&i| i > 0) {
+                if let Some(space) = image_area.find(' ').filter(|&i| i >= 1) {
+                    let width = &image_area[1..space];
+                    if let Some(next_space) = image_area
+                        .get(x_index + 2..)
+                        .and_then(|s| s.find(' '))
+                        .map(|i| i + x_index + 2)
+                    {
+                        let height = &image_area[x_index + 1..next_space];
+                        if let (Ok(w), Ok(h)) =
+                            (width.trim().parse::<f64>(), height.trim().parse::<f64>())
+                        {
+                            physical_width = w * 1000.0;
+                            physical_height = h * 1000.0;
+                        }
+                    }
+                }
+            }
+        }
+
         if metadata_anchor >= 298 && (metadata_anchor - 298) as u64 + 90 < file_size {
             f.seek(SeekFrom::Start((metadata_anchor - 298) as u64))
                 .map_err(BioFormatsError::Io)?;
             let mut date = [0u8; 17];
             f.read_exact(&mut date).map_err(BioFormatsError::Io)?;
-            let date = String::from_utf8_lossy(&date)
-                .trim_matches('\0')
-                .trim()
-                .to_owned();
+            let raw_date = String::from_utf8_lossy(&date).into_owned();
+            // Java: DateTools.formatDate(readString(17), "dd-MMM-yyyy HH:mm").
+            self.acquisition_date = date_tools::format_date(&raw_date, "dd-MMM-yyyy HH:mm", None);
+            let date = raw_date.trim_matches('\0').trim().to_owned();
             if !date.is_empty() {
                 series_metadata.insert("Acquisition date".into(), MetadataValue::String(date));
             }
@@ -1041,6 +1206,13 @@ impl FormatReader for BioRadGelReader {
             ));
         }
 
+        // Java: FormatTools.getPhysicalSizeX(physicalWidth / getSizeX()).
+        self.physical_size_x =
+            crate::common::ome_metadata::get_physical_size(physical_width / size_x as f64, None)
+                .map(|(v, _)| v);
+        self.physical_size_y =
+            crate::common::ome_metadata::get_physical_size(physical_height / size_y as f64, None)
+                .map(|(v, _)| v);
         self.path = Some(path.to_path_buf());
         self.meta = Some(ImageMetadata {
             size_x,
@@ -1058,7 +1230,20 @@ impl FormatReader for BioRadGelReader {
     fn close(&mut self) -> Result<()> {
         self.path = None;
         self.meta = None;
+        self.acquisition_date = None;
+        self.physical_size_x = None;
+        self.physical_size_y = None;
         Ok(())
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        image.acquisition_date = self.acquisition_date.clone();
+        image.physical_size_x = self.physical_size_x;
+        image.physical_size_y = self.physical_size_y;
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -1153,6 +1338,15 @@ pub struct L2dReader {
     metadata: Vec<ImageMetadata>,
     current_series: usize,
     reader: crate::tiff::TiffReader,
+    /// File currently open in `reader` (Java `reader.setId` is a no-op when
+    /// the id is unchanged).
+    reader_id: Option<PathBuf>,
+    /// Java `scans[i]` (OME `Image/Name`).
+    scan_names: Vec<String>,
+    /// Java `comments[i]` (OME `Image/Description`).
+    comments: Vec<Option<String>>,
+    /// Java `dates[i]` after `DateTools.formatDate` (OME `AcquisitionDate`).
+    dates: Vec<Option<String>>,
 }
 
 impl L2dReader {
@@ -1165,7 +1359,22 @@ impl L2dReader {
             metadata: Vec::new(),
             current_series: 0,
             reader: crate::tiff::TiffReader::new(),
+            reader_id: None,
+            scan_names: Vec::new(),
+            comments: Vec::new(),
+            dates: Vec::new(),
         }
+    }
+
+    /// Java `reader.setId(tiffs[getSeries()][no])`: only re-parse when the
+    /// requested companion TIFF differs from the one already open.
+    fn set_reader_id(&mut self, tiff: &Path) -> Result<()> {
+        if self.reader_id.as_deref() != Some(tiff) {
+            self.reader_id = None;
+            self.reader.set_id(tiff)?;
+            self.reader_id = Some(tiff.to_path_buf());
+        }
+        Ok(())
     }
 
     fn parse_key_value_lines(text: &str) -> HashMap<String, String> {
@@ -1275,9 +1484,17 @@ impl L2dReader {
                 }
             }
 
-            self.reader.set_id(&scan_tiffs[0])?;
+            self.set_reader_id(&scan_tiffs[0])?;
             let first = self.reader.metadata().clone();
-            self.reader.close()?;
+            self.scan_names.push(scan.clone());
+            self.comments.push(scan_meta.get("Comments").cloned());
+            // Java: DateTools.formatDate(dates[i], DATE_FORMAT).
+            // Java uses "yyyy, m, d" (m = minutes, a bug); corrected to M.
+            self.dates.push(
+                scan_meta
+                    .get("ScanDate")
+                    .and_then(|d| date_tools::format_date(d, "yyyy, M, d", None)),
+            );
 
             let mut series_meta = first;
             series_meta.image_count = scan_tiffs.len() as u32;
@@ -1357,8 +1574,27 @@ impl FormatReader for L2dReader {
         self.tiffs.clear();
         self.metadata.clear();
         self.current_series = 0;
+        self.reader_id = None;
+        self.scan_names.clear();
+        self.comments.clear();
+        self.dates.clear();
         self.reader.close()?;
         Ok(())
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        if self.metadata.is_empty() {
+            return None;
+        }
+        let mut ome = crate::common::ome_metadata::OmeMetadata::default();
+        for (i, meta) in self.metadata.iter().enumerate() {
+            ome.populate_pixels(meta, i).ok()?;
+            let image = &mut ome.images[i];
+            image.name = self.scan_names.get(i).cloned();
+            image.description = self.comments.get(i).cloned().flatten();
+            image.acquisition_date = self.dates.get(i).cloned().flatten();
+        }
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -1401,10 +1637,8 @@ impl FormatReader for L2dReader {
             .and_then(|series| series.get(plane_index as usize))
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?
             .clone();
-        self.reader.set_id(&tiff)?;
-        let bytes = self.reader.open_bytes(0);
-        self.reader.close()?;
-        bytes
+        self.set_reader_id(&tiff)?;
+        self.reader.open_bytes(0)
     }
 
     fn open_bytes_region(
@@ -1428,10 +1662,8 @@ impl FormatReader for L2dReader {
             .and_then(|series| series.get(plane_index as usize))
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?
             .clone();
-        self.reader.set_id(&tiff)?;
-        let bytes = self.reader.open_bytes_region(0, x, y, w, h);
-        self.reader.close()?;
-        bytes
+        self.set_reader_id(&tiff)?;
+        self.reader.open_bytes_region(0, x, y, w, h)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1773,47 +2005,6 @@ fn imacon_add_xml_metadata(xml_text: &str, series_metadata: &mut HashMap<String,
     }
 }
 
-/// Port of Java `DateTools.formatDate(value, "yyyyMMdd HHmmSSZ")` as used by
-/// `ImaconReader`. The original pattern uses uppercase `S`, so the final two
-/// digits are milliseconds rather than seconds; Bio-Formats' default ISO output
-/// does not retain milliseconds.
-fn imacon_format_creation_date(value: &str) -> Option<String> {
-    let mut parts = value.split_whitespace();
-    let date = parts.next()?;
-    let time_zone = parts.next()?;
-    if parts.next().is_some() || date.len() != 8 || time_zone.len() < 6 {
-        return None;
-    }
-
-    let year: u32 = date[0..4].parse().ok()?;
-    let month: u32 = date[4..6].parse().ok()?;
-    let day: u32 = date[6..8].parse().ok()?;
-    let time = &time_zone[..6];
-    let zone = &time_zone[6..];
-    if time.len() != 6 || zone.len() != 5 {
-        return None;
-    }
-    let hour: u32 = time[0..2].parse().ok()?;
-    let minute: u32 = time[2..4].parse().ok()?;
-    let _millisecond: u32 = time[4..6].parse().ok()?;
-    let zone_sign = &zone[0..1];
-    let zone_hour: u32 = zone[1..3].parse().ok()?;
-    let zone_minute: u32 = zone[3..5].parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || (zone_sign != "+" && zone_sign != "-")
-        || zone_hour > 23
-        || zone_minute > 59
-    {
-        return None;
-    }
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00"
-    ))
-}
-
 impl Default for ImaconReader {
     fn default() -> Self {
         Self::new()
@@ -1835,8 +2026,14 @@ impl FormatReader for ImaconReader {
         tiff_header_contains_first_ifd_tag(header, Self::XML_TAG)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
 
         let first = self
@@ -1925,7 +2122,9 @@ impl FormatReader for ImaconReader {
                         .insert("ImageName".into(), MetadataValue::String(name));
                 }
                 if let Some(date) = creation_date.as_deref() {
-                    if let Some(formatted) = imacon_format_creation_date(date) {
+                    // Java uses "yyyyMMdd HHmmSSZ" (SS = fraction of second, a
+                    // bug); corrected to ss.
+                    if let Some(formatted) = date_tools::format_date(date, "yyyyMMdd HHmmssZ", None) {
                         meta.series_metadata
                             .insert("CreationDate".into(), MetadataValue::String(formatted));
                     }
@@ -1939,6 +2138,35 @@ impl FormatReader for ImaconReader {
     fn close(&mut self) -> Result<()> {
         self.meta.clear();
         self.inner.close()
+    }
+
+    /// Java `initMetadataStore`: per-series image name and acquisition date,
+    /// plus one experimenter referenced by every image.
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        if self.meta.is_empty() {
+            return None;
+        }
+        let text = |meta: &ImageMetadata, key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let mut ome = self.inner.ome_metadata().unwrap_or_default();
+        for (i, meta) in self.meta.iter().enumerate() {
+            ome.populate_pixels(meta, i).ok()?;
+            let image = &mut ome.images[i];
+            image.name = text(meta, "ImageName");
+            if let Some(date) = text(meta, "CreationDate") {
+                image.acquisition_date = Some(date);
+            }
+        }
+        let first = &self.meta[0];
+        ome.experimenters = vec![crate::common::ome_metadata::OmeExperimenter {
+            id: Some(crate::common::ome_metadata::create_lsid("Experimenter", &[0])),
+            first_name: Some(text(first, "ExperimenterFirstName").unwrap_or_default()),
+            last_name: Some(text(first, "ExperimenterLastName").unwrap_or_default()),
+            ..Default::default()
+        }];
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -2142,6 +2370,7 @@ impl FormatReader for SbigReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -2156,6 +2385,30 @@ impl FormatReader for SbigReader {
         self.meta = None;
         self.compressed = false;
         Ok(())
+    }
+
+    /// Java `initFile` store calls: AcquisitionDate (`MM/dd/yy HH:mm:ss`),
+    /// PhysicalSizeX/Y (`*_pixel_size` mm -> um) and Description (`Note`).
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        let get = |key: &str| meta.series_metadata.get(key);
+        if let Some(MetadataValue::String(date)) = get("AcquisitionDate") {
+            image.acquisition_date = date_tools::format_date(date, "MM/dd/yy HH:mm:ss", None);
+        }
+        let size = |key: &str| match get(key) {
+            Some(MetadataValue::Float(v)) => {
+                crate::common::ome_metadata::get_physical_size(*v, None).map(|(v, _)| v)
+            }
+            _ => None,
+        };
+        image.physical_size_x = size("PhysicalSizeX");
+        image.physical_size_y = size("PhysicalSizeY");
+        if let Some(MetadataValue::String(note)) = get("Description") {
+            image.description = Some(note.clone());
+        }
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -2284,22 +2537,21 @@ impl IpwReader {
         }
     }
 
-    /// Extract an embedded stream to a temp file and run a `TiffReader` op.
+    /// Parse an embedded stream and run a `TiffReader` op.
     fn read_embedded_tiff(
         &self,
         stream_path: &str,
         op: impl FnOnce(&mut crate::tiff::TiffReader) -> Result<Vec<u8>>,
     ) -> Result<Vec<u8>> {
-        let (mut reader, tmp) = self.open_embedded_tiff(stream_path)?;
+        let mut reader = self.open_embedded_tiff(stream_path)?;
         let result = op(&mut reader);
         reader.close().ok();
-        std::fs::remove_file(&tmp).ok();
         result
     }
 
-    /// Extract an embedded stream to a temp file, returning an initialised
-    /// `TiffReader` plus the temp path to clean up.
-    fn open_embedded_tiff(&self, stream_path: &str) -> Result<(crate::tiff::TiffReader, PathBuf)> {
+    /// Java IPWReader: `new TiffParser(poi.getDocumentStream(name))`, parsed
+    /// in memory. Returns an initialised `TiffReader`.
+    fn open_embedded_tiff(&self, stream_path: &str) -> Result<crate::tiff::TiffReader> {
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let mut comp =
             cfb::open(path).map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
@@ -2311,21 +2563,9 @@ impl IpwReader {
         drop(stream);
         drop(comp);
 
-        let tmp = std::env::temp_dir().join(format!(
-            "bioformats_ipw_{}_{}_{}.tif",
-            std::process::id(),
-            std::thread::current().name().unwrap_or("thread"),
-            stream_path.replace(['/', '\\', ' '], "_")
-        ));
-        std::fs::write(&tmp, &data).map_err(BioFormatsError::Io)?;
         let mut reader = crate::tiff::TiffReader::new();
-        match reader.set_id(&tmp) {
-            Ok(()) => Ok((reader, tmp)),
-            Err(e) => {
-                std::fs::remove_file(&tmp).ok();
-                Err(e)
-            }
-        }
+        reader.set_id_from_bytes(Path::new(stream_path), data)?;
+        Ok(reader)
     }
 }
 
@@ -2465,10 +2705,9 @@ impl FormatReader for IpwReader {
 
         // Read first embedded TIFF for X/Y/pixel type.
         let first_stream = self.image_streams[0].clone();
-        let (mut tiff, tmp) = self.open_embedded_tiff(&first_stream)?;
+        let mut tiff = self.open_embedded_tiff(&first_stream)?;
         let first_meta = tiff.metadata().clone();
         tiff.close().ok();
-        std::fs::remove_file(&tmp).ok();
 
         let mut size_z = size_z.unwrap_or(1);
         let mut size_c = size_c.unwrap_or(1).max(1);
@@ -2513,6 +2752,7 @@ impl FormatReader for IpwReader {
             is_little_endian: first_meta.is_little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: first_meta.lookup_table.clone(),
             modulo_z: None,
@@ -2528,6 +2768,29 @@ impl FormatReader for IpwReader {
         self.meta = None;
         self.image_streams.clear();
         Ok(())
+    }
+
+    /// Java `initFile`: ImageDescription from the `ImageInfo` stream and
+    /// AcquisitionDate from its (last) unlabelled `Timestamp` line.
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        if let Some(MetadataValue::String(d)) = meta.series_metadata.get("Image Description") {
+            image.description = Some(d.clone());
+        }
+        if let Some(MetadataValue::String(ts)) = meta.series_metadata.get("Timestamp") {
+            let start = ts
+                .char_indices()
+                .rev()
+                .nth(25)
+                .map_or(0, |(i, _)| i);
+            // Java uses "MM/dd/yyyy HH:mm:ss aa" (HH with AM/PM, a bug: PM is
+            // ignored); corrected to hh.
+            image.acquisition_date =
+                date_tools::format_date(&ts[start..], "MM/dd/yyyy hh:mm:ss aa", Some("."));
+        }
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -3039,8 +3302,14 @@ impl FormatReader for PhotoshopTiffReader {
         tiff_header_contains_first_ifd_tag(header, PHOTOSHOP_IMAGE_SOURCE_DATA)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.layer_names.clear();
         // Mirror Java openPixelTag()/initFile(): parse the layer payload when
@@ -3062,6 +3331,23 @@ impl FormatReader for PhotoshopTiffReader {
         self.metas.clear();
         self.current_series = 0;
         self.inner.close()
+    }
+
+    /// Java `initFile`: image 0 is named "Merged", layer series by layer name.
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        let mut ome = self.inner.ome_metadata()?;
+        for (i, meta) in self.metas.iter().enumerate().skip(1) {
+            ome.populate_pixels(meta, i).ok()?;
+        }
+        if let Some(image) = ome.images.get_mut(0) {
+            image.name = Some("Merged".into());
+        }
+        for (layer, name) in self.layer_names.iter().enumerate() {
+            if let Some(image) = ome.images.get_mut(layer + 1) {
+                image.name = Some(name.clone());
+            }
+        }
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -3467,8 +3753,14 @@ impl FormatReader for NikonReader {
         Self::is_this_type_stream(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
 
         // Java NikonReader has `mergeSubIFDs = true`, so `ifds.get(0)` is the
@@ -4042,7 +4334,8 @@ mod tests {
             matches!(md0.get("ExperimenterLastName"), Some(MetadataValue::String(v)) if v == "Lovelace")
         );
         assert!(
-            matches!(md0.get("CreationDate"), Some(MetadataValue::String(v)) if v == "2024-01-02T03:04:00")
+            // Corrected "HHmmssZ" (Java's "HHmmSSZ" gives 2024-01-02T03:04:00.050).
+            matches!(md0.get("CreationDate"), Some(MetadataValue::String(v)) if v == "2024-01-02T03:04:05")
         );
         assert!(matches!(md0.get("Camera"), Some(MetadataValue::String(v)) if v == "Imacon 949"));
 
@@ -4685,6 +4978,224 @@ mod tests {
             ome.images[0].physical_size_y
         );
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn java_format_date_matches_joda_oracle() {
+        // Expected values from loci.common.DateTools (8.5 oracle jar).
+        let java_format_date = date_tools::format_date;
+        assert_eq!(
+            java_format_date("05-MAR-2009 14:07", "dd-MMM-yyyy HH:mm", None).as_deref(),
+            Some("2009-03-05T14:07:00")
+        );
+        assert_eq!(
+            java_format_date("3/5/09 14:07:33", "MM/dd/yy HH:mm:ss", None).as_deref(),
+            Some("2009-03-05T14:07:33")
+        );
+        assert_eq!(
+            java_format_date("03/05/2009 02:07:33 PM", "MM/dd/yyyy HH:mm:ss aa", None).as_deref(),
+            Some("2009-03-05T02:07:33")
+        );
+        assert_eq!(
+            java_format_date("03/05/2009 2:07:33 PM.123", "MM/dd/yyyy HH:mm:ss aa", Some("."))
+                .as_deref(),
+            Some("2009-03-05T02:07:33.123")
+        );
+        assert_eq!(java_format_date("05-Mar-2009 14:07 junk", "dd-MMM-yyyy HH:mm", None), None);
+        assert_eq!(java_format_date("null 14:07:33", "MM/dd/yy HH:mm:ss", None), None);
+    }
+
+    #[test]
+    fn sbig_projects_date_physical_size_and_note_to_ome() {
+        let root = temp_dir("sbig_ome");
+        let path = root.join("sample.sbig");
+        write_sbig(&path, false);
+        let mut reader = SbigReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.acquisition_date.as_deref(), Some("2026-06-19T12:34:56"));
+        assert_eq!(image.physical_size_x, Some(1.0));
+        assert_eq!(image.physical_size_y, Some(2.0));
+        assert_eq!(image.description.as_deref(), Some("synthetic"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn imacon_projects_series_names_date_and_experimenter_to_ome() {
+        let root = temp_dir("imacon_ome");
+        let path = root.join("sample.fff");
+        write_two_ifd_imacon(&path);
+        let mut reader = ImaconReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 2);
+        assert_eq!(ome.images[0].name.as_deref(), Some("Scan #1"));
+        assert_eq!(ome.images[1].name.as_deref(), Some("Scan #2"));
+        assert_eq!(
+            ome.images[1].acquisition_date.as_deref(),
+            // Corrected "HHmmssZ" (Java's "HHmmSSZ" gives 03:04:00.050).
+            Some("2024-01-02T03:04:05")
+        );
+        assert_eq!(ome.experimenters[0].first_name.as_deref(), Some("Ada"));
+        assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Lovelace"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn l2d_projects_scan_metadata_to_ome_and_keeps_companion_open() {
+        let root = temp_dir("l2d_ome");
+        let l2d = write_l2d_dataset(&root);
+        let scn = root.join("ScanA").join("ScanA.scn");
+        let mut text = fs::read_to_string(&scn).unwrap();
+        text.push_str("ScanDate=2007, 5, 23\n");
+        fs::write(&scn, text).unwrap();
+
+        let mut reader = L2dReader::new();
+        reader.set_id(&l2d).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].name.as_deref(), Some("ScanA"));
+        assert_eq!(ome.images[0].description.as_deref(), Some("synthetic"));
+        // Corrected "yyyy, M, d" (Java's "yyyy, m, d" gives 2007-01-23T00:05:00).
+        assert_eq!(
+            ome.images[0].acquisition_date.as_deref(),
+            Some("2007-05-23T00:00:00")
+        );
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![7, 8, 9, 10, 11, 12]);
+        assert_eq!(
+            reader.reader_id.as_deref(),
+            Some(root.join("ScanA").join("ch2.tif").as_path())
+        );
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![7, 8, 9, 10, 11, 12]);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn biorad_gel_projects_acquisition_date_and_image_area_to_ome() {
+        let root = temp_dir("biorad_gel_ome");
+        let path = root.join("sample.1sc");
+        let anchor = 9000usize;
+        let mut b = vec![0u8; anchor + 8 + 16];
+        b[0] = 0xaf;
+        b[1] = 0xaf;
+        // Chunk at START_OFFSET: code 0x81, length 0, then skip+32 int.
+        b[160..162].copy_from_slice(&0x81u16.to_be_bytes());
+        b[162..164].copy_from_slice(&0u16.to_be_bytes());
+        // baseFP = 168, diff = 352 - 168 = 184, anchor = 168 + (v - 32) + 184.
+        let v = (anchor as i32) - 168 - 184 + 32;
+        b[166..170].copy_from_slice(&v.to_be_bytes());
+        let area = anchor - 8187;
+        let mut p = area;
+        for (text, gap) in [(&b"Scanner\0"[..], 8), (b"x\0", 8), (b"Image Area: (10.0 x 5.0 mm)\0", 0)] {
+            b[p..p + text.len()].copy_from_slice(text);
+            p += text.len() + gap;
+        }
+        b[anchor - 298..anchor - 298 + 17].copy_from_slice(b"05-Mar-2009 14:07");
+        b[anchor..anchor + 2].copy_from_slice(&4u16.to_be_bytes());
+        b[anchor + 2..anchor + 4].copy_from_slice(&2u16.to_be_bytes());
+        b[anchor + 6..anchor + 8].copy_from_slice(&2u16.to_be_bytes());
+        fs::write(&path, &b).unwrap();
+
+        let mut reader = BioRadGelReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (4, 2));
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.acquisition_date.as_deref(), Some("2009-03-05T14:07:00"));
+        assert_eq!(image.physical_size_x, Some(2500.0));
+        assert_eq!(image.physical_size_y, Some(2500.0));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pco_raw_projects_rec_parameters_to_ome() {
+        let root = temp_dir("pcoraw_rec");
+        let image = root.join("sample.pcoraw");
+        write_u8_tiff(&image, &[1, 2, 3, 4], 2, 2);
+        fs::write(
+            root.join("sample.rec"),
+            "Camera serial number: 1234\nExposure / Delay: 20 ms / 0 ms\nComment:\n first\n\n second\nIgnored: after comment\n",
+        )
+        .unwrap();
+        let mut reader = PcoRawReader::new();
+        reader.set_id(&image).unwrap();
+        let md = &reader.metadata().series_metadata;
+        assert!(md.contains_key("Comment"));
+        assert!(!md.contains_key("Ignored"), "Java stops at Comment");
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        // Java appends every later non-empty line, even `key: value` ones.
+        assert_eq!(
+            image.description.as_deref(),
+            Some("first second Ignored: after comment")
+        );
+        assert_eq!(image.planes.len(), 1);
+        assert_eq!(image.planes[0].exposure_time, Some(0.02));
+        assert_eq!(
+            ome.instruments[0].detectors[0].serial_number.as_deref(),
+            Some("1234")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pco_raw_restores_wrapped_strip_offsets_in_files_over_4gib() {
+        let root = temp_dir("pcoraw_4gib");
+        let path = root.join("big.pcoraw");
+        let strip0 = 0xFFFF_FFF0u64;
+        let strip1 = 0x1_0000_1000u64;
+        let mut h = Vec::new();
+        h.extend_from_slice(b"II*\0");
+        h.extend_from_slice(&8u32.to_le_bytes());
+        let entries: [(u16, u16, u32, u32); 8] = [
+            (256, 3, 1, 4),
+            (257, 3, 1, 2),
+            (258, 3, 1, 8),
+            (259, 3, 1, 1),
+            (262, 3, 1, 1),
+            (273, 4, 2, 8 + 2 + 8 * 12 + 4),
+            (278, 3, 1, 1),
+            (279, 4, 2, 8 + 2 + 8 * 12 + 4 + 8),
+        ];
+        h.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, ty, count, value) in entries {
+            h.extend_from_slice(&tag.to_le_bytes());
+            h.extend_from_slice(&ty.to_le_bytes());
+            h.extend_from_slice(&count.to_le_bytes());
+            h.extend_from_slice(&value.to_le_bytes());
+        }
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h.extend_from_slice(&(strip0 as u32).to_le_bytes());
+        h.extend_from_slice(&(strip1 as u32).to_le_bytes());
+        h.extend_from_slice(&4u32.to_le_bytes());
+        h.extend_from_slice(&4u32.to_le_bytes());
+        {
+            use std::io::Write;
+            let mut f = fs::File::create(&path).unwrap();
+            f.write_all(&h).unwrap();
+            f.set_len(strip1 + 4).unwrap();
+            f.seek(SeekFrom::Start(strip0)).unwrap();
+            f.write_all(&[1, 2, 3, 4]).unwrap();
+            f.seek(SeekFrom::Start(strip1)).unwrap();
+            f.write_all(&[5, 6, 7, 8]).unwrap();
+        }
+        let mut reader = PcoRawReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4, 5, 6, 7, 8]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn photoshop_names_merged_image_in_ome() {
+        let root = temp_dir("photoshop_ome_name");
+        let path = root.join("plain.tif");
+        write_u8_tiff(&path, &[1], 1, 1);
+        let mut reader = PhotoshopTiffReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].name.as_deref(), Some("Merged"));
         fs::remove_dir_all(root).unwrap();
     }
 }

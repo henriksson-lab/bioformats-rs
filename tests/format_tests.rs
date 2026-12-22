@@ -712,6 +712,7 @@ fn write_tiny_pcoraw(path: &Path, pixels: &[u8]) {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: std::collections::HashMap::new(),
         lookup_table: None,
         modulo_z: None,
@@ -1259,6 +1260,11 @@ fn ipw_preserves_imageinfo_metadata_lines_like_java() {
         md.get("frames"),
         Some(MetadataValue::String(value)) if value == "1"
     ));
+    // Corrected "hh:mm:ss aa" honours PM (Java's HH pattern gives 01:02:03).
+    assert_eq!(
+        reader.ome_metadata().unwrap().images[0].acquisition_date.as_deref(),
+        Some("2026-06-19T13:02:03")
+    );
 
     let _ = std::fs::remove_file(tiff_path);
     let _ = std::fs::remove_file(path);
@@ -4786,7 +4792,9 @@ fn openlab_raw_reads_java_olrw_header_and_inverts_8bit_pixels() {
     ));
     assert!(matches!(
         meta.series_metadata.get("Timestamp"),
-        Some(MetadataValue::Int(1234))
+        // 1234 s after the epoch, corrected to milliseconds (Java passes the
+        // seconds as milliseconds and gives 1970-01-01T00:00:01).
+        Some(MetadataValue::String(value)) if value == "1970-01-01T00:20:34"
     ));
     assert_eq!(openlab.open_bytes(0).unwrap(), vec![245, 5]);
 
@@ -5094,6 +5102,8 @@ fn tillvision_pst_entrypoint_reads_sidecar_inf_pixels() {
             .metadata()
             .series_metadata
             .get("tillvision.acquisition_datetime_iso8601"),
+        // Corrected first-match over fixed DATE_FORMATS (Java's chained loop
+        // always yields null).
         Some(MetadataValue::String(value)) if value == "2026-05-27T10:11:12"
     ));
     let ome = reader.ome_metadata().expect("TillVision OME metadata");
@@ -5528,6 +5538,7 @@ fn tillvision_vws_reads_native_description_metadata() {
     assert!(matches!(
         meta.series_metadata
             .get("tillvision.acquisition_datetime_iso8601"),
+        // Corrected first-match over fixed DATE_FORMATS (Java yields null).
         Some(MetadataValue::String(value)) if value == "2026-05-26T09:10:11"
     ));
     let ome = reader.ome_metadata().unwrap();
@@ -5566,6 +5577,7 @@ fn tillvision_two_digit_year_metadata_uses_fixed_century_pivot() {
             .metadata()
             .series_metadata
             .get("tillvision.acquisition_datetime_iso8601"),
+        // Corrected first-match over fixed DATE_FORMATS (Java yields null).
         Some(MetadataValue::String(value)) if value == "1999-12-31T23:59:58"
     ));
     assert_eq!(reader.open_bytes(0).unwrap(), vec![42]);
@@ -7654,6 +7666,15 @@ fn watop_reads_java_header_and_raw_int16_pixels() {
         meta.series_metadata.get("Acquisition date"),
         Some(MetadataValue::String(value)) if value == "2024-03-05T09:07"
     ));
+    // Java WATOPReader MetadataStore: formatted date, comment, xSize/sizeX.
+    let ome = reader.ome_metadata().unwrap();
+    assert_eq!(
+        ome.images[0].acquisition_date.as_deref(),
+        Some("2024-03-05T09:07:00")
+    );
+    assert_eq!(ome.images[0].description.as_deref(), Some("synthetic"));
+    assert_eq!(ome.images[0].physical_size_x, Some(1.0));
+    assert_eq!(ome.images[0].physical_size_y, Some(1.0));
     assert_eq!(
         reader.open_bytes(0).unwrap(),
         vec![1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]
@@ -7752,6 +7773,12 @@ fn rhk_requires_header_dimensions_and_crops_real_pixels() {
     reader.set_id(&path).unwrap();
     assert_eq!(reader.metadata().size_x, 3);
     assert_eq!(reader.metadata().size_y, 2);
+    // Java RHKReader MetadataStore: PhysicalSizeX = xScale (um); a negative
+    // yScale is rejected by getPhysicalSizeY; description is set.
+    let ome = reader.ome_metadata().unwrap();
+    assert_eq!(ome.images[0].physical_size_x, Some(1_000_000.0));
+    assert_eq!(ome.images[0].physical_size_y, None);
+    assert_eq!(ome.images[0].description.as_deref(), Some("test description"));
     assert_eq!(
         reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
         vec![2, 0, 3, 0, 5, 0, 6, 0]
@@ -7807,6 +7834,11 @@ fn inr_region_crops_real_pixels() {
         md.get("PhysicalSizeZ"),
         Some(MetadataValue::Float(v)) if (*v - 1.5).abs() < f64::EPSILON
     ));
+    // Java INRReader sets PhysicalSizeX/Y/Z from VX/VY/VZ.
+    let ome = reader.ome_metadata().unwrap();
+    assert_eq!(ome.images[0].physical_size_x, Some(0.25));
+    assert_eq!(ome.images[0].physical_size_y, Some(0.5));
+    assert_eq!(ome.images[0].physical_size_z, Some(1.5));
     assert_eq!(
         reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
         vec![2, 3, 5, 6]
@@ -9169,6 +9201,53 @@ fn hitachi_region_crops_real_pixels_from_declared_header() {
         reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
         vec![2, 3, 5, 6]
     );
+}
+
+#[test]
+fn hitachi_ome_matches_java_populate_ome_metadata() {
+    // HitachiReader.initFile/populateOMEMetadata: ImageName = SampleName,
+    // AcquisitionDate = formatDate(Date + " " + Time, "MM/dd/yyyy HH:mm:ss"),
+    // PhysicalSizeX/Y = PixelSize (nm), plane 0 stage position (reference
+    // frame), microscope model/serial and objective working distance.
+    let dir = isolated_tmp_dir("hitachi_ome");
+    let txt = dir.join("scan.txt");
+    let companion = dir.join("scan.tif");
+    let mut meta = ImageMetadata::default();
+    meta.size_x = 2;
+    meta.size_y = 2;
+    meta.pixel_type = PixelType::Uint8;
+    meta.image_count = 1;
+    ImageWriter::save(&companion, &meta, &[vec![1, 2, 3, 4]]).unwrap();
+    std::fs::write(
+        &txt,
+        "[SemImageFile]\r\nImageName=scan.tif\r\nSampleName=grid\r\nDate=09/30/2010\r\n\
+         Time=14:05:33\r\nPixelSize=12.5\r\nStagePositionX=1000\r\nStagePositionY=2000\r\n\
+         StagePositionZ=3\r\nInstructName=S-4800\r\nSerialNumber=42\r\n\
+         WorkingDistance=8100 um\r\n",
+    )
+    .unwrap();
+
+    let mut reader = bioformats::formats::gpl::sem::HitachiReader::new();
+    reader.set_id(&txt).unwrap();
+    // Pixels are served by the persistent helper for repeated reads.
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
+    let ome = reader.ome_metadata().unwrap();
+    let image = &ome.images[0];
+    assert_eq!(image.name.as_deref(), Some("grid"));
+    assert_eq!(image.acquisition_date.as_deref(), Some("2010-09-30T14:05:33"));
+    assert!((image.physical_size_x.unwrap() - 0.0125).abs() < 1e-12);
+    assert!((image.physical_size_y.unwrap() - 0.0125).abs() < 1e-12);
+    assert_eq!(image.planes[0].position_x, Some(1000.0));
+    assert_eq!(image.planes[0].position_z, Some(3.0));
+    assert_eq!(
+        image.planes[0].position_x_unit.as_deref(),
+        Some("reference frame")
+    );
+    let instrument = &ome.instruments[0];
+    assert_eq!(instrument.microscope_model.as_deref(), Some("S-4800"));
+    assert_eq!(instrument.microscope_serial_number.as_deref(), Some("42"));
+    assert_eq!(instrument.objectives[0].working_distance, Some(8100.0));
 }
 
 #[test]

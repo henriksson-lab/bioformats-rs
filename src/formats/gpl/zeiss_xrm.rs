@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::ole::{cfb_path_without_root, OleFile};
@@ -456,6 +457,7 @@ fn parse_xrm(path: &Path, ole: &mut OleFile) -> Result<(ImageMetadata, BTreeMap<
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: metadata,
         lookup_table: None,
         modulo_z: Some(crate::common::metadata::ModuloAnnotation {
@@ -918,25 +920,29 @@ fn add_derived_xrm_metadata(
 
     if let Some(datestamps) = datestamps {
         if let Some(first) = datestamps.first() {
-            if let Some(iso) = xrm_datestamp_iso(first) {
+            // Java: firstTimestamp = DateTools.getTime(datestamps[0], DATESTAMP);
+            // AcquisitionDate = DateTools.formatDate(datestamps[0], DATESTAMP).
+            let first_timestamp = date_tools::get_time(first, XRM_DATESTAMP, None);
+            if let Some(iso) = date_tools::format_date(first, XRM_DATESTAMP, None) {
                 metadata.insert(
                     "xrm.acquisition_datetime_iso8601".into(),
                     MetadataValue::String(iso),
                 );
             }
-            if let Some(first_ms) = xrm_datestamp_millis(first) {
-                for (plane, stamp) in datestamps.iter().enumerate().take(image_count as usize) {
-                    if let Some(ms) = xrm_datestamp_millis(stamp) {
-                        metadata.insert(
-                            format!("plane.{plane}.delta_t"),
-                            MetadataValue::Float((ms - first_ms) / 1000.0),
-                        );
-                    }
-                }
+            for (plane, stamp) in datestamps.iter().enumerate().take(image_count as usize) {
+                let delta = date_tools::get_time(stamp, XRM_DATESTAMP, None) - first_timestamp;
+                metadata.insert(
+                    format!("plane.{plane}.delta_t"),
+                    MetadataValue::Float(delta as f64 / 1000.0),
+                );
             }
         }
     }
 }
+
+/// Java `ZeissXRMReader.DATESTAMP` is "mm/dd/yyyy HH:mm:ss.SSS" (mm =
+/// minutes, a bug: the month is lost); corrected to MM.
+const XRM_DATESTAMP: &str = "MM/dd/yyyy HH:mm:ss.SSS";
 
 fn xrm_path(prefix: &str, leaf: &str) -> String {
     format!("{prefix}{leaf}")
@@ -1038,80 +1044,6 @@ fn add_xrm_metadata_list_value(
 
 fn format_xrm_double(value: f64) -> String {
     format!("{value:.02}")
-}
-
-fn xrm_datestamp_millis(value: &str) -> Option<f64> {
-    let parts = parse_xrm_datestamp(value)?;
-    let days = days_from_civil(parts.year, parts.month, parts.day);
-    Some(
-        (days * 86_400_000
-            + parts.hour * 3_600_000
-            + parts.minute * 60_000
-            + parts.second * 1000
-            + parts.millis) as f64,
-    )
-}
-
-fn xrm_datestamp_iso(value: &str) -> Option<String> {
-    let parts = parse_xrm_datestamp(value)?;
-    Some(format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}",
-        parts.year, parts.month, parts.day, parts.hour, parts.minute, parts.second, parts.millis
-    ))
-}
-
-struct XrmDatestampParts {
-    year: i64,
-    month: i64,
-    day: i64,
-    hour: i64,
-    minute: i64,
-    second: i64,
-    millis: i64,
-}
-
-fn parse_xrm_datestamp(value: &str) -> Option<XrmDatestampParts> {
-    let (date, time) = value.split_once(' ')?;
-    let mut date_parts = date.split('/');
-    let month: i64 = date_parts.next()?.parse().ok()?;
-    let day: i64 = date_parts.next()?.parse().ok()?;
-    let year: i64 = date_parts.next()?.parse().ok()?;
-    let mut time_parts = time.split(':');
-    let hour: i64 = time_parts.next()?.parse().ok()?;
-    let minute: i64 = time_parts.next()?.parse().ok()?;
-    let seconds = time_parts.next()?;
-    let (second, millis) = seconds
-        .split_once('.')
-        .map_or((seconds, "0"), |(s, ms)| (s, ms));
-    let second: i64 = second.parse().ok()?;
-    let millis: i64 = millis.get(..3.min(millis.len()))?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || !(0..=23).contains(&hour)
-        || !(0..=59).contains(&minute)
-        || !(0..=60).contains(&second)
-    {
-        return None;
-    }
-    Some(XrmDatestampParts {
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        millis,
-    })
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let mp = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
 }
 
 fn xrm_pixel_type(data_type: i32) -> Result<(PixelType, &'static str)> {
@@ -1419,7 +1351,7 @@ mod tests {
             write_date_array(
                 &mut comp,
                 "/ImageInfo/Date",
-                &["01/02/2024 03:04:05.006", "01/02/2024 03:04:06.256"],
+                &["05/02/2024 03:04:05.006", "05/02/2024 03:04:06.256"],
             );
             write_stream(&mut comp, "/Selection/SelectedImages", &[1]);
             write_stream(&mut comp, "/ImageData/Image1", &[1, 2, 3, 4]);
@@ -1487,7 +1419,8 @@ mod tests {
         let ome = reader.ome_metadata().unwrap();
         assert_eq!(
             ome.images[0].acquisition_date.as_deref(),
-            Some("2024-01-02T03:04:05.006")
+            // Corrected MM (Java's "mm/dd/yyyy" pattern loses the month).
+            Some("2024-05-02T03:04:05.006")
         );
         assert_eq!(ome.images[0].physical_size_x, Some(0.5));
         assert_eq!(ome.images[0].planes.len(), 2);

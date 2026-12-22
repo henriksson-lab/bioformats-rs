@@ -977,6 +977,7 @@ impl FormatReader for NrrdReader {
             is_little_endian: hdr.endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata,
             lookup_table: None,
             modulo_z: None,

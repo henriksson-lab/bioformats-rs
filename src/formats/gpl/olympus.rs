@@ -872,7 +872,7 @@ impl Fv1000Reader {
         // back to the TIFF depth when ValidBitCounts is absent.
         if let Some(first) = tiffs.first() {
             if let Ok(bytes) = self.source.read_bytes(first) {
-                if let Some(tm) = probe_tiff(&bytes) {
+                if let Some(tm) = probe_tiff(first, bytes) {
                     pixel_type = tm.0;
                     is_little_endian = tm.1;
                     is_rgb = tm.2;
@@ -887,7 +887,7 @@ impl Fv1000Reader {
         if size_x == 0 || size_y == 0 {
             if let Some(first) = tiffs.first() {
                 if let Ok(bytes) = self.source.read_bytes(first) {
-                    if let Some((_, _, _, _, w, h)) = probe_tiff_dims(&bytes) {
+                    if let Some((_, _, _, _, w, h)) = probe_tiff_dims(first, bytes) {
                         if size_x == 0 {
                             size_x = w;
                         }
@@ -938,6 +938,7 @@ impl Fv1000Reader {
             is_little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: first_lut,
             modulo_z: None,
@@ -1007,30 +1008,22 @@ impl Fv1000Reader {
                 reader.open_bytes(image as u32)
             }
             FileSource::Oib { .. } => {
-                // Read the embedded TIFF into a temp file, then parse it. The
-                // TiffReader requires a path; OIB embeds full TIFF streams.
+                // Java FV1000Reader.openBytes: `new TiffParser(getFile(name))`
+                // over the POI document stream, parsed in memory.
                 let bytes = match self.source.read_bytes(&tiff_name) {
                     Ok(bytes) => bytes,
                     Err(_) => return fv1000_blank_plane(meta),
                 };
-                let mut tmp = std::env::temp_dir();
-                tmp.push(format!(
-                    "bioformats_oib_{}_{}_{}.tif",
-                    std::process::id(),
-                    plane_index,
-                    rand_suffix(&bytes)
-                ));
-                std::fs::write(&tmp, &bytes).map_err(BioFormatsError::Io)?;
                 let mut reader = TiffReader::new();
-                let r = reader.set_id(&tmp).and_then(|_| {
-                    let inner = reader.metadata().image_count.max(1);
-                    if image as u32 >= inner {
-                        return fv1000_blank_plane(meta);
-                    }
-                    reader.open_bytes(image as u32)
-                });
-                let _ = std::fs::remove_file(&tmp);
-                r
+                reader
+                    .set_id_from_bytes(Path::new(&tiff_name), bytes)
+                    .and_then(|_| {
+                        let inner = reader.metadata().image_count.max(1);
+                        if image as u32 >= inner {
+                            return fv1000_blank_plane(meta);
+                        }
+                        reader.open_bytes(image as u32)
+                    })
             }
         }
     }
@@ -1181,12 +1174,10 @@ fn find_oif_for_entry(path: &Path) -> Option<PathBuf> {
 }
 
 /// Probe a TIFF held in memory: returns (pixel_type, little_endian, rgb, bits).
-fn probe_tiff(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16)> {
-    let mut tmp = std::env::temp_dir();
-    tmp.push(format!("bioformats_oib_probe_{}_{}.tif", std::process::id(), rand_suffix(bytes)));
-    std::fs::write(&tmp, bytes).ok()?;
+/// Java parses `getFile(name)` (a POI or disk stream) with a TiffParser.
+fn probe_tiff(name: &str, bytes: Vec<u8>) -> Option<(PixelType, bool, bool, u16)> {
     let mut r = TiffReader::new();
-    let res = r.set_id(&tmp).ok().map(|_| {
+    r.set_id_from_bytes(Path::new(name), bytes).ok().map(|_| {
         let tm = r.metadata();
         (
             tm.pixel_type,
@@ -1194,18 +1185,13 @@ fn probe_tiff(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16)> {
             tm.is_rgb,
             tm.bits_per_pixel,
         )
-    });
-    let _ = std::fs::remove_file(&tmp);
-    res
+    })
 }
 
 /// Probe a TIFF for dimensions only: (pt, le, rgb, bits, width, height).
-fn probe_tiff_dims(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16, u32, u32)> {
-    let mut tmp = std::env::temp_dir();
-    tmp.push(format!("bioformats_oib_dims_{}_{}.tif", std::process::id(), rand_suffix(bytes)));
-    std::fs::write(&tmp, bytes).ok()?;
+fn probe_tiff_dims(name: &str, bytes: Vec<u8>) -> Option<(PixelType, bool, bool, u16, u32, u32)> {
     let mut r = TiffReader::new();
-    let res = r.set_id(&tmp).ok().map(|_| {
+    r.set_id_from_bytes(Path::new(name), bytes).ok().map(|_| {
         let tm = r.metadata();
         (
             tm.pixel_type,
@@ -1215,19 +1201,7 @@ fn probe_tiff_dims(bytes: &[u8]) -> Option<(PixelType, bool, bool, u16, u32, u32
             tm.size_x,
             tm.size_y,
         )
-    });
-    let _ = std::fs::remove_file(&tmp);
-    res
-}
-
-/// Unique temp-file suffix for the OIB stream -> `TiffReader` path adapter
-/// (Java parses the POI document stream in memory). A per-process counter keeps
-/// concurrent readers (other threads, other OIB files) from overwriting or
-/// deleting each other's temp TIFFs; a content hash did not, because the TIFF
-/// streams of one OIB usually share identical headers and lengths.
-fn rand_suffix(_bytes: &[u8]) -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    })
 }
 
 fn fv1000_plane_channel(meta: &ImageMetadata, plane_index: u32) -> u32 {
@@ -2601,10 +2575,10 @@ mod tests {
     }
 
     #[test]
-    fn oib_concurrent_readers_do_not_share_temp_tiffs() {
-        // The OIB stream -> TiffReader adapter writes each plane to a temp
-        // file. Names keyed only by (pid, plane) let concurrent readers clobber
-        // and delete each other's files.
+    fn oib_concurrent_readers_read_identical_planes() {
+        // OIB TIFF streams are parsed in memory (`set_id_from_bytes`, Java's
+        // TiffParser over the POI stream). Concurrent readers must not share
+        // any per-plane state; this guarded against the former temp files.
         let oib = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("testdata/oib/cry11_colocalization.oib");
         if !oib.exists() {

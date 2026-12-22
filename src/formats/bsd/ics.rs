@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -389,6 +390,15 @@ const OTHER_KEYS: &[&[&str]] = &[
     &[r"source"],
 ];
 
+/// Java `ICSReader.DATE_FORMATS`.
+const DATE_FORMATS: [&str; 5] = [
+    "EEEE, MMMM dd, yyyy HH:mm:ss",
+    "EEE dd MMMM yyyy HH:mm:ss",
+    "EEE MMM dd HH:mm:ss yyyy",
+    "EE dd MMM yyyy HH:mm:ss z",
+    "HH:mm:ss dd\\MM\\yy",
+];
+
 #[derive(Debug, Default)]
 struct IcsHeader {
     version: f32,
@@ -408,6 +418,8 @@ struct IcsHeader {
     invert_y: bool,
     /// Image name (from the `filename` header token, basename only).
     image_name: Option<String>,
+    /// Java `date`: history date formatted with `DATE_FORMATS`.
+    date: Option<String>,
     /// Per-axis physical scales (from `parameter scale`); NaN where unparsable.
     scales: Vec<f64>,
     /// Per-axis units (from `parameter units`), aligned with `scales`.
@@ -598,12 +610,13 @@ impl IcsHeader {
                 if lower == "history software" && value.contains("SVI") {
                     // ICS files written by SVI Huygens are inverted on the Y axis
                     hdr.invert_y = true;
-                } else if lower == "history date"
-                    || lower == "history created on"
-                    || lower == "history creation date"
-                {
-                    // Java formats these with DateTools.formatDate(DATE_FORMATS);
-                    // the acquisition date is not populated here.
+                } else if lower == "history date" || lower == "history created on" {
+                    if value.find(' ').is_some_and(|i| i > 0) {
+                        let date = &value[..value.rfind(' ').unwrap_or(0)];
+                        hdr.date = date_tools::format_date_formats(date, &DATE_FORMATS, None);
+                    }
+                } else if lower == "history creation date" {
+                    hdr.date = date_tools::format_date_formats(&value, &DATE_FORMATS, None);
                 } else if lower == "history type" {
                     // HACK - support for Gray Institute at Oxford's ICS lifetime data
                     if value.eq_ignore_ascii_case("time resolved")
@@ -1207,6 +1220,7 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
         is_little_endian: little_endian,
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -1727,6 +1741,10 @@ impl FormatReader for IcsReader {
         {
             let img = ome.images.get_mut(0)?;
             img.name = hdr.image_name.clone();
+            // Java: if (date != null) store.setImageAcquisitionDate(new Timestamp(date), 0);
+            if let Some(date) = &hdr.date {
+                img.acquisition_date = Some(date.clone());
+            }
             img.description = hdr.description.clone();
             if img.planes.is_empty() {
                 for t in 0..meta.size_t.max(1) {

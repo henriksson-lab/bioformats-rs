@@ -100,7 +100,9 @@ impl FormatReader for JpegReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let (meta, pixels) = load_jpeg(path)?;
+        let (mut meta, pixels) = load_jpeg(path)?;
+        // ImageIOReader.initFile (DefaultJPEGReader): m.falseColor = false
+        meta.false_color = false;
         self.path = Some(path.to_path_buf());
         self.meta = Some(meta);
         self.pixels = Some(pixels);

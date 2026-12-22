@@ -311,13 +311,17 @@ impl PyramidTiffReader {
                         == Some(1)
             })
             .collect();
-        let series: Vec<_> = self
+        let mut series: Vec<_> = self
             .inner
             .series_list()
             .iter()
             .filter(|series| !self.thumbnail_ifds.contains(&series.ifd_indices[0]))
             .cloned()
             .collect();
+        // PyramidTiffReader.initStandardMetadata: ms.falseColor = false.
+        for s in &mut series {
+            s.metadata.false_color = false;
+        }
         if series.len() <= 1 {
             self.inner.replace_series(series);
             // Single IFD (or empty): nothing to regroup; resolutionCount stays 1.
@@ -602,10 +606,16 @@ impl FormatReader for SvsReader {
         Self::is_this_type_from_bytes(_header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
         self.inner.set_no_subresolutions(true);
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         // Aperio SVS stores its pyramid as the main IFD chain (differently
         // sized IFDs). TiffReader splits these into separate series by default;
@@ -620,6 +630,10 @@ impl FormatReader for SvsReader {
             self.inner.regroup_as_svs_pyramid()?;
         }
         self.parse_aperio_metadata();
+        // SVSReader.initStandardMetadata: ms.falseColor = false for every series.
+        for s in self.inner.series_list_mut() {
+            s.metadata.false_color = false;
+        }
         self.rebuild_public_series()
     }
 

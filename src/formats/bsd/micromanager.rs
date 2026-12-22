@@ -598,6 +598,7 @@ fn parse_position(meta_path: &Path) -> Result<Position> {
         is_little_endian,
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata: meta_map,
         lookup_table: None,
         modulo_z: None,

@@ -1613,6 +1613,7 @@ impl FormatReader for GatanReader {
             is_little_endian: le,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -2278,70 +2279,9 @@ fn parse_dm2_extra_tags(s: &mut Be<'_>, meta: &mut HashMap<String, MetadataValue
     }
 }
 
-// GatanDM2Reader tries US date order first, then day/month, with either
-// 24-hour time or a separate AM/PM suffix. Retain the local wall clock.
-fn dm2_acquisition_date(date: &str, time: &str) -> Option<String> {
-    let (a, rest) = date.trim().split_once('/')?;
-    let (b, raw_year) = rest.split_once('/')?;
-    let (mut month, mut day) = (a.parse::<u32>().ok()?, b.parse::<u32>().ok()?);
-    if month > 12 {
-        std::mem::swap(&mut month, &mut day);
-    }
-    let leap = |y: u32| y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
-    let mut year = raw_year.parse::<u32>().ok()?;
-    match raw_year.len() {
-        1 | 2 => {
-            // SimpleDateFormat's two-digit window begins 80 years ago.
-            let mut days = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .ok()?
-                .as_secs()
-                / 86400;
-            let mut now = 1970;
-            while let Some(left) = days.checked_sub(365 + u64::from(leap(now))) {
-                now += 1;
-                days = left;
-            }
-            let first = now - 80;
-            year += first / 100 * 100;
-            if year < first {
-                year += 100;
-            }
-        }
-        4 if year != 0 => {}
-        _ => return None,
-    }
-    let max_day = match month {
-        2 if leap(year) => 29,
-        2 => 28,
-        4 | 6 | 9 | 11 => 30,
-        1..=12 => 31,
-        _ => return None,
-    };
-    let mut parts = time.split_whitespace();
-    let (hour, rest) = parts.next()?.split_once(':')?;
-    let (minute, second) = rest.split_once(':')?;
-    let mut hour = hour.parse::<u32>().ok()?;
-    let minute = minute.parse::<u32>().ok()?;
-    let second = second.parse::<u32>().ok()?;
-    if let Some(period) = parts.next() {
-        if !(1..=12).contains(&hour) || parts.next().is_some() {
-            return None;
-        }
-        hour %= 12;
-        if period.eq_ignore_ascii_case("PM") {
-            hour += 12;
-        } else if !period.eq_ignore_ascii_case("AM") {
-            return None;
-        }
-    }
-    if !(1..=max_day).contains(&day) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
-}
+/// Java GatanDM2Reader: `DateTools.formatDate(date + " " + time, format)`.
+const DM2_DATE_FORMATS: [&str; 4] =
+    ["M/d/yy h:mm:ss a", "d/M/yy h:mm:ss a", "M/d/yy H:mm:ss", "d/M/yy H:mm:ss"];
 
 pub struct GatanDm2Reader {
     level: MetadataLevel,
@@ -2454,6 +2394,7 @@ impl FormatReader for GatanDm2Reader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -2567,7 +2508,20 @@ impl FormatReader for GatanDm2Reader {
             .map(str::to_owned)
             .or_else(|| self.path.as_ref()?.file_name()?.to_str().map(str::to_owned));
         if let (Some(date), Some(time)) = (text("Acquisition Date"), text("Acquisition Time")) {
-            image.acquisition_date = dm2_acquisition_date(date, time);
+            // Java passes the raw date, so a one-digit year ("5/14/7") is read
+            // literally by Joda's "yy" as year 0007 (a bug); the year is
+            // zero-padded to two digits so the two-digit-year pivot applies.
+            let date = match date.trim().rsplit_once('/') {
+                Some((month_day, year)) if year.len() == 1 && year.bytes().all(|b| b.is_ascii_digit()) => {
+                    format!("{month_day}/0{year}")
+                }
+                _ => date.to_string(),
+            };
+            image.acquisition_date = crate::common::date_tools::format_date_formats(
+                &format!("{date} {time}"),
+                &DM2_DATE_FORMATS,
+                None,
+            );
         }
         let mut instrument = OmeInstrument {
             id: Some(create_lsid("Instrument", &[0])),
@@ -2794,6 +2748,7 @@ mod tests {
         });
         reader.set_id(file.path()).unwrap();
         assert!(reader.metadata().series_metadata.is_empty());
+        assert!(!reader.metadata().false_color);
     }
 
     #[test]
@@ -2881,7 +2836,8 @@ mod tests {
                 );
                 let ome = reader.ome_metadata().unwrap();
                 if level == MetadataLevel::Minimal {
-                    assert_eq!(reader.metadata().series_metadata.capacity(), 0);
+                    assert!(reader.metadata().series_metadata.is_empty());
+                    assert!(!reader.metadata().false_color);
                     assert!(ome.images[0].planes.is_empty());
                 } else {
                     assert_eq!(ome.images[0].planes[1].the_z, 1);
@@ -3489,6 +3445,7 @@ mod tests {
             matches!(reader.metadata().series_metadata.get("Acquisition Date"), Some(MetadataValue::String(raw)) if raw == "5/14/7")
         );
         let ome = reader.ome_metadata().unwrap();
+        // One-digit year padded before parsing (Java would give 0007-05-14).
         assert_eq!(
             ome.images[0].acquisition_date.as_deref(),
             Some("2007-05-14T13:02:03")
@@ -3518,6 +3475,13 @@ mod tests {
         assert_eq!(reader.open_bytes(0).unwrap(), [42]);
         reader.close().unwrap();
         std::fs::remove_file(path).unwrap();
+        let dm2_acquisition_date = |date: &str, time: &str| {
+            crate::common::date_tools::format_date_formats(
+                &format!("{date} {time}"),
+                &DM2_DATE_FORMATS,
+                None,
+            )
+        };
         assert_eq!(
             dm2_acquisition_date("29/2/2000", "12:00:00 AM").as_deref(),
             Some("2000-02-29T00:00:00")
@@ -3593,6 +3557,7 @@ mod tests {
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: HashMap::new(),
                 lookup_table: None,
                 modulo_z: None,

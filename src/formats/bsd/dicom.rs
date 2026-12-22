@@ -566,28 +566,6 @@ fn parse_image_position(value: &str) -> (Option<f64>, Option<f64>, Option<f64>) 
     )
 }
 
-/// Combine Content Date (0008,0023) and Content Time (0008,0033) into an OME
-/// timestamp "yyyy-mm-ddThh:mm:ss", mirroring DicomReader.getTimestamp (which
-/// formats "yyyy.MM.dd HH:mm:ss" from the raw DICOM DA "yyyymmdd" + TM
-/// "hhmmss[.ffffff]"). Returns None when either component is missing/unparseable.
-fn dicom_content_timestamp(date: Option<&str>, time: Option<&str>) -> Option<String> {
-    let date = date?.trim();
-    let time = time?.trim();
-    if date.len() < 8 || time.len() < 6 {
-        return None;
-    }
-    if !date.as_bytes()[..8].iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    let (y, mo, d) = (&date[0..4], &date[4..6], &date[6..8]);
-    let time_digits: String = time.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if time_digits.len() < 6 {
-        return None;
-    }
-    let (h, mi, s) = (&time_digits[0..2], &time_digits[2..4], &time_digits[4..6]);
-    Some(format!("{y}-{mo}-{d}T{h}:{mi}:{s}"))
-}
-
 /// Scan a sequence (SQ) value blob for the first occurrence of a nested data
 /// element with the given group/element, returning its trimmed string value.
 /// Used to read Optical Path Description (0048,0107) out of the Optical Path
@@ -2250,6 +2228,7 @@ fn build_metadata(a: &DicomAttrs) -> Result<ImageMetadata> {
         is_little_endian: a.little_endian,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: a
             .extra
             .iter()
@@ -2265,6 +2244,7 @@ fn build_metadata(a: &DicomAttrs) -> Result<ImageMetadata> {
         modulo_t: None,
     };
 
+    meta.false_color = false;
     if !a.transfer_syntax.is_empty() {
         meta.series_metadata.insert(
             "TransferSyntaxUID".into(),
@@ -4392,11 +4372,29 @@ impl FormatReader for DicomReader {
         if self.pixel_size_z.is_some() {
             img.physical_size_z = self.pixel_size_z;
         }
-        // Acquisition date: Content Date (0008,0023) + Content Time (0008,0033),
-        // combined as DicomReader.getTimestamp does.
-        if let Some(stamp) =
-            dicom_content_timestamp(self.content_date.as_deref(), self.content_time.as_deref())
-        {
+        // Acquisition date: DicomReader.getTimestamp() on Content Date
+        // (0008,0023) and Content Time (0008,0033).
+        let mut stamp = None;
+        if let (Some(date), Some(time)) = (&self.content_date, &self.content_time) {
+            stamp = crate::common::date_tools::format_date(
+                &format!("{date} {time}"),
+                "yyyy.MM.dd HH:mm:ss",
+                Some("."),
+            );
+            // Java only accepts the retired ACR-NEMA "yyyy.MM.dd HH:mm:ss" form,
+            // so standard DICOM DA/TM values ("20240115", "131415[.ffffff]")
+            // give null (a bug); corrected by also accepting the standard form,
+            // truncated to whole seconds.
+            if stamp.is_none() {
+                let time = time.split('.').next().unwrap_or(time);
+                stamp = crate::common::date_tools::format_date(
+                    &format!("{date} {time}"),
+                    "yyyyMMdd HHmmss",
+                    None,
+                );
+            }
+        }
+        if let Some(stamp) = stamp.filter(|stamp| !stamp.is_empty()) {
             img.acquisition_date = Some(stamp);
         }
         // Image name + description: Java uses the (0008,0008) ImageType value
@@ -5346,7 +5344,6 @@ mod tests {
         assert!(tags
             .iter()
             .any(|t| t.group == 8 && t.element == 0x81 && t.vr == *b"ST"));
-        assert!(dicom_content_timestamp(Some("123é4567"), Some("000000")).is_none());
     }
 
     #[test]
@@ -6021,19 +6018,20 @@ mod tests {
     }
 
     #[test]
-    fn content_timestamp_combines_date_and_time() {
-        assert_eq!(
-            dicom_content_timestamp(Some("20240115"), Some("131415")),
-            Some("2024-01-15T13:14:15".to_string())
-        );
-        // Fractional-second TM is truncated to whole seconds.
-        assert_eq!(
-            dicom_content_timestamp(Some("20240115"), Some("131415.500000")),
-            Some("2024-01-15T13:14:15".to_string())
-        );
-        // Missing component → no timestamp.
-        assert_eq!(dicom_content_timestamp(None, Some("131415")), None);
-        assert_eq!(dicom_content_timestamp(Some("2024"), Some("13")), None);
+    fn content_timestamp_accepts_standard_da_tm() {
+        // DicomReader.getTimestamp: DateTools.formatDate(date + " " + time,
+        // "yyyy.MM.dd HH:mm:ss", ".") rejects standard DA/TM (Java null); the
+        // corrected fallback parses "yyyyMMdd HHmmss" without the fraction.
+        let stamp = |d: &str, t: &str| {
+            crate::common::date_tools::format_date(&format!("{d} {t}"), "yyyy.MM.dd HH:mm:ss", Some("."))
+                .or_else(|| {
+                    let t = t.split('.').next().unwrap_or(t);
+                    crate::common::date_tools::format_date(&format!("{d} {t}"), "yyyyMMdd HHmmss", None)
+                })
+        };
+        assert_eq!(stamp("20240115", "131415").as_deref(), Some("2024-01-15T13:14:15"));
+        assert_eq!(stamp("20240115", "131415.500000").as_deref(), Some("2024-01-15T13:14:15"));
+        assert_eq!(stamp("2024.01.15", "13:14:15.5").as_deref(), Some("2024-01-15T13:14:15.005"));
     }
 
     #[test]

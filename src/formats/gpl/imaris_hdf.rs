@@ -1238,6 +1238,7 @@ fn parse_ims(path: &Path) -> Result<ImsParse> {
         resolution_count: n_resolutions as u32,
         // Level 0 is the full-resolution primary (Java ms0.thumbnail = false).
         thumbnail: false,
+        false_color: true,
         series_metadata: meta_map,
         lookup_table,
         modulo_z: None,

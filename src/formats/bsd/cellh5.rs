@@ -39,7 +39,8 @@ struct CellH5Series {
 }
 
 pub struct CellH5Reader {
-    path: Option<PathBuf>,
+    /// Open HDF5 handle, kept for the reader's lifetime like Java's `jhdf`.
+    file: Option<hdf5_pure_rust::File>,
     /// One entry per series (multi-position / multi-well, plus segmentation
     /// label-image series), matching CellH5Reader.java parseStructure().
     series: Vec<CellH5Series>,
@@ -49,7 +50,7 @@ pub struct CellH5Reader {
 impl CellH5Reader {
     pub fn new() -> Self {
         CellH5Reader {
-            path: None,
+            file: None,
             series: Vec::new(),
             current_series: 0,
         }
@@ -92,13 +93,7 @@ impl CellH5Reader {
         // Single dataset `[c, t, z, y, x]`; lower-rank datasets drop leading
         // dimensions in the same order dims_from_shape() assumes.
         let ds_path = series.dataset_path.clone();
-        let path = self
-            .path
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?
-            .clone();
-        let file = hdf5_pure_rust::File::open(&path)
-            .map_err(|e| BioFormatsError::Format(format!("HDF5: {e}")))?;
+        let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let ds = file
             .dataset(&ds_path)
             .map_err(|e| BioFormatsError::Format(format!("dataset {ds_path}: {e}")))?;
@@ -610,7 +605,7 @@ fn cellh5_rois(
     rois
 }
 
-fn parse_cellh5(path: &Path) -> Result<Vec<CellH5Series>> {
+fn parse_cellh5(path: &Path) -> Result<(Vec<CellH5Series>, hdf5_pure_rust::File)> {
     let file = hdf5_pure_rust::File::open(path)
         .map_err(|e| BioFormatsError::Format(format!("HDF5 open error: {e}")))?;
 
@@ -710,6 +705,7 @@ fn parse_cellh5(path: &Path) -> Result<Vec<CellH5Series>> {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: sm,
             lookup_table: None,
             modulo_z: None,
@@ -728,7 +724,7 @@ fn parse_cellh5(path: &Path) -> Result<Vec<CellH5Series>> {
         });
     }
 
-    Ok(series_list)
+    Ok((series_list, file))
 }
 
 fn hdf5_group_members(
@@ -1128,15 +1124,15 @@ impl FormatReader for CellH5Reader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let series = parse_cellh5(path)?;
+        let (series, file) = parse_cellh5(path)?;
         self.series = series;
-        self.path = Some(path.to_path_buf());
+        self.file = Some(file);
         self.current_series = 0;
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        self.path = None;
+        self.file = None;
         self.series.clear();
         self.current_series = 0;
         Ok(())
@@ -1310,6 +1306,7 @@ mod writer_tests {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: Default::default(),
             lookup_table: None,
             modulo_z: None,

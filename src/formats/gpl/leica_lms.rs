@@ -692,12 +692,6 @@ fn get_channel_index(filter_setting: &XmlNode) -> i32 {
     channel - 1
 }
 
-/// Mirror of loci.common.DateTools.getMillisFromTicks: Windows FILETIME-style
-/// 100-ns ticks (high/low 32-bit halves) converted to milliseconds.
-fn get_millis_from_ticks(high: i64, low: i64) -> i64 {
-    ((high << 32) | (low & 0xffff_ffff)) / 10000
-}
-
 /// Mirror of LMSMetadataExtractor.getNodes: returns descendants named `name`. If
 /// the root has none directly, it recurses into children returning the first
 /// non-empty match (Java returns null when nothing is found).
@@ -2001,7 +1995,7 @@ impl LmsMetadataExtractor {
         } else {
             i64::from_str_radix(stamp_low.trim(), 16).unwrap_or(0)
         };
-        let milliseconds = get_millis_from_ticks(high, low);
+        let milliseconds = crate::common::date_tools::get_millis_from_ticks(high, low);
         milliseconds as f64 / 1000.0
     }
 
@@ -2019,7 +2013,7 @@ impl LmsMetadataExtractor {
         } else {
             stamp_low.trim().parse::<i64>().unwrap_or(0)
         };
-        let milliseconds = get_millis_from_ticks(high, low);
+        let milliseconds = crate::common::date_tools::get_millis_from_ticks(high, low);
         milliseconds as f64 / 1000.0
     }
 

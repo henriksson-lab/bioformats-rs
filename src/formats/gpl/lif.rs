@@ -2351,7 +2351,15 @@ fn translate_image(dom: &Dom, img: usize) -> Result<SeriesInfo> {
 
     let z_step = acc.z_step;
     let planes = build_planes(&acc, &m);
-    let acquisition_date = acc.acquired_date.filter(|d| *d > 0.0).map(cobol_iso8601);
+    // Java: new Timestamp(DateTools.convertDate((long) (acquiredDate * 1000),
+    // DateTools.COBOL, DateTools.ISO8601_FORMAT, false)) when acquiredDate > 0.
+    let acquisition_date = acc.acquired_date.filter(|d| *d > 0.0).map(|d| {
+        crate::common::date_tools::convert_date(
+            (d * 1000.0) as i64,
+            crate::common::date_tools::COBOL,
+            crate::common::date_tools::ISO8601_FORMAT,
+        )
+    });
 
     // ROI shapes need the series sizeX/sizeY (centre point); convert now that
     // we have the final core dimensions.
@@ -3328,7 +3336,7 @@ fn translate_single_timestamp_hex(timestamp: &str) -> f64 {
     } else {
         i64::from_str_radix(stamp_low.trim(), 16).unwrap_or(0)
     };
-    millis_from_ticks(high, low) as f64 / 1000.0
+    crate::common::date_tools::get_millis_from_ticks(high, low) as f64 / 1000.0
 }
 
 /// Java `translateSingleTimestamp(Element)`: the high/low words are decimal
@@ -3346,50 +3354,7 @@ fn translate_single_timestamp_attrs(attrs: &BTreeMap<String, String>) -> f64 {
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(0);
-    millis_from_ticks(high, low) as f64 / 1000.0
-}
-
-/// Port of `DateTools.getMillisFromTicks`: combine high/low 32-bit words into a
-/// 64-bit Windows FILETIME (100-ns ticks since 1601), convert to Unix millis.
-fn millis_from_ticks(high: i64, low: i64) -> i64 {
-    let ticks = (high << 32) | (low & 0xffff_ffff);
-    ticks / 10_000 - 11_644_473_600_000
-}
-
-/// Convert a COBOL-epoch second value (Java `acquiredDate`) to an ISO-8601
-/// timestamp string. `DateTools.COBOL` is the millisecond offset of the COBOL
-/// epoch (1582-10-15) relative to the Unix epoch; convertDate adds it.
-fn cobol_iso8601(acquired_seconds: f64) -> String {
-    const COBOL_OFFSET_MS: i64 = -12_219_292_800_000;
-    let unix_ms = (acquired_seconds * 1000.0) as i64 + COBOL_OFFSET_MS;
-    format_iso8601(unix_ms)
-}
-
-/// Format Unix milliseconds as an ISO-8601 `YYYY-MM-DDTHH:MM:SS` string (UTC),
-/// matching `DateTools.ISO8601_FORMAT` without milliseconds/zone.
-fn format_iso8601(unix_ms: i64) -> String {
-    let mut secs = unix_ms.div_euclid(1000);
-    let mut days = secs.div_euclid(86_400);
-    secs = secs.rem_euclid(86_400);
-    let hour = secs / 3600;
-    let minute = (secs % 3600) / 60;
-    let second = secs % 60;
-
-    // Civil-from-days (Howard Hinnant's algorithm), days since 1970-01-01.
-    days += 719_468;
-    let era = days.div_euclid(146_097);
-    let doe = days.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { year + 1 } else { year };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
-        year, month, day, hour, minute, second
-    )
+    crate::common::date_tools::get_millis_from_ticks(high, low) as f64 / 1000.0
 }
 
 /// Port of Java `LIFReader.translateROIs` and `translateSingleROIs`. Reads

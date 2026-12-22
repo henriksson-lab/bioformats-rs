@@ -1,6 +1,6 @@
 //! ZIP container reader.
 //!
-//! Detects ZIP files by magic bytes PK\x03\x04. Following the Java `ZipReader`,
+//! Selected by the `.zip` suffix only, like the Java `ZipReader`. Following it,
 //! this wraps an inner auto-detecting `ImageReader` over the archive entries:
 //! all entries are extracted to a temporary directory preserving their safe
 //! relative paths, the "primary" entry is selected (the first one whose name
@@ -158,8 +158,12 @@ impl FormatReader for ZipReader {
         matches!(ext.as_deref(), Some("zip"))
     }
 
-    fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
-        header.len() >= 4 && header[0..4] == [0x50, 0x4B, 0x03, 0x04]
+    fn is_this_type_by_bytes(&self, _header: &[u8]) -> bool {
+        // Java ZipReader does not override isThisType(RandomAccessInputStream),
+        // so only the ".zip" suffix selects it. Claiming every PK header would
+        // extract (and possibly hijack) ZIP-based containers of other formats
+        // such as SlideBook .sldyz before their own readers get a chance.
+        false
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
@@ -424,6 +428,25 @@ impl FormatReader for ZipReader {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn zip_reader_is_selected_by_suffix_not_pk_magic() {
+        // Java ZipReader has no stream isThisType override: a ZIP-based
+        // container with another suffix must not be routed through it.
+        let fixture = ExtractedDir::create().unwrap();
+        let path = fixture.0.join("container.sldyz");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        archive
+            .start_file("inner.fake", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(b"fake").unwrap();
+        archive.finish().unwrap();
+        let header = std::fs::read(&path).unwrap();
+        let reader = ZipReader::new();
+        assert!(!reader.is_this_type_by_bytes(&header));
+        assert!(!reader.is_this_type_by_name(&path));
+        assert!(reader.is_this_type_by_name(Path::new("archive.ZIP")));
+    }
 
     #[test]
     fn zip_collision_fallback_preserves_the_original_entry() {

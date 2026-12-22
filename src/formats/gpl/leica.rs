@@ -18,6 +18,7 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::path::confined_join;
@@ -884,79 +885,49 @@ fn parse_leica_time_metadata(
         "Number of time-stamps".into(),
         MetadataValue::Int(num_stamps as i64),
     );
-    let mut first_seconds = None;
+    let mut timestamps = Vec::with_capacity(num_stamps);
     for j in 0..num_stamps {
-        let stamp = c.read_string(64);
-        insert_string_metadata(meta_map, format!("Timestamp.{j}"), &stamp);
-        let Some(seconds) = leica_timestamp_seconds(&stamp) else {
-            continue;
-        };
-        if first_seconds.is_none() {
-            first_seconds = Some(seconds);
-            if let Some(iso) = leica_timestamp_to_iso8601(&stamp) {
-                meta_map.insert("acquisition_date".into(), MetadataValue::String(iso));
-            }
+        // Java: DateTools.convertDate(DateTools.getTime(getString(64),
+        // DATE_FORMAT, ":"), DateTools.UNIX, DATE_FORMAT + ":SSS"), where
+        // getString strips NULs and trims (DataTools.stripString).
+        let raw = c.read_string(64);
+        // A raw stamp without ":SSS" loses its seconds to the ":" separator, so
+        // Java's getTime returns -1 and stores 1969:12:31,23:59:59:999 (a
+        // bug); corrected by falling back to a parse without the separator.
+        let mut time = date_tools::get_time(raw.trim(), LEICA_DATE_FORMAT, Some(":"));
+        if time == -1 {
+            time = date_tools::get_time(raw.trim(), LEICA_DATE_FORMAT, None);
         }
-        if (j as u32) < image_count {
+        let stamp =
+            date_tools::convert_date(time, date_tools::UNIX, &format!("{LEICA_DATE_FORMAT}:SSS"));
+        insert_string_metadata(meta_map, format!("Timestamp.{j}"), &stamp);
+        timestamps.push(stamp);
+    }
+    // Java initMetadataStore: firstPlane = getTime(timestamps[0], DATE_FORMAT,
+    // ":"); plane DeltaT = (getTime(timestamps[j], DATE_FORMAT, ":") -
+    // firstPlane) / 1000. Java's AcquisitionDate is formatDate(timestamps[0],
+    // DATE_FORMAT) with no separator, so the ":SSS" suffix Java itself
+    // appended always makes it null (a bug); corrected to pass ":" as getTime
+    // does.
+    if let Some(first) = timestamps.first() {
+        let first_plane = date_tools::get_time(first, LEICA_DATE_FORMAT, Some(":"));
+        if let Some(date) = date_tools::format_date(first, LEICA_DATE_FORMAT, Some(":")) {
+            meta_map.insert("acquisition_date".into(), MetadataValue::String(date));
+        }
+        for (j, stamp) in timestamps.iter().enumerate().take(image_count as usize) {
+            let time = date_tools::get_time(stamp, LEICA_DATE_FORMAT, Some(":"));
             insert_float_metadata(
                 meta_map,
                 format!("plane.{j}.delta_t"),
-                (seconds - first_seconds.unwrap()) as f64,
+                (time - first_plane) as f64 / 1000.0,
             );
         }
     }
 }
 
-fn leica_timestamp_to_iso8601(stamp: &str) -> Option<String> {
-    let (year, month, day, hour, minute, second) = parse_leica_timestamp_parts(stamp)?;
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
-}
+/// Java `LeicaReader.DATE_FORMAT`.
+const LEICA_DATE_FORMAT: &str = "yyyy:MM:dd,HH:mm:ss";
 
-fn leica_timestamp_seconds(stamp: &str) -> Option<i64> {
-    let (year, month, day, hour, minute, second) = parse_leica_timestamp_parts(stamp)?;
-    let days = days_from_civil(year, month, day)?;
-    Some(days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second))
-}
-
-fn parse_leica_timestamp_parts(stamp: &str) -> Option<(i32, u32, u32, u32, u32, u32)> {
-    let clean = stamp.trim_matches(char::from(0)).trim();
-    let mut parts = clean.split([',', ':']);
-    let year = parts.next()?.parse::<i32>().ok()?;
-    let month = parts.next()?.parse::<u32>().ok()?;
-    let day = parts.next()?.parse::<u32>().ok()?;
-    let hour = parts.next()?.parse::<u32>().ok()?;
-    let minute = parts.next()?.parse::<u32>().ok()?;
-    let second = parts.next()?.parse::<u32>().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    Some((year, month, day, hour, minute, second))
-}
-
-fn days_from_civil(year: i32, month: u32, day: u32) -> Option<i64> {
-    const DAYS_BEFORE_MONTH: [u32; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
-    let month_index = month.checked_sub(1)? as usize;
-    let mut days = i64::from(day.checked_sub(1)?);
-    days += i64::from(DAYS_BEFORE_MONTH[month_index]);
-    if month > 2 && is_leap_year(year) {
-        days += 1;
-    }
-    for y in 1970..year {
-        days += if is_leap_year(y) { 366 } else { 365 };
-    }
-    Some(days)
-}
-
-fn is_leap_year(year: i32) -> bool {
-    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
-}
 
 /// Locate the .lei file for a given entry path.
 ///
@@ -1471,6 +1442,7 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
             is_little_endian: effective_little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -2789,7 +2761,7 @@ mod tests {
     }
 
     #[test]
-    fn lei_timeinfo_projects_java_acquisition_date_and_plane_delta_t() {
+    fn lei_timeinfo_projects_acquisition_date_and_plane_delta_t() {
         let mut data = Vec::new();
         push_i32(&mut data, 1);
         push_i32(&mut data, 116);
@@ -2797,33 +2769,48 @@ mod tests {
         push_i32(&mut data, 2);
         push_i32(&mut data, 1);
         push_i32(&mut data, 2);
-        push_leica_fixed_utf16_string(&mut data, "2024:01:02,03:04:05", 32);
-        push_leica_fixed_utf16_string(&mut data, "2024:01:02,03:04:08", 32);
+        push_leica_fixed_utf16_string(&mut data, "2024:01:02,03:04:05:123", 32);
+        push_leica_fixed_utf16_string(&mut data, "2024:01:02,03:04:08:500", 32);
 
         let mut meta_map = HashMap::new();
         parse_leica_time_metadata(&data, true, 0, &mut meta_map, 2);
 
-        assert_eq!(
-            meta_map
-                .get("acquisition_date")
-                .map(|v| v.to_string())
-                .as_deref(),
-            Some("2024-01-02T03:04:05")
-        );
+        // Corrected ":" separator (Java's formatDate without it gives null).
+        assert!(matches!(
+            meta_map.get("acquisition_date"),
+            Some(MetadataValue::String(v)) if v == "2024-01-02T03:04:05.123"
+        ));
         assert!(matches!(
             meta_map.get("plane.0.delta_t"),
             Some(MetadataValue::Float(v)) if *v == 0.0
         ));
         assert!(matches!(
             meta_map.get("plane.1.delta_t"),
-            Some(MetadataValue::Float(v)) if *v == 3.0
+            Some(MetadataValue::Float(v)) if *v == 3.377
         ));
         assert_eq!(
             meta_map
                 .get("Timestamp.1")
                 .map(|v| v.to_string())
                 .as_deref(),
-            Some("2024:01:02,03:04:08")
+            Some("2024:01:02,03:04:08:500")
+        );
+
+        // Without milliseconds the ":" separator eats the seconds; the
+        // corrected fallback keeps them (Java gives 1969:12:31,23:59:59:999).
+        let mut data = Vec::new();
+        push_i32(&mut data, 1);
+        push_i32(&mut data, 116);
+        push_i32(&mut data, 116);
+        push_i32(&mut data, 2);
+        push_i32(&mut data, 1);
+        push_i32(&mut data, 1);
+        push_leica_fixed_utf16_string(&mut data, "2024:01:02,03:04:05", 32);
+        let mut meta_map = HashMap::new();
+        parse_leica_time_metadata(&data, true, 0, &mut meta_map, 1);
+        assert_eq!(
+            meta_map.get("Timestamp.0").map(|v| v.to_string()).as_deref(),
+            Some("2024:01:02,03:04:05:000")
         );
     }
 

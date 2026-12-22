@@ -202,6 +202,7 @@ fn fits_series_from_hdu(hdu: FitsHdu) -> Result<FitsSeries> {
             is_little_endian: false, // FITS is big-endian per spec
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: hdu.series_metadata,
             lookup_table: None,
             modulo_z: None,

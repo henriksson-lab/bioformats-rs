@@ -1012,6 +1012,7 @@ fn build_metadata(mut p: FakeParams) -> Result<Vec<ImageMetadata>> {
             is_little_endian: p.little,
             resolution_count: p.resolution_count,
             thumbnail: false,
+            false_color: p.false_color,
             series_metadata: sm,
             lookup_table: None,
             modulo_z: None,
@@ -1047,9 +1048,6 @@ fn build_original_metadata(p: &FakeParams, dim_order_str: &str) -> HashMap<Strin
     );
     if !p.order_certain {
         m.insert("orderCertain".to_string(), MetadataValue::Bool(false));
-    }
-    if p.false_color {
-        m.insert("falseColor".to_string(), MetadataValue::Bool(true));
     }
     if !p.metadata_complete {
         m.insert("metadataComplete".to_string(), MetadataValue::Bool(false));
@@ -1275,7 +1273,16 @@ fn fake_ome_image(
     let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
     let mut image = ome.images.pop().unwrap_or_default();
     image.name = fake_meta_string(meta, "Image name");
-    image.acquisition_date = fake_meta_string(meta, "acquisitionDate");
+    // Java FakeReader.fillAcquisitionDate: only a date that parses with
+    // DateTools.FILENAME_FORMAT is stored, reformatted by formatDate.
+    image.acquisition_date = fake_meta_string(meta, "acquisitionDate")
+        .filter(|date| {
+            crate::common::date_tools::get_time(date, crate::common::date_tools::FILENAME_FORMAT, None)
+                != -1
+        })
+        .and_then(|date| {
+            crate::common::date_tools::format_date(&date, crate::common::date_tools::FILENAME_FORMAT, None)
+        });
     image.physical_size_x = fake_meta_f64(meta, "physicalSizeX").filter(|v| *v > 0.0);
     image.physical_size_y = fake_meta_f64(meta, "physicalSizeY").filter(|v| *v > 0.0);
     image.physical_size_z = fake_meta_f64(meta, "physicalSizeZ").filter(|v| *v > 0.0);

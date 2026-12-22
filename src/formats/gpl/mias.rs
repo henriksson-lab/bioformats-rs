@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::ome_metadata::{
@@ -40,6 +41,7 @@ fn simple_meta(w: u32, h: u32, z: u32, pt: PixelType) -> ImageMetadata {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: HashMap::new(),
         lookup_table: None,
         modulo_z: None,
@@ -379,6 +381,7 @@ impl CellWorxReader {
                 is_little_endian: little_endian,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: md,
                 lookup_table: None,
                 modulo_z: None,
@@ -766,7 +769,8 @@ fn parse_cellworx_well_log_structured(
             "acquisition_date".into(),
             MetadataValue::String(date.clone()),
         );
-        if let Some(iso) = cellworx_date_to_iso8601(&date) {
+        // Java CellWorxReader.DATE_FORMAT.
+        if let Some(iso) = date_tools::format_date(&date, "EEE MMM dd HH:mm:ss yyyy", None) {
             md.insert(
                 "acquisition_datetime_iso8601".into(),
                 MetadataValue::String(iso),
@@ -888,35 +892,6 @@ fn cellworx_channel_index(key: &str) -> Option<usize> {
     let rest = key.strip_prefix("Channel ")?;
     let index = rest.split_whitespace().next()?.parse::<usize>().ok()?;
     index.checked_sub(1)
-}
-
-fn cellworx_date_to_iso8601(value: &str) -> Option<String> {
-    let parts: Vec<&str> = value.split_whitespace().collect();
-    if parts.len() != 5 {
-        return None;
-    }
-    let month = match parts[1] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let day = parts[2].parse::<u32>().ok()?;
-    let time = parts[3];
-    if time.split(':').count() != 3 {
-        return None;
-    }
-    let year = parts[4].parse::<u32>().ok()?;
-    Some(format!("{year:04}-{month:02}-{day:02}T{time}"))
 }
 
 /// Z coordinate of a plane index under an `XYCZT` dimension order.
@@ -1183,7 +1158,12 @@ fn add_cellworx_template_metadata(ome: &mut OmeMetadata, template: Option<&OmeMe
     }
 }
 
-fn mias_well_columns(n_wells: usize, wells: &[MiasWell]) -> u32 {
+fn mias_well_columns(well_columns: u32, n_wells: usize, wells: &[MiasWell]) -> u32 {
+    // Java: the NEO_Results AreaCode value wins; the 96/384/24 guess is only
+    // used when `wellColumns == 0`.
+    if well_columns != 0 {
+        return well_columns;
+    }
     if n_wells == 96 {
         12
     } else if n_wells == 384 {
@@ -1203,7 +1183,7 @@ fn add_mias_spw_metadata(ome: &mut OmeMetadata, reader: &MiasReader) {
         return;
     }
     let n_wells = reader.wells.len();
-    let well_columns = mias_well_columns(n_wells, &reader.wells);
+    let well_columns = mias_well_columns(reader.well_columns, n_wells, &reader.wells);
     let rows = if n_wells as u32 >= well_columns {
         (n_wells as u32) / well_columns
     } else {
@@ -1693,6 +1673,7 @@ fn parse_al3d(data: &mut std::io::BufReader<std::fs::File>) -> Result<Al3dParseR
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -2594,11 +2575,14 @@ pub struct MiasReader {
     parse_masks: bool,
     tiff_reader: crate::tiff::TiffReader,
     tiff_loaded: bool,
+    /// Java `wellColumns`: digits of the NEO_Results "AreaCode" column, or 0.
+    well_columns: u32,
 }
 
 impl MiasReader {
     pub fn new() -> Self {
         MiasReader {
+            well_columns: 0,
             wells: Vec::new(),
             series: Vec::new(),
             current_series: 0,
@@ -2996,18 +2980,16 @@ fn parse_mias_template_file(path: &Path) -> Option<MiasTemplateMetadata> {
             "Objective_ID" => template.objective_model = Some(value.to_string()),
             "Magnification" => template.objective_magnification = parse_f64(value),
             "Date" => date = Some(value.to_string()),
-            "Time" => {
-                let prefix = date.take().unwrap_or_default();
-                template.acquisition_date = Some(format!("{prefix} {value}").trim().to_string());
-            }
+            // Java: date += " " + value (a missing Date reads as "null").
+            "Time" => date = Some(format!("{} {value}", date.as_deref().unwrap_or("null"))),
             "Exposure" => template.exposure_time = parse_f64(value),
             _ if key.starts_with("Mode_") => template.channel_names.push(value.to_string()),
             _ => {}
         }
     }
-    if template.acquisition_date.is_none() {
-        template.acquisition_date = date;
-    }
+    // Java: date = DateTools.formatDate(date, "dd/MM/yyyy HH:mm:ss").
+    template.acquisition_date =
+        date.and_then(|date| date_tools::format_date(&date, "dd/MM/yyyy HH:mm:ss", None));
     Some(template)
 }
 
@@ -3604,6 +3586,73 @@ impl MiasReader {
             .and_then(parse_mias_template_file)
             .unwrap_or_default();
 
+        // Java: resultFile is the last Batchresults/NEO_Results* file (sorted).
+        // "Populate metadata hashtable": key/value lines until the second
+        // "******" line, then a tab-separated table whose AreaCode column sets
+        // wellColumns. Java's addGlobalMeta entries are exposed in every
+        // series' metadata.
+        let mut result_meta: Vec<(String, String)> = Vec::new();
+        self.well_columns = 0;
+        let result_file = self
+            .analysis_files
+            .iter()
+            .filter(|af| af.kind == MiasAnalysisKind::Result)
+            .last()
+            .map(|af| af.filename.clone());
+        if let Some(result_file) = result_file {
+            let analysis_results = std::fs::read(&result_file)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map_err(BioFormatsError::Io)?;
+            let mut cols: Option<Vec<String>> = None;
+            let mut rows: Vec<String> = Vec::new();
+            let mut do_key_value = true;
+            let mut n_star_lines = 0;
+            for line in analysis_results.split('\n') {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with("******") && line.ends_with("******") {
+                    n_star_lines += 1;
+                }
+                if do_key_value {
+                    let n: Vec<&str> = line.split('\t').collect();
+                    let key = n[0].strip_suffix(':').unwrap_or(n[0]);
+                    if n.len() >= 2 {
+                        result_meta.push((key.to_string(), n[1].to_string()));
+                    }
+                } else if cols.is_none() {
+                    cols = Some(line.split('\t').map(str::to_string).collect());
+                } else {
+                    rows.push(line.to_string());
+                }
+                if n_star_lines == 2 {
+                    do_key_value = false;
+                }
+            }
+            if let Some(cols) = &cols {
+                for row in &rows {
+                    let d: Vec<&str> = row.split('\t').collect();
+                    // Java indexes d[col] unchecked; short rows would throw.
+                    for col in 3..cols.len() {
+                        let (Some(d0), Some(d2), Some(v)) = (d.first(), d.get(2), d.get(col))
+                        else {
+                            continue;
+                        };
+                        result_meta.push((
+                            format!("Plate {d0}, Well {d2} {}", cols[col]),
+                            v.to_string(),
+                        ));
+                        if cols[col] == "AreaCode" {
+                            let well_id: String =
+                                v.chars().filter(|c| c.is_ascii_digit()).collect();
+                            self.well_columns = well_id.parse().unwrap_or(self.well_columns);
+                        }
+                    }
+                }
+            }
+        }
+
         // Enumerate well directories under the plate.
         let mut well_dirs: Vec<PathBuf> = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&plate_dir) {
@@ -3770,39 +3819,9 @@ impl MiasReader {
                     w.tiffs.len()
                 )));
             }
-            for tiff in &w.tiffs {
-                self.tiff_reader.set_id(tiff)?;
-                let tm = self.tiff_reader.metadata();
-                let (size_x, size_y, this_pixel_type, this_bits, pages) = (
-                    tm.size_x,
-                    tm.size_y,
-                    tm.pixel_type,
-                    tm.bits_per_pixel,
-                    tm.image_count.max(1),
-                );
-                let _ = self.tiff_reader.close();
-                if size_x != tile_w || size_y != tile_h {
-                    return Err(BioFormatsError::Format(format!(
-                        "MIAS: companion TIFF {} has dimensions {}x{}, expected {tile_w}x{tile_h}",
-                        tiff.display(),
-                        size_x,
-                        size_y
-                    )));
-                }
-                if this_pixel_type != pixel_type || this_bits != bits {
-                    return Err(BioFormatsError::Format(format!(
-                        "MIAS: companion TIFF {} has inconsistent pixel type",
-                        tiff.display()
-                    )));
-                }
-                if pages != 1 {
-                    return Err(BioFormatsError::Format(format!(
-                        "MIAS: companion TIFF {} has {} page(s), expected 1",
-                        tiff.display(),
-                        pages
-                    )));
-                }
-            }
+            // Java opens only tiffs[0][0] at init ("assume that all wells
+            // have the same width, height, and pixel type"); the other TIFFs
+            // are opened lazily in openBytes.
         }
 
         let mut series = Vec::with_capacity(wells.len());
@@ -3824,6 +3843,9 @@ impl MiasReader {
                 "well_number".to_string(),
                 crate::common::metadata::MetadataValue::Int(w.well_number),
             );
+            for (k, v) in &result_meta {
+                meta_map.insert(k.clone(), crate::common::metadata::MetadataValue::String(v.clone()));
+            }
             add_mias_companion_metadata(
                 &mut meta_map,
                 &self.analysis_files,
@@ -3864,6 +3886,7 @@ impl MiasReader {
                 is_little_endian: little_endian,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: meta_map,
                 lookup_table: None,
                 modulo_z: None,
@@ -4001,6 +4024,7 @@ impl FormatReader for MiasReader {
         self.analysis_files.clear();
         self.template_file = None;
         self.plate_name = None;
+        self.well_columns = 0;
         if self.tiff_loaded {
             let _ = self.tiff_reader.close();
             self.tiff_loaded = false;
@@ -5016,6 +5040,65 @@ mod cellworx_log_tests {
             "Java MIASReader overwrites template Carrier/Barcode with the plate directory suffix"
         );
 
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Java reads Batchresults/NEO_Results* (key/value header, then a table
+    /// whose AreaCode column sets wellColumns) and opens only tiffs[0][0] at
+    /// init; an unreadable TIFF in another well must not fail setId.
+    #[test]
+    fn mias_neo_results_area_code_sets_plate_columns_and_tiffs_open_lazily() {
+        let dir = tmp_dir("mias_neo_results");
+        let batch = dir.join("Batchresults");
+        let plate = dir.join("001-Plate");
+        let w1 = plate.join("Well0001");
+        let w14 = plate.join("Well0014");
+        for d in [&batch, &w1, &w14] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            batch.join("NEO_Results.txt"),
+            "Application:\tNeo\n******\nOperator:\tme\n******\n\
+             Plate\tX\tWell\tCount\tAreaCode\n001\tx\t1\t5\tA1\n001\tx\t14\t7\tB12\n",
+        )
+        .unwrap();
+        let tiff = w1.join("mode1_z001_t001.tif");
+        let mut w = crate::tiff::TiffWriter::new();
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 2,
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            pixel_type: PixelType::Uint8,
+            bits_per_pixel: 8,
+            image_count: 1,
+            ..ImageMetadata::default()
+        };
+        crate::common::writer::FormatWriter::set_metadata(&mut w, &meta).unwrap();
+        crate::common::writer::FormatWriter::set_id(&mut w, &tiff).unwrap();
+        crate::common::writer::FormatWriter::save_bytes(&mut w, 0, &[1, 2, 3, 4]).unwrap();
+        crate::common::writer::FormatWriter::close(&mut w).unwrap();
+        std::fs::write(w14.join("mode1_z001_t001.tif"), b"not a tiff").unwrap();
+
+        let mut reader = MiasReader::new();
+        reader.set_id(&tiff).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
+        let md = &reader.metadata().series_metadata;
+        assert!(matches!(md.get("Operator"), Some(MetadataValue::String(v)) if v == "me"));
+        assert!(matches!(
+            md.get("Plate 001, Well 14 Count"),
+            Some(MetadataValue::String(v)) if v == "7"
+        ));
+        let ome = reader.ome_metadata().unwrap();
+        let plate = &ome.plates[0];
+        assert_eq!(plate.columns, 12);
+        // Well0014 -> index 13 -> row 1, column 1 with 12 columns.
+        assert_eq!((plate.wells[1].row, plate.wells[1].column), (1, 1));
+        assert_eq!(ome.images[1].name.as_deref(), Some("Well B2"));
+        reader.set_series(1).unwrap();
+        assert!(reader.open_bytes(0).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

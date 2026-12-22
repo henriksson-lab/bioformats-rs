@@ -919,6 +919,7 @@ fn parse_ome_xml_series_with_base(
                 is_little_endian: !is_big_endian,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: meta_map,
                 lookup_table: None,
                 modulo_z: None,

@@ -361,6 +361,7 @@ mod tests {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: Default::default(),
             lookup_table: None,
             modulo_z: None,

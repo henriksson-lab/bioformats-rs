@@ -1467,6 +1467,7 @@ impl SdtReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,
@@ -2052,6 +2053,7 @@ impl FormatReader for SdtReader {
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: false,
                 series_metadata: meta_map,
                 lookup_table: None,
                 modulo_z: None,
@@ -3831,6 +3833,7 @@ fn liflim_metadata_for_layout(
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata,
         lookup_table: None,
         modulo_z: Some(ModuloAnnotation {
@@ -4022,14 +4025,13 @@ fn liflim_timestamp_millis(meta: &ImageMetadata) -> Vec<(u32, Option<i64>)> {
             stamps.insert(index, None);
             continue;
         };
+        // Java: DateTools.getMillisFromTicks(Long.parseLong(stampWords[0]),
+        // Long.parseLong(stampWords[1])).
         let parsed = hi
-            .parse::<u64>()
+            .parse::<i64>()
             .ok()
-            .zip(lo.parse::<u64>().ok())
-            .map(|(hi, lo)| {
-                let ticks = ((hi as u128) << 32) | lo as u128;
-                (ticks / 10_000) as i64
-            });
+            .zip(lo.parse::<i64>().ok())
+            .map(|(hi, lo)| crate::common::date_tools::get_millis_from_ticks(hi, lo));
         stamps.insert(index, parsed);
     }
     stamps.into_iter().collect()

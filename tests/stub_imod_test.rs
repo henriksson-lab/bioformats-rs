@@ -173,6 +173,11 @@ fn imod_reads_trailing_minx_physical_sizes() {
         md.get("Physical size unit code"),
         Some(MetadataValue::Int(-6))
     ));
+    // Java IMODReader sets PhysicalSizeX/Y/Z in convertUnits(pixSizeUnits).
+    let ome = reader.ome_metadata().unwrap();
+    assert!((ome.images[0].physical_size_x.unwrap() - 0.25).abs() < 1e-6);
+    assert!((ome.images[0].physical_size_y.unwrap() - 0.5).abs() < 1e-6);
+    assert!((ome.images[0].physical_size_z.unwrap() - 1.5).abs() < 1e-6);
 }
 
 #[test]

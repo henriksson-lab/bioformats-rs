@@ -8,6 +8,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::common::codec::decompress_packbits;
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -55,94 +56,105 @@ impl Default for KodakReader {
     }
 }
 
-/// Find the byte offset of `marker` within `data`, starting the search at
-/// `from`. Mirrors the Java `findString` helper (which leaves the pointer at
-/// the start of the marker).
-fn kodak_find(data: &[u8], marker: &[u8], from: usize) -> Option<usize> {
-    if marker.is_empty() || from >= data.len() {
-        return None;
+/// Port of Java `KodakReader.findString`: scan forward from the current
+/// position in 8 KiB blocks and leave the stream at the start of `marker`.
+/// Returns that offset, or `None` (stream at EOF) when the marker is absent.
+fn kodak_find_string<R: Read + Seek>(input: &mut R, marker: &[u8]) -> Result<Option<u64>> {
+    let mut buf = vec![0u8; 8192];
+    let overlap = marker.len();
+    let mut have = 0usize;
+    // Java: in.read(buf, 0, overlap), then search each new block together
+    // with the trailing `overlap` bytes of the previous one.
+    let mut base = input.stream_position()?;
+    loop {
+        let n = input.read(&mut buf[have..])?;
+        if n == 0 {
+            return Ok(None);
+        }
+        have += n;
+        if let Some(i) = buf[..have].windows(overlap).position(|w| w == marker) {
+            let pos = base + i as u64;
+            input.seek(SeekFrom::Start(pos))?;
+            return Ok(Some(pos));
+        }
+        let keep = overlap.saturating_sub(1).min(have);
+        buf.copy_within(have - keep..have, 0);
+        base += (have - keep) as u64;
+        have = keep;
     }
-    data[from..]
-        .windows(marker.len())
-        .position(|w| w == marker)
-        .map(|p| from + p)
 }
 
-fn kodak_read_cstring(data: &[u8], offset: usize) -> Option<String> {
-    if offset >= data.len() {
-        return None;
+/// Java `RandomAccessInputStream.readCString`: bytes up to (not including) the
+/// next NUL, or to EOF; `None` when already at EOF.
+fn kodak_read_cstring<R: Read>(input: &mut R) -> Result<Option<String>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = input.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        if let Some(end) = chunk[..n].iter().position(|&b| b == 0) {
+            out.extend_from_slice(&chunk[..end]);
+            return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
+        }
+        out.extend_from_slice(&chunk[..n]);
     }
-    let end = data[offset..]
-        .iter()
-        .position(|&b| b == 0)
-        .map(|p| offset + p)
-        .unwrap_or(data.len());
-    Some(String::from_utf8_lossy(&data[offset..end]).into_owned())
-}
-
-fn kodak_parse_capture_date(value: &str) -> Option<String> {
-    let (time, date) = value.split_once(" on ")?;
-    let mut parts = date.split('/');
-    let month: u32 = parts.next()?.parse().ok()?;
-    let day: u32 = parts.next()?.parse().ok()?;
-    let year: i32 = parts.next()?.parse().ok()?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(format!("{year:04}-{month:02}-{day:02}T{time}"))
+    Ok((!out.is_empty()).then(|| String::from_utf8_lossy(&out).into_owned()))
 }
 
 fn kodak_first_number(value: &str) -> Option<f64> {
     value.split_whitespace().next()?.parse::<f64>().ok()
 }
 
-fn kodak_add_extra_metadata(data: &[u8], meta: &mut ImageMetadata) {
-    if let Some(pos) = kodak_find(data, b"Image Capture Source", 0) {
-        if let Some(metadata) = kodak_read_cstring(data, pos) {
-            for line in metadata.split('\n') {
-                let Some(index) = line.find(':') else {
-                    continue;
-                };
-                if line.starts_with('#') || line.starts_with('-') {
-                    continue;
-                }
-                let key = line[..index].trim();
-                let value = line[index + 1..].trim();
-                if key.is_empty() {
-                    continue;
-                }
-                meta.series_metadata
-                    .insert(key.to_string(), MetadataValue::String(value.to_string()));
-            }
+fn kodak_add_extra_metadata<R: Read + Seek>(input: &mut R, meta: &mut ImageMetadata) -> Result<()> {
+    input.seek(SeekFrom::Start(0))?;
+    kodak_find_string(input, b"Image Capture Source")?;
+    let Some(metadata) = kodak_read_cstring(input)? else {
+        return Ok(());
+    };
+    for line in metadata.split('\n') {
+        let Some(index) = line.find(':') else {
+            continue;
+        };
+        if line.starts_with('#') || line.starts_with('-') {
+            continue;
         }
+        let key = line[..index].trim();
+        let value = line[index + 1..].trim();
+        if key.is_empty() {
+            continue;
+        }
+        meta.series_metadata
+            .insert(key.to_string(), MetadataValue::String(value.to_string()));
     }
+    Ok(())
 }
 
-fn kodak_add_file_info_metadata(data: &[u8], meta: &mut ImageMetadata) {
+fn kodak_add_file_info_metadata<R: Read + Seek>(
+    input: &mut R,
+    length: u64,
+    meta: &mut ImageMetadata,
+) -> Result<()> {
     const FILEINFO_STRING: &[u8] = b"DLFi";
-    let Some(pos) = kodak_find(data, FILEINFO_STRING, 0) else {
-        return;
+    input.seek(SeekFrom::Start(0))?;
+    let Some(pos) = kodak_find_string(input, FILEINFO_STRING)? else {
+        return Ok(());
     };
-    if data.len().saturating_sub(pos) < FILEINFO_STRING.len() + 20 {
-        return;
+    let tag_length = FILEINFO_STRING.len() as u64;
+    if length - pos < tag_length + 20 {
+        return Ok(());
     }
-    let length_offset = pos + FILEINFO_STRING.len() + 16;
-    let tag_total = i32::from_be_bytes([
-        data[length_offset],
-        data[length_offset + 1],
-        data[length_offset + 2],
-        data[length_offset + 3],
-    ]);
-    let data_length = tag_total - FILEINFO_STRING.len() as i32 - 20;
-    if data_length <= 0 {
-        return;
+    input.seek(SeekFrom::Start(pos + tag_length + 16))?;
+    let mut word = [0u8; 4];
+    input.read_exact(&mut word)?;
+    let data_length = i32::from_be_bytes(word) as i64 - tag_length as i64 - 20;
+    if data_length <= 0 || (length - pos - tag_length - 20) < data_length as u64 {
+        return Ok(());
     }
-    let data_offset = length_offset + 4;
-    let data_length = data_length as usize;
-    if data.len().saturating_sub(data_offset) < data_length {
-        return;
-    }
-    let info = String::from_utf8_lossy(&data[data_offset..data_offset + data_length]);
+    let mut data = vec![0u8; data_length as usize];
+    input.read_exact(&mut data)?;
+    let info = String::from_utf8_lossy(&data);
     let collapsed = info
         .split(['\r', '\n'])
         .filter(|part| !part.is_empty())
@@ -155,47 +167,44 @@ fn kodak_add_file_info_metadata(data: &[u8], meta: &mut ImageMetadata) {
             MetadataValue::String(trimmed.to_string()),
         );
     }
+    Ok(())
 }
 
 fn parse_kodak_bip(path: &Path) -> Result<(ImageMetadata, u64)> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let length = file.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut input = std::io::BufReader::new(file);
 
     const DIMENSIONS_STRING: &[u8] = b"GBiH";
     const PIXELS_STRING: &[u8] = b"BSfD";
 
     // findString(DIMENSIONS_STRING); skipBytes(len + 20); readInt sizeX/sizeY.
-    let dim_pos = kodak_find(&data, DIMENSIONS_STRING, 0).ok_or_else(|| {
+    let dim_pos = kodak_find_string(&mut input, DIMENSIONS_STRING)?.ok_or_else(|| {
         BioFormatsError::UnsupportedFormat("Kodak .bip: dimensions marker not found".into())
     })?;
-    let dim_data = dim_pos + DIMENSIONS_STRING.len() + 20;
-    if dim_data + 8 > data.len() {
+    let dim_data = dim_pos + DIMENSIONS_STRING.len() as u64 + 20;
+    if dim_data + 8 > length {
         return Err(BioFormatsError::Format(
             "Kodak .bip: truncated dimensions block".into(),
         ));
     }
-    let width = u32::from_be_bytes([
-        data[dim_data],
-        data[dim_data + 1],
-        data[dim_data + 2],
-        data[dim_data + 3],
-    ]);
-    let height = u32::from_be_bytes([
-        data[dim_data + 4],
-        data[dim_data + 5],
-        data[dim_data + 6],
-        data[dim_data + 7],
-    ]);
+    input.seek(SeekFrom::Start(dim_data))?;
+    let mut dims = [0u8; 8];
+    input.read_exact(&mut dims)?;
+    let width = u32::from_be_bytes([dims[0], dims[1], dims[2], dims[3]]);
+    let height = u32::from_be_bytes([dims[4], dims[5], dims[6], dims[7]]);
     if width == 0 || height == 0 {
         return Err(BioFormatsError::Format(
             "Kodak .bip: missing image dimensions".into(),
         ));
     }
 
-    // findString(PIXELS_STRING); pixelOffset = filePointer + len + 20.
-    let pix_pos = kodak_find(&data, PIXELS_STRING, 0).ok_or_else(|| {
+    // findString(PIXELS_STRING) continues from just after the dimensions;
+    // pixelOffset = filePointer + len + 20.
+    let pix_pos = kodak_find_string(&mut input, PIXELS_STRING)?.ok_or_else(|| {
         BioFormatsError::UnsupportedFormat("Kodak .bip: pixel marker not found".into())
     })?;
-    let pixel_offset = (pix_pos + PIXELS_STRING.len() + 20) as u64;
+    let pixel_offset = pix_pos + PIXELS_STRING.len() as u64 + 20;
 
     let mut meta = ImageMetadata {
         size_x: width,
@@ -213,14 +222,15 @@ fn parse_kodak_bip(path: &Path) -> Result<(ImageMetadata, u64)> {
         is_little_endian: false, // Kodak .bip is big-endian
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata: HashMap::new(),
         lookup_table: None,
         modulo_z: None,
         modulo_c: None,
         modulo_t: None,
     };
-    kodak_add_extra_metadata(&data, &mut meta);
-    kodak_add_file_info_metadata(&data, &mut meta);
+    kodak_add_extra_metadata(&mut input, &mut meta)?;
+    kodak_add_file_info_metadata(&mut input, length, &mut meta)?;
     Ok((meta, pixel_offset))
 }
 
@@ -325,7 +335,9 @@ impl FormatReader for KodakReader {
         };
 
         if let Some(MetadataValue::String(value)) = meta.series_metadata.get("Capture Time/Date") {
-            img.acquisition_date = kodak_parse_capture_date(value);
+            // Java KodakReader.DATE_FORMAT.
+            img.acquisition_date =
+                date_tools::format_date(value, "HH:mm:ss 'on' MM/dd/yyyy", None);
         }
         if let Some(MetadataValue::String(value)) = meta.series_metadata.get("Exposure Time") {
             if let Some(exposure_time) = kodak_first_number(value) {
@@ -386,7 +398,7 @@ impl FormatReader for KodakReader {
 ///   line 5  — bit depth
 ///   line 6  — sizeX
 ///   line 7  — sizeY
-///   line 10 — acquisition timestamp (`ddd MMM dd HH:mm:ss yyyy`)
+///   line 10 — acquisition timestamp (`EEE MMM dd HH:mm:ss yyyy`)
 ///   line 13 — instrument/microscope model
 pub struct FujiReader {
     /// Absolute path to the `.inf` header (the `currentId` Java settles on).
@@ -478,41 +490,6 @@ fn fuji_physical_size(value: &str) -> Result<Option<f64>> {
     Ok(parsed.is_finite().then_some(parsed).filter(|v| *v > 0.0))
 }
 
-/// Convert a Fuji `ddd MMM dd HH:mm:ss yyyy` timestamp (e.g.
-/// "Wed Jul 25 14:00:00 2007") to ISO-8601, mirroring Java's
-/// `DateTools.formatDate(timestamp, DATE_FORMAT)`. Returns `None` if it cannot
-/// be parsed (Java's formatDate likewise yields null).
-fn fuji_format_date(line: &str) -> Option<String> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    // Expect: <weekday> <month> <day> <HH:mm:ss> <year>
-    if tokens.len() != 5 {
-        return None;
-    }
-    let month = match tokens[1] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let day: u32 = tokens[2].parse().ok()?;
-    let year: i32 = tokens[4].parse().ok()?;
-    let time = tokens[3];
-    let time_parts: Vec<&str> = time.split(':').collect();
-    if time_parts.len() != 3 || time_parts.iter().any(|p| p.parse::<u32>().is_err()) {
-        return None;
-    }
-    Some(format!("{year:04}-{month:02}-{day:02}T{time}"))
-}
-
 /// Port of Java `FujiReader.initFile`: parse the `.inf` header, locate the
 /// `.img` pixels file, and build the core metadata plus OME-side fields.
 fn parse_fuji(inf_file: &Path) -> Result<(ImageMetadata, FujiHeader)> {
@@ -573,9 +550,12 @@ fn parse_fuji(inf_file: &Path) -> Result<(ImageMetadata, FujiHeader)> {
         is_rgb: false,
         is_interleaved: false,
         is_indexed: false,
-        is_little_endian: true,
+        // Java FujiReader never sets littleEndian, so CoreMetadata's default
+        // (false) applies: LAS .img samples are big-endian.
+        is_little_endian: false,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table: None,
         modulo_z: None,
@@ -584,7 +564,10 @@ fn parse_fuji(inf_file: &Path) -> Result<(ImageMetadata, FujiHeader)> {
     };
 
     let image_name = Some(lines[1].to_string());
-    let acquisition_date = fuji_format_date(lines[10].trim());
+    // Java FujiReader.DATE_FORMAT is "ddd MMM dd HH:mm:ss yyyy" (`ddd` is a
+    // numeric day of month, a bug: ctime-style "Wed Jul 25 ..." stamps give
+    // null); corrected to EEE (day-of-week text).
+    let acquisition_date = date_tools::format_date(lines[10], "EEE MMM dd HH:mm:ss yyyy", None);
     let physical_size_x = fuji_physical_size(lines[3])?;
     let physical_size_y = fuji_physical_size(lines[4])?;
     let instrument = Some(lines[13].to_string());
@@ -882,6 +865,7 @@ fn new_pict_meta(
         is_little_endian: false,
         resolution_count: 1,
         thumbnail: false,
+        false_color: false,
         series_metadata,
         lookup_table,
         modulo_z: None,
@@ -1689,6 +1673,27 @@ mod tests {
     }
 
     #[test]
+    fn kodak_pixel_marker_is_searched_after_dimensions_like_java() {
+        // Java findString(PIXELS_STRING) resumes after the GBiH dimensions, so
+        // a stray "BSfD" earlier in the header must not move the pixel offset.
+        // A 9000-byte pad also forces the streamed search across blocks.
+        let path = kodak_tmp("late_pixels");
+        let mut metadata = b"BSfD stray marker\0".to_vec();
+        metadata.extend(std::iter::repeat_n(b'x', 9000));
+        let data = build_kodak_bip(2, 1, &metadata, b"info");
+        std::fs::write(&path, data).unwrap();
+
+        let mut reader = KodakReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 1));
+        assert_eq!(
+            reader.open_bytes(0).unwrap(),
+            [0.5f32.to_be_bytes(), 1.5f32.to_be_bytes()].concat()
+        );
+        std::fs::remove_file(path).ok();
+    }
+
+    #[test]
     fn kodak_hex_ccd_temperature_is_metadata_only_like_java() {
         let path = kodak_tmp("hex_temp");
         let metadata = b"Image Capture Source: Image Station\nCCD Temperature: 0xEB\n\0";
@@ -2321,7 +2326,7 @@ mod tests {
         let inf = dir.join("gel.inf");
         let img = dir.join("gel.img");
 
-        // 16-bit, 3x2 = 6 samples => 12 bytes of little-endian pixel data.
+        // 16-bit, 3x2 = 6 samples => 12 bytes of big-endian pixel data.
         std::fs::write(&inf, fuji_inf("my gel", "10.5", "12.25", 16, 3, 2)).unwrap();
         let pixels: Vec<u8> = (0u8..12).collect();
         std::fs::write(&img, &pixels).unwrap();
@@ -2342,7 +2347,9 @@ mod tests {
         assert_eq!(meta.image_count, 1);
         assert_eq!(meta.pixel_type, PixelType::Uint16);
         assert_eq!(meta.bits_per_pixel, 16);
-        assert!(meta.is_little_endian);
+        // Java leaves CoreMetadata.littleEndian at its false default
+        // (oracle: "Fuji LAS 3000 le=false").
+        assert!(!meta.is_little_endian);
         // addGlobalMetaList("Line", ...) numbering: bare key then "Line #N".
         // MetadataValue has no PartialEq, so compare via its Display form.
         assert_eq!(
@@ -2370,10 +2377,8 @@ mod tests {
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
         assert_eq!(image.name.as_deref(), Some("my gel"));
-        assert_eq!(
-            image.acquisition_date.as_deref(),
-            Some("2007-07-25T14:00:00")
-        );
+        // Corrected "EEE MMM dd ..." (Java's "ddd" pattern gives null).
+        assert_eq!(image.acquisition_date.as_deref(), Some("2007-07-25T14:00:00"));
         assert_eq!(image.physical_size_x, Some(10.5));
         assert_eq!(image.physical_size_y, Some(12.25));
         assert_eq!(image.instrument_ref, Some(0));

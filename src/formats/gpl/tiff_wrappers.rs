@@ -560,6 +560,8 @@ impl NdpiReader {
         }
         for (s, &interleaved) in self.inner.series_list_mut().iter_mut().zip(&flags) {
             s.metadata.is_interleaved = interleaved;
+            // NDPIReader.initStandardMetadata: ms.falseColor = false.
+            s.metadata.false_color = false;
         }
     }
 
@@ -712,8 +714,23 @@ impl NdpiReader {
                     channel.emission_wavelength = Some(wave);
                 }
             }
+            // Series 0: BaseTiffReader.initMetadataStore formats
+            // getImageCreationDate(); i > 0: NDPIReader.initMetadataStore
+            // `DateTools.formatDate(ifd.getIFDTextValue(IFD.DATE_TIME), DATE_FORMATS, ".")`.
+            let acquisition_date = self
+                .inner
+                .ifd(ifd_idx)
+                .and_then(|ifd| ifd.get_str(tag::DATE_TIME))
+                .and_then(|date| {
+                    crate::common::date_tools::format_date_formats(
+                        date,
+                        &crate::tiff::DATE_FORMATS,
+                        Some("."),
+                    )
+                });
             images.push(OmeImage {
                 name: Some(format!("Series {}", i + 1)),
+                acquisition_date,
                 physical_size_x: px,
                 physical_size_y: py,
                 channels: vec![channel],
@@ -1031,6 +1048,10 @@ impl FormatReader for NdpiReader {
         ndpi_has_hamamatsu_tags_in_stream(std::io::Cursor::new(_header))
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
@@ -1055,6 +1076,8 @@ impl FormatReader for NdpiReader {
         let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         self.use_64bit = file_len >= (1u64 << 32);
         self.inner.set_ndpi_64bit(self.use_64bit);
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         // Regroup the flat NDPI IFD chain into a pyramid series (+ macro/map
         // series) and detect sizeZ, mirroring NDPIReader.initStandardMetadata.
@@ -1727,6 +1750,8 @@ impl LeicaScnReader {
         self.build_scn_series(&images);
         for s in self.inner.series_list_mut() {
             s.metadata.is_interleaved = false;
+            // LeicaSCNReader.initCoreMetadata: ms.falseColor = false.
+            s.metadata.false_color = false;
         }
     }
 
@@ -1755,6 +1780,10 @@ impl FormatReader for LeicaScnReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.ome_images.clear();
         self.public_series.clear();
@@ -1763,6 +1792,8 @@ impl FormatReader for LeicaScnReader {
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
         self.inner.set_no_subresolutions(true);
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
         if self.inner.series_count() == 0 {
@@ -2881,6 +2912,10 @@ impl FormatReader for VentanaReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.public_series.clear();
         self.current_public_series = 0;
@@ -2890,8 +2925,14 @@ impl FormatReader for VentanaReader {
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
         self.inner.set_no_subresolutions(true);
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
+        // VentanaReader.initStandardMetadata: ms.falseColor = false.
+        for s in self.inner.series_list_mut() {
+            s.metadata.false_color = false;
+        }
         if self.inner.series_count() > 0 {
             self.rebuild_public_series()?;
             self.build_ome_images();
@@ -4334,7 +4375,8 @@ impl Nd2Handler {
                 self.exposure_time.push(v / 1000.0);
             }
         } else if key == "sDate" {
-            self.date = nikon_nd2_format_date(value);
+            // Java ND2Handler.DATE_FORMAT.
+            self.date = crate::common::date_tools::format_date(value, "dd/MM/yyyy  HH:mm:ss", None);
         } else if key.ends_with("dTimeMSec") {
             // ND2Handler: collect distinct timepoint stamps; the count becomes
             // the "number of timepoints" diagnostic. Java parses as a double and
@@ -4521,37 +4563,6 @@ impl Nd2Handler {
     fn is_dimensions(key: &str) -> bool {
         key.starts_with("Dimensions") || key.starts_with("Abmessungen")
     }
-}
-
-/// Port of `DateTools.formatDate(value, "dd/MM/yyyy  HH:mm:ss")` used by
-/// Java's `ND2Handler` for Nikon Elements `sDate` values.
-fn nikon_nd2_format_date(value: &str) -> Option<String> {
-    let tokens: Vec<&str> = value.split_whitespace().collect();
-    if tokens.len() != 2 {
-        return None;
-    }
-    let date: Vec<&str> = tokens[0].split('/').collect();
-    let time: Vec<&str> = tokens[1].split(':').collect();
-    if date.len() != 3 || time.len() != 3 {
-        return None;
-    }
-    let day: u32 = date[0].parse().ok()?;
-    let month: u32 = date[1].parse().ok()?;
-    let year: u32 = date[2].parse().ok()?;
-    let hour: u32 = time[0].parse().ok()?;
-    let minute: u32 = time[1].parse().ok()?;
-    let second: u32 = time[2].parse().ok()?;
-    if !(1..=31).contains(&day)
-        || !(1..=12).contains(&month)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
 }
 
 /// Mirror of the local branches of `ND2Handler.startElement`: walk the XML tags
@@ -5185,7 +5196,13 @@ impl FormatReader for NikonElementsTiffReader {
         tiff_header_has_nikon_elements_xml_tag(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
         Ok(())
@@ -5316,43 +5333,6 @@ fn parse_simple_ini(
 
 fn parse_f64_option(value: Option<&String>) -> Option<f64> {
     value.and_then(|v| v.trim().parse::<f64>().ok())
-}
-
-fn fei_format_java_date(value: &str) -> Option<String> {
-    let mut parts = value.split_whitespace();
-    let date = parts.next()?;
-    let time = parts.next()?;
-    let am_pm = parts.next()?.to_ascii_uppercase();
-    if parts.next().is_some() {
-        return None;
-    }
-
-    let mut date_parts = date.split('/');
-    let month = date_parts.next()?.parse::<u32>().ok()?;
-    let day = date_parts.next()?.parse::<u32>().ok()?;
-    let year = date_parts.next()?.parse::<u32>().ok()?;
-    if date_parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-
-    let mut time_parts = time.split(':');
-    let mut hour = time_parts.next()?.parse::<u32>().ok()?;
-    let minute = time_parts.next()?.parse::<u32>().ok()?;
-    let second = time_parts.next()?.parse::<u32>().ok()?;
-    if time_parts.next().is_some() || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    match am_pm.as_str() {
-        "AM" if hour == 12 => hour = 0,
-        "AM" => {}
-        "PM" if hour < 12 => hour += 12,
-        "PM" => {}
-        _ => return None,
-    }
-
-    Some(format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-    ))
 }
 
 impl FeiTiffReader {
@@ -5729,7 +5709,11 @@ impl FeiTiffReader {
         let mut image = OmeImage {
             name: self.image_name.clone(),
             description: self.image_description.clone(),
-            acquisition_date: self.date.as_deref().and_then(fei_format_java_date),
+            // Java FEITiffReader.DATE_FORMAT is "MM/dd/yyyy HH:mm:ss a" (HH with
+            // an AM/PM marker, a bug: PM is ignored); corrected to hh.
+            acquisition_date: self.date.as_deref().and_then(|date| {
+                crate::common::date_tools::format_date(date, "MM/dd/yyyy hh:mm:ss a", None)
+            }),
             physical_size_x,
             physical_size_y,
             time_increment: self.time_increment,
@@ -5808,8 +5792,14 @@ impl FormatReader for FeiTiffReader {
         Self::is_this_type_from_bytes(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.reset_state();
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
         Ok(())
@@ -6104,9 +6094,13 @@ impl SisReader {
         let day = read_i16_at(&bytes, base + 14, little).unwrap_or(0);
         let month = read_i16_at(&bytes, base + 16, little).unwrap_or(0) + 1;
         let year = 1900 + read_i16_at(&bytes, base + 18, little).unwrap_or(0);
-        self.acquisition_date = Some(format!(
-            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:00"
-        ));
+        // Java: acquisitionDate = DateTools.formatDate(year + "-" + month + "-" +
+        // day + " " + hour + ":" + minute, "yyyy-M-d H:m").
+        self.acquisition_date = crate::common::date_tools::format_date(
+            &format!("{year}-{month}-{day} {hour}:{minute}"),
+            "yyyy-M-d H:m",
+            None,
+        );
         self.image_name = Some(read_c_string(&bytes, base + 26).trim().to_string());
 
         let entry = base + 60;
@@ -6253,9 +6247,15 @@ impl FormatReader for SisReader {
         Self::is_this_type_from_bytes(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.reset_state();
         self.current_path = Some(path.to_path_buf());
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
         Ok(())
@@ -6786,7 +6786,13 @@ impl FormatReader for NikonTiffReader {
         Self::is_this_type_from_bytes(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.init_standard_metadata();
         Ok(())
@@ -7052,6 +7058,9 @@ fn metamorph_parse_double(v: &str) -> Option<f64> {
 }
 
 impl MetamorphTiffReader {
+    /// Java `MetamorphTiffReader.DATE_FORMAT`.
+    const DATE_FORMAT: &'static str = "yyyyMMdd HH:mm:ss";
+
     pub fn new() -> Self {
         MetamorphTiffReader {
             inner: crate::tiff::TiffReader::new(),
@@ -7334,19 +7343,24 @@ impl MetamorphTiffReader {
             ..Default::default()
         };
 
+        // Java uses DateTools.formatDate(handler.getDate(), ISO8601_FORMAT, "."),
+        // but acquisition-time-local is "yyyyMMdd HH:mm:ss[.SSS]", so Java never
+        // stores a date (a bug); corrected to DATE_FORMAT, which Java already
+        // uses for the same strings when computing deltaT.
         if let Some(date) = &handler.date {
-            // Java formats the Metamorph "yyyyMMdd HH:mm:ss" date to ISO-8601;
-            // store the raw value (downstream OME serialisation is lenient).
-            image.acquisition_date = Some(date.clone());
+            image.acquisition_date = crate::common::date_tools::format_date(
+                date,
+                MetamorphTiffReader::DATE_FORMAT,
+                Some("."),
+            );
         }
 
         // Per-plane Z/C/T, deltaT, exposure, stage X/Y.
-        // start time = first timestamp (Java DateTools.getTime); deltas computed
-        // against it in seconds.
-        let start_date = handler
-            .timestamps
-            .first()
-            .and_then(|t| metamorph_parse_timestamp(t));
+        let mut start_date = 0i64;
+        if let Some(first) = handler.timestamps.first() {
+            start_date =
+                crate::common::date_tools::get_time(first, MetamorphTiffReader::DATE_FORMAT, Some("."));
+        }
 
         let mut img_idx = 0usize;
         for c in 0..effective_size_c {
@@ -7357,10 +7371,13 @@ impl MetamorphTiffReader {
                     the_t: t as u32,
                     ..Default::default()
                 };
-                if let (Some(stamp), Some(start)) = (handler.timestamps.get(t), start_date) {
-                    if let Some(ms) = metamorph_parse_timestamp(stamp) {
-                        plane.delta_t = Some((ms - start) as f64 / 1000.0);
-                    }
+                if let Some(stamp) = handler.timestamps.get(t) {
+                    let ms = crate::common::date_tools::get_time(
+                        stamp,
+                        MetamorphTiffReader::DATE_FORMAT,
+                        Some("."),
+                    );
+                    plane.delta_t = Some((ms - start_date) as f64 / 1000.0);
                 }
                 let mut exposure_index = img_idx;
                 if self.dual_camera && effective_size_c > 0 {
@@ -7428,35 +7445,6 @@ impl MetamorphTiffReader {
     }
 }
 
-/// Parse a Metamorph `"yyyyMMdd HH:mm:ss"` timestamp into epoch milliseconds,
-/// mirroring Java `DateTools.getTime(.., DATE_FORMAT, ".")`. Returns `None` on
-/// malformed input (Java returns a sentinel which propagates as a skipped delta).
-fn metamorph_parse_timestamp(stamp: &str) -> Option<i64> {
-    // Format: "20100101 12:30:45" possibly with a ".fraction" suffix.
-    let stamp = stamp.trim();
-    let (date_part, time_part) = stamp.split_once(' ')?;
-    if date_part.len() < 8 {
-        return None;
-    }
-    let year: i64 = date_part[0..4].parse().ok()?;
-    let month: i64 = date_part[4..6].parse().ok()?;
-    let day: i64 = date_part[6..8].parse().ok()?;
-    let time_main = time_part.split('.').next().unwrap_or(time_part);
-    let mut hms = time_main.split(':');
-    let hour: i64 = hms.next()?.parse().ok()?;
-    let minute: i64 = hms.next()?.parse().ok()?;
-    let second: i64 = hms.next().unwrap_or("0").parse().ok()?;
-
-    // Days since civil epoch (1970-01-01), proleptic Gregorian (Howard Hinnant).
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146097 + doe - 719468;
-    Some(((days * 24 + hour) * 60 + minute) * 60 * 1000 + second * 1000)
-}
-
 /// Stash the computed physical Z size on the series metadata so the OME
 /// projection can recover it (the inner `ImageMetadata` has no direct field).
 fn metamorph_store_physical_z(meta: &mut ImageMetadata, z: Option<f64>) {
@@ -7492,7 +7480,13 @@ impl FormatReader for MetamorphTiffReader {
         Self::is_this_type_from_bytes(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         let handler = self.init_file();
         self.ome_cache = Some(self.build_ome(&handler));
@@ -8125,8 +8119,14 @@ impl FormatReader for ImprovisionTiffReader {
         Self::tiff_header_comment_contains_improvision(header)
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         let comments = self.plane_comments();
         let multiple_files = self.parse_comments(&comments);
@@ -8671,10 +8671,21 @@ impl FluoviewReader {
             }
         }
         if let (Some(date), Some(time)) = (date, time) {
-            vendor.insert(
-                "fluoview.acquisition_date".into(),
-                crate::common::metadata::MetadataValue::String(format!("{} {}", date, time)),
-            );
+            // Java: date = DateTools.formatDate(date.trim(), new String[]
+            // {"dd/MM/yyyy hh:mm:ss a", "MM-dd-yyyy hh:mm:ss", "dd/MM/yyyy H:mm:ss"}, true)
+            // (DateTools ignores the lenient flag). Java's second pattern uses
+            // hh without an AM/PM marker (a bug: 13-23 fail, 12 reads as 00);
+            // corrected to HH.
+            if let Some(date) = crate::common::date_tools::format_date_formats(
+                format!("{} {}", date, time).trim(),
+                &["dd/MM/yyyy hh:mm:ss a", "MM-dd-yyyy HH:mm:ss", "dd/MM/yyyy H:mm:ss"],
+                None,
+            ) {
+                vendor.insert(
+                    "fluoview.acquisition_date".into(),
+                    crate::common::metadata::MetadataValue::String(date),
+                );
+            }
         }
 
         let series = self.inner.series_list_mut();
@@ -8936,7 +8947,13 @@ impl FormatReader for FluoviewReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
         self.enrich_metadata();
         Ok(())
@@ -9283,6 +9300,7 @@ impl MolecularDevicesTiffReader {
                 is_little_endian: little_endian,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata: md,
                 lookup_table: None,
                 modulo_z: None,
@@ -11161,6 +11179,7 @@ mod nikon_elements_tiff_tests {
         assert_eq!(ome.images[0].physical_size_x, Some(1.0));
         assert_eq!(ome.images[0].physical_size_y, Some(2.0));
         assert_eq!(ome.images[0].time_increment, Some(0.25));
+        // Corrected hh pattern honours PM (Java's HH pattern gives 03:04:05).
         assert_eq!(
             ome.images[0].acquisition_date.as_deref(),
             Some("2020-01-02T15:04:05")
@@ -14269,7 +14288,8 @@ mod metamorph_tiff_tests {
 
         // image-name / acquisition-time-local.
         assert_eq!(image.name.as_deref(), Some("MyImage"));
-        assert_eq!(image.acquisition_date.as_deref(), Some("20100101 12:30:45"));
+        // Corrected DATE_FORMAT parse (Java's ISO8601_FORMAT parse gives null).
+        assert_eq!(image.acquisition_date.as_deref(), Some("2010-01-01T12:30:45"));
 
         // spatial-calibration-{x,y} -> physical sizes.
         assert_eq!(image.physical_size_x, Some(0.32));

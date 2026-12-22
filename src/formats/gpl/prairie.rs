@@ -623,6 +623,7 @@ fn parse_prairie_xml(path: &Path) -> Result<PrairieParse> {
             is_little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: sm,
             lookup_table: None,
             modulo_z: None,
@@ -913,29 +914,12 @@ impl FormatReader for PrairieReader {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        // DateTools.formatDate(meta.getDate(), "MM/dd/yyyy h:mm:ss a") adapter.
+        // Java: DateTools.formatDate(meta.getDate(), DATE_FORMAT), with
+        // PrairieReader.DATE_FORMAT = "MM/dd/yyyy h:mm:ss a".
         let date = match first.series_metadata.get("date") {
-            Some(MetadataValue::String(d)) => (|| {
-                let mut parts = d.split_whitespace();
-                let (day, time, ampm) = (parts.next()?, parts.next()?, parts.next());
-                let mut dp = day.split('/');
-                let (mo, da, yr): (u32, u32, u32) =
-                    (dp.next()?.parse().ok()?, dp.next()?.parse().ok()?, dp.next()?.parse().ok()?);
-                let mut tp = time.split(':');
-                let (mut h, mi, se): (u32, u32, u32) =
-                    (tp.next()?.parse().ok()?, tp.next()?.parse().ok()?, tp.next()?.parse().ok()?);
-                match ampm.map(|a| a.to_ascii_uppercase()) {
-                    Some(a) if a == "PM" && h < 12 => h += 12,
-                    Some(a) if a == "AM" && h == 12 => h = 0,
-                    Some(a) if a != "AM" && a != "PM" => return None,
-                    None => return None,
-                    _ => {}
-                }
-                if !(1..=12).contains(&mo) || !(1..=31).contains(&da) || h > 23 || mi > 59 || se > 59 {
-                    return None;
-                }
-                Some(format!("{yr:04}-{mo:02}-{da:02}T{h:02}:{mi:02}:{se:02}"))
-            })(),
+            Some(MetadataValue::String(d)) => {
+                crate::common::date_tools::format_date(d, "MM/dd/yyyy h:mm:ss a", None)
+            }
             _ => None,
         };
         let positive = |key: &str| match first.series_metadata.get(key) {
@@ -1329,6 +1313,7 @@ fn parse_leica_xml(path: &Path) -> Result<(ImageMetadata, Vec<PathBuf>)> {
         is_little_endian: true,
         resolution_count: 1,
         thumbnail: false,
+        false_color: true,
         series_metadata,
         lookup_table: None,
         modulo_z: None,

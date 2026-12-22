@@ -1442,21 +1442,14 @@ fn has_raw_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// First IFD's ImageDescription, as Java wrapper `isThisType` checks read it
+/// (`TiffParser.getFirstIFD().getComment()`): only the first IFD is parsed,
+/// never a full TiffReader open.
 #[cfg(feature = "gpl")]
 fn tiff_image_description(path: &Path) -> Option<String> {
-    let mut reader = crate::tiff::TiffReader::new();
-    reader.set_id(path).ok()?;
-    let description = reader
-        .series_list()
-        .first()?
-        .metadata
-        .series_metadata
-        .get("ImageDescription")?;
-    if let crate::common::metadata::MetadataValue::String(value) = description {
-        Some(value.clone())
-    } else {
-        None
-    }
+    tiff_first_ifd(path)?
+        .get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
+        .map(str::to_string)
 }
 
 fn tiff_first_ifd_has_ome_xml_description(path: &Path) -> bool {
@@ -1476,19 +1469,15 @@ fn tiff_first_ifd_has_ome_xml_description(path: &Path) -> bool {
             || trimmed.contains("<ome:OME "))
 }
 
-/// Read the first IFD's SOFTWARE (tag 305) value from a TIFF, if present.
-/// Reads a generous header window so out-of-line tag values are usually
-/// covered; used to gate the Nikon EZ-C1 wrapper without a full open.
+/// Read the first IFD's SOFTWARE (tag 305) value from a TIFF, if present
+/// (Java `ifd.getIFDTextValue(IFD.SOFTWARE)` on `TiffParser.getFirstIFD()`).
+/// Follows the first-IFD offset wherever it lies in the file: MetaMorph
+/// writes the IFD and its text values after the pixel data.
 #[cfg(feature = "gpl")]
 fn tiff_software_tag(path: &Path) -> Option<String> {
-    let header = peek_header(path, 64 * 1024).ok()?;
-    let cursor = std::io::Cursor::new(header);
-    let mut parser = crate::tiff::parser::TiffParser::new(cursor).ok()?;
-    let offset = parser.first_ifd_offset;
-    let (ifd, _) = parser.read_ifd(offset).ok()?;
-    ifd.get(crate::tiff::ifd::tag::SOFTWARE)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    tiff_first_ifd(path)?
+        .get_str(crate::tiff::ifd::tag::SOFTWARE)
+        .map(str::to_string)
 }
 
 #[cfg(feature = "gpl")]
@@ -1577,7 +1566,9 @@ fn tiff_first_ifd(path: &Path) -> Option<crate::tiff::ifd::Ifd> {
     let Ok(file) = std::fs::File::open(path) else {
         return None;
     };
-    let mut parser = match crate::tiff::parser::TiffParser::new(file) {
+    // Bounded reads: only the header, the first IFD's entry table and its
+    // out-of-line values are read (Java `TiffParser.getFirstIFD`).
+    let mut parser = match crate::tiff::parser::TiffParser::new(std::io::BufReader::new(file)) {
         Ok(parser) => parser,
         Err(_) => return None,
     };
@@ -2395,6 +2386,75 @@ mod tests {
             Some(MetadataValue::String(value)) if value == "MetaMorph STK"
         ));
         let _ = std::fs::remove_file(path);
+    }
+
+    /// MetaMorph writes the IFD (and its SOFTWARE text) after the pixel
+    /// data. Java MetamorphReader.isThisType follows the first-IFD offset via
+    /// TiffParser.getFirstIFD; detection must not stop at a fixed header window.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn generic_tif_metamorph_software_in_trailing_ifd_dispatches_metamorph() {
+        let path = temp_path("classic_metamorph_trailing_ifd.tif");
+        let (w, h) = (256u32, 300u32);
+        let software = b"MetaMorph 6.2.3.733\0";
+        let pixel_start = 8u32;
+        let software_offset = pixel_start + w * h;
+        let ifd_start = software_offset + software.len() as u32;
+        let entries = [
+            tiff_entry(256, 4, 1, w),
+            tiff_entry(257, 4, 1, h),
+            tiff_entry(258, 3, 1, 8),
+            tiff_entry(259, 3, 1, 1),
+            tiff_entry(262, 3, 1, 1),
+            tiff_entry(273, 4, 1, pixel_start),
+            tiff_entry(277, 3, 1, 1),
+            tiff_entry(278, 4, 1, h),
+            tiff_entry(279, 4, 1, w * h),
+            tiff_entry(305, 2, software.len() as u32, software_offset),
+        ];
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"II");
+        bytes.extend_from_slice(&42u16.to_le_bytes());
+        bytes.extend_from_slice(&ifd_start.to_le_bytes());
+        bytes.resize((pixel_start + w * h) as usize, 3);
+        bytes.extend_from_slice(software);
+        bytes.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for entry in entries {
+            bytes.extend_from_slice(&entry);
+        }
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        assert!(ifd_start as usize > 64 * 1024);
+        std::fs::write(&path, bytes).unwrap();
+
+        let reader = ImageReader::open(&path).expect("trailing-IFD MetaMorph TIFF failed");
+
+        assert!(matches!(
+            reader.metadata().series_metadata.get("format"),
+            Some(MetadataValue::String(value)) if value == "MetaMorph STK"
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Real MetaXpress plane copied alone (no .HTD): IFD at ~8.39 MB with
+    /// SOFTWARE "MetaMorph 6.2.3.733". Java 8.5.0 picks MetamorphReader.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn metaxpress_plane_alone_dispatches_metamorph_like_java() {
+        let source = Path::new("testdata/metaxpress/BSF018292-1A_A01_w1.TIF");
+        if !source.exists() {
+            return;
+        }
+        let dir = temp_dir("metaxpress_alone");
+        let path = dir.join("BSF018292-1A_A01_w1.TIF");
+        std::fs::copy(source, &path).unwrap();
+
+        let reader = ImageReader::open(&path).expect("MetaXpress plane failed to open");
+
+        assert!(matches!(
+            reader.metadata().series_metadata.get("format"),
+            Some(MetadataValue::String(value)) if value == "MetaMorph STK"
+        ));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

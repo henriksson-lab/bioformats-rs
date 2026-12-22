@@ -454,6 +454,7 @@ fn open_bmp(path: &Path, level: MetadataLevel) -> Result<(ImageMetadata, BmpPixe
         lookup_table,
         ..Default::default()
     };
+    meta.false_color = false;
     if level == MetadataLevel::Minimal {
         return Ok((meta, pixels));
     }
@@ -1122,6 +1123,7 @@ mod tests {
         });
         reader.set_id(&path).unwrap();
         assert!(reader.metadata().series_metadata.is_empty());
+        assert!(!reader.metadata().false_color);
         assert_eq!(
             reader.ome_metadata().unwrap().images[0].physical_size_x,
             None

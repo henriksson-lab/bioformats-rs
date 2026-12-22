@@ -257,6 +257,7 @@ fn load_gif_frames(path: &Path) -> Result<(ImageMetadata, Vec<Vec<u8>>, Vec<Look
         is_little_endian: true,
         resolution_count: 1,
         lookup_table: decoded.color_tables.first().cloned(),
+        false_color: false,
         series_metadata: [
             (
                 "Use transparency".to_string(),
@@ -971,6 +972,7 @@ fn targa_init_file(data: &[u8]) -> Result<(TargaState, ImageMetadata, String)> {
         is_indexed,
         is_little_endian: true,
         resolution_count: 1,
+        false_color: false,
         ..Default::default()
     };
 
@@ -1047,7 +1049,16 @@ fn targa_open_plane(data: &[u8], meta: &ImageMetadata, state: &TargaState) -> Ve
 
     // source bytes for this plane
     let src: Vec<u8> = if state.compressed {
-        targa_rle_decompress(&data[state.offset..], plane_size, bits)
+        // Java passes options.maxBytes = getPlaneSize() (sizeX*sizeY*sizeC),
+        // which is smaller than the RLE payload for 32-bit pixels (4 stored
+        // bytes per 3 output samples), so Java stops decoding early and leaves
+        // the last rows black. Decode the whole stored raster instead.
+        let stored_size = (size_x * size_y * bpp) as usize;
+        targa_rle_decompress(
+            &data[state.offset.min(data.len())..],
+            plane_size.max(stored_size),
+            bits,
+        )
     } else {
         data[state.offset.min(data.len())..].to_vec()
     };
@@ -1381,10 +1392,13 @@ fn load_pnm(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
         is_indexed: false,
         is_little_endian: true,
         resolution_count: 1,
-        series_metadata: [(
-            "Black and white".to_string(),
-            MetadataValue::Bool(black_and_white),
-        )]
+        false_color: false,
+        series_metadata: [
+            (
+                "Black and white".to_string(),
+                MetadataValue::Bool(black_and_white),
+            ),
+        ]
         .into_iter()
         .collect(),
         ..Default::default()
@@ -1900,6 +1914,30 @@ mod targa_tests {
         assert_eq!(lut.red, vec![0xFF, 0x00, 0x00, 0xFF]);
         assert_eq!(lut.green, vec![0x00, 0xFF, 0x00, 0xFF]);
         assert_eq!(lut.blue, vec![0x00, 0x00, 0xFF, 0xFF]);
+    }
+
+    #[test]
+    fn truecolor_rle_32bit_decodes_every_row() {
+        // 2x2 BGRA, top-left origin. Java caps RLE output at sizeX*sizeY*3
+        // bytes (12 of the 16 stored), dropping the last pixel; the port
+        // decodes the full stored raster so RLE == uncompressed.
+        let pixels: [[u8; 4]; 4] = [
+            [0x00, 0x00, 0xFF, 0xFF],
+            [0x00, 0xFF, 0x00, 0xFF],
+            [0xFF, 0x00, 0x00, 0xFF],
+            [0x11, 0x22, 0x33, 0xFF],
+        ];
+        let mut raw = header(0, 0, 2, 0, 0, 2, 2, 32, 0x20);
+        let mut rle = header(0, 0, 10, 0, 0, 2, 2, 32, 0x20);
+        rle.push(3); // one raw packet of 4 pixels
+        for p in &pixels {
+            raw.extend_from_slice(p);
+            rle.extend_from_slice(p);
+        }
+        let (_, raw_px) = write_and_read("raw32", &raw);
+        let (_, rle_px) = write_and_read("rle32", &rle);
+        assert_eq!(&raw_px[9..12], &[0x33, 0x22, 0x11]);
+        assert_eq!(rle_px, raw_px);
     }
 
     #[test]

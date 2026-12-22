@@ -10,6 +10,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -683,41 +684,6 @@ fn resolve_deltavision_input_path(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Convert a DeltaVision `Created` timestamp (`E MMM d HH:mm:ss yyyy`, e.g.
-/// "Wed Jul 25 14:00:00 2007") into an ISO-8601 string, mirroring Java's
-/// `DateTools.formatDate(line, DATE_FORMATS)`. Returns `None` if unparseable.
-fn format_dv_date(line: &str) -> Option<String> {
-    let tokens: Vec<&str> = line.split_whitespace().collect();
-    // Expect: <weekday> <month> <day> <HH:mm:ss> <year>
-    if tokens.len() != 5 {
-        return None;
-    }
-    let month = match tokens[1] {
-        "Jan" => 1,
-        "Feb" => 2,
-        "Mar" => 3,
-        "Apr" => 4,
-        "May" => 5,
-        "Jun" => 6,
-        "Jul" => 7,
-        "Aug" => 8,
-        "Sep" => 9,
-        "Oct" => 10,
-        "Nov" => 11,
-        "Dec" => 12,
-        _ => return None,
-    };
-    let day: u32 = tokens[2].parse().ok()?;
-    let year: i32 = tokens[4].parse().ok()?;
-    let time = tokens[3];
-    // Validate the HH:mm:ss component.
-    let time_parts: Vec<&str> = time.split(':').collect();
-    if time_parts.len() != 3 || time_parts.iter().any(|p| p.parse::<u32>().is_err()) {
-        return None;
-    }
-    Some(format!("{year:04}-{month:02}-{day:02}T{time}"))
-}
-
 impl Default for DeltavisionReader {
     fn default() -> Self {
         Self::new()
@@ -725,6 +691,9 @@ impl Default for DeltavisionReader {
 }
 
 impl DeltavisionReader {
+    /// Java `DeltavisionReader.DATE_FORMATS`.
+    const DATE_FORMATS: [&'static str; 2] = ["E MMM d HH:mm:ss yyyy", "E MMM  d HH:mm:ss yyyy"];
+
     fn file_plane_index(&self, z: u32, c: u32, t: u32, meta: &ImageMetadata) -> u64 {
         self.file_plane_index_for_series(z, c, t, self.current_series as u32, meta)
     }
@@ -936,7 +905,9 @@ impl DeltavisionReader {
                 if line.len() > 8 {
                     date_line = line[8..].trim();
                 }
-                if let Some(date) = format_dv_date(date_line) {
+                if let Some(date) =
+                    date_tools::format_date_formats(date_line, &DeltavisionReader::DATE_FORMATS, None)
+                {
                     log.acquisition_date = Some(date);
                 }
             } else if let Some(rest) = line.strip_prefix("#KEY") {
@@ -1211,6 +1182,7 @@ impl FormatReader for DeltavisionReader {
             is_little_endian: le,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata: meta_map,
             lookup_table: None,
             modulo_z: None,

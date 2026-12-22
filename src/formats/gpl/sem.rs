@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -244,6 +245,7 @@ impl FormatReader for InrReader {
             is_little_endian: little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -344,6 +346,21 @@ impl FormatReader for InrReader {
         self.open_bytes_region(plane_index, tx, ty, tw, th)
     }
 
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        // Java INRReader: PhysicalSizeX/Y/Z = getPhysicalSizeX/Y/Z(VX/VY/VZ).
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        let size = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) => Some(*v),
+            _ => None,
+        };
+        image.physical_size_x = size("PhysicalSizeX");
+        image.physical_size_y = size("PhysicalSizeY");
+        image.physical_size_z = size("PhysicalSizeZ");
+        Some(ome)
+    }
+
     fn resolution_count(&self) -> usize {
         1
     }
@@ -420,7 +437,14 @@ impl FormatReader for FeiReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        // Java reads only the fixed header (through offset 524 = headerSize
+        // field); don't load the pixel payload here.
+        let mut data = Vec::with_capacity(524);
+        std::fs::File::open(path)
+            .map_err(BioFormatsError::Io)?
+            .take(524)
+            .read_to_end(&mut data)
+            .map_err(BioFormatsError::Io)?;
         if !self.is_this_type_by_bytes(&data) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "FEI/Philips IMG header does not start with XL".into(),
@@ -469,6 +493,7 @@ impl FormatReader for FeiReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -744,6 +769,7 @@ fn parse_veeco_hdf(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -774,8 +800,15 @@ impl FormatReader for VeecoReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if is_veeco_hdf5_signature(&data) {
+        // Probe the signature first: the HDF path must not load the whole
+        // file a second time just to check 8 magic bytes.
+        let mut signature = Vec::with_capacity(8);
+        std::fs::File::open(path)
+            .map_err(BioFormatsError::Io)?
+            .take(8)
+            .read_to_end(&mut signature)
+            .map_err(BioFormatsError::Io)?;
+        if is_veeco_hdf5_signature(&signature) {
             let (meta, pixels) = parse_veeco_hdf(path)?;
             self.path = Some(path.to_path_buf());
             self.meta = Some(meta);
@@ -784,6 +817,7 @@ impl FormatReader for VeecoReader {
             return Ok(());
         }
 
+        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
         let text = String::from_utf8_lossy(&data).into_owned();
 
         let mut width: Option<u32> = None;
@@ -872,6 +906,7 @@ impl FormatReader for VeecoReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -1395,6 +1430,7 @@ fn parse_strict_sem_raw(
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -1451,12 +1487,13 @@ impl JeolReader {
         ))
     }
 
-    fn parse_native(path: &Path) -> Result<(ImageMetadata, u64, u64)> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    /// `data` is the file prefix (at least the first 0x644 bytes when
+    /// present) and `file_len` the full length; Java only reads the header.
+    fn parse_native(data: &[u8], file_len: u64) -> Result<(ImageMetadata, u64, u64)> {
         let mut series_metadata = HashMap::new();
         let (size_x, size_y, pixel_offset) = if data.starts_with(b"MG") {
-            let need = 0x63cusize + 8 + 540;
-            if data.len() < need {
+            let need = 0x63cu64 + 8 + 540;
+            if file_len < need || data.len() < 0x644 {
                 return Err(BioFormatsError::UnsupportedFormat(
                     "JEOL MG header is truncated".into(),
                 ));
@@ -1465,7 +1502,7 @@ impl JeolReader {
             let size_y = u32::from_le_bytes(data[0x640..0x644].try_into().unwrap());
             (size_x, size_y, (0x644 + 540) as u64)
         } else if data.starts_with(b"IM") {
-            if data.len() < 4 + 56 {
+            if file_len < 4 + 56 {
                 return Err(BioFormatsError::UnsupportedFormat(
                     "JEOL IM header is truncated".into(),
                 ));
@@ -1475,14 +1512,14 @@ impl JeolReader {
                 .checked_add(comment_len)
                 .and_then(|v| v.checked_add(56))
                 .ok_or_else(|| BioFormatsError::Format("JEOL IM pixel offset overflows".into()))?;
-            if pixel_offset > data.len() as u64 {
+            if pixel_offset > file_len {
                 return Err(BioFormatsError::UnsupportedFormat(
                     "JEOL IM pixel offset points past end of file".into(),
                 ));
             }
-            let available = data.len() as u64 - pixel_offset;
+            let available = file_len - pixel_offset;
             (1024, (available / 1024) as u32, pixel_offset)
-        } else if data.len() == 1024 * 1024 {
+        } else if file_len == 1024 * 1024 {
             (1024, 1024, 0)
         } else {
             return Err(unsupported_raw_sem("JEOL SEM"));
@@ -1499,7 +1536,7 @@ impl JeolReader {
         let expected = pixel_offset
             .checked_add(plane_bytes)
             .ok_or_else(|| BioFormatsError::Format("JEOL SEM file size overflows".into()))?;
-        if (data.len() as u64) < expected {
+        if file_len < expected {
             return Err(BioFormatsError::UnsupportedFormat(
                 "JEOL SEM pixel payload is shorter than declared dimensions".into(),
             ));
@@ -1526,6 +1563,7 @@ impl JeolReader {
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata,
                 lookup_table: None,
                 modulo_z: None,
@@ -1562,7 +1600,13 @@ impl FormatReader for JeolReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let image_path = Self::resolve_image_path(path)?;
-        let data = std::fs::read(&image_path).map_err(BioFormatsError::Io)?;
+        let mut file = std::fs::File::open(&image_path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut data = Vec::with_capacity(0x644);
+        (&mut file)
+            .take(0x644)
+            .read_to_end(&mut data)
+            .map_err(BioFormatsError::Io)?;
         let (meta, data_offset, plane_bytes) = if data.starts_with(JEOL_STRICT_MAGIC) {
             let (meta, data_offset) =
                 parse_strict_sem_raw(&image_path, JEOL_STRICT_MAGIC, "JEOL SEM")?;
@@ -1572,7 +1616,7 @@ impl FormatReader for JeolReader {
                 .ok_or_else(|| BioFormatsError::Format("JEOL SEM plane size overflows".into()))?;
             (meta, data_offset, plane_bytes)
         } else {
-            Self::parse_native(&image_path)?
+            Self::parse_native(&data, file_len)?
         };
         self.path = Some(image_path);
         self.meta = Some(meta);
@@ -1690,22 +1734,27 @@ impl FormatReader for JeolReader {
 /// helper `ImageReader` with `HitachiReader` removed from the class list.
 pub struct HitachiReader {
     path: Option<PathBuf>,
-    meta: Option<ImageMetadata>,
+    /// Core metadata per helper series (Java `core = helper.getCoreMetadataList()`).
+    metas: Vec<ImageMetadata>,
     /// Resolved path to the companion pixels file (.tif/.bmp/.jpg).
     pixels_file: Option<PathBuf>,
     /// Parsed `[SemImageFile]` key/value pairs.
     ini: HashMap<String, String>,
+    /// Java `helperReader`, kept open for the lifetime of the dataset.
+    helper: Option<crate::registry::ImageReader>,
 }
 
 impl HitachiReader {
     const MAGIC: &'static str = "[SemImageFile]";
+    const DATE_FORMAT: &'static str = "MM/dd/yyyy HH:mm:ss";
 
     pub fn new() -> Self {
         HitachiReader {
             path: None,
-            meta: None,
+            metas: Vec::new(),
             pixels_file: None,
             ini: HashMap::new(),
+            helper: None,
         }
     }
 
@@ -1826,72 +1875,72 @@ impl FormatReader for HitachiReader {
             BioFormatsError::UnsupportedFormat("Hitachi: could not find pixels file".into())
         })?;
 
-        // Delegate to the auto-detecting reader for the companion image.
+        // Delegate to the auto-detecting reader for the companion image and
+        // keep it open (Java helperReader.setId(pixelsFile)).
         let mut helper = crate::registry::ImageReader::open(&pixels_file)?;
-        let mut meta = helper.metadata().clone();
-        helper.close().ok();
-
-        // Carry the [SemImageFile] metadata into series_metadata.
-        for (k, v) in &ini {
+        let mut metas = Vec::with_capacity(helper.series_count());
+        for series in 0..helper.series_count() {
+            helper.set_series(series)?;
+            let mut meta = helper.metadata().clone();
+            // Carry the [SemImageFile] metadata (Java addGlobalMeta).
+            for (k, v) in &ini {
+                meta.series_metadata.insert(
+                    k.clone(),
+                    crate::common::metadata::MetadataValue::String(v.clone()),
+                );
+            }
             meta.series_metadata.insert(
-                k.clone(),
-                crate::common::metadata::MetadataValue::String(v.clone()),
+                "format".into(),
+                crate::common::metadata::MetadataValue::String("Hitachi".into()),
             );
+            metas.push(meta);
         }
-        meta.series_metadata.insert(
-            "format".into(),
-            crate::common::metadata::MetadataValue::String("Hitachi".into()),
-        );
+        helper.set_series(0)?;
 
         self.ini = ini;
         self.pixels_file = Some(pixels_file);
         self.path = Some(txt_path);
-        self.meta = Some(meta);
+        self.metas = metas;
+        self.helper = Some(helper);
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
         self.path = None;
-        self.meta = None;
+        self.metas.clear();
         self.pixels_file = None;
         self.ini.clear();
+        if let Some(mut helper) = self.helper.take() {
+            helper.close().ok();
+        }
         Ok(())
     }
 
     fn series_count(&self) -> usize {
-        usize::from(self.meta.is_some())
+        self.metas.len()
     }
 
     fn set_series(&mut self, s: usize) -> Result<()> {
-        if self.meta.is_none() {
-            return Err(BioFormatsError::NotInitialized);
+        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        if s >= self.metas.len() {
+            return Err(BioFormatsError::SeriesOutOfRange(s));
         }
-        if s != 0 {
-            Err(BioFormatsError::SeriesOutOfRange(s))
-        } else {
-            Ok(())
-        }
+        helper.set_series(s)
     }
 
     fn series(&self) -> usize {
-        0
+        self.helper.as_ref().map_or(0, |h| h.series())
     }
 
     fn metadata(&self) -> &ImageMetadata {
-        self.meta
-            .as_ref()
+        self.metas
+            .get(self.series())
             .unwrap_or(crate::common::reader::uninitialized_metadata())
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let pixels = self
-            .pixels_file
-            .clone()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let mut helper = crate::registry::ImageReader::open(&pixels)?;
-        let bytes = helper.open_bytes(plane_index);
-        helper.close().ok();
-        bytes
+        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        helper.open_bytes(plane_index)
     }
 
     fn open_bytes_region(
@@ -1902,25 +1951,18 @@ impl FormatReader for HitachiReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let pixels = self
-            .pixels_file
-            .clone()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let mut helper = crate::registry::ImageReader::open(&pixels)?;
-        let bytes = helper.open_bytes_region(plane_index, x, y, w, h);
-        helper.close().ok();
-        bytes
+        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        helper.open_bytes_region(plane_index, x, y, w, h)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let pixels = self
-            .pixels_file
-            .clone()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let mut helper = crate::registry::ImageReader::open(&pixels)?;
-        let bytes = helper.open_thumb_bytes(plane_index);
-        helper.close().ok();
-        bytes
+        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        helper.open_thumb_bytes(plane_index)
+    }
+
+    fn lookup_table(&mut self, plane_index: u32) -> Result<Option<LookupTable>> {
+        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        helper.lookup_table(plane_index)
     }
 
     fn resolution_count(&self) -> usize {
@@ -1936,6 +1978,73 @@ impl FormatReader for HitachiReader {
         } else {
             Ok(())
         }
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        use crate::common::ome_metadata::{create_lsid, get_physical_size, OmeInstrument, OmeObjective, OmePlane};
+        let meta = self.metas.first()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let ini = &self.ini;
+        let image = ome.images.get_mut(0)?;
+        // store.setImageName(SampleName)
+        image.name = ini.get("SampleName").cloned();
+        // DateTools.formatDate(date + " " + time, "MM/dd/yyyy HH:mm:ss")
+        image.acquisition_date = date_tools::format_date(
+            &format!(
+                "{} {}",
+                ini.get("Date").map_or("null", String::as_str),
+                ini.get("Time").map_or("null", String::as_str)
+            ),
+            Self::DATE_FORMAT,
+            None,
+        );
+        // populateOMEMetadata
+        let pixel_size = ini
+            .get("PixelSize")
+            .and_then(|v| v.trim().replace(',', ".").parse::<f64>().ok())
+            .and_then(|v| get_physical_size(v, Some("nm")))
+            .map(|(v, _)| v);
+        image.physical_size_x = pixel_size;
+        image.physical_size_y = pixel_size;
+        let stage = |key: &str| ini.get(key).and_then(|v| v.trim().parse::<f64>().ok());
+        let (x, y, z) = (
+            stage("StagePositionX"),
+            stage("StagePositionY"),
+            stage("StagePositionZ"),
+        );
+        if x.is_some() || y.is_some() || z.is_some() {
+            if image.planes.is_empty() {
+                image.planes.push(OmePlane::default());
+            }
+            let plane = &mut image.planes[0];
+            plane.position_x = x;
+            plane.position_y = y;
+            plane.position_z = z;
+            plane.position_x_unit = x.map(|_| "reference frame".into());
+            plane.position_y_unit = y.map(|_| "reference frame".into());
+            plane.position_z_unit = z.map(|_| "reference frame".into());
+        }
+        let working_distance = ini.get("WorkingDistance").map(|wd| {
+            let end = wd.find(' ').unwrap_or(wd.len());
+            wd[..end].trim().replace(',', ".").parse::<f64>().ok()
+        });
+        image.instrument_ref = Some(0);
+        let mut instrument = OmeInstrument {
+            id: Some(create_lsid("Instrument", &[0])),
+            microscope_model: ini.get("InstructName").cloned(),
+            microscope_serial_number: ini.get("SerialNumber").cloned(),
+            ..Default::default()
+        };
+        if let Some(working_distance) = working_distance {
+            instrument.objectives.push(OmeObjective {
+                id: Some(create_lsid("Objective", &[0, 0])),
+                working_distance,
+                ..Default::default()
+            });
+            image.objective_ref = Some(0);
+        }
+        ome.instruments = vec![instrument];
+        Some(ome)
     }
 }
 
@@ -1958,6 +2067,7 @@ pub struct LeoReader {
 
 impl LeoReader {
     const LEO_TAG: u16 = 34118;
+    const DATE_FORMATS: [&'static str; 2] = ["HH:mm dd-MMM-yyyy", "HH:mm:ss dd MMM yyyy"];
 
     pub fn new() -> Self {
         LeoReader {
@@ -1988,49 +2098,22 @@ impl LeoReader {
         }
     }
 
+    /// Adapter for `FormatTools.parseLength(value)`: a number followed by a
+    /// mandatory `UnitsLength` symbol (regex
+    /// `\s*([-e\d.]+)\s*([^\d\s].*?)?\s*`), converted to micrometres.
+    /// `None` where Java returns null (no/unknown unit, unparseable value).
     fn parse_length_um(value: &str) -> Option<f64> {
         let trimmed = value.trim();
-        let mut end = 0usize;
-        for (idx, ch) in trimmed.char_indices() {
-            if ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-' | 'e' | 'E') {
-                end = idx + ch.len_utf8();
-            } else if end > 0 {
-                break;
-            }
-        }
-        let number: f64 = trimmed.get(..end)?.trim().parse().ok()?;
-        if !number.is_finite() || number <= 0.0 {
+        let end = trimmed
+            .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e'))
+            .unwrap_or(trimmed.len());
+        let number: f64 = trimmed[..end].parse().ok().filter(|v: &f64| v.is_finite())?;
+        let unit = trimmed[end..].trim();
+        if unit.is_empty() || unit.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
-        let unit = trimmed[end..].trim().to_ascii_lowercase();
-        let scale = if unit.starts_with("mm") {
-            1000.0
-        } else if unit.starts_with("nm") {
-            0.001
-        } else if unit == "m" || unit.starts_with("meter") || unit.starts_with("metre") {
-            1_000_000.0
-        } else {
-            1.0
-        };
-        Some(number * scale)
-    }
-
-    fn parse_length_number(value: &str) -> Option<f64> {
-        let trimmed = value.trim();
-        let mut end = 0usize;
-        for (idx, ch) in trimmed.char_indices() {
-            if ch.is_ascii_digit() || matches!(ch, '.' | '+' | '-' | 'e' | 'E') {
-                end = idx + ch.len_utf8();
-            } else if end > 0 {
-                break;
-            }
-        }
-        trimmed
-            .get(..end)?
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|value| value.is_finite() && *value > 0.0)
+        let microns = crate::common::ome_metadata::microns_per_unit(unit)?;
+        Some(number * microns)
     }
 }
 
@@ -2055,8 +2138,14 @@ impl FormatReader for LeoReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
 
         // Require the LEO private tag in the first IFD.
@@ -2080,22 +2169,14 @@ impl FormatReader for LeoReader {
         meta.series_metadata
             .insert("format".into(), MetadataValue::String("LEO".into()));
 
-        // Parse the LEO tag text: lines of `AP_*`/`DP_*`/`SV_*` keys whose
-        // value lives on the following line (Java initStandardMetadata()).
+        // Port of initStandardMetadata(): lines of `AP_*`/`DP_*`/`SV_*` keys
+        // whose value lives on the following line.
+        let mut x_size: Option<f64> = None;
+        let mut working_distance: Option<f64> = None;
+        let mut time: Option<String> = None;
+        let mut date: Option<String> = None;
         if let Some(tag_text) = first.get_str(Self::LEO_TAG) {
             let lines: Vec<&str> = tag_text.split('\n').collect();
-            if let Some(legacy_size) = lines.get(3).and_then(|line| {
-                line.trim()
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|value| value.is_finite() && *value > 0.0)
-                    .map(|value| value * 1_000_000.0)
-            }) {
-                meta.series_metadata
-                    .insert("PhysicalSizeX".into(), MetadataValue::Float(legacy_size));
-                meta.series_metadata
-                    .insert("PhysicalSizeY".into(), MetadataValue::Float(legacy_size));
-            }
             let mut i = 36usize;
             while i < lines.len() {
                 let t = lines[i].trim_end_matches('\r');
@@ -2103,39 +2184,59 @@ impl FormatReader for LeoReader {
                     && i + 1 < lines.len()
                 {
                     let val_line = lines[i + 1].trim_end_matches('\r');
-                    if let Some((k, v)) =
-                        Self::parse_value_line(val_line, t == "AP_TIME" || t == "AP_DATE")
-                    {
-                        meta.series_metadata
-                            .insert(k.to_string(), MetadataValue::String(v.to_string()));
+                    let value = Self::parse_value_line(val_line, t == "AP_TIME" || t == "AP_DATE")
+                        .map(|(k, v)| {
+                            meta.series_metadata
+                                .insert(k.to_string(), MetadataValue::String(v.to_string()));
+                            v
+                        });
+                    match t {
+                        "AP_TIME" => time = value.map(str::to_string),
+                        "AP_DATE" => date = value.map(str::to_string),
+                        "AP_IMAGE_PIXEL_SIZE" => x_size = value.and_then(Self::parse_length_um),
+                        "AP_WD" => working_distance = value.and_then(Self::parse_length_um),
+                        _ => {}
                     }
                     i += 2;
                 } else {
                     i += 1;
                 }
             }
+            if x_size.is_none() {
+                // Legacy physical size parsing if AP_IMAGE_PIXEL_SIZE is not
+                // found: line 3 holds the pixel size in metres.
+                x_size = lines
+                    .get(3)
+                    .and_then(|line| line.trim().parse::<f64>().ok())
+                    .and_then(|value| {
+                        crate::common::ome_metadata::get_physical_size(
+                            value * 1_000_000.0,
+                            Some("µm"),
+                        )
+                    })
+                    .map(|(v, _)| v);
+            }
         }
-
-        if let Some(MetadataValue::String(pixel_size)) =
-            meta.series_metadata.get("Image Pixel Size")
-        {
-            if let Some(size) = Self::parse_length_number(pixel_size) {
-                meta.series_metadata
-                    .insert("PhysicalSizeX".into(), MetadataValue::Float(size));
-                meta.series_metadata
-                    .insert("PhysicalSizeY".into(), MetadataValue::Float(size));
-            }
-        } else if let Some(MetadataValue::String(pixel_size)) =
-            meta.series_metadata.get("Pixel Size")
-        {
-            if !meta.series_metadata.contains_key("PhysicalSizeX") {
-                if let Some(size_um) = Self::parse_length_um(pixel_size) {
-                    meta.series_metadata
-                        .insert("PhysicalSizeX".into(), MetadataValue::Float(size_um));
-                    meta.series_metadata
-                        .insert("PhysicalSizeY".into(), MetadataValue::Float(size_um));
-                }
-            }
+        if let Some(size) = x_size {
+            meta.series_metadata
+                .insert("PhysicalSizeX".into(), MetadataValue::Float(size));
+            meta.series_metadata
+                .insert("PhysicalSizeY".into(), MetadataValue::Float(size));
+        }
+        // initMetadataStore: DateTools.formatDate(time + " " + date, DATE_FORMATS).
+        if let Some(acquisition_date) = date_tools::format_date_formats(
+            &format!(
+                "{} {}",
+                time.as_deref().unwrap_or("null"),
+                date.as_deref().unwrap_or("null")
+            ),
+            &Self::DATE_FORMATS,
+            None,
+        ) {
+            meta.series_metadata.insert(
+                "acquisition_date".into(),
+                MetadataValue::String(acquisition_date),
+            );
         }
         meta.series_metadata.insert(
             "objective.immersion".into(),
@@ -2145,13 +2246,11 @@ impl FormatReader for LeoReader {
             "objective.correction".into(),
             MetadataValue::String("Other".into()),
         );
-        if let Some(MetadataValue::String(working_distance)) = meta.series_metadata.get("WD") {
-            if let Some(wd_um) = Self::parse_length_um(working_distance) {
-                meta.series_metadata.insert(
-                    "objective.working_distance".into(),
-                    MetadataValue::Float(wd_um),
-                );
-            }
+        if let Some(wd_um) = working_distance {
+            meta.series_metadata.insert(
+                "objective.working_distance".into(),
+                MetadataValue::Float(wd_um),
+            );
         }
 
         self.path = Some(path.to_path_buf());
@@ -2235,23 +2334,6 @@ impl FormatReader for LeoReader {
             if let Some(MetadataValue::Float(size_um)) = meta.series_metadata.get("PhysicalSizeY") {
                 image.physical_size_y = Some(*size_um);
             }
-            if image.physical_size_x.is_none() || image.physical_size_y.is_none() {
-                if let Some(MetadataValue::String(pixel_size)) =
-                    meta.series_metadata.get("Image Pixel Size")
-                {
-                    if let Some(size) = Self::parse_length_number(pixel_size) {
-                        image.physical_size_x.get_or_insert(size);
-                        image.physical_size_y.get_or_insert(size);
-                    }
-                } else if let Some(MetadataValue::String(pixel_size)) =
-                    meta.series_metadata.get("Pixel Size")
-                {
-                    if let Some(size) = Self::parse_length_um(pixel_size) {
-                        image.physical_size_x.get_or_insert(size);
-                        image.physical_size_y.get_or_insert(size);
-                    }
-                }
-            }
             image.instrument_ref = Some(0);
             image.objective_ref = Some(0);
         }
@@ -2311,78 +2393,87 @@ impl ZeissLmsReader {
         }
     }
 
-    fn next_marker(data: &[u8], start: usize) -> Option<usize> {
-        let mut pos = start;
-        while pos + 3 <= data.len() {
-            if &data[pos..pos + 3] == Self::MARKER {
-                return Some(pos + 4);
+    /// Port of `seekToNextMarker`: read 3 bytes, step back 2 unless they are
+    /// `BM6`, in which case skip one more byte. Returns false at EOF.
+    fn seek_to_next_marker<R: Read + Seek>(input: &mut R, file_len: u64) -> Result<bool> {
+        let mut pos = input.stream_position()?;
+        let mut check = [0u8; 3];
+        while pos + 3 <= file_len {
+            input.read_exact(&mut check)?;
+            if check == *Self::MARKER {
+                input.seek_relative(1)?;
+                return Ok(true);
             }
+            input.seek_relative(-2)?;
             pos += 1;
         }
-        None
+        Ok(false)
     }
 
+    /// Port of `initFile`; streams the file rather than loading the (up to
+    /// several hundred MB) Z stack into memory.
     fn parse_native(path: &Path) -> Result<(Vec<ImageMetadata>, Vec<u64>)> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if data.len() < 16
-            || !data[..16]
+        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut input = std::io::BufReader::new(file);
+        let mut header = [0u8; 22];
+        let header_len = (&mut input).take(22).read(&mut header)?;
+        if header_len < 16
+            || !header[..16]
                 .windows(Self::CHECK.len())
                 .any(|w| w == Self::CHECK)
         {
             return Err(unsupported_raw_sem("Zeiss LMS"));
         }
 
-        let magnification = if data.len() >= 22 {
-            u32::from_le_bytes(data[18..22].try_into().unwrap()) as i64
+        // in.seek(18); magnification = in.readInt()
+        let magnification = if header_len >= 22 {
+            u32::from_le_bytes(header[18..22].try_into().unwrap()) as i64
         } else {
             0
         };
 
-        let thumb_marker = Self::next_marker(&data, 0).ok_or_else(|| {
-            BioFormatsError::UnsupportedFormat("Zeiss LMS missing thumbnail marker".into())
-        })?;
-        let thumb_offset = thumb_marker.checked_add(50).ok_or_else(|| {
-            BioFormatsError::Format("Zeiss LMS thumbnail offset overflows".into())
-        })?;
-        let thumb_bytes = (Self::WIDTH as usize)
-            .checked_mul(Self::HEIGHT as usize)
-            .and_then(|n| n.checked_mul(3))
-            .ok_or_else(|| BioFormatsError::Format("Zeiss LMS thumbnail size overflows".into()))?;
-        let after_thumb = thumb_offset
-            .checked_add(thumb_bytes)
-            .ok_or_else(|| BioFormatsError::Format("Zeiss LMS thumbnail size overflows".into()))?;
-        if after_thumb > data.len() {
+        input.seek(SeekFrom::Start(0))?;
+        if !Self::seek_to_next_marker(&mut input, file_len)? {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "Zeiss LMS missing thumbnail marker".into(),
+            ));
+        }
+        let thumb_offset = input.stream_position()? + 50;
+        let thumb_bytes = Self::WIDTH as u64 * Self::HEIGHT as u64 * 3;
+        let after_thumb = thumb_offset + thumb_bytes;
+        if after_thumb > file_len {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Zeiss LMS thumbnail payload is shorter than declared dimensions".into(),
             ));
         }
 
-        let image_marker = Self::next_marker(&data, after_thumb).ok_or_else(|| {
-            BioFormatsError::UnsupportedFormat("Zeiss LMS missing image marker".into())
-        })?;
-        let lut_offset = image_marker
-            .checked_add(50)
-            .ok_or_else(|| BioFormatsError::Format("Zeiss LMS LUT offset overflows".into()))?;
-        if lut_offset + 1024 > data.len() {
+        input.seek(SeekFrom::Start(after_thumb))?;
+        if !Self::seek_to_next_marker(&mut input, file_len)? {
+            return Err(BioFormatsError::UnsupportedFormat(
+                "Zeiss LMS missing image marker".into(),
+            ));
+        }
+        let lut_offset = input.stream_position()? + 50;
+        if lut_offset + 1024 > file_len {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Zeiss LMS LUT is truncated".into(),
             ));
         }
+        input.seek(SeekFrom::Start(lut_offset))?;
+        let mut lut = [0u8; 1024];
+        input.read_exact(&mut lut)?;
         let mut red = Vec::with_capacity(256);
         let mut green = Vec::with_capacity(256);
         let mut blue = Vec::with_capacity(256);
-        for i in 0..256 {
-            let base = lut_offset + i * 4;
-            red.push(data[base] as u16);
-            green.push(data[base + 1] as u16);
-            blue.push(data[base + 2] as u16);
+        for entry in lut.chunks_exact(4) {
+            red.push(entry[0] as u16);
+            green.push(entry[1] as u16);
+            blue.push(entry[2] as u16);
         }
         let main_offset = lut_offset + 1024;
-        let plane_bytes = (Self::WIDTH as u64)
-            .checked_mul(Self::HEIGHT as u64)
-            .and_then(|n| n.checked_mul(2))
-            .ok_or_else(|| BioFormatsError::Format("Zeiss LMS plane size overflows".into()))?;
-        let available = data.len() as u64 - main_offset as u64;
+        let plane_bytes = Self::WIDTH as u64 * Self::HEIGHT as u64 * 2;
+        let available = file_len - main_offset;
         let size_z = available / plane_bytes;
         if size_z == 0 {
             return Err(BioFormatsError::UnsupportedFormat(
@@ -2411,6 +2502,7 @@ impl ZeissLmsReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: main_metadata,
             lookup_table: Some(LookupTable { red, green, blue }),
             modulo_z: None,
@@ -2439,6 +2531,7 @@ impl ZeissLmsReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: thumb_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -2448,7 +2541,7 @@ impl ZeissLmsReader {
 
         Ok((
             vec![main, thumb],
-            vec![main_offset as u64, thumb_offset as u64],
+            vec![main_offset, thumb_offset],
         ))
     }
 }
@@ -2478,7 +2571,12 @@ impl FormatReader for ZeissLmsReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let mut data = Vec::with_capacity(ZEISS_LMS_STRICT_MAGIC.len());
+        std::fs::File::open(path)
+            .map_err(BioFormatsError::Io)?
+            .take(ZEISS_LMS_STRICT_MAGIC.len() as u64)
+            .read_to_end(&mut data)
+            .map_err(BioFormatsError::Io)?;
         let (metas, data_offsets) = if data.starts_with(ZEISS_LMS_STRICT_MAGIC) {
             let (meta, data_offset) =
                 parse_strict_sem_raw(path, ZEISS_LMS_STRICT_MAGIC, "Zeiss LMS")?;
@@ -3117,6 +3215,44 @@ impl FormatReader for ImodReader {
         self.open_bytes_region(plane_index, tx, ty, tw, th)
     }
 
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        // Java IMODReader: PhysicalSizeX/Y/Z from the MINX chunk in the unit
+        // given by convertUnits(pixSizeUnits).
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        let unit = match meta.series_metadata.get("Physical size unit code") {
+            Some(MetadataValue::Int(0)) => "pixel",
+            Some(MetadataValue::Int(1)) => "m",
+            Some(MetadataValue::Int(3)) => "km",
+            Some(MetadataValue::Int(-2)) => "cm",
+            Some(MetadataValue::Int(-3)) => "mm",
+            Some(MetadataValue::Int(-9)) => "nm",
+            Some(MetadataValue::Int(-10)) => "Å",
+            Some(MetadataValue::Int(-12)) => "pm",
+            _ => "µm",
+        };
+        let size = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) => {
+                crate::common::ome_metadata::get_physical_size(*v, Some(unit))
+            }
+            _ => None,
+        };
+        if let Some((v, u)) = size("PhysicalSizeX") {
+            image.physical_size_x = Some(v);
+            image.physical_size_x_unit = u;
+        }
+        if let Some((v, u)) = size("PhysicalSizeY") {
+            image.physical_size_y = Some(v);
+            image.physical_size_y_unit = u;
+        }
+        if let Some((v, u)) = size("PhysicalSizeZ") {
+            image.physical_size_z = Some(v);
+            image.physical_size_z_unit = u;
+        }
+        Some(ome)
+    }
+
     fn resolution_count(&self) -> usize {
         1
     }
@@ -3378,5 +3514,50 @@ mod inr_tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn leo_pixel_size_unit_and_acquisition_date_match_java() {
+        let path =
+            std::env::temp_dir().join(format!("bioformats_leo_units_{}.tif", std::process::id()));
+        let mut lines: Vec<String> = (0..36).map(|_| "ignored".to_string()).collect();
+        lines[3] = "2.5e-7".to_string();
+        lines.push("AP_IMAGE_PIXEL_SIZE".to_string());
+        lines.push("Image Pixel Size = 4.465 nm".to_string());
+        lines.push("AP_WD".to_string());
+        lines.push("WD = 8.5 mm".to_string());
+        lines.push("AP_TIME".to_string());
+        lines.push("Time :14:05:33".to_string());
+        lines.push("AP_DATE".to_string());
+        lines.push("Date :30 Sep 2010".to_string());
+        write_minimal_tiff_with_optional_ascii_tag(
+            &path,
+            Some((LeoReader::LEO_TAG, &lines.join("\n"))),
+        );
+        let mut reader = LeoReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        // FormatTools.parseLength("4.465 nm") keeps the unit: 0.004465 um.
+        assert!((image.physical_size_x.unwrap() - 0.004465).abs() < 1e-12);
+        assert!((image.physical_size_y.unwrap() - 0.004465).abs() < 1e-12);
+        assert_eq!(image.acquisition_date.as_deref(), Some("2010-09-30T14:05:33"));
+        assert_eq!(ome.instruments[0].objectives[0].working_distance, Some(8500.0));
+        let _ = std::fs::remove_file(&path);
+
+        // Without AP_IMAGE_PIXEL_SIZE, line 3 (metres) is used.
+        lines.drain(36..38);
+        write_minimal_tiff_with_optional_ascii_tag(
+            &path,
+            Some((LeoReader::LEO_TAG, &lines.join("\n"))),
+        );
+        let mut reader = LeoReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert!((ome.images[0].physical_size_x.unwrap() - 0.25).abs() < 1e-12);
+        let _ = std::fs::remove_file(&path);
+        let format_date = |value| date_tools::format_date_formats(value, &LeoReader::DATE_FORMATS, None);
+        assert_eq!(format_date(" 14:05 30-Sep-2010").as_deref(), Some("2010-09-30T14:05:00"));
+        assert_eq!(format_date("14:05:33  30 Sep 2010"), None);
     }
 }

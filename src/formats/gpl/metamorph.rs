@@ -14,6 +14,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::reader::FormatReader;
@@ -729,7 +730,12 @@ fn read_metamorph_data(data: &[u8], ifd: &Ifd, mm_planes: u32) -> MetamorphData 
             if let (Some(d_raw), Some(t_raw)) =
                 (rd_i32_at(data, o + 8, le), rd_i32_at(data, o + 12, le))
             {
-                out.internal_stamps.push(julian_ms_timestamp(d_raw, t_raw));
+                // Java: DateTools.getTime(cDate + " " + cTime, LONG_DATE_FORMAT, ":").
+                out.internal_stamps.push(date_tools::get_time(
+                    &format!("{} {}", decode_date(d_raw), decode_time(t_raw)),
+                    MetamorphReader::LONG_DATE_FORMAT,
+                    Some(":"),
+                ));
             }
             o += 24;
         }
@@ -761,16 +767,6 @@ fn read_metamorph_data(data: &[u8], ifd: &Ifd, mm_planes: u32) -> MetamorphData 
     }
 
     out
-}
-
-/// Compose a ms-since-epoch timestamp from a Julian date int and ms-of-day int,
-/// approximating Java `DateTools.getTime(decodeDate + " " + decodeTime)`. We
-/// compute days from the Julian date (the same epoch Java uses) directly.
-fn julian_ms_timestamp(julian: i32, ms_of_day: i32) -> i64 {
-    // Julian day number 2440588 == Unix epoch (1970-01-01). Metamorph stores the
-    // Julian Day Number; convert to ms since epoch + ms-of-day.
-    let days = julian as i64 - 2_440_588;
-    days * 86_400_000 + ms_of_day.max(0) as i64
 }
 
 /// Emit the parsed [`MetamorphData`] both as Java's named series-metadata keys
@@ -941,36 +937,6 @@ fn get_well_coords(label: &str) -> Option<(u32, u32)> {
         return Some((u32::try_from(row).ok()?, u32::try_from(column).ok()?));
     }
     None
-}
-
-/// Adapter for Java `DateTools.formatDate(date, format, ".")` with the
-/// all-numeric patterns this reader uses (BaseTiffReader.DATE_FORMATS and
-/// SHORT_DATE_FORMAT): parses `date` against `format` (fractional seconds after
-/// '.' are ignored) and returns ISO 8601 `yyyy-MM-ddTHH:mm:ss`.
-fn format_date(date: &str, format: &str) -> Option<String> {
-    let date = date.trim();
-    let date = date.split('.').next()?;
-    if date.len() != format.len() {
-        return None;
-    }
-    let (mut year, mut month, mut day, mut hour, mut minute, mut second) = (0, 0, 0, 0, 0, 0);
-    for (f, c) in format.chars().zip(date.chars()) {
-        let field = match f {
-            'y' => &mut year,
-            'M' => &mut month,
-            'd' => &mut day,
-            'H' => &mut hour,
-            'm' => &mut minute,
-            's' => &mut second,
-            _ if f == c => continue,
-            _ => return None,
-        };
-        *field = *field * 10 + c.to_digit(10)?;
-    }
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 59 {
-        return None;
-    }
-    Some(format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"))
 }
 
 /// Convert a Julian date int into a `dd/mm/yyyy` string (Java `decodeDate`).
@@ -1195,6 +1161,11 @@ pub struct MetamorphReader {
 }
 
 impl MetamorphReader {
+    /// Java `MetamorphReader.SHORT_DATE_FORMAT`.
+    const SHORT_DATE_FORMAT: &'static str = "yyyyMMdd HH:mm:ss";
+    /// Java `MetamorphReader.LONG_DATE_FORMAT`.
+    const LONG_DATE_FORMAT: &'static str = "dd/MM/yyyy HH:mm:ss";
+
     pub fn new() -> Self {
         MetamorphReader {
             path: None,
@@ -1797,6 +1768,10 @@ impl FormatReader for MetamorphReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         // Determine whether we were given an .nd/.scan companion or an STK.
@@ -2119,7 +2094,9 @@ impl FormatReader for MetamorphReader {
                     image.acquisition_date = if series_index == 0 {
                         self.nd_creation_time
                             .as_deref()
-                            .and_then(|t| format_date(t, "yyyyMMdd HH:mm:ss"))
+                            .and_then(|t| {
+                                date_tools::format_date(t, Self::SHORT_DATE_FORMAT, Some("."))
+                            })
                             .or_else(|| image.acquisition_date.take())
                     } else {
                         None
@@ -2558,6 +2535,8 @@ impl MetamorphReader {
         let uic_planes = read_uic_plane_count(&data).unwrap_or(None);
 
         // Open with inner TIFF reader
+        // Java: MetamorphReader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
 
         // Select the series with the largest image dimensions
@@ -2656,9 +2635,11 @@ impl MetamorphReader {
             .as_ref()
             .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::DATE_TIME))
             .and_then(|d| {
-                ["yyyy:MM:dd HH:mm:ss", "dd/MM/yyyy HH:mm:ss", "yyyyMMdd HH:mm:ss", "yyyy/MM/dd HH:mm:ss"]
-                    .iter()
-                    .find_map(|f| format_date(d.trim_end_matches('\0'), f))
+                date_tools::format_date_formats(
+                    d.trim_end_matches('\0'),
+                    &crate::tiff::DATE_FORMATS,
+                    Some("."),
+                )
             });
         if let Some(date) = creation_date {
             meta_map.insert("acquisition_date".into(), MetadataValue::String(date));
@@ -3195,7 +3176,7 @@ mod tests {
         let pix: Vec<u8> = (0..planes * w * h).map(|i| (i * 7 + 3) as u8).collect();
         let blob_off = 8 + pix.len();
         let mut blobs: Vec<u8> = Vec::new();
-        let mut add = |blobs: &mut Vec<u8>, b: &[u8]| {
+        let add = |blobs: &mut Vec<u8>, b: &[u8]| {
             if blobs.len() % 2 == 1 {
                 blobs.push(0);
             }

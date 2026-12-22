@@ -867,6 +867,7 @@ impl FormatReader for ArfReader {
             is_little_endian: little,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -1154,6 +1155,7 @@ impl FormatReader for I2iReader {
             is_little_endian: little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -1738,6 +1740,7 @@ impl FormatReader for JdceReader {
                     is_little_endian: little_endian,
                     resolution_count: 1,
                     thumbnail: false,
+                    false_color: true,
                     series_metadata,
                     lookup_table: None,
                     modulo_z: None,
@@ -2162,6 +2165,7 @@ impl JpxReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -2464,37 +2468,6 @@ impl PciReader {
         path[space..end].parse::<i64>().ok().map(|v| v - 1)
     }
 
-    /// Port of Java `DateTools.convertDate(date, COBOL)`: `date` is milliseconds
-    /// since the COBOL epoch (1582-10-15 00:00:00 UTC). Produces the Bio-Formats
-    /// ISO-8601 `yyyy-MM-dd'T'HH:mm:ss` timestamp string.
-    fn convert_cobol_date(date_ms: i64) -> String {
-        // Milliseconds between the COBOL epoch (1582-10-15) and the Unix epoch
-        // (1970-01-01). Matches Bio-Formats `DateTools.COBOL`.
-        const COBOL_TO_UNIX_MS: i64 = 12_219_292_800_000;
-        let unix_ms = date_ms - COBOL_TO_UNIX_MS;
-        Self::format_iso8601(unix_ms)
-    }
-
-    /// Format Unix epoch milliseconds as `yyyy-MM-dd'T'HH:mm:ss` (UTC).
-    fn format_iso8601(unix_ms: i64) -> String {
-        let secs = unix_ms.div_euclid(1000);
-        let days = secs.div_euclid(86_400);
-        let tod = secs.rem_euclid(86_400);
-        let (hh, mm, ss) = (tod / 3600, (tod % 3600) / 60, tod % 60);
-        // Civil-from-days algorithm (Howard Hinnant), epoch 1970-01-01.
-        let z = days + 719_468;
-        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-        let doe = z - era * 146_097;
-        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-        let y = yoe + era * 400;
-        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-        let mp = (5 * doy + 2) / 153;
-        let d = doy - (153 * mp + 2) / 5 + 1;
-        let m = if mp < 10 { mp + 3 } else { mp - 9 };
-        let year = if m <= 2 { y + 1 } else { y };
-        format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}")
-    }
-
     /// Port of Java's `Comments` parsing: each `key=value` line becomes a global
     /// metadata entry; `factor`, `magnification` and `units` adjust calibration.
     fn parse_comments(
@@ -2775,7 +2748,11 @@ impl FormatReader for PciReader {
             } else if relative == "First Field Date & Time" {
                 if let Some(d) = stream.as_deref().and_then(Self::read_f64_le) {
                     let date_ms = (d as i64).saturating_mul(1000);
-                    creation_date = Some(Self::convert_cobol_date(date_ms));
+                    creation_date = Some(crate::common::date_tools::convert_date(
+                        date_ms,
+                        crate::common::date_tools::COBOL,
+                        crate::common::date_tools::ISO8601_FORMAT,
+                    ));
                 }
             } else if relative == "GroupMode" {
                 if let Some(v) = stream.as_deref().and_then(Self::read_i32_le) {
@@ -2943,6 +2920,7 @@ impl FormatReader for PciReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -3288,6 +3266,7 @@ impl FormatReader for PdsReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: pds_lut(lut_index),
             modulo_z: None,
@@ -3729,6 +3708,7 @@ impl FormatReader for HisReader {
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata,
                 lookup_table: None,
                 modulo_z: None,
@@ -7027,6 +7007,7 @@ impl ObfReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z,
@@ -7853,14 +7834,11 @@ mod pci_tests {
 
     #[test]
     fn cobol_date_converts_to_iso8601() {
-        // COBOL epoch itself (date == 0 ms) is 1582-10-15T00:00:00.
-        assert_eq!(PciReader::convert_cobol_date(0), "1582-10-15T00:00:00");
-        // The Unix epoch in COBOL milliseconds round-trips to 1970-01-01.
-        let unix_epoch_in_cobol_ms = 12_219_292_800_000;
-        assert_eq!(
-            PciReader::convert_cobol_date(unix_epoch_in_cobol_ms),
-            "1970-01-01T00:00:00"
-        );
+        // Java DateTools.convertDate(date, COBOL): COBOL_EPOCH is 1601-01-01
+        // (oracle: 0 -> 1601-01-01T00:00:00, 11644473600000 -> 1970-01-01).
+        let convert = |ms| crate::common::date_tools::convert_date(ms, crate::common::date_tools::COBOL, crate::common::date_tools::ISO8601_FORMAT);
+        assert_eq!(convert(0), "1601-01-01T00:00:00");
+        assert_eq!(convert(11_644_473_600_000), "1970-01-01T00:00:00");
     }
 
     #[test]
@@ -7920,39 +7898,6 @@ impl MolecularImagingReader {
             meta: None,
             pixel_offset: 0,
         }
-    }
-
-    /// Port of `DateTools.formatDate(date, "dd.MM.yyyy HH:mm:ss")`: combines the
-    /// `Date` and `time` header values ("dd.MM.yyyy" + " " + "HH:mm:ss") into an
-    /// ISO-8601 timestamp, or `None` when the string does not match the pattern.
-    fn format_date(date: &str) -> Option<String> {
-        let date = date.trim();
-        let (d, t) = date.split_once(' ')?;
-        let date_parts: Vec<&str> = d.split('.').collect();
-        if date_parts.len() != 3 {
-            return None;
-        }
-        let day: u32 = date_parts[0].parse().ok()?;
-        let month: u32 = date_parts[1].parse().ok()?;
-        let year: i32 = date_parts[2].parse().ok()?;
-        let time_parts: Vec<&str> = t.split(':').collect();
-        if time_parts.len() != 3 {
-            return None;
-        }
-        let hour: u32 = time_parts[0].parse().ok()?;
-        let minute: u32 = time_parts[1].parse().ok()?;
-        let second: u32 = time_parts[2].parse().ok()?;
-        if !(1..=12).contains(&month)
-            || !(1..=31).contains(&day)
-            || hour > 23
-            || minute > 59
-            || second > 59
-        {
-            return None;
-        }
-        Some(format!(
-            "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}"
-        ))
     }
 }
 
@@ -8081,7 +8026,8 @@ impl FormatReader for MolecularImagingReader {
         // Java stores acquisition date and physical pixel sizes into the OME
         // MetadataStore; capture them as named global metadata.
         if let Some(raw) = &date {
-            if let Some(iso) = Self::format_date(raw) {
+            // Java MolecularImagingReader.DATE_FORMAT.
+            if let Some(iso) = crate::common::date_tools::format_date(raw, "dd.MM.yyyy HH:mm:ss", None) {
                 series_metadata.insert("Acquisition Date".to_string(), MetadataValue::String(iso));
             }
         }
@@ -8116,6 +8062,7 @@ impl FormatReader for MolecularImagingReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,

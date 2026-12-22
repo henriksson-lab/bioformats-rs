@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
+use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
@@ -2147,6 +2148,7 @@ impl FormatReader for PicoQuantReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -2366,6 +2368,7 @@ fn parse_strict_spm_raw(
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata: HashMap::new(),
             lookup_table: None,
             modulo_z: None,
@@ -2645,6 +2648,7 @@ impl FormatReader for RhkReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -2764,6 +2768,26 @@ impl FormatReader for RhkReader {
         let tx = (meta.size_x - tw) / 2;
         let ty = (meta.size_y - th) / 2;
         self.open_bytes_region(plane_index, tx, ty, tw, th)
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        // Java initFile: PhysicalSizeX/Y = getPhysicalSizeX/Y(x/yScale) (µm,
+        // positive only) and ImageDescription = description.
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        let scale = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) => {
+                crate::common::ome_metadata::get_physical_size(*v, Some("µm")).map(|(v, _)| v)
+            }
+            _ => None,
+        };
+        image.physical_size_x = scale("X scale (um)");
+        image.physical_size_y = scale("Y scale (um)");
+        if let Some(MetadataValue::String(description)) = meta.series_metadata.get("Description") {
+            image.description = Some(description.clone());
+        }
+        Some(ome)
     }
 
     fn resolution_count(&self) -> usize {
@@ -2970,6 +2994,7 @@ impl QuesantReader {
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: true,
                 series_metadata,
                 lookup_table: None,
                 modulo_z: None,
@@ -3136,7 +3161,17 @@ impl FormatReader for QuesantReader {
         if let Some(MetadataValue::String(date)) =
             meta.series_metadata.get("Quesant acquisition date")
         {
-            image.acquisition_date = Some(date.clone());
+            // Java initFile: insert a fake separator between seconds and
+            // milliseconds, then DateTools.formatDate(date,
+            // "MMM dd yyyy HH:mm:ss", "."). An unparseable date is dropped.
+            let mut date = date.clone();
+            if let Some(separator) = date.rfind(':') {
+                if separator > 0 && date.len() > separator + 5 && date.is_char_boundary(separator + 3)
+                {
+                    date = format!("{}.{}", &date[..separator + 3], &date[separator + 3..]);
+                }
+            }
+            image.acquisition_date = date_tools::format_date(&date, "MMM dd yyyy HH:mm:ss", Some("."));
         }
         if let Some(MetadataValue::Float(scan_size)) = meta.series_metadata.get("Scan size") {
             if scan_size.is_finite() && *scan_size > 0.0 {
@@ -3209,10 +3244,16 @@ impl FormatReader for JpkReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.inner.set_metadata_options(options);
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let _ = self.inner.close();
         // A .jpk file is itself a TIFF; parse it directly.
+        // Java: this reader extends BaseTiffReader.
+        self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
 
         let ifd_count = self.inner.ifd_count();
@@ -3250,6 +3291,7 @@ impl FormatReader for JpkReader {
         {
             let mut s = template.clone();
             let mut m = ifd_meta(0);
+            m.false_color = false;
             m.size_z = 1;
             m.size_t = 1;
             m.image_count = 1;
@@ -3266,6 +3308,7 @@ impl FormatReader for JpkReader {
             let t = (ifd_count - 1) as u32;
             let mut s = template.clone();
             let mut m = ifd_meta(1);
+            m.false_color = false;
             m.size_z = 1;
             m.size_t = t;
             m.size_c = if m.is_rgb { m.size_c } else { 1 };
@@ -3462,7 +3505,14 @@ impl FormatReader for WatopReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        // Only the fixed header is parsed; don't load the pixel payload.
+        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut data = Vec::with_capacity(Self::HEADER_SIZE);
+        (&mut file)
+            .take(Self::HEADER_SIZE as u64)
+            .read_to_end(&mut data)
+            .map_err(BioFormatsError::Io)?;
         if data.len() < Self::HEADER_SIZE {
             return Err(BioFormatsError::UnsupportedFormat(
                 "WA Technology TOP file is shorter than the 4864-byte header".into(),
@@ -3486,7 +3536,6 @@ impl FormatReader for WatopReader {
         let expected = (Self::HEADER_SIZE as u64)
             .checked_add(width as u64 * height as u64 * 2)
             .ok_or_else(|| BioFormatsError::Format("WA Technology TOP size overflows".into()))?;
-        let file_len = data.len() as u64;
         if file_len < expected {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "WA Technology TOP pixel payload is shorter than declared dimensions {width}x{height}"
@@ -3559,6 +3608,7 @@ impl FormatReader for WatopReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -3641,6 +3691,31 @@ impl FormatReader for WatopReader {
         let tx = (meta.size_x - tw) / 2;
         let ty = (meta.size_y - th) / 2;
         self.open_bytes_region(plane_index, tx, ty, tw, th)
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        // Java initFile: AcquisitionDate = DateTools.formatDate(date,
+        // "yyyy-MM-dd'T'HH:mm"), ImageDescription = comment, PhysicalSizeX/Y
+        // = x/ySize / sizeX/Y (µm, positive only).
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        if let Some(MetadataValue::String(date)) = meta.series_metadata.get("Acquisition date") {
+            image.acquisition_date = date_tools::format_date(date, "yyyy-MM-dd'T'HH:mm", None);
+        }
+        if let Some(MetadataValue::String(comment)) = meta.series_metadata.get("Comment") {
+            image.description = Some(comment.clone());
+        }
+        let size = |key: &str, n: u32| match meta.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) => {
+                crate::common::ome_metadata::get_physical_size(*v / f64::from(n), Some("µm"))
+                    .map(|(v, _)| v)
+            }
+            _ => None,
+        };
+        image.physical_size_x = size("X size (in um)", meta.size_x);
+        image.physical_size_y = size("Y size (in um)", meta.size_y);
+        Some(ome)
     }
 
     fn resolution_count(&self) -> usize {
@@ -3776,6 +3851,7 @@ impl FormatReader for VgSamReader {
             is_little_endian: false,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -3993,6 +4069,7 @@ impl FormatReader for UbmReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -4229,6 +4306,7 @@ impl FormatReader for SeikoReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: true,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -4403,14 +4481,39 @@ mod native_spm_parity_tests {
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
         assert_eq!(image.description.as_deref(), Some("first second"));
+        // Java DateTools.formatDate(date, "MMM dd yyyy HH:mm:ss", ".").
         assert_eq!(
             image.acquisition_date.as_deref(),
-            Some("Jan 02 2024 03:04:05")
+            Some("2024-01-02T03:04:05")
         );
         assert_eq!(image.physical_size_x, Some(2.0));
         assert_eq!(image.physical_size_y, Some(2.0));
 
         std::fs::remove_file(path).ok();
+    }
+
+    #[test]
+    fn quesant_date_matches_java_date_tools() {
+        // Values verified against bioformats_package.jar DateTools.
+        let quesant_format_date =
+            |date| date_tools::format_date(date, "MMM dd yyyy HH:mm:ss", Some("."));
+        assert_eq!(
+            quesant_format_date("Jan 02 2024 03:04:05.123").as_deref(),
+            Some("2024-01-02T03:04:05.123")
+        );
+        assert_eq!(
+            quesant_format_date("Jan 02 2024 03:04:05.000").as_deref(),
+            Some("2024-01-02T03:04:05")
+        );
+        assert_eq!(
+            quesant_format_date("Jan 02 2024 03:04:05.1234").as_deref(),
+            Some("2024-01-02T03:04:06.234")
+        );
+        assert_eq!(
+            quesant_format_date("jan 02 2024 3:4:5").as_deref(),
+            Some("2024-01-02T03:04:05")
+        );
+        assert_eq!(quesant_format_date("Jan 32 2024 03:04:05"), None);
     }
 
     #[test]
@@ -4464,6 +4567,10 @@ pub struct PqBinReader {
     time_bins: u32,
     /// Default number of bins kept in the load buffer (mirrors Java `blockLength`).
     block_length: u32,
+    /// Re-ordered planes for the currently loaded block (Java `dataStore`).
+    data_store: Vec<u8>,
+    /// Block index held in `data_store` (Java `currentBlock`, -1 = none).
+    current_block: i64,
 }
 
 impl PqBinReader {
@@ -4476,6 +4583,8 @@ impl PqBinReader {
             meta: None,
             time_bins: 0,
             block_length: 0,
+            data_store: Vec::new(),
+            current_block: -1,
         }
     }
 
@@ -4505,8 +4614,20 @@ impl PqBinReader {
     }
 
     /// Mirrors Java `initFile(String)`: parses the header and builds metadata.
+    /// Read the 20-byte header and the file length without loading the cube.
+    fn read_header(path: &Path) -> Result<(Vec<u8>, u64)> {
+        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut data = Vec::with_capacity(Self::HEADER_SIZE);
+        (&mut file)
+            .take(Self::HEADER_SIZE as u64)
+            .read_to_end(&mut data)
+            .map_err(BioFormatsError::Io)?;
+        Ok((data, file_len))
+    }
+
     fn init_file(&mut self, path: &Path) -> Result<()> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let (data, file_len) = Self::read_header(path)?;
         if data.len() < Self::HEADER_SIZE {
             return Err(BioFormatsError::UnsupportedFormat(
                 "PicoQuant Bin file is shorter than the 20-byte header".into(),
@@ -4534,7 +4655,7 @@ impl PqBinReader {
         let expected = (Self::HEADER_SIZE as u64)
             .checked_add(size_x as u64 * size_y as u64 * size_t as u64 * 4)
             .ok_or_else(|| BioFormatsError::Format("PicoQuant Bin size overflows".into()))?;
-        if (data.len() as u64) < expected {
+        if file_len < expected {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "PicoQuant Bin pixel payload is shorter than declared cube {size_x}x{size_y}x{size_t}"
             )));
@@ -4563,7 +4684,11 @@ impl PqBinReader {
         if block_length > self.time_bins {
             block_length = self.time_bins;
         }
-        self.block_length = block_length;
+        // Java would divide by zero for a single plane larger than the
+        // threshold; keep at least one bin per block.
+        self.block_length = block_length.max(1);
+        self.data_store = Vec::new();
+        self.current_block = -1;
 
         let mut series_metadata = HashMap::new();
         series_metadata.insert(
@@ -4596,6 +4721,7 @@ impl PqBinReader {
             is_little_endian: true,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata,
             lookup_table: None,
             modulo_z: None,
@@ -4611,31 +4737,51 @@ impl PqBinReader {
     /// the decay of `timeBins` UINT32 values is stored contiguously, so plane
     /// `time_bin` at `(col, row)` sits at file byte offset
     /// `HEADER + ((row*sizeX + col)*timeBins + time_bin) * bpp`.
-    fn plane_for_time_bin(&self, time_bin: u32) -> Result<Vec<u8>> {
+    /// Port of `PQBinReader.openBytes`: decays are stored per pixel, so a
+    /// block of `blockLength` time bins is re-ordered into `dataStore` with
+    /// one pass over the file and later planes of the block are served from
+    /// it.
+    fn plane_for_time_bin(&mut self, time_bin: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         const BPP: usize = 4;
         let size_x = meta.size_x as usize;
         let size_y = meta.size_y as usize;
         let time_bins = self.time_bins as usize;
+        let block_length = self.block_length as usize;
+        let bin_size = size_x * size_y * BPP;
+        let block = time_bin as usize / block_length;
 
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        // Read the whole row of decays for each image row, then pick the bin.
-        let row_decay_bytes = BPP * time_bins * size_x;
-        let mut row_buf = vec![0u8; row_decay_bytes];
-        let mut out = vec![0u8; size_x * size_y * BPP];
-
-        f.seek(SeekFrom::Start(Self::HEADER_SIZE as u64))
-            .map_err(BioFormatsError::Io)?;
-        for row in 0..size_y {
-            f.read_exact(&mut row_buf).map_err(BioFormatsError::Io)?;
-            for col in 0..size_x {
-                let output = (row * size_x + col) * BPP;
-                let input = (col * time_bins + time_bin as usize) * BPP;
-                out[output..output + BPP].copy_from_slice(&row_buf[input..input + BPP]);
+        if block as i64 != self.current_block {
+            self.current_block = -1;
+            if self.data_store.len() != bin_size * block_length {
+                self.data_store = vec![0u8; bin_size * block_length];
             }
+            let store_length = (time_bins - block * block_length).min(block_length);
+            let mut f = std::io::BufReader::new(
+                std::fs::File::open(path).map_err(BioFormatsError::Io)?,
+            );
+            f.seek(SeekFrom::Start(Self::HEADER_SIZE as u64))
+                .map_err(BioFormatsError::Io)?;
+            let mut row_buf = vec![0u8; BPP * time_bins * size_x];
+            for row in 0..size_y {
+                f.read_exact(&mut row_buf).map_err(BioFormatsError::Io)?;
+                for col in 0..size_x {
+                    let mut output = (row * size_x + col) * BPP;
+                    let mut input = (col * time_bins + block * block_length) * BPP;
+                    for _ in 0..store_length {
+                        self.data_store[output..output + BPP]
+                            .copy_from_slice(&row_buf[input..input + BPP]);
+                        output += bin_size;
+                        input += BPP;
+                    }
+                }
+            }
+            self.current_block = block as i64;
         }
-        Ok(out)
+
+        let bin_in_store = time_bin as usize - block * block_length;
+        Ok(self.data_store[bin_in_store * bin_size..(bin_in_store + 1) * bin_size].to_vec())
     }
 }
 
@@ -4660,8 +4806,8 @@ impl FormatReader for PqBinReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if !Self::is_this_type(&data, data.len() as u64) {
+        let (data, file_len) = Self::read_header(path)?;
+        if !Self::is_this_type(&data, file_len) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "PicoQuant Bin header does not match sizeX*sizeY*sizeT*4 + 20 == file length"
                     .into(),
@@ -4676,6 +4822,8 @@ impl FormatReader for PqBinReader {
         self.meta = None;
         self.time_bins = 0;
         self.block_length = 0;
+        self.data_store = Vec::new();
+        self.current_block = -1;
         Ok(())
     }
 
@@ -4740,6 +4888,19 @@ impl FormatReader for PqBinReader {
         let tx = (meta.size_x - tw) / 2;
         let ty = (meta.size_y - th) / 2;
         self.open_bytes_region(plane_index, tx, ty, tw, th)
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        // Java initFile: PhysicalSizeX/Y = getPhysicalSizeX(pixResol) (µm).
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        if let Some(MetadataValue::Float(v)) = meta.series_metadata.get("Physical Size X (in um)") {
+            let size = crate::common::ome_metadata::get_physical_size(*v, Some("µm")).map(|(v, _)| v);
+            image.physical_size_x = size;
+            image.physical_size_y = size;
+        }
+        Some(ome)
     }
 
     fn resolution_count(&self) -> usize {
@@ -4882,5 +5043,51 @@ mod pqbin_tests {
 
         reader.close().unwrap();
         std::fs::remove_file(&path).ok();
+    }
+}
+
+#[cfg(test)]
+mod pqbin_block_cache_tests {
+    use super::*;
+
+    #[test]
+    fn pqbin_block_cache_serves_every_bin_and_sets_physical_size() {
+        let (sx, sy, st) = (3u32, 2u32, 7u32);
+        let mut data = Vec::new();
+        data.extend_from_slice(&(sx as i32).to_le_bytes());
+        data.extend_from_slice(&(sy as i32).to_le_bytes());
+        data.extend_from_slice(&(0.25f32).to_le_bytes());
+        data.extend_from_slice(&(st as i32).to_le_bytes());
+        data.extend_from_slice(&(0.05f32).to_le_bytes());
+        for row in 0..sy {
+            for col in 0..sx {
+                for t in 0..st {
+                    data.extend_from_slice(&((col << 20) | (row << 10) | t).to_le_bytes());
+                }
+            }
+        }
+        let path = std::env::temp_dir().join(format!(
+            "bioformats_pqbin_block_{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &data).unwrap();
+        let mut reader = PqBinReader::new();
+        reader.set_id(&path).unwrap();
+        // Force several blocks, including a short final one (7 = 3 + 3 + 1).
+        reader.block_length = 3;
+        for t in [0u32, 4, 6, 1, 5, 2, 3] {
+            let plane = reader.open_bytes(t).unwrap();
+            for row in 0..sy {
+                for col in 0..sx {
+                    let i = ((row * sx + col) * 4) as usize;
+                    let v = u32::from_le_bytes(plane[i..i + 4].try_into().unwrap());
+                    assert_eq!(v, (col << 20) | (row << 10) | t, "t={t}");
+                }
+            }
+        }
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].physical_size_x, Some(0.25));
+        assert_eq!(ome.images[0].physical_size_y, Some(0.25));
+        std::fs::remove_file(path).ok();
     }
 }

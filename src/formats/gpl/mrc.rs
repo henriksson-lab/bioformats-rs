@@ -561,6 +561,7 @@ impl FormatReader for MrcReader {
             is_little_endian: hdr.little_endian,
             resolution_count: 1,
             thumbnail: false,
+            false_color: false,
             series_metadata,
             lookup_table: None,
             modulo_z: None,

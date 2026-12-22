@@ -138,14 +138,19 @@ fn parse_html(html: &str) -> Result<VisitechMeta> {
     let mut parsed_image_count = 0u32;
 
     for raw in normalized.split('\n') {
+        // Java only counts "Document created" in the `else` branch, i.e. for
+        // lines that neither open with a tag nor mention "pixels"; tagged lines
+        // are parsed as key/value pairs instead.
+        let raw_trim = raw.trim();
+        let tagged = (raw_trim.starts_with('<') && !raw_trim.starts_with("</"))
+            || raw_trim.contains("pixels");
         let token = strip_tags(raw);
         let token = token.trim();
         if token.is_empty() {
             continue;
         }
 
-        // Java counts each "Document created" line toward the series estimate.
-        if token.contains("Document created") {
+        if !tagged && raw_trim.contains("Document created") {
             estimated_series_count += 1;
             estimated_size_c += 1;
         }
@@ -326,20 +331,40 @@ fn find_pixels_offset(
     plane_size: u64,
     plane_count: u64,
 ) -> Result<u64> {
-    let mut bytes = Vec::new();
     let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-    f.read_to_end(&mut bytes).map_err(BioFormatsError::Io)?;
+    let len = f.metadata().map_err(BioFormatsError::Io)?.len();
 
-    // Locate the header marker.
-    let marker_end = bytes
-        .windows(HEADER_MARKER.len())
-        .position(|w| w == HEADER_MARKER)
-        .map(|p| (p + HEADER_MARKER.len()) as u64)
-        .ok_or_else(|| {
+    // Java: s.findString(false, HEADER_MARKER) -- a streaming scan that leaves
+    // the pointer just past the marker. Scan in bounded blocks instead of
+    // reading the whole (potentially multi-GB) pixel file into memory.
+    let marker_end = {
+        let mut found: Option<u64> = None;
+        let mut window: Vec<u8> = Vec::with_capacity(65536 + HEADER_MARKER.len());
+        let mut window_start = 0u64;
+        let mut block = vec![0u8; 65536];
+        loop {
+            let n = f.read(&mut block).map_err(BioFormatsError::Io)?;
+            if n == 0 {
+                break;
+            }
+            window.extend_from_slice(&block[..n]);
+            if let Some(p) = window
+                .windows(HEADER_MARKER.len())
+                .position(|w| w == HEADER_MARKER)
+            {
+                found = Some(window_start + (p + HEADER_MARKER.len()) as u64);
+                break;
+            }
+            let keep = (HEADER_MARKER.len() - 1).min(window.len());
+            let drop = window.len() - keep;
+            window.drain(..drop);
+            window_start += drop as u64;
+        }
+        found.ok_or_else(|| {
             BioFormatsError::Format("Visitech: header marker not found in .xys".into())
-        })?;
+        })?
+    };
 
-    let len = bytes.len() as u64;
     if plane_count == 0 {
         return Ok(marker_end);
     }
@@ -358,9 +383,12 @@ fn find_pixels_offset(
     let skip = (len.saturating_sub(marker_end).saturating_sub(payload_bytes)) / plane_count;
     let mut fp = marker_end + skip - HEADER_MARKER.len() as u64;
     // PIXELS_MARKER last byte is 0x3f; nudge forward if present.
-    if let Some(&b) = bytes.get(fp as usize) {
-        let _ = little_endian;
-        if b == 0x3f {
+    let _ = little_endian;
+    if fp < len {
+        f.seek(SeekFrom::Start(fp)).map_err(BioFormatsError::Io)?;
+        let mut b = [0u8; 1];
+        f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
+        if b[0] == 0x3f {
             fp += 1;
         }
     }
@@ -500,6 +528,7 @@ impl FormatReader for VisitechReader {
                 is_little_endian: true,
                 resolution_count: 1,
                 thumbnail: false,
+                false_color: false,
                 series_metadata: sm,
                 lookup_table: None,
                 modulo_z: None,
@@ -621,5 +650,43 @@ impl FormatReader for VisitechReader {
         let tx = (meta.size_x - tw) / 2;
         let ty = (meta.size_y - th) / 2;
         self.open_bytes_region(plane_index, tx, ty, tw, th)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn visitech_tagged_document_created_is_not_a_series_estimate() {
+        // Java: tagged lines go to the key/value branch; only untagged
+        // "Document created" lines feed estimatedSeriesCount/estimatedSizeC.
+        let html = "<p>Image dimensions: (2, 2)</p>\n<p>Image bit depth: 8</p>\n\
+                    <p>Channel Selection 1: A</p>\n<p>Document created: today</p>\n\
+                    <p>Document created: today</p>\n";
+        let m = parse_html(html).unwrap();
+        assert_eq!(m.num_series, 1);
+        assert_eq!(m.size_c, 1);
+        let untagged = "<p>Image dimensions: (2, 2)</p>\n<p>Image bit depth: 8</p>\n\
+                        <p>Channel Selection 1: A</p>\nDocument created\nDocument created\n";
+        let m = parse_html(untagged).unwrap();
+        assert_eq!(m.num_series, 2);
+        assert_eq!(m.size_c, 2);
+    }
+
+    #[test]
+    fn visitech_pixels_offset_marker_found_across_block_boundary() {
+        let dir = std::env::temp_dir().join(format!("bs_visitech_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("a 1.xys");
+        // Marker straddles the 64 KiB scan block boundary.
+        let mut data = vec![0u8; 65536 - 5];
+        data.extend_from_slice(HEADER_MARKER);
+        data.extend_from_slice(&[9, 8, 7, 6]);
+        std::fs::write(&p, &data).unwrap();
+        let off = find_pixels_offset(&p, true, 4, 1).unwrap();
+        // Java: fp = (pointer after marker) + skip - marker length; skip == 0.
+        assert_eq!(off, (65536 - 5) as u64);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
