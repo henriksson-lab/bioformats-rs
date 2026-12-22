@@ -1119,6 +1119,9 @@ pub struct ImageBuffer {
     pub swap_xy: bool,
     pub field_pos_x: Vec<Option<f64>>,
     pub field_pos_y: Vec<Option<f64>>,
+    /// The field positions came from a TileScanInfo attachment, whose Java
+    /// loop pads the shared fieldPosX/Y lists up to the image index first.
+    pub field_pos_tile_scan_info: bool,
     /// Per-channel arrays (length getEffectiveSizeC).
     pub exp_times: Vec<Option<f64>>,
     pub gains: Vec<Option<f64>>,
@@ -1703,6 +1706,7 @@ impl LmsMetadataExtractor {
                 tiles_attachment_found = true;
             }
         }
+        self.buffer.field_pos_tile_scan_info = tiles_attachment_found;
 
         if !tiles_attachment_found {
             let mut confocal_settings: Vec<&XmlNode> = Vec::new();
@@ -1954,7 +1958,17 @@ impl LmsMetadataExtractor {
         if !number_of_time_stamps.is_empty() {
             // LAS AF 3.1 (or newer): space-separated hex timestamps in text content.
             let raw = time_stamp_list.text.clone();
-            for (stamp, timestamp) in raw.split(' ').filter(|t| !t.is_empty()).enumerate() {
+            // Java String.split(" "): empty fields are kept except trailing
+            // ones, and text without a space (even "") is one field, so an
+            // empty <TimeStampList NumberOfTimeStamps="0"/> still yields
+            // timestamps[0] = translateSingleTimestamp("").
+            let mut time_stamps: Vec<&str> = raw.split(' ').collect();
+            if raw.contains(' ') {
+                while time_stamps.last() == Some(&"") {
+                    time_stamps.pop();
+                }
+            }
+            for (stamp, timestamp) in time_stamps.into_iter().enumerate() {
                 if stamp < image_count {
                     self.buffer.timestamps[stamp] =
                         Some(Self::translate_single_timestamp_hex(timestamp));
@@ -2782,7 +2796,9 @@ fn emit_lms_hardware_metadata(extractor: &LmsMetadataExtractor, meta: &mut Image
 
     // Filter (MetadataStoreInitializer.initFilterModels): Java trims surplus
     // cut-ins after the model list, then emits one Filter per remaining cut-in.
-    if !buffer.cut_ins.is_empty() && !buffer.filter_models.is_empty() {
+    // The cutIns/filterModels lists are never null in Java, so an empty model
+    // list trims every cut-in (cutIns.size() >= 0 * 2).
+    {
         let mut filter_cut_ins = buffer.cut_ins.clone();
         if filter_cut_ins.len() >= buffer.filter_models.len() * 2 {
             let diff = filter_cut_ins.len() - buffer.filter_models.len();
@@ -2923,6 +2939,17 @@ fn emit_lms_channel_lasers(extractor: &LmsMetadataExtractor, meta: &mut ImageMet
     if lasers.is_empty() {
         return;
     }
+    // r.metaTemp.cutIns.get(index) as already trimmed in place by
+    // initFilterModels, which MetadataStoreInitializer calls first.
+    let mut cut_ins = buffer.cut_ins.clone();
+    if cut_ins.len() >= buffer.filter_models.len() * 2 {
+        let diff = cut_ins.len() - buffer.filter_models.len();
+        for _ in 0..diff {
+            if buffer.filter_models.len() < cut_ins.len() {
+                cut_ins.remove(buffer.filter_models.len());
+            }
+        }
+    }
 
     // Remove zero-wavelength lasers in place.
     let mut laser_index = 0usize;
@@ -3045,20 +3072,20 @@ fn emit_lms_channel_lasers(extractor: &LmsMetadataExtractor, meta: &mut ImageMet
                 }
 
                 if wavelength > 0.0 {
-                    if next_filter >= buffer.cut_ins.len() as i32 {
+                    if next_filter >= cut_ins.len() as i32 {
                         next_channel += 1;
                         continue;
                     }
-                    let mut cut_in = buffer.cut_ins[next_filter as usize];
+                    let mut cut_in = cut_ins[next_filter as usize];
                     while cut_in - wavelength > 20.0 {
                         next_filter += 1;
-                        if next_filter < buffer.cut_ins.len() as i32 {
-                            cut_in = buffer.cut_ins[next_filter as usize];
+                        if next_filter < cut_ins.len() as i32 {
+                            cut_in = cut_ins[next_filter as usize];
                         } else {
                             break;
                         }
                     }
-                    if next_filter < buffer.cut_ins.len() as i32 {
+                    if next_filter < cut_ins.len() as i32 {
                         // store.setLightPathEmissionFilterRef(...) is commented out
                         // in Java — no metadata emitted; only advance nextFilter.
                         next_filter += 1;
@@ -3078,11 +3105,10 @@ fn emit_lms_channel_detectors(extractor: &LmsMetadataExtractor, meta: &mut Image
     let buffer = &extractor.buffer;
     let effective_c = extractor.get_effective_size_c();
     let size_c = extractor.core_size_c.max(1) as i32;
+    // r.metaTemp.cutIns.get(index) as trimmed in place by initFilterModels
+    // (never null; an empty filterModels list trims every cut-in).
     let mut filter_cut_ins = buffer.cut_ins.clone();
-    if !filter_cut_ins.is_empty()
-        && !buffer.filter_models.is_empty()
-        && filter_cut_ins.len() >= buffer.filter_models.len() * 2
-    {
+    if filter_cut_ins.len() >= buffer.filter_models.len() * 2 {
         let diff = filter_cut_ins.len() - buffer.filter_models.len();
         for _ in 0..diff {
             if buffer.filter_models.len() < filter_cut_ins.len() {
@@ -3228,6 +3254,48 @@ fn emit_lms_channel_detectors(extractor: &LmsMetadataExtractor, meta: &mut Image
 fn emit_lms_planes(extractor: &LmsMetadataExtractor, meta: &mut ImageMetadata) {
     let buffer = &extractor.buffer;
     let image_count = extractor.get_image_count();
+
+    // Java keeps fieldPosX/fieldPosY in the reader-wide MetadataTempBuffer:
+    // every image appends its entries to one shared list that
+    // initImageDetails then indexes by the global series. Record this
+    // image's raw slice plus its posX/posY/swap/flip inputs so XlefReader can
+    // rebuild the shared lists across the project.
+    let put_raw = |meta: &mut ImageMetadata, axis: &str, values: &[Option<f64>]| {
+        meta.series_metadata.insert(
+            format!("xlef.lms.field_pos_{axis}.len"),
+            MetadataValue::Int(values.len() as i64),
+        );
+        for (k, value) in values.iter().enumerate() {
+            if let Some(value) = value {
+                meta.series_metadata.insert(
+                    format!("xlef.lms.field_pos_{axis}.{k}"),
+                    MetadataValue::Float(*value),
+                );
+            }
+        }
+    };
+    put_raw(meta, "x", &buffer.field_pos_x);
+    put_raw(meta, "y", &buffer.field_pos_y);
+    meta.series_metadata.insert(
+        "xlef.lms.field_pos.tile_scan_info".into(),
+        MetadataValue::Bool(buffer.field_pos_tile_scan_info),
+    );
+    if let Some(x) = buffer.pos_x {
+        meta.series_metadata
+            .insert("xlef.lms.pos_x".into(), MetadataValue::Float(x));
+    }
+    if let Some(y) = buffer.pos_y {
+        meta.series_metadata
+            .insert("xlef.lms.pos_y".into(), MetadataValue::Float(y));
+    }
+    for (key, value) in [
+        ("xlef.lms.swap_xy", buffer.swap_xy),
+        ("xlef.lms.flip_x", buffer.flip_x),
+        ("xlef.lms.flip_y", buffer.flip_y),
+    ] {
+        meta.series_metadata
+            .insert(key.into(), MetadataValue::Bool(value));
+    }
 
     let series_count = (buffer.tile_count.max(1) as usize)
         .max(buffer.field_pos_x.len())

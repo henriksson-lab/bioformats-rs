@@ -1460,6 +1460,7 @@ fn fake_populate_spw(ome: &mut crate::common::ome_metadata::OmeMetadata, meta: &
                                 image_ref: (image_index < ome.images.len()).then_some(image_index),
                                 position_x: Some(field as f64),
                                 position_y: Some(acq as f64),
+                                ..Default::default()
                             });
                         }
                     }

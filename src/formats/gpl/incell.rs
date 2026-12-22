@@ -1656,6 +1656,15 @@ impl FormatReader for InCellReader {
                         image_ref: Some(series),
                         position_x: h.pos_x.get(&field).copied(),
                         position_y: h.pos_y.get(&field).copied(),
+                        // posX/posY: new Length(x, UNITS.REFERENCEFRAME)
+                        position_x_unit: h
+                            .pos_x
+                            .contains_key(&field)
+                            .then(|| "reference frame".to_string()),
+                        position_y_unit: h
+                            .pos_y
+                            .contains_key(&field)
+                            .then(|| "reference frame".to_string()),
                     });
                     sample += 1;
                 }
@@ -1681,6 +1690,13 @@ impl FormatReader for InCellReader {
             },
             rows: h.well_rows as u32,
             columns: h.well_cols as u32,
+            // InCellReader.java:809-810 (inside the non-MINIMUM block; this
+            // reader has no metadata-level switch):
+            // setPlateWellOriginX/Y(new Length(0.5, UNITS.MICROMETER), 0).
+            well_origin_x: Some(0.5),
+            well_origin_y: Some(0.5),
+            well_origin_x_unit: Some("µm".to_string()),
+            well_origin_y_unit: Some("µm".to_string()),
             wells,
             plate_acquisitions: vec![plate_acquisition],
             ..Default::default()
@@ -2240,6 +2256,16 @@ mod tests {
                 "WellSample:0:1:1"
             ]
         );
+        // InCellReader.java:809-810 and the posX/posY reference-frame lengths.
+        let plate = &ome.plates[0];
+        assert_eq!((plate.well_origin_x, plate.well_origin_y), (Some(0.5), Some(0.5)));
+        assert_eq!(plate.well_origin_x_unit.as_deref(), Some("µm"));
+        let sample = &plate.wells[0].well_samples[0];
+        assert_eq!(sample.position_x, Some(1.0));
+        assert_eq!(sample.position_x_unit.as_deref(), Some("reference frame"));
+        let xml = ome.to_ome_xml(r.metadata());
+        assert!(xml.contains(r#"WellOriginX="0.5" WellOriginXUnit="µm""#), "{xml}");
+        assert!(xml.contains(r#"PositionX="1" PositionXUnit="reference frame""#), "{xml}");
         let img0 = &ome.images[0];
         assert_eq!(img0.imaging_environment_temperature, Some(37.0));
         let p = |i: usize| &img0.planes[i];

@@ -4558,6 +4558,7 @@ impl HcsAssembly {
                         .or_else(|| hcs_meta_f64(meta, "columbus.WellSamplePositionX")),
                     position_y: hcs_meta_f64(meta, "WellSamplePositionY")
                         .or_else(|| hcs_meta_f64(meta, "columbus.WellSamplePositionY")),
+                    ..Default::default()
                 });
             }
             ome.plates.push(OmePlate {
@@ -4802,7 +4803,7 @@ fn probe_tiff(path: &Path) -> Option<(u32, u32, PixelType, u16, bool)> {
 /// when non-zero). Joda keeps millisecond precision, so longer fractions
 /// (Harmony writes 7 digits) are truncated before parsing. Java throws on an
 /// unparseable value; `None` here.
-fn java_timestamp(value: &str) -> Option<String> {
+pub(crate) fn java_timestamp(value: &str) -> Option<String> {
     let ms = java_timestamp_millis(value)?;
     let format = if ms % 1000 != 0 {
         date_tools::ISO8601_FORMAT_MS
@@ -9755,6 +9756,7 @@ mod cellvoyager {
                         image_ref: Some(series_index),
                         position_x: well.center_x,
                         position_y: well.center_y,
+                        ..Default::default()
                     });
                     plate_acq.well_sample_refs.push(well_sample);
                 }

@@ -1124,6 +1124,7 @@ fn add_cellworx_spw_metadata(ome: &mut OmeMetadata, reader: &CellWorxReader) {
                             image_ref: Some(image_index),
                             position_x,
                             position_y,
+                            ..Default::default()
                         });
                         if let Some(image) = ome.images.get_mut(image_index) {
                             image.name =
@@ -1333,6 +1334,7 @@ fn add_mias_spw_metadata(ome: &mut OmeMetadata, reader: &MiasReader) {
                 image_ref: Some(well),
                 position_x: None,
                 position_y: None,
+                ..Default::default()
             }],
         });
     }

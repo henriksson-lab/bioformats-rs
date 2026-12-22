@@ -64,6 +64,19 @@ struct SeriesInfo {
     /// source settings were assigned to that channel. Used by `ome_metadata`
     /// to build the series-qualified `LightSource:i:laser` LSID.
     light_source_settings_laser: Vec<Option<usize>>,
+    /// Per-channel `Detector:i:k` index of the channel's DetectorSettings and
+    /// `Filter:i:k` index of its LightPath EmissionFilterRef (Java
+    /// initMetadata ~985-1055); LSIDs are built in `ome_metadata`.
+    detector_settings: Vec<Option<usize>>,
+    emission_filters: Vec<Option<usize>>,
+    /// Java `posX[index]` / `posY[index]` (UNITS.REFERENCEFRAME) and the
+    /// `swapXY` / `flipX` / `flipY` flags, kept per image so the `initMetadata`
+    /// plane-position loop can apply the per-series `fieldPosX/Y` override.
+    pos_x: Option<f64>,
+    pos_y: Option<f64>,
+    swap_xy: bool,
+    flip_x: bool,
+    flip_y: bool,
 }
 
 /// Byte strides declared by Leica's `<ChannelDescription>` and
@@ -557,15 +570,37 @@ impl FormatReader for LifReader {
                     channel.light_source_settings_id =
                         Some(create_lsid("LightSource", &[i, *laser]));
                 }
+                if let Some(Some(detector)) = s.detector_settings.get(c) {
+                    channel.detector_ref = Some(create_lsid("Detector", &[i, *detector]));
+                }
             }
+            // store.setLightPathEmissionFilterRef(filterID, i, c, 0)
+            image.light_paths = (0..image.channels.len())
+                .map(|c| crate::common::ome_metadata::OmeLightPath {
+                    emission_filter_ids: s
+                        .emission_filters
+                        .get(c)
+                        .copied()
+                        .flatten()
+                        .map(|f| vec![create_lsid("Filter", &[i, f])])
+                        .unwrap_or_default(),
+                    ..Default::default()
+                })
+                .collect();
             let instrument_id = create_lsid("Instrument", &[i]);
             let mut instrument = s.instrument.clone();
             instrument.id = Some(instrument_id.clone());
             image.instrument_ref = Some(instruments.len());
+            // store.setObjectiveSettingsID(objectiveID, i);
+            // store.setObjectiveSettingsRefractiveIndex(refractiveIndex[index], i);
+            image.objective_ref = Some(0);
             instruments.push(instrument);
             for roi in &s.rois {
                 let mut roi = roi.clone();
-                roi.id = Some(create_lsid("ROI", &[rois.len()]));
+                let roi_id = create_lsid("ROI", &[rois.len()]);
+                // store.setImageROIRef(roiID, series, roiIndex)
+                image.roi_refs.push(roi_id.clone());
+                roi.id = Some(roi_id);
                 rois.push(roi);
             }
             images.push(image);
@@ -1516,31 +1551,43 @@ impl Dom {
         }
     }
 
-    fn has_ancestor_named(&self, mut idx: usize, name: &str) -> bool {
-        while let Some(parent) = self.nodes[idx].parent {
-            if self.nodes[parent].name == name {
-                return true;
+    /// LIFReader.translateMetadata prunes every `LDM_Block_Sequential_Master`.
+    /// Deliberate difference: Java removes `toPrune.item(i)` from a live
+    /// NodeList while `i` advances, so only every other block is removed
+    /// (reported upstream as https://github.com/ome/bioformats/issues/4545).
+    /// We remove all of them, as intended; revisit if upstream decides the
+    /// surviving blocks are meant to be kept.
+    fn prune_sequential_masters(&mut self, root: usize) {
+        let mut to_prune: Vec<usize> = Vec::new();
+        self.descendants(root, "LDM_Block_Sequential_Master", &mut to_prune);
+        for prune in to_prune {
+            if let Some(parent) = self.nodes[prune].parent {
+                self.nodes[parent].children.retain(|&c| c != prune);
             }
-            idx = parent;
         }
-        false
     }
+
 }
 
 /// Parse the LIF XML, returning (expanded series list, ordered memory-block IDs
 /// one per original image element).
 fn parse_xml(xml: &str) -> Result<(Vec<SeriesInfo>, Vec<String>)> {
-    let dom = Dom::parse(xml)?;
+    let mut dom = Dom::parse(xml)?;
     if dom.nodes.is_empty() {
         return Err(BioFormatsError::Format("Empty LIF XML".into()));
     }
     let root = 0usize;
+    dom.prune_sequential_masters(root);
 
     let mut image_nodes: Vec<usize> = Vec::new();
     dom.descendants(root, "Image", &mut image_nodes);
 
     let mut series: Vec<SeriesInfo> = Vec::new();
     let mut ordered_ids: Vec<String> = Vec::new();
+    // Java `fieldPosX` / `fieldPosY` (UNITS.METER), filled by
+    // translateAttachmentNodes and indexed by the expanded series index.
+    let mut field_pos_x: Vec<Option<f64>> = Vec::new();
+    let mut field_pos_y: Vec<Option<f64>> = Vec::new();
 
     for &img in &image_nodes {
         // Java: grandparent = image.parent.parent (the owning <Element>).
@@ -1561,6 +1608,13 @@ fn parse_xml(xml: &str) -> Result<(Vec<SeriesInfo>, Vec<String>)> {
         let mem_id = mem_node.and_then(|m| dom.nodes[m].attrs.get("MemoryBlockID").cloned());
 
         let mut info = translate_image(&dom, img)?;
+        translate_attachment_nodes(
+            &dom,
+            img,
+            ordered_ids.len(),
+            &mut field_pos_x,
+            &mut field_pos_y,
+        );
         info.ome.name = Some(image_name(&dom, img));
         if let Some(compression) = compression_hint(&dom, img, mem_node) {
             info.meta.series_metadata.insert(
@@ -1580,7 +1634,122 @@ fn parse_xml(xml: &str) -> Result<(Vec<SeriesInfo>, Vec<String>)> {
         ordered_ids.push(mem_id.unwrap_or_default());
     }
 
+    // LIFReader.initMetadata (~1057-1082): per series `i`, the plane position
+    // is posX[index]/posY[index] unless fieldPosX/Y has a non-null entry at
+    // `i`; swapXY and checkFlip are applied afterwards.
+    for (i, info) in series.iter_mut().enumerate() {
+        let mut x_pos = info.pos_x.map(|v| (v, "reference frame"));
+        let mut y_pos = info.pos_y.map(|v| (v, "reference frame"));
+        if let Some(Some(v)) = field_pos_x.get(i) {
+            x_pos = Some((*v, "m"));
+        }
+        if let Some(Some(v)) = field_pos_y.get(i) {
+            y_pos = Some((*v, "m"));
+        }
+
+        if info.swap_xy {
+            std::mem::swap(&mut x_pos, &mut y_pos);
+        }
+
+        let x_pos = x_pos.map(|(v, u)| (check_flip(info.flip_x, Some(v)).unwrap_or(v), u));
+        let y_pos = y_pos.map(|(v, u)| (check_flip(info.flip_y, Some(v)).unwrap_or(v), u));
+
+        for plane in &mut info.ome.planes {
+            if let Some((v, u)) = x_pos {
+                plane.position_x = Some(v);
+                plane.position_x_unit = Some(u.to_string());
+            }
+            if let Some((v, u)) = y_pos {
+                plane.position_y = Some(v);
+                plane.position_y_unit = Some(u.to_string());
+            }
+        }
+    }
+
     Ok((series, ordered_ids))
+}
+
+/// Port of Java `LIFReader.translateAttachmentNodes` (position part; the
+/// `ContextDescription` description is read by `image_description`).
+/// `image` is the image-node index (Java `index`); entries are appended to the
+/// reader-wide `fieldPosX` / `fieldPosY` lists exactly as Java does.
+fn translate_attachment_nodes(
+    dom: &Dom,
+    img: usize,
+    image: usize,
+    field_pos_x: &mut Vec<Option<f64>>,
+    field_pos_y: &mut Vec<Option<f64>>,
+) {
+    let mut tiles_attachment_found = false;
+    let mut attachment_nodes: Vec<usize> = Vec::new();
+    dom.descendants(img, "Attachment", &mut attachment_nodes);
+    if attachment_nodes.is_empty() {
+        return;
+    }
+    for &attachment in &attachment_nodes {
+        let attachment_name = dom.nodes[attachment]
+            .attrs
+            .get("Name")
+            .map(String::as_str)
+            .unwrap_or("");
+
+        if attachment_name == "TileScanInfo" {
+            let mut tiles: Vec<usize> = Vec::new();
+            dom.descendants(attachment, "Tile", &mut tiles);
+
+            for &tile_node in &tiles {
+                let attrs = &dom.nodes[tile_node].attrs;
+                // Element.getAttribute returns "" (never null) when absent.
+                let pos_x = attrs.get("PosX").map(String::as_str).unwrap_or("");
+                let pos_y = attrs.get("PosY").map(String::as_str).unwrap_or("");
+
+                while field_pos_x.len() < image {
+                    field_pos_x.push(None);
+                }
+                while field_pos_y.len() < image {
+                    field_pos_y.push(None);
+                }
+
+                // DataTools.parseDouble; NumberFormatException -> null.
+                field_pos_x.push(parse_double(pos_x));
+                field_pos_y.push(parse_double(pos_y));
+            }
+            tiles_attachment_found = true;
+        }
+    }
+
+    if !tiles_attachment_found {
+        let mut confocal_settings: Option<Vec<usize>> = None;
+        for &attachment in &attachment_nodes {
+            if dom.nodes[attachment].attrs.get("Name").map(String::as_str)
+                == Some("HardwareSetting")
+            {
+                let mut nodes = Vec::new();
+                dom.descendants(attachment, "ATLConfocalSettingDefinition", &mut nodes);
+                // getNodes returns null when nothing matches.
+                confocal_settings = (!nodes.is_empty()).then_some(nodes);
+                break;
+            }
+        }
+
+        if let Some(confocal_settings) = confocal_settings {
+            for &confocal_setting in &confocal_settings {
+                let attrs = &dom.nodes[confocal_setting].attrs;
+                let value = attrs.get("StagePosX").map(String::as_str).unwrap_or("");
+                if !value.trim().is_empty() {
+                    field_pos_x.push(parse_double(value.trim()));
+                }
+
+                let value = attrs.get("StagePosY").map(String::as_str).unwrap_or("");
+                if !value.trim().is_empty() {
+                    field_pos_y.push(parse_double(value.trim()));
+                }
+            }
+        } else {
+            field_pos_x.push(None);
+            field_pos_y.push(None);
+        }
+    }
 }
 
 fn annotate_lif_compression(meta: &mut ImageMetadata, compression: &str) {
@@ -2323,13 +2492,6 @@ fn translate_image(dom: &Dom, img: usize) -> Result<SeriesInfo> {
                 channel.excitation_wavelength = Some(*ex);
             }
         }
-        // Detector settings gain/offset, per channel.
-        if let Some(Some(gain)) = acc.gains.get(c) {
-            channel.detector_settings_gain = Some(*gain);
-        }
-        if let Some(Some(offset)) = acc.detector_offsets.get(c) {
-            channel.detector_settings_offset = Some(*offset);
-        }
     }
 
     // Per-channel laser <LightSourceSettings> (Java initMetadata ~746-893,
@@ -2338,7 +2500,21 @@ fn translate_image(dom: &Dom, img: usize) -> Result<SeriesInfo> {
     let light_source_settings_laser =
         apply_laser_light_source_settings(&acc, effective_c, &mut channels);
 
-    let instrument = build_instrument(&acc, effective_c, m.size_c, &real_channel);
+    let (instrument, detector_settings, emission_filters) =
+        build_instrument(&acc, effective_c, m.size_c, &real_channel);
+    // LIFReader.initMetadata ~985-1000: DetectorSettings (and its offset/gain)
+    // are stored only for channels matched to an active detector.
+    for (c, channel) in channels.iter_mut().enumerate() {
+        if detector_settings.get(c).copied().flatten().is_none() {
+            continue;
+        }
+        if let Some(Some(offset)) = acc.detector_offsets.get(c) {
+            channel.detector_settings_offset = Some(*offset);
+        }
+        if let Some(Some(gain)) = acc.gains.get(c) {
+            channel.detector_settings_gain = Some(*gain);
+        }
+    }
     if instrument.filters.len() == 3
         && channels.len() == 4
         && channels[0].name.is_none()
@@ -2374,6 +2550,7 @@ fn translate_image(dom: &Dom, img: usize) -> Result<SeriesInfo> {
             .filter(|v| *v > 0.0)
             .or(physical_size_z.filter(|v| *v > 0.0)),
         time_increment: acc.time_increment,
+        objective_settings_refractive_index: acc.refractive_index,
         channels,
         planes,
         ..OmeImage::default()
@@ -2399,6 +2576,13 @@ fn translate_image(dom: &Dom, img: usize) -> Result<SeriesInfo> {
         rois,
         layout,
         light_source_settings_laser,
+        detector_settings,
+        emission_filters,
+        pos_x: acc.pos_x,
+        pos_y: acc.pos_y,
+        swap_xy: acc.swap_xy,
+        flip_x: acc.flip_x,
+        flip_y: acc.flip_y,
     })
 }
 
@@ -2705,6 +2889,60 @@ fn dimension_order_from_bytes(
 /// default (non-legacy) calculation: `length / (numElements - 1)`, then
 /// unit-normalised (`Unit="m"` → ×1e6, `Unit="Ks"` → ÷1000). Returns `None`
 /// when there is no calibration (≤1 element or blank length).
+/// Adapter for ome-common `DataTools.parseDouble`: ',' becomes '.', the
+/// value is upper-cased and handed to `java.text.NumberFormat.parse`, which
+/// uses the longest numeric prefix; text with no leading digits is `None`.
+///
+/// Deliberate difference: Java's NumberFormat only accepts an exponent written
+/// as `E[-]digits`, so it silently drops `E+nnn` ("1.477000e+003" -> 1.477,
+/// giving Schnecke.lif a PhysicalSizeX of 0.0010 instead of 1.0007). That is
+/// a Java bug producing wrong values, so an explicit '+' sign is accepted here.
+fn parse_double(value: &str) -> Option<f64> {
+    let value = value.replace(',', ".").to_uppercase();
+    let b = value.as_bytes();
+    let mut i = 0usize;
+    let mut number = String::new();
+    if b.first() == Some(&b'-') {
+        number.push('-');
+        i = 1;
+    }
+    let mut digits = 0usize;
+    while i < b.len() && b[i].is_ascii_digit() {
+        number.push(b[i] as char);
+        i += 1;
+        digits += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        number.push('.');
+        i += 1;
+        while i < b.len() && b[i].is_ascii_digit() {
+            number.push(b[i] as char);
+            i += 1;
+            digits += 1;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if i < b.len() && b[i] == b'E' {
+        let mut j = i + 1;
+        let mut exponent = String::from("E");
+        if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
+            exponent.push(b[j] as char);
+            j += 1;
+        }
+        let start = j;
+        while j < b.len() && b[j].is_ascii_digit() {
+            exponent.push(b[j] as char);
+            j += 1;
+        }
+        if j > start {
+            number.push_str(&exponent);
+        }
+    }
+    number.parse::<f64>().ok()
+}
+
 fn physical_size_um(attrs: &BTreeMap<String, String>, num_elements: u32) -> Option<f64> {
     if num_elements <= 1 {
         return None;
@@ -2713,7 +2951,7 @@ fn physical_size_um(attrs: &BTreeMap<String, String>, num_elements: u32) -> Opti
     if raw.is_empty() {
         return None;
     }
-    let length: f64 = raw.parse().ok()?;
+    let length: f64 = parse_double(raw)?;
     let mut value = length / (num_elements as f64 - 1.0);
     match attrs.get("Unit").map(String::as_str) {
         Some("Ks") => value /= 1000.0,
@@ -2914,9 +3152,12 @@ fn translate_scanner_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
     if attachments.is_empty() {
         return;
     }
+    // Java reassigns confocalSettings for each HardwareSetting attachment, so
+    // the last one wins.
     let mut confocal_settings: Vec<usize> = Vec::new();
     for &att in &attachments {
         if dom.nodes[att].attrs.get("Name").map(String::as_str) == Some("HardwareSetting") {
+            confocal_settings.clear();
             dom.descendants(att, "ATLConfocalSettingDefinition", &mut confocal_settings);
         }
     }
@@ -2939,17 +3180,17 @@ fn translate_scanner_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
         if id == "SystemType" {
             acc.microscope_model = Some(value.to_string());
         } else if id == "dblPinhole" {
-            if let Ok(v) = value.parse::<f64>() {
+            if let Some(v) = parse_double(value) {
                 acc.pinhole = Some(v * LIF_METER_MULTIPLY);
             }
         } else if id == "dblZoom" {
-            acc.zoom = value.parse::<f64>().ok();
+            acc.zoom = parse_double(value);
         } else if id == "dblStepSize" {
-            if let Ok(v) = value.parse::<f64>() {
+            if let Some(v) = parse_double(value) {
                 acc.z_step = Some(v * LIF_METER_MULTIPLY);
             }
         } else if id == "nDelayTime_s" {
-            acc.time_increment = value.parse::<f64>().ok();
+            acc.time_increment = parse_double(value);
         } else if id == "CameraName" {
             acc.detector_models.push(value.to_string());
         } else if id.find("WFC") == Some(1) {
@@ -2961,11 +3202,11 @@ fn translate_scanner_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
             }
             let c = c as usize;
             if id.ends_with("ExposureTime") {
-                acc.exp_times[c] = value.parse::<f64>().ok();
+                acc.exp_times[c] = parse_double(value);
             } else if id.ends_with("Gain") {
-                acc.gains[c] = value.parse::<f64>().ok();
+                acc.gains[c] = parse_double(value);
             } else if id.ends_with("WaveLength") {
-                if let Ok(ex) = value.parse::<f64>() {
+                if let Some(ex) = parse_double(value) {
                     if ex > 0.0 {
                         acc.excitation_wavelengths[c] = Some(ex);
                     }
@@ -2991,7 +3232,7 @@ fn translate_scanner_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            if let Ok(v) = v.parse::<f64>() {
+            if let Some(v) = parse_double(v) {
                 acc.pinhole = Some(v * LIF_METER_MULTIPLY);
             }
         }
@@ -3000,7 +3241,7 @@ fn translate_scanner_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
         {
-            acc.zoom = v.parse::<f64>().ok();
+            acc.zoom = parse_double(v);
         }
         if let Some(v) = attrs
             .get("ObjectiveName")
@@ -3083,7 +3324,7 @@ fn translate_filter_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
 
         if attribute == "NumericalAperture" {
             if !variant.trim().is_empty() {
-                acc.lens_na = variant.trim().parse::<f64>().ok();
+                acc.lens_na = parse_double(variant.trim());
             }
         } else if attribute == "OrderNumber" {
             if !variant.trim().is_empty() {
@@ -3114,11 +3355,11 @@ fn translate_filter_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
                     found_mag = true;
                     let na = &token[x + 1..];
                     if !na.trim().is_empty() {
-                        acc.lens_na = na.trim().parse::<f64>().ok();
+                        acc.lens_na = parse_double(na.trim());
                     }
                     let mag = &token[..x];
                     if !mag.trim().is_empty() {
-                        acc.magnification = mag.trim().parse::<f64>().ok();
+                        acc.magnification = parse_double(mag.trim());
                     }
                 } else {
                     model.push_str(token);
@@ -3145,22 +3386,22 @@ fn translate_filter_settings(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
             acc.objective_model = Some(model.trim().to_string());
         } else if attribute == "RefractionIndex" {
             if !variant.trim().is_empty() {
-                acc.refractive_index = variant.trim().parse::<f64>().ok();
+                acc.refractive_index = parse_double(variant.trim());
             }
         } else if attribute == "XPos" {
             if !variant.trim().is_empty() {
-                acc.pos_x = variant.trim().parse::<f64>().ok();
+                acc.pos_x = parse_double(variant.trim());
             }
         } else if attribute == "YPos" {
             if !variant.trim().is_empty() {
-                acc.pos_y = variant.trim().parse::<f64>().ok();
+                acc.pos_y = parse_double(variant.trim());
             }
         } else if attribute == "ZPos" {
             if !variant.trim().is_empty() {
-                acc.pos_z = variant.trim().parse::<f64>().ok();
+                acc.pos_z = parse_double(variant.trim());
             }
         } else if object_class == "CSpectrophotometerUnit" {
-            let v = variant.trim().parse::<f64>().ok();
+            let v = parse_double(&variant);
             let description = attrs.get("Description").map(String::as_str).unwrap_or("");
             if description.ends_with("(left)") {
                 acc.filter_models.push(object.clone());
@@ -3237,7 +3478,7 @@ fn translate_laser_lines(dom: &Dom, img: usize, acc: &mut LifMetaAcc) {
                 .get("LaserLine")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<f64>().ok())
+                .and_then(parse_double)
                 .unwrap_or(0.0);
             if index < acc.laser_wavelength.len() {
                 acc.laser_wavelength[index] = wavelength;
@@ -3273,7 +3514,7 @@ fn acc_attr_intensity(attrs: &BTreeMap<String, String>) -> f64 {
         .get("IntensityDev")
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
+        .and_then(parse_double)
         .unwrap_or(0.0)
 }
 
@@ -3297,7 +3538,15 @@ fn translate_timestamps(dom: &Dom, img: usize, image_count: usize, acc: &mut Lif
     if !number_of.is_empty() {
         // LAS AF 3.1 (or newer): timestamps in the element text content.
         let raw = dom.nodes[list].text.clone();
-        for (stamp, ts) in raw.split(' ').enumerate() {
+        // Java String.split(" ") drops trailing empty strings (but returns
+        // the input itself, even "", when there is no space at all).
+        let mut time_stamps: Vec<&str> = raw.split(' ').collect();
+        if raw.contains(' ') {
+            while time_stamps.last().is_some_and(|v| v.is_empty()) {
+                time_stamps.pop();
+            }
+        }
+        for (stamp, ts) in time_stamps.into_iter().enumerate() {
             if stamp < image_count {
                 acc.timestamps[stamp] = Some(translate_single_timestamp_hex(ts));
             }
@@ -3548,7 +3797,7 @@ fn parse_attr_f64(attrs: &BTreeMap<String, String>, key: &str) -> Option<f64> {
         .get(key)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
-        .and_then(|s| s.parse::<f64>().ok())
+        .and_then(parse_double)
 }
 
 /// Port of Java `LIFReader.translateDetectors`: walks
@@ -3567,9 +3816,6 @@ fn translate_detectors(dom: &Dom, img: usize, effective_c: usize, acc: &mut LifM
     acc.laser_active.clear();
 
     for &definition in &definitions {
-        if dom.has_ancestor_named(definition, "LDM_Block_Sequential_Master") {
-            continue;
-        }
         let parent_name = dom.nodes[definition]
             .parent
             .map(|p| dom.nodes[p].name.as_str())
@@ -3592,12 +3838,12 @@ fn translate_detectors(dom: &Dom, img: usize, effective_c: usize, acc: &mut LifM
                 .get("Gain")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<f64>().ok());
+                .and_then(parse_double);
             let offset = attrs
                 .get("Offset")
                 .map(|s| s.trim())
                 .filter(|s| !s.is_empty())
-                .and_then(|s| s.parse::<f64>().ok());
+                .and_then(parse_double);
             let active = attrs.get("IsActive").map(String::as_str) == Some("1");
             let channel: i64 = attrs
                 .get("Channel")
@@ -3703,9 +3949,13 @@ fn build_instrument(
     effective_c: usize,
     size_c: u32,
     real_channel: &[i32],
-) -> OmeInstrument {
+) -> (OmeInstrument, Vec<Option<usize>>, Vec<Option<usize>>) {
+    // LIFReader.initMetadata ~706-717: setMicroscopeType(getMicroscopeType(
+    // "Other")); setObjectiveImmersion/Correction(MetadataTools.getImmersion/
+    // getCorrection(...)), whose enum handlers map null/unknown to Other.
     let mut inst = OmeInstrument {
         microscope_model: acc.microscope_model.clone(),
+        microscope_type: Some("Other".to_string()),
         ..OmeInstrument::default()
     };
 
@@ -3713,8 +3963,12 @@ fn build_instrument(
     let objective = OmeObjective {
         lens_na: acc.lens_na,
         nominal_magnification: acc.magnification,
-        immersion: acc.immersion.clone(),
-        correction: acc.correction.clone(),
+        immersion: Some(
+            super::leica_lms::metadata_immersion(acc.immersion.as_deref()).to_string(),
+        ),
+        correction: Some(
+            super::leica_lms::metadata_correction(acc.correction.as_deref()).to_string(),
+        ),
         model: acc.objective_model.clone(),
         ..OmeObjective::default()
     };
@@ -3740,7 +3994,7 @@ fn build_instrument(
             });
         }
     }
-    add_lif_channel_filter_ids(
+    let (detector_settings, emission_filters) = add_lif_channel_filter_ids(
         &mut inst,
         acc,
         effective_c,
@@ -3758,10 +4012,13 @@ fn build_instrument(
         .collect();
     for w in &lasers {
         // Java sets LaserWavelength on the <Laser> light source.
+        // setLaserType(LaserType.OTHER); setLaserLaserMedium(LaserMedium.OTHER)
         inst.light_sources.push(OmeLightSource {
             light_source_type: Some("Laser".to_string()),
             model: None,
             wavelength: Some(*w),
+            laser_type: Some("Other".to_string()),
+            laser_medium: Some("Other".to_string()),
             ..OmeLightSource::default()
         });
     }
@@ -3793,7 +4050,7 @@ fn build_instrument(
         inst.detectors.push(det);
     }
 
-    inst
+    (inst, detector_settings, emission_filters)
 }
 
 /// Port of the live filter-ID side effects in Java `LIFReader.initMetadata`
@@ -3806,7 +4063,12 @@ fn add_lif_channel_filter_ids(
     size_c: u32,
     real_channel: &[i32],
     cut_in_count: usize,
-) {
+) -> (Vec<Option<usize>>, Vec<Option<usize>>) {
+    // Per channel: the DetectorSettings detector index
+    // (`nextDetector - firstDetector`) and the LightPath EmissionFilterRef
+    // filter index, turned into LSIDs once the series index is known.
+    let mut detector_settings = vec![None; effective_c];
+    let mut emission_filters = vec![None; effective_c];
     let active_detectors = acc
         .active_detector_initialized
         .then_some(&acc.active_detector);
@@ -3846,6 +4108,7 @@ fn add_lif_channel_filter_ids(
                 && acc.detector_models_initialized
                 && (next_detector - first_detector) < acc.detector_models.len() as isize
             {
+                detector_settings[c] = usize::try_from(next_detector - first_detector).ok();
                 next_detector += 1;
             }
         }
@@ -3871,9 +4134,11 @@ fn add_lif_channel_filter_ids(
             }
         }
         ensure_lif_filter_id(inst, next_filter);
+        emission_filters[c] = Some(next_filter);
         next_filter_detector += 1;
         next_filter += 1;
     }
+    (detector_settings, emission_filters)
 }
 
 fn ensure_lif_filter_id(inst: &mut OmeInstrument, filter: usize) {
@@ -3890,14 +4155,8 @@ fn build_planes(acc: &LifMetaAcc, meta: &ImageMetadata) -> Vec<OmePlane> {
         return Vec::new();
     }
 
-    // Stage position, with swapXY and flip applied (Java checkFlip negates).
-    let mut x_pos = acc.pos_x;
-    let mut y_pos = acc.pos_y;
-    if acc.swap_xy {
-        std::mem::swap(&mut x_pos, &mut y_pos);
-    }
-    let x_pos = check_flip(acc.flip_x, x_pos);
-    let y_pos = check_flip(acc.flip_y, y_pos);
+    // PositionX/Y (posX/posY or the per-series fieldPosX/Y override, then
+    // swapXY / checkFlip) are set by parse_xml once the series are expanded.
     let z_pos = acc.pos_z;
 
     let mut planes = Vec::with_capacity(image_count as usize);
@@ -3907,13 +4166,8 @@ fn build_planes(acc: &LifMetaAcc, meta: &ImageMetadata) -> Vec<OmePlane> {
             the_z: z,
             the_c: c,
             the_t: t,
-            position_x: x_pos,
-            position_y: y_pos,
             position_z: z_pos,
-            // LIFReader.java:1914/1920/1926: posX/posY/posZ are
-            // new Length(number, UNITS.REFERENCEFRAME)
-            position_x_unit: x_pos.map(|_| "reference frame".to_string()),
-            position_y_unit: y_pos.map(|_| "reference frame".to_string()),
+            // LIFReader.java:1926: posZ is new Length(number, UNITS.REFERENCEFRAME)
             position_z_unit: z_pos.map(|_| "reference frame".to_string()),
             ..OmePlane::default()
         };
@@ -3988,7 +4242,7 @@ fn lif_rois_to_ome(rois: &[LifRoi], acc: &LifMetaAcc, size_x: u32, size_y: u32) 
             (center_x + trans_x, center_y + trans_y)
         };
         let text = roi.text.clone().or_else(|| roi.name.clone());
-        let font_size = roi.font_size.as_deref().and_then(|s| s.parse::<f64>().ok());
+        let font_size = roi.font_size.as_deref().and_then(parse_double);
         let label = OmeShape::Label {
             x: corner_x,
             y: corner_y,
@@ -4042,15 +4296,16 @@ fn lif_rois_to_ome(rois: &[LifRoi], acc: &LifMetaAcc, size_x: u32, size_y: u32) 
         };
 
         if let Some(shape) = shape {
+            // ROI.storeROI sets no ROI Name (the text is the Label's).
             out.push(OmeROI {
                 id: None,
-                name: text,
+                name: None,
                 shapes: vec![label, shape],
             });
         } else {
             out.push(OmeROI {
                 id: None,
-                name: text,
+                name: None,
                 shapes: vec![label],
             });
         }
@@ -5389,5 +5644,102 @@ mod tests {
         );
         assert_eq!(reader.open_bytes(0).unwrap().len(), 4096);
         assert_eq!(reader.open_bytes_region(11, 4, 5, 7, 3).unwrap().len(), 21);
+
+        // Bio-Formats 9.0.0 oracle: <Plane PositionX="5.359375E-5"
+        // PositionXUnit="m" PositionY="1.5359375E-4" PositionYUnit="m"> on
+        // every plane of series 0 (fieldPosX/Y from the attachment nodes).
+        let ome = reader.ome_metadata().unwrap();
+        let plane = &ome.images[0].planes[0];
+        assert_close(plane.position_x, 5.359375E-5);
+        assert_close(plane.position_y, 1.5359375E-4);
+        assert_eq!(plane.position_x_unit.as_deref(), Some("m"));
+        assert_eq!(plane.position_y_unit.as_deref(), Some("m"));
+
+        // Oracle: <Microscope Type="Other"/>, <Objective Correction="Other"
+        // Immersion="Other">, <ObjectiveSettings ID="Objective:0:0"/> and a
+        // LightPath EmissionFilterRef Filter:0:c on each channel.
+        let instrument = &ome.instruments[0];
+        assert_eq!(instrument.microscope_type.as_deref(), Some("Other"));
+        assert_eq!(instrument.objectives[0].immersion.as_deref(), Some("Other"));
+        assert_eq!(instrument.objectives[0].correction.as_deref(), Some("Other"));
+        assert_eq!(ome.images[0].objective_ref, Some(0));
+        for c in 0..2 {
+            assert_eq!(
+                ome.images[0].light_paths[c].emission_filter_ids,
+                vec![format!("Filter:0:{c}")]
+            );
+            assert_eq!(ome.images[0].channels[c].detector_settings_gain, None);
+        }
+    }
+
+    /// ome-common DataTools.parseDouble goes through NumberFormat.parse
+    /// (longest numeric prefix, ',' as '.'), but unlike Java an "E+nnn"
+    /// exponent is honoured: Schnecke.lif stores Length="1.477000e+003" over
+    /// 1477 elements, i.e. 1.0007 per pixel, where Bio-Formats 9.0.0 drops the
+    /// exponent and reports 0.0010006775.
+    #[test]
+    fn parse_double_mirrors_java_number_format() {
+        assert_eq!(super::parse_double("1.477000e+003"), Some(1477.0));
+        assert_eq!(super::parse_double("4.215985e-05"), Some(4.215985e-5));
+        assert_eq!(super::parse_double("1.5e-003"), Some(0.0015));
+        assert_eq!(super::parse_double("1,5"), Some(1.5));
+        assert_eq!(super::parse_double("-2.5x"), Some(-2.5));
+        assert_eq!(super::parse_double("+1"), None);
+        assert_eq!(super::parse_double("abc"), None);
+        assert_eq!(super::parse_double(""), None);
+    }
+
+    /// Every LDM_Block_Sequential_Master is pruned. Java's live-NodeList loop
+    /// keeps every other one (https://github.com/ome/bioformats/issues/4545).
+    #[test]
+    fn sequential_master_pruning_removes_every_block() {
+        let xml = r#"<Root><LDM_Block_Sequential_Master Name="a"/><LDM_Block_Sequential_Master Name="b"/><LDM_Block_Sequential_Master Name="c"/></Root>"#;
+        let mut dom = super::Dom::parse(xml).unwrap();
+        dom.prune_sequential_masters(0);
+        let mut left = Vec::new();
+        dom.descendants(0, "LDM_Block_Sequential_Master", &mut left);
+        assert!(left.is_empty());
+    }
+
+    /// Java String.split(" ") drops trailing empty strings, so a trailing
+    /// space in a LAS AF 3.1 TimeStampList adds no zero timestamp (which
+    /// would become a large negative DeltaT); an empty list still yields one
+    /// zero timestamp.
+    #[test]
+    fn timestamp_list_split_matches_java() {
+        let xml = r#"<Image><TimeStampList NumberOfTimeStamps="1">1D2B3C4D5E6F7A8B </TimeStampList></Image>"#;
+        let dom = super::Dom::parse(xml).unwrap();
+        let mut acc = super::LifMetaAcc::new(1);
+        super::translate_timestamps(&dom, 0, 2, &mut acc);
+        assert!(acc.timestamps[0].is_some());
+        assert_eq!(acc.timestamps[1], None);
+
+        let xml = r#"<Image><TimeStampList NumberOfTimeStamps="0"></TimeStampList></Image>"#;
+        let dom = super::Dom::parse(xml).unwrap();
+        let mut acc = super::LifMetaAcc::new(1);
+        super::translate_timestamps(&dom, 0, 1, &mut acc);
+        assert_eq!(acc.timestamps, vec![Some(0.0)]);
+    }
+
+    /// LIFReader.translateAttachmentNodes + initMetadata (~1057-1082): Tile
+    /// PosX/PosY of a TileScanInfo attachment (metres) override posX/posY per
+    /// expanded series; without one, HardwareSetting StagePosX/StagePosY are
+    /// appended to the same reader-wide fieldPosX/Y lists.
+    #[test]
+    fn plane_positions_use_tile_scan_info_and_stage_pos_like_java() {
+        let dims = r#"<Dimensions><DimensionDescription DimID="1" NumberOfElements="2" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="2" BytesInc="2"/>"#;
+        let xml = format!(
+            r#"<LMSDataContainerHeader><Element Name="E"><Element Name="A"><Memory MemoryBlockID="M1"/><Data><Image><ImageDescription><Channels><ChannelDescription BytesInc="0"/></Channels>{dims}<DimensionDescription DimID="10" NumberOfElements="2" BytesInc="4"/></Dimensions></ImageDescription><Attachment Name="TileScanInfo"><Tile PosX="0.001" PosY="0.002"/><Tile PosX="0.003" PosY="0.004"/></Attachment></Image></Data></Element><Element Name="B"><Memory MemoryBlockID="M2"/><Data><Image><ImageDescription><Channels><ChannelDescription BytesInc="0"/></Channels>{dims}</Dimensions></ImageDescription><Attachment Name="HardwareSetting"><ATLConfocalSettingDefinition StagePosX="0.05" StagePosY="0.06"/></Attachment></Image></Data></Element></Element></LMSDataContainerHeader>"#
+        );
+        let (series, _) = super::parse_xml(&xml).unwrap();
+        assert_eq!(series.len(), 3);
+        let expected = [(0.001, 0.002), (0.003, 0.004), (0.05, 0.06)];
+        for (info, (x, y)) in series.iter().zip(expected) {
+            let plane = &info.ome.planes[0];
+            assert_close(plane.position_x, x);
+            assert_close(plane.position_y, y);
+            assert_eq!(plane.position_x_unit.as_deref(), Some("m"));
+            assert_eq!(plane.position_y_unit.as_deref(), Some("m"));
+        }
     }
 }

@@ -2033,13 +2033,22 @@ impl FormatReader for MetamorphReader {
         if std::ptr::eq(meta, crate::common::reader::uninitialized_metadata()) {
             return None;
         }
-        if self.stks.is_some() {
-            use crate::common::ome_metadata::{create_lsid, OmePlane};
+        // Java initFile's MetadataStore loop. The single-file HCS split
+        // (seriesToIFD, one series per well) keeps its own projection below.
+        if self.stks.is_some() || self.wells.is_empty() {
+            use crate::common::ome_metadata::{create_lsid, OmeLightSource, OmeObjective, OmePlane};
+            let stks = self.stks.as_ref();
+            // Java waveNames: the .nd WaveName list, else readPlaneData's
+            // `_IllumSetting_` values.
+            let wave_names = if stks.is_some() { &self.nd_wave_names } else { &self.data.wave_names };
+            use crate::formats::gpl::metamorph_handler::{parse_xml, sanitize_xml, MetamorphHandler};
+            // Java initFile, from `MetadataStore store = makeFilterMetadata()`.
+            let instrument_id = create_lsid("Instrument", &[0]);
             let detector_id = create_lsid("Detector", &[0, 0]);
             let mut ome = crate::common::ome_metadata::OmeMetadata::default();
             ome.instruments
                 .push(crate::common::ome_metadata::OmeInstrument {
-                    id: Some(create_lsid("Instrument", &[0])),
+                    id: Some(instrument_id),
                     detectors: vec![crate::common::ome_metadata::OmeDetector {
                         id: Some(detector_id.clone()),
                         detector_type: Some("Other".to_string()),
@@ -2051,155 +2060,362 @@ impl FormatReader for MetamorphReader {
 
             let is_hcs = !self.wells.is_empty();
             let stage_labels = &self.stage_labels;
-            for (series_index, series_meta) in self.metas.iter().enumerate() {
+
+            // Java reader fields that the series loop reads and updates.
+            let mut size_x = self.phys_x;
+            let mut size_y = self.phys_y;
+            let mut step_size = self.nd_step_size.unwrap_or(0.0);
+            let mut binning = self.data.binning.clone();
+            let mut gain = self.data.gain;
+            let mut wave: Option<Vec<f64>> = (!self.data.em_wavelength.is_empty())
+                .then(|| self.data.em_wavelength.clone());
+            let exposure_time = self.data.exposure_time;
+            let mut next_objective = 0usize;
+            let mut handler = MetamorphHandler::new();
+
+            for (i, series_meta) in self.metas.iter().enumerate() {
+                // do not reparse the same XML for every well
+                if i == 0 || !is_hcs {
+                    handler = MetamorphHandler::with_metadata(Some(series_meta.series_metadata.clone()));
+                }
+
+                let mut comment = self.get_first_comment(i);
+                if i == 0 || !is_hcs {
+                    if let Some(c) = comment.as_deref().filter(|c| c.starts_with("<MetaData>")) {
+                        parse_xml(&sanitize_xml(c), &mut handler);
+                    }
+                }
+
                 let mut image_ome =
                     crate::common::ome_metadata::OmeMetadata::from_image_metadata(series_meta);
-                if let Some(image) = image_ome.images.first_mut() {
-                    // Java makeImageName(i).trim().
-                    let mut name = String::new();
-                    let stage_names = &self.nd_stage_names;
-                    if !stage_names.is_empty() && series_count >= stage_names.len() {
-                        let stage_position = series_index / (series_count / stage_names.len());
-                        if let Some(stage) = stage_names.get(stage_position) {
-                            name = format!("Stage{} {}", stage_position + 1, stage);
+                let Some(image) = image_ome.images.first_mut() else {
+                    continue;
+                };
+                let series_index = i;
+                // Java makeImageName(i).trim().
+                let mut name = String::new();
+                let stage_names = &self.nd_stage_names;
+                if !stage_names.is_empty() && series_count >= stage_names.len() {
+                    let stage_position = series_index / (series_count / stage_names.len());
+                    if let Some(stage) = stage_names.get(stage_position) {
+                        name = format!("Stage{} {}", stage_position + 1, stage);
+                    }
+                }
+                let mut image_name = None;
+                if stage_names.is_empty() || stage_names.len() != series_count {
+                    if !name.is_empty() {
+                        name.push_str("; ");
+                    }
+                    for (c, first) in self.first_series_channels.iter().enumerate() {
+                        if *first == (series_index % 2 == 0) && c < self.nd_wave_names.len() {
+                            name.push_str(&self.nd_wave_names[c]);
+                            name.push('/');
                         }
                     }
-                    let mut image_name = None;
-                    if stage_names.is_empty() || stage_names.len() != series_count {
-                        if !name.is_empty() {
-                            name.push_str("; ");
+                    if !name.is_empty() {
+                        name.pop();
+                        image_name = Some(name.clone());
+                    }
+                }
+                let image_name = image_name.unwrap_or_else(|| {
+                    if name.is_empty() && is_hcs {
+                        stage_labels[series_index].clone()
+                    } else {
+                        name
+                    }
+                });
+                image.name = Some(image_name.trim().to_string());
+
+                // BaseTiffReader's DateTime, replaced by the .nd StartTime
+                // (store.setImageAcquisitionDate(.., 0)), is on image 0 only.
+                image.acquisition_date = if i == 0 {
+                    self.nd_creation_time
+                        .as_deref()
+                        .and_then(|t| date_tools::format_date(t, Self::SHORT_DATE_FORMAT, Some(".")))
+                        .or_else(|| image.acquisition_date.take())
+                } else {
+                    None
+                };
+                image.instrument_ref = Some(0);
+                image.description = Some(String::new());
+
+                image.imaging_environment_temperature = Some(handler.temperature);
+
+                if size_x.is_none() {
+                    size_x = Some(handler.pixel_size_x);
+                }
+                if size_y.is_none() {
+                    size_y = Some(handler.pixel_size_y);
+                }
+                image.physical_size_x = size_x.and_then(physical_size);
+                image.physical_size_y = size_y.and_then(physical_size);
+                if !self.data.z_distances.is_empty() {
+                    step_size = self.data.z_distances[0];
+                } else {
+                    let mut unique_z: Vec<f64> = Vec::new();
+                    for idx in 0..self.inner.ifd_count() {
+                        let mut z_plane_handler = MetamorphHandler::new();
+                        let z_comment = self
+                            .inner
+                            .ifd(idx)
+                            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION));
+                        if let Some(z_comment) = z_comment.filter(|c| c.starts_with("<MetaData>")) {
+                            parse_xml(&sanitize_xml(z_comment), &mut z_plane_handler);
                         }
-                        for (c, first) in self.first_series_channels.iter().enumerate() {
-                            if *first == (series_index % 2 == 0) && c < self.nd_wave_names.len() {
-                                name.push_str(&self.nd_wave_names[c]);
-                                name.push('/');
+                        for z in z_plane_handler.z_positions {
+                            if !unique_z.contains(&z) {
+                                unique_z.push(z);
                             }
                         }
-                        if !name.is_empty() {
-                            name.pop();
-                            image_name = Some(name.clone());
-                        }
                     }
-                    let image_name = image_name.unwrap_or_else(|| {
-                        if name.is_empty() && is_hcs {
-                            stage_labels[series_index].clone()
-                        } else {
-                            name
-                        }
+                    if unique_z.len() > 1 && unique_z.len() == series_meta.size_z as usize {
+                        // BigDecimal divide with MathContext(10, HALF_UP).
+                        let z_range = (unique_z[unique_z.len() - 1] - unique_z[0]).abs();
+                        let z = z_range / (series_meta.size_z - 1) as f64;
+                        step_size = format!("{z:.9e}").parse().unwrap_or(z);
+                    }
+                }
+                image.physical_size_z = physical_size(step_size);
+
+                if handler.lens_na != 0.0 || handler.lens_ri != 0.0 {
+                    let objective_id = create_lsid("Objective", &[0, next_objective]);
+                    ome.instruments[0].objectives.push(OmeObjective {
+                        id: Some(objective_id),
+                        lens_na: (handler.lens_na != 0.0).then_some(handler.lens_na),
+                        ..Default::default()
                     });
-                    image.name = Some(image_name.trim().to_string());
+                    image.objective_ref = Some(next_objective);
+                    if handler.lens_ri != 0.0 {
+                        image.objective_settings_refractive_index = Some(handler.lens_ri);
+                    }
+                    next_objective += 1;
+                }
 
-                    // BaseTiffReader's DateTime, replaced by the .nd StartTime,
-                    // is set on image 0 only.
-                    image.acquisition_date = if series_index == 0 {
-                        self.nd_creation_time
-                            .as_deref()
-                            .and_then(|t| {
-                                date_tools::format_date(t, Self::SHORT_DATE_FORMAT, Some("."))
-                            })
-                            .or_else(|| image.acquisition_date.take())
+                // Java initFile channel loop (waveIndex selection).
+                let stage_names = &self.nd_stage_names;
+                let effective_c = image.channels.len();
+                let mut wave_index = 0usize;
+                for c in 0..effective_c {
+                    if stage_names.len() == series_count {
+                        wave_index = c;
                     } else {
-                        None
-                    };
-                    image.physical_size_x = self.phys_x;
-                    image.physical_size_y = self.phys_y;
-                    image.physical_size_z = if self.data.z_distances.is_empty() {
-                        self.nd_step_size.and_then(physical_size)
-                    } else {
-                        self.phys_z
-                    };
-                    image.instrument_ref = Some(0);
-
-                    // Java initFile channel loop (waveIndex selection).
-                    let mut wave_index = 0usize;
-                    for (c, channel) in image.channels.iter_mut().enumerate() {
-                        if stage_names.len() == series_count {
-                            wave_index = c;
-                        } else {
-                            let s = series_index % 2;
-                            while wave_index < self.first_series_channels.len()
-                                && self.first_series_channels[wave_index] == (s == 1)
-                            {
-                                wave_index += 1;
-                            }
+                        let s = i % 2;
+                        while wave_index < self.first_series_channels.len()
+                            && self.first_series_channels[wave_index] == (s == 1)
+                        {
+                            wave_index += 1;
                         }
-                        channel.name = self
-                            .nd_wave_names
-                            .get(wave_index)
-                            .map(|n| n.trim().to_string());
-                        channel.emission_wavelength = self
-                            .data
-                            .em_wavelength
-                            .get(wave_index)
-                            .copied()
-                            .filter(|w| *w as i64 >= 1);
-                        channel.detector_settings_binning = self.data.binning.clone();
-                        channel.detector_settings_gain = self.data.gain;
-                        channel.detector_ref = Some(detector_id.clone());
-                        wave_index += 1;
                     }
 
-                    // Java initFile per-plane loop (XYZCT).
-                    let size_z = series_meta.size_z.max(1);
-                    let effective_c = if series_meta.is_rgb {
-                        (series_meta.size_c / 3).max(1)
-                    } else {
-                        series_meta.size_c.max(1)
-                    };
-                    let (stage_x, stage_y) = self
-                        .per_series_stage
-                        .get(series_index)
-                        .cloned()
-                        .unwrap_or_default();
-                    let pick = |values: &[f64], fallback: &[f64], p: usize| -> Option<f64> {
-                        if !values.is_empty() {
-                            Some(*values.get(p).unwrap_or(&values[0]))
-                        } else {
-                            fallback.get(p).copied()
-                        }
-                    };
-                    let stamps = &self.data.internal_stamps;
-                    let z_distances = &self.data.z_distances;
-                    let mut distance = self.data.z_start;
-                    image.planes = (0..series_meta.image_count as usize)
-                        .map(|p| {
-                            let position_z = if p < z_distances.len() {
-                                if p > 0 {
-                                    distance += if z_distances[p] != 0.0 {
-                                        z_distances[p]
-                                    } else {
-                                        z_distances[0]
-                                    };
-                                }
-                                Some(distance)
-                            } else {
-                                None
-                            };
-                            let position_x = pick(&stage_x, &self.data.stage_x, p);
-                            let position_y = pick(&stage_y, &self.data.stage_y, p);
-                            let p32 = p as u32;
-                            OmePlane {
-                                the_z: p32 % size_z,
-                                the_c: (p32 / size_z) % effective_c,
-                                the_t: p32 / (size_z * effective_c),
-                                delta_t: Some(if p < stamps.len() {
-                                    (stamps[p] - stamps[0]) as f64 / 1000.0
-                                } else {
-                                    0.0
-                                }),
-                                exposure_time: self.data.exposure_time,
-                                position_x,
-                                position_y,
-                                position_z,
-                                // MetamorphReader.java:1291/1295/1828-1829:
-                                // every plane position is in REFERENCEFRAME.
-                                position_x_unit: position_x.map(|_| "reference frame".into()),
-                                position_y_unit: position_y.map(|_| "reference frame".into()),
-                                position_z_unit: position_z.map(|_| "reference frame".into()),
+                    let channel = &mut image.channels[c];
+                    if let Some(name) = wave_names.get(wave_index) {
+                        channel.name = Some(name.trim().to_string());
+                    }
+                    if handler.binning.is_some() {
+                        binning = handler.binning.clone();
+                    }
+                    channel.detector_settings_binning = binning.as_deref().map(|b| get_binning(b).to_string());
+                    if handler.read_out_rate != 0.0 {
+                        channel.detector_settings_read_out_rate = Some(handler.read_out_rate);
+                        channel.detector_settings_read_out_rate_unit = Some("Hz".to_string());
+                    }
+                    if gain.is_none() {
+                        gain = handler.gain;
+                    }
+                    channel.detector_settings_gain = gain;
+                    channel.detector_ref = Some(detector_id.clone());
+
+                    if wave.is_none() {
+                        wave = Some(handler.wavelengths.iter().map(|&w| w as f64).collect());
+                    }
+                    if let Some(&w) = wave.as_ref().and_then(|wave| wave.get(wave_index)) {
+                        if w as i32 >= 1 {
+                            // link LightSource to Image
+                            let laser_index = ome.instruments[0].light_sources.len();
+                            let light_source_id = create_lsid("LightSource", &[0, laser_index]);
+                            ome.instruments[0].light_sources.push(OmeLightSource {
+                                id: Some(light_source_id.clone()),
+                                light_source_type: Some("Laser".to_string()),
+                                laser_type: Some("Other".to_string()),
+                                laser_medium: Some("Other".to_string()),
                                 ..Default::default()
+                            });
+                            channel.light_source_settings_id = Some(light_source_id);
+                            channel.emission_wavelength = physical_size(w);
+                        } else {
+                            channel.emission_wavelength = None;
+                        }
+                    } else {
+                        channel.emission_wavelength = None;
+                    }
+                    wave_index += 1;
+                }
+
+                let mut timestamps = handler.timestamps.clone();
+                let mut start_date = 0i64;
+                if !timestamps.is_empty() {
+                    start_date = date_tools::get_time(&timestamps[0], Self::SHORT_DATE_FORMAT, Some("."));
+                }
+
+                let position_x = handler.position_x;
+                let position_y = handler.position_y;
+                // Java mutates the handler's own exposure list.
+                if handler.exposures.is_empty() {
+                    for _ in 0..series_meta.image_count {
+                        handler.exposures.push(exposure_time);
+                    }
+                } else if handler.exposures.len() == 1 && handler.exposures.len() < effective_c {
+                    for c in 1..effective_c {
+                        let mut channel_handler = MetamorphHandler::new();
+                        let channel_comment = self.get_comment(i, c);
+                        if let Some(cc) = channel_comment.as_deref().filter(|c| c.starts_with("<MetaData>")) {
+                            parse_xml(&sanitize_xml(cc), &mut channel_handler);
+                        }
+                        handler
+                            .exposures
+                            .push(channel_handler.exposures.first().copied().flatten());
+                    }
+                }
+                let exposure_times = handler.exposures.clone();
+
+                let mut last_file: Option<usize> = None;
+                let mut last_ifds: Vec<Ifd> = Vec::new();
+                let mut distance = self.data.z_start;
+                let (stage_x, stage_y) = self.per_series_stage.get(i).cloned().unwrap_or_default();
+                let size_z = series_meta.size_z.max(1) as usize;
+                let effective_c = effective_c.max(1);
+                let stamps = &self.data.internal_stamps;
+                let z_distances = &self.data.z_distances;
+
+                image.planes.clear();
+                for p in 0..series_meta.image_count as usize {
+                    // getZCTCoords(p) for XYZCT
+                    let coords = [p % size_z, (p / size_z) % effective_c, p / (size_z * effective_c)];
+                    let mut delta_t = 0f64;
+                    let mut exp_time = exposure_time;
+                    let mut xml_z_position: Option<f64> = None;
+
+                    // getIndex(0, c, t) / getSizeZ()
+                    let file_index = coords[1] + coords[2] * effective_c;
+                    let mut file = match stks {
+                        Some(stks) => stks.get(i).and_then(|f| f.get(file_index)).cloned().flatten(),
+                        None => self.path.clone(),
+                    };
+                    if let Some(f) = file.as_ref() {
+                        if Some(file_index) != last_file {
+                            let ifds = File::open(f)
+                                .ok()
+                                .and_then(|fh| TiffParser::new(BufReader::new(fh)).ok())
+                                .and_then(|mut tp| tp.read_ifds().ok())
+                                .unwrap_or_default();
+                            if !ifds.is_empty() {
+                                last_file = Some(file_index);
+                                last_ifds = ifds;
+                            } else {
+                                file = None;
                             }
-                        })
-                        .collect();
+                        }
+                    }
+                    if file.is_some() {
+                        let last_ifd = &last_ifds[p % last_ifds.len()];
+                        if let Some(entry) = last_ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION) {
+                            comment = Some(entry.to_string());
+                        }
+                        if let Some(c) = comment.as_mut() {
+                            *c = c.trim().to_string();
+                        }
+                        if let Some(c) = comment.as_deref().filter(|c| c.starts_with("<MetaData>")) {
+                            timestamps = Vec::new();
+                            for line in c.split('\n') {
+                                let line = line.trim();
+                                if !line.starts_with("<prop") {
+                                    continue;
+                                }
+                                let Some(first_quote) = line.find('"').map(|q| q + 1) else {
+                                    continue;
+                                };
+                                let Some(last_quote) = line.rfind('"') else {
+                                    continue;
+                                };
+                                let Some(key_end) = line[first_quote..].find('"').map(|q| q + first_quote) else {
+                                    continue;
+                                };
+                                let key = &line[first_quote..key_end];
+                                let value_start = line[..last_quote].rfind('"').map(|q| q + 1).unwrap_or(0);
+                                let value = &line[value_start..last_quote];
+                                if key == "z-position" {
+                                    xml_z_position = value.trim().parse::<f64>().ok();
+                                } else if key == "acquisition-time-local" {
+                                    timestamps.push(value.to_string());
+                                }
+                            }
+                        }
+                    }
+
+                    let mut index = 0usize;
+                    if !timestamps.is_empty() {
+                        if coords[2] < timestamps.len() {
+                            index = coords[2];
+                        }
+                        let ms = date_tools::get_time(&timestamps[index], Self::SHORT_DATE_FORMAT, Some("."));
+                        delta_t = (ms - start_date) as f64 / 1000.0;
+                    } else if p < stamps.len() {
+                        let delta = stamps[p] - stamps[0];
+                        delta_t = delta as f64 / 1000.0;
+                        if coords[2] < exposure_times.len() {
+                            index = coords[2];
+                        }
+                    }
+                    if index == 0 && p > 0 && !exposure_times.is_empty() {
+                        index = coords[1] % exposure_times.len();
+                    }
+                    if index < exposure_times.len() {
+                        exp_time = exposure_times[index];
+                    }
+
+                    let plane_position_x = if !stage_x.is_empty() {
+                        Some(*stage_x.get(p).unwrap_or(&stage_x[0]))
+                    } else if p < self.data.stage_x.len() {
+                        Some(self.data.stage_x[p])
+                    } else {
+                        position_x
+                    };
+                    let plane_position_y = if !stage_y.is_empty() {
+                        Some(*stage_y.get(p).unwrap_or(&stage_y[0]))
+                    } else if p < self.data.stage_y.len() {
+                        Some(self.data.stage_y[p])
+                    } else {
+                        position_y
+                    };
+                    let plane_position_z = if p < z_distances.len() {
+                        if p > 0 {
+                            if z_distances[p] != 0.0 {
+                                distance += z_distances[p];
+                            } else {
+                                distance += z_distances[0];
+                            }
+                        }
+                        Some(distance)
+                    } else {
+                        xml_z_position
+                    };
+                    image.planes.push(OmePlane {
+                        the_z: coords[0] as u32,
+                        the_c: coords[1] as u32,
+                        the_t: coords[2] as u32,
+                        delta_t: Some(delta_t),
+                        exposure_time: exp_time,
+                        position_x: plane_position_x,
+                        position_y: plane_position_y,
+                        position_z: plane_position_z,
+                        // MetamorphReader.java:1291/1295/1828-1829,
+                        // MetamorphHandler.java:252/258: every plane
+                        // position is in REFERENCEFRAME.
+                        position_x_unit: plane_position_x.map(|_| "reference frame".into()),
+                        position_y_unit: plane_position_y.map(|_| "reference frame".into()),
+                        position_z_unit: plane_position_z.map(|_| "reference frame".into()),
+                        ..Default::default()
+                    });
                 }
                 ome.images.extend(image_ome.images);
             }
@@ -2224,6 +2440,7 @@ impl FormatReader for MetamorphReader {
                                     image_ref: Some(series_index),
                                     position_x: None,
                                     position_y: None,
+                                    ..Default::default()
                                 }],
                             }
                         })
@@ -2340,6 +2557,7 @@ impl FormatReader for MetamorphReader {
                             image_ref: Some(s),
                             position_x: None,
                             position_y: None,
+                            ..Default::default()
                         }],
                     })
                     .collect(),
@@ -2385,6 +2603,59 @@ fn find_first_stk_for_nd(nd_path: &Path) -> Option<PathBuf> {
         .collect();
     matches.sort();
     matches.into_iter().next()
+}
+
+impl MetamorphReader {
+    /// Java `MetamorphReader.getFirstComment(int i)`.
+    fn get_first_comment(&self, i: usize) -> Option<String> {
+        self.get_comment(i, 0)
+    }
+
+    /// Java `MetamorphReader.getComment(int i, int no)`: the first IFD's
+    /// comment of `stks[i][no]`, else of this reader's first IFD.
+    fn get_comment(&self, i: usize, no: usize) -> Option<String> {
+        if let Some(file) = self
+            .stks
+            .as_ref()
+            .and_then(|stks| stks.get(i))
+            .and_then(|row| row.get(no))
+            .and_then(Option::as_ref)
+        {
+            return File::open(file)
+                .ok()
+                .and_then(|f| TiffParser::new(BufReader::new(f)).ok())
+                .and_then(|mut tp| {
+                    let offset = tp.first_ifd_offset;
+                    tp.read_ifd(offset).ok()
+                })
+                .and_then(|(ifd, _)| {
+                    ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
+                        .map(str::to_string)
+                });
+        }
+        self.inner
+            .ifd(0)
+            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+            .map(str::to_string)
+    }
+}
+
+/// Adapter for `MetadataTools.getBinning` (ome-xml `BinningEnumHandler`):
+/// `1x1`, `2x2`, `4x4`, `8x8` (case-insensitive, whitespace ignored); anything
+/// else is `Other`.
+fn get_binning(value: &str) -> &'static str {
+    let value: String = value
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    match value.as_str() {
+        "1x1" => "1x1",
+        "2x2" => "2x2",
+        "4x4" => "4x4",
+        "8x8" => "8x8",
+        _ => "Other",
+    }
 }
 
 impl MetamorphReader {
@@ -3370,6 +3641,151 @@ mod tests {
         assert!(ome.plates.is_empty());
         assert!(ome.instruments.iter().all(|i| i.objectives.is_empty()));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn metamorph_xml_comment(stage_x: f64, z: f64, time: &str) -> String {
+        // One element per line, as MetaMorph writes it: Java's per-plane scan
+        // only looks at lines starting with "<prop".
+        [
+            "<MetaData>".to_string(),
+            "<prop id=\"Description\" type=\"string\" value=\"Exposure: 50 ms&#13;&#10;Binning: 2 x 2&#13;&#10;\"/>".to_string(),
+            "<PlaneInfo>".to_string(),
+            "<prop id=\"spatial-calibration-x\" type=\"float\" value=\"0.65\"/>".to_string(),
+            "<prop id=\"spatial-calibration-y\" type=\"float\" value=\"0.65\"/>".to_string(),
+            format!("<prop id=\"acquisition-time-local\" type=\"time\" value=\"{time}\"/>"),
+            format!("<prop id=\"stage-position-x\" type=\"float\" value=\"{stage_x}\"/>"),
+            "<prop id=\"stage-position-y\" type=\"float\" value=\"5.5\"/>".to_string(),
+            format!("<prop id=\"z-position\" type=\"float\" value=\"{z}\"/>"),
+            "<prop id=\"_MagNA_\" type=\"float\" value=\"0.5\"/>".to_string(),
+            "<prop id=\"_MagRI_\" type=\"float\" value=\"1\"/>".to_string(),
+            "</PlaneInfo>".to_string(),
+            "</MetaData>".to_string(),
+        ]
+        .join("\n")
+    }
+
+    #[test]
+    fn metamorph_nd_planes_use_metamorph_handler_xml_comments() {
+        // MetamorphReader.java initFile store loop: MetamorphHandler on each
+        // series' first comment gives physical size, objective, binning,
+        // exposure and stage X/Y; the per-plane comment scan gives each
+        // plane's acquisition-time-local (DeltaT) relative to the handler's
+        // first timestamp.
+        let dir = stk_test_dir("nd_xml");
+        let nd = "\"NDInfoFile\", Version 2.0\r\n\"DoTimelapse\", TRUE\r\n\"NTimePoints\", 2\r\n\
+            \"DoStage\", TRUE\r\n\"NStagePositions\", 2\r\n\"Stage1\", \"left\"\r\n\"Stage2\", \"right\"\r\n\
+            \"DoWave\", FALSE\r\n\"NWavelengths\", 0\r\n\"DoZSeries\", FALSE\r\n\"WaveInFileName\", FALSE\r\n\"EndFile\"\r\n";
+        std::fs::write(dir.join("exp.nd"), nd).unwrap();
+        for s in 1..=2 {
+            for t in 1..=2 {
+                let time = format!("20240816 09:49:{:02}.250", 10 * t + s);
+                let desc = metamorph_xml_comment(100.0 * s as f64, -2.0 * t as f64, &time);
+                build_stk(&dir.join(format!("exp_s{s}_t{t}.TIF")), 1, None, None, None, Some(&desc));
+            }
+        }
+        let mut r = MetamorphReader::new();
+        r.set_id(&dir.join("exp.nd")).unwrap();
+        assert_eq!(r.series_count(), 2);
+        let ome = r.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.physical_size_x, Some(0.65));
+        assert_eq!(img.physical_size_y, Some(0.65));
+        assert_eq!(img.imaging_environment_temperature, Some(0.0));
+        assert_eq!(img.description.as_deref(), Some(""));
+        assert_eq!(img.objective_settings_refractive_index, Some(1.0));
+        assert_eq!(ome.instruments[0].objectives[0].lens_na, Some(0.5));
+        assert_eq!(img.channels[0].detector_settings_binning.as_deref(), Some("2x2"));
+        assert_eq!(img.planes.len(), 2);
+        assert_eq!(img.planes[0].exposure_time, Some(0.05));
+        assert_eq!(img.planes[0].position_x, Some(100.0));
+        assert_eq!(img.planes[0].position_y, Some(5.5));
+        assert_eq!(img.planes[0].delta_t, Some(0.0));
+        assert_eq!(img.planes[1].delta_t, Some(10.0));
+        // Series 1 has its own handler (not HCS) and its own first timestamp.
+        let img1 = &ome.images[1];
+        assert_eq!(img1.planes[0].position_x, Some(200.0));
+        assert_eq!(img1.planes[1].delta_t, Some(10.0));
+        assert_eq!(img1.objective_ref, Some(1));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn metamorph_real_nd_timelapse_matches_java_plane_metadata() {
+        // Bio-Formats 9.0.0 ImageInfo -omexml on this dataset.
+        let path = Path::new(
+            "/big/henriksson/ome_images/Metamorph/zenodo-13642395/test_timelapse_20240816.nd",
+        );
+        if !path.exists() {
+            eprintln!("SKIP metamorph_real_nd_timelapse_matches_java_plane_metadata (no fixture)");
+            return;
+        }
+        let mut r = MetamorphReader::new();
+        r.set_id(path).unwrap();
+        assert_eq!(r.series_count(), 6);
+        let ome = r.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.physical_size_x, Some(0.65));
+        assert_eq!(img.physical_size_y, Some(0.65));
+        assert_eq!(img.planes.len(), 13);
+        let p0 = &img.planes[0];
+        assert_eq!(p0.exposure_time, Some(0.05));
+        assert_eq!(p0.position_x, Some(70360.2));
+        assert_eq!(p0.position_y, Some(9839.7));
+        assert_eq!(p0.position_z, Some(-2203.29));
+        assert_eq!(img.planes[6].delta_t, Some(10800.943));
+        assert_eq!(img.planes[6].position_z, Some(-2240.33));
+        // HCS: the series-0 handler (stage X/Y, start time) is reused.
+        let img1 = &ome.images[1];
+        assert_eq!(img1.planes[0].delta_t, Some(15.058));
+        assert_eq!(img1.planes[0].position_x, Some(70360.2));
+        assert_eq!(img1.planes[0].position_z, Some(-2173.61));
+        assert_eq!(ome.instruments[0].objectives.len(), 6);
+        assert_eq!(ome.plates[0].wells.len(), 6);
+    }
+
+    #[test]
+    fn metamorph_real_single_tif_without_nd_uses_handler() {
+        // Bio-Formats 9.0.0 ImageInfo -nogroup -omexml on this file.
+        let path = Path::new(
+            "/big/henriksson/ome_images/Metamorph/zenodo-13642395/test_timelapse_20240816_s3_t5.TIF",
+        );
+        if !path.exists() {
+            eprintln!("SKIP metamorph_real_single_tif_without_nd_uses_handler (no fixture)");
+            return;
+        }
+        let mut r = MetamorphReader::new();
+        r.can_look_for_nd = false;
+        r.set_id(path).unwrap();
+        let ome = r.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.physical_size_x, Some(0.65));
+        assert_eq!(img.channels[0].detector_settings_binning.as_deref(), Some("2x2"));
+        let p0 = &img.planes[0];
+        assert_eq!(p0.exposure_time, Some(0.05));
+        assert_eq!(p0.position_x, Some(30108.4));
+        assert_eq!(p0.position_y, Some(9572.6));
+        assert_eq!(p0.position_z, Some(-2230.67));
+    }
+
+    #[test]
+    fn metamorph_c0_stk_has_description_and_temperature() {
+        // Java always stores Description "" and the handler temperature.
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/stk/C0.stk");
+        if !path.exists() {
+            eprintln!("SKIP metamorph_c0_stk_has_description_and_temperature (no fixture)");
+            return;
+        }
+        let mut r = MetamorphReader::new();
+        r.set_id(&path).unwrap();
+        let ome = r.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.description.as_deref(), Some(""));
+        assert_eq!(img.imaging_environment_temperature, Some(0.0));
+        assert_eq!(img.physical_size_z, Some(0.6));
+        assert_eq!(img.planes.len(), 7);
+        assert_eq!(img.planes[1].delta_t, Some(0.094));
+        assert_eq!(img.planes[1].position_z, Some(0.6));
+        assert_eq!(img.channels[0].detector_settings_binning.as_deref(), Some("1x1"));
     }
 
     #[test]

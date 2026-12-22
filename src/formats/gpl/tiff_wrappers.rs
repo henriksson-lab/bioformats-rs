@@ -745,13 +745,15 @@ impl NdpiReader {
                 ..Default::default()
             };
             if let Some(ifd) = self.inner.ifd(ifd_idx).filter(|_| i == 0) {
+                // NDPIReader.initMetadataStore: ifd.getIFDTextValue(FILTER_SET_NAME)
+                // is stored untrimmed (e.g. "DAPI 2 (387) "); getIFDTextValue
+                // only sanitizes line feeds.
                 if let Some(name) = ifd
                     .get(NDPI_FILTER_SET_NAME)
                     .and_then(|v| v.as_str())
-                    .map(|s| s.trim_matches('\0').trim())
-                    .filter(|s| !s.is_empty())
+                    .map(|s| s.trim_matches('\0').replace("\r\n", "\n").replace('\r', "\n"))
                 {
-                    channel.name = Some(name.to_string());
+                    channel.name = Some(name);
                 }
                 if let Some(wave) = ifd
                     .get(NDPI_WAVELENGTH)
@@ -7205,184 +7207,7 @@ pub struct MetamorphTiffReader {
     ome_cache: Option<crate::common::ome_metadata::OmeMetadata>,
 }
 
-/// Faithful port of `loci.formats.in.MetamorphHandler`: the SAX handler that
-/// accumulates per-plane metadata from a Metamorph `<MetaData>` XML comment.
-/// Java drives this with one `parseXML` call per IFD comment, all sharing the
-/// same handler instance so the vectors accumulate across planes.
-#[derive(Default)]
-struct MetamorphHandler {
-    timestamps: Vec<String>,
-    image_name: Option<String>,
-    date: Option<String>,
-    wavelengths: Vec<i32>,
-    z_positions: Vec<f64>,
-    pixel_size_x: f64,
-    pixel_size_y: f64,
-    temperature: f64,
-    lens_na: f64,
-    lens_ri: f64,
-    binning: Option<String>,
-    read_out_rate: f64,
-    zoom: f64,
-    position_x: Option<f64>,
-    position_y: Option<f64>,
-    exposures: Vec<Option<f64>>,
-    channel_name: Option<String>,
-    channel_names: Vec<String>,
-    stage_label: Option<String>,
-    gain: Option<f64>,
-    dual_camera: bool,
-}
-
-impl MetamorphHandler {
-    /// Mirror Java `MetamorphHandler.startElement`: each `<prop id=.. value=..>`
-    /// element contributes a key/value pair (the special `Description` element is
-    /// itself a packed multi-line block which is split apart here), routed
-    /// through `check_key`.
-    fn start_element(&mut self, attrs: &std::collections::HashMap<String, String>) {
-        let id = attrs.get("id").map(String::as_str);
-        let value = attrs.get("value").map(String::as_str);
-        // Java: delim defaults to " #13; #10;" and falls back to the entity form.
-        let mut delim = " #13; #10;";
-        if let Some(v) = value {
-            if !v.contains(delim) {
-                delim = "&#13;&#10;";
-            }
-        }
-        let (Some(id), Some(value)) = (id, value) else {
-            return;
-        };
-
-        if id == "Description" {
-            let mut k: Option<String> = None;
-            let mut freeform = true;
-
-            if value.contains(delim) {
-                for line in value.split(delim) {
-                    if line.starts_with("Exposure: ") {
-                        freeform = false;
-                    }
-                    if freeform {
-                        // Java accumulates a "User Description" free-form block;
-                        // mirrored as an accumulation but only the key/value tail
-                        // feeds typed fields.
-                        continue;
-                    }
-                    if let Some(colon) = line.find(':') {
-                        let key = line[..colon].trim().to_string();
-                        let v = line[colon + 1..].trim().to_string();
-                        self.check_key(&key, &v);
-                        k = Some(key);
-                    } else {
-                        // prevent non-key/value lines from being lost (Java puts
-                        // k -> k); no typed effect.
-                        let _ = &k;
-                    }
-                }
-            } else {
-                // Java's single-line colon scan.
-                let mut value = value.to_string();
-                while let Some(colon) = value.find(':') {
-                    let key = value[..colon].to_string();
-                    // lastIndexOf(" ", indexOf(":", colon+1))
-                    let next_colon = value[colon + 1..].find(':').map(|p| colon + 1 + p);
-                    let search_end = next_colon.unwrap_or(value.len());
-                    let space = value[..search_end].rfind(' ').unwrap_or(value.len());
-                    let v = value[colon + 1..space.max(colon + 1)].trim().to_string();
-                    self.check_key(&key, &v);
-                    value = value[space.min(value.len())..].trim().to_string();
-                }
-            }
-        } else {
-            self.check_key(id, value);
-        }
-    }
-
-    /// Mirror Java `MetamorphHandler.checkKey`: dispatch a single key/value pair
-    /// onto the typed accumulator fields.
-    fn check_key(&mut self, key: &str, value: &str) {
-        let double_value = metamorph_parse_double(value);
-        if let Some(dv) = double_value {
-            match key {
-                "Temperature" => self.temperature = dv,
-                "spatial-calibration-x" => self.pixel_size_x = dv,
-                "spatial-calibration-y" => self.pixel_size_y = dv,
-                "z-position" => self.z_positions.push(dv),
-                "_MagNA_" => self.lens_na = dv,
-                "_MagRI_" => self.lens_ri = dv,
-                "Readout Frequency" => self.read_out_rate = dv,
-                "zoom-percent" => self.zoom = dv,
-                "stage-position-x" => self.position_x = Some(dv),
-                "stage-position-y" => self.position_y = Some(dv),
-                _ => {}
-            }
-        }
-
-        if key == "wavelength" {
-            // usually an integer wavelength in nm; sometimes a descriptive
-            // string with no usable nm value, in which case Java logs & skips.
-            if let Ok(w) = value.parse::<i32>() {
-                self.wavelengths.push(w);
-            }
-        } else if key == "acquisition-time-local" {
-            self.date = Some(value.to_string());
-            self.timestamps.push(value.to_string());
-        } else if key == "image-name" {
-            self.image_name = Some(value.to_string());
-        } else if key == "Binning" {
-            self.binning = Some(value.to_string());
-        } else if key == "Speed" {
-            let v = match value.find(' ') {
-                Some(space) if space > 0 => &value[..space],
-                _ => value,
-            };
-            if let Some(rate) = metamorph_parse_double(v.trim()) {
-                self.read_out_rate = rate;
-            }
-        } else if key == "Exposure" {
-            // exposure times are stored in milliseconds; convert to seconds.
-            let v = match value.find(' ') {
-                Some(space) => &value[..space],
-                None => value,
-            };
-            let exposure = metamorph_parse_double(v).map(|e| e / 1000.0);
-            self.exposures.push(exposure);
-        } else if key == "_IllumSetting_" {
-            if self.channel_name.is_none() {
-                self.channel_name = Some(value.to_string());
-            }
-            self.channel_names.push(value.to_string());
-        } else if key == "stage-label" {
-            self.stage_label = Some(value.to_string());
-        } else if key.ends_with("Gain") && self.gain.is_none() {
-            let cleaned: String = value.chars().filter(|c| *c != 'x' && *c != 'X').collect();
-            if let Some(v) = metamorph_parse_double(&cleaned) {
-                self.gain = Some(v);
-            }
-        } else if key.starts_with("Dual Camera") {
-            // Determine if Metamorph has already split a dual-camera image: it
-            // appends the wavelength number to the Description when splitting.
-            // Example: "Dual Camera Time Difference: 7 msec 561".
-            match value.rfind(' ') {
-                None => self.dual_camera = true,
-                Some(space) => {
-                    // intentional strict parse (Java uses Double.parseDouble so a
-                    // non-number throws, meaning "not split").
-                    match value[space..].trim().parse::<f64>() {
-                        Ok(_) => self.dual_camera = false,
-                        Err(_) => self.dual_camera = true,
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Mirror Java `MetamorphHandler.parseDouble`: strip '+' (scientific notation
-/// may be stored as `-1e+006`) then parse, returning `None` on failure.
-fn metamorph_parse_double(v: &str) -> Option<f64> {
-    v.replace('+', "").trim().parse::<f64>().ok()
-}
+use crate::formats::gpl::metamorph_handler::MetamorphHandler;
 
 impl MetamorphTiffReader {
     /// Java `MetamorphTiffReader.DATE_FORMAT`.
@@ -7437,30 +7262,46 @@ impl MetamorphTiffReader {
         self.field_row_count = 1;
         self.field_column_count = 1;
 
-        let mut handler = MetamorphHandler::default();
+        // Java `ifds`: MinimalTiffReader keeps only the main IFD chain
+        // (mergeSubIFDs is false), so SubIFD pyramid levels are not planes and
+        // do not become resolutions/series of this reader.
+        let main_ifds: Vec<usize> = self
+            .inner
+            .series_list()
+            .iter()
+            .flat_map(|s| s.ifd_indices.iter().copied())
+            .collect();
+        for s in self.inner.series_list_mut() {
+            s.sub_resolutions = Vec::new();
+            s.metadata.resolution_count = 1;
+        }
 
-        // parse XML comment — Java iterates over every IFD's comment.
+        // parse XML comment
+        // Java: new MetamorphHandler(getGlobalMetadata()).
+        let global_metadata = self
+            .inner
+            .series_list()
+            .first()
+            .map(|s| s.metadata.series_metadata.clone())
+            .unwrap_or_default();
+        let mut handler = MetamorphHandler::with_metadata(Some(global_metadata));
         let mut x_positions: Vec<Option<f64>> = Vec::new();
         let mut y_positions: Vec<Option<f64>> = Vec::new();
 
-        let ifd_comments: Vec<String> = (0..self.inner.ifd_count())
-            .filter_map(|i| {
+        let ifd_comments: Vec<String> = main_ifds
+            .iter()
+            .map(|&i| {
                 self.inner
                     .ifd(i)
                     .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
                     .map(str::to_owned)
+                    .unwrap_or_default()
             })
             .collect();
 
-        for xml in &ifd_comments {
-            let tags = xml_scan_tags(xml);
-            for tag in &tags {
-                // Metamorph stores each datum as a start tag carrying id/value
-                // attributes (<prop id=".." value=".."> / <custom-prop ..>).
-                if tag.attrs.contains_key("id") {
-                    handler.start_element(&tag.attrs);
-                }
-            }
+        for comment in &ifd_comments {
+            let xml = crate::formats::gpl::metamorph_handler::sanitize_xml(comment);
+            crate::formats::gpl::metamorph_handler::parse_xml(&xml, &mut handler);
 
             let x = handler.position_x;
             let y = handler.position_y;
@@ -7534,7 +7375,7 @@ impl MetamorphTiffReader {
             physical_size_z = Some(z_range.abs() / (size_z as f64 - 1.0));
         }
 
-        let total_planes = self.inner.ifd_count().max(1) as u32;
+        let total_planes = main_ifds.len().max(1) as u32;
         let effective_c_planes = size_c / samples.max(1);
 
         // if channel name and Z are unique per plane, prefer unique channels.
@@ -7588,6 +7429,10 @@ impl MetamorphTiffReader {
                 s.metadata.size_z = size_z.max(1);
                 s.metadata.size_t = size_t.max(1);
                 s.metadata.image_count = image_count.max(1);
+                // The handler wrote into Java's global metadata table.
+                if let Some(metadata) = handler.metadata.take() {
+                    s.metadata.series_metadata = metadata;
+                }
                 metamorph_store_physical_z(&mut s.metadata, physical_size_z);
             }
         }
@@ -7671,16 +7516,27 @@ impl MetamorphTiffReader {
         };
 
         // Java uses DateTools.formatDate(handler.getDate(), ISO8601_FORMAT, "."),
-        // but acquisition-time-local is "yyyyMMdd HH:mm:ss[.SSS]", so Java never
-        // stores a date (a bug); corrected to DATE_FORMAT, which Java already
-        // uses for the same strings when computing deltaT.
-        if let Some(date) = &handler.date {
-            image.acquisition_date = crate::common::date_tools::format_date(
-                date,
-                MetamorphTiffReader::DATE_FORMAT,
-                Some("."),
-            );
-        }
+        // but acquisition-time-local is "yyyyMMdd HH:mm:ss[.SSS]", so Java's
+        // parse always fails (a Java bug) and only BaseTiffReader's DateTime
+        // (or nothing) remains. Deliberately corrected: parse with DATE_FORMAT,
+        // which Java already uses for the same strings when computing deltaT,
+        // and fall back to the TIFF DateTime only when that parse fails.
+        image.acquisition_date = handler
+            .date
+            .as_deref()
+            .and_then(|d| {
+                crate::common::date_tools::format_date(
+                    d,
+                    MetamorphTiffReader::DATE_FORMAT,
+                    Some("."),
+                )
+            })
+            .or_else(|| {
+                self.inner
+                    .ome_metadata()
+                    .and_then(|o| o.images.into_iter().next())
+                    .and_then(|i| i.acquisition_date)
+            });
 
         // Per-plane Z/C/T, deltaT, exposure, stage X/Y.
         let mut start_date = 0i64;
@@ -7732,9 +7588,8 @@ impl MetamorphTiffReader {
             }
         }
 
-        if handler.temperature != 0.0 {
-            image.imaging_environment_temperature = Some(handler.temperature);
-        }
+        // Java always stores the temperature (0.0 when absent).
+        image.imaging_environment_temperature = Some(handler.temperature);
 
         if handler.pixel_size_x > 0.0 {
             image.physical_size_x = Some(handler.pixel_size_x);
@@ -11811,6 +11666,7 @@ impl FormatReader for MolecularDevicesTiffReader {
                     image_ref: Some(image_index),
                     position_x: None,
                     position_y: None,
+                    ..Default::default()
                 });
             }
             wells.push(crate::common::ome_metadata::OmeWell {
@@ -14073,7 +13929,7 @@ mod ndpi_offset64_tests {
             };
             // Real NDPI files carry the marker, filter set and wavelength
             // tags in every IFD.
-            let filter_set_name = Some("DAPI");
+            let filter_set_name = Some("DAPI 2 (387) ");
             let entry_count = 13u16 + u16::from(spec.first) * 4;
             let ifd_start = data.len() as u32;
             let after_ifd = ifd_start + 2 + u32::from(entry_count) * 12 + 4;
@@ -14232,7 +14088,9 @@ mod ndpi_offset64_tests {
             ome.instruments[0].microscope_model.as_deref(),
             Some("synthetic")
         );
-        assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI"));
+        // NDPIReader stores getIFDTextValue(FILTER_SET_NAME) untrimmed, like
+        // Bio-Formats 9.0.0 on test3-DAPI 2 (387) .ndpi: Name="DAPI 2 (387) ".
+        assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI 2 (387) "));
         assert_eq!(ome.images[0].channels[0].emission_wavelength, Some(461.0));
         // NDPIReader sets channel names only for series 0, although every
         // real NDPI IFD carries the filter set name.
@@ -15590,5 +15448,42 @@ mod metamorph_tiff_tests {
         assert_eq!(image.planes[1].exposure_time, Some(0.1));
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn metamorph_tiff_ignores_subifd_levels_like_java_main_ifds() {
+        // Bio-Formats 9.0.0: one series, SizeT 1 (MinimalTiffReader keeps
+        // only the main IFD chain; the two tifffile SubIFD levels are not
+        // planes). Temperature comes from the "Temperature: -8" Description
+        // line. The acquisition date is parsed from acquisition-time-local
+        // (deliberate fix of Java's ISO8601 parse; Java shows the TIFF
+        // DateTime 2024-07-23T13:32:16 instead).
+        let path = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/external-fixtures/data/jdce/downloads.openmicroscopy.org/molecular-devices/",
+            "Acquisition/Z%20series%20with%20projection%20stack/Pollen%20Plate%20Demo_Z%20Series/",
+            "Pollen%20Plate%20Demo%20Test_20240723_133212/experiment/timepoint0/",
+            "Pollen%20Plate%20Demo%20Test_projection_t0_A01_s0_w0_z0.tif"
+        ));
+        if !path.exists() {
+            eprintln!("SKIP metamorph_tiff_ignores_subifd_levels_like_java_main_ifds (no fixture)");
+            return;
+        }
+        let mut reader = MetamorphTiffReader::new();
+        reader.set_id(path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.resolution_count(), 1);
+        let m = reader.metadata();
+        assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (1, 1, 1, 1));
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.imaging_environment_temperature, Some(-8.0));
+        assert_eq!(image.acquisition_date.as_deref(), Some("2024-07-23T13:32:16.543"));
+        assert_eq!(image.physical_size_x, Some(0.6415));
+        assert_eq!(image.planes.len(), 1);
+        assert_eq!(image.planes[0].exposure_time, Some(0.05));
+        assert_eq!(image.planes[0].position_x, Some(13641.0));
+        assert_eq!(image.channels[0].name.as_deref(), Some("DAPI"));
+        assert_eq!(image.channels[0].emission_wavelength, Some(425.0));
     }
 }

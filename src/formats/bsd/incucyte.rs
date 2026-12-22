@@ -1248,6 +1248,7 @@ impl FormatReader for IncucyteReader {
                 image_ref: Some(image_index),
                 position_x: stage.map(|s| s.0),
                 position_y: stage.map(|s| s.1),
+                ..Default::default()
             });
         }
         Some(ome)

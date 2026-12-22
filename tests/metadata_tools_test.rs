@@ -198,7 +198,7 @@ fn metadata_tools_project_generic_prefixed_metadata_to_ome() {
     assert!(
         xml.contains(r#"<Detector ID="Detector:0:0" Model="Prime BSI" Type="sCMOS" Gain="2.5"/>"#)
     );
-    assert!(xml.contains(r#"<Channel ID="Channel:0:0" SamplesPerPixel="1" Name="DAPI" EmissionWavelength="460" ExcitationWavelength="405"/>"#));
+    assert!(xml.contains(r#"<Channel ID="Channel:0:0" SamplesPerPixel="1" Name="DAPI" EmissionWavelength="460" EmissionWavelengthUnit="nm" ExcitationWavelength="405" ExcitationWavelengthUnit="nm"/>"#));
 }
 
 #[test]
@@ -237,7 +237,7 @@ fn metadata_tools_project_generic_light_source_metadata_to_ome() {
 
     let xml = ome.to_ome_xml(&meta);
     assert!(xml.contains(
-        r#"<LightEmittingDiode ID="LightSource:0:0" Model="Spectra X" Manufacturer="Lumencor" Power="35"/>"#
+        r#"<LightEmittingDiode ID="LightSource:0:0" Model="Spectra X" Manufacturer="Lumencor" Power="35" PowerUnit="mW"/>"#
     ));
 }
 
@@ -318,7 +318,7 @@ fn metadata_tools_project_generic_filter_and_dichroic_metadata_to_ome() {
         xml.contains(r#"<Detector ID="Detector:0:0" Manufacturer="Hamamatsu" Offset="-12.5"/>"#)
     );
     assert!(xml.contains(
-        r#"<Filter ID="Filter:0:0" Model="DAPI emission" Manufacturer="Chroma" Type="Emission"><TransmittanceRange CutIn="430" CutOut="480"/></Filter>"#
+        r#"<Filter ID="Filter:0:0" Model="DAPI emission" Manufacturer="Chroma" Type="Emission"><TransmittanceRange CutIn="430" CutInUnit="nm" CutOut="480" CutOutUnit="nm"/></Filter>"#
     ));
     assert!(
         xml.contains(r#"<Dichroic ID="Dichroic:0:0" Model="405/488/561" Manufacturer="Leica"/>"#)
@@ -477,7 +477,7 @@ fn metadata_tools_project_generic_plane_metadata_to_ome() {
 
     let xml = ome.to_ome_xml(&meta);
     assert!(xml.contains(
-        r#"<Plane TheZ="1" TheC="0" TheT="0" DeltaT="3.5" ExposureTime="0.125" PositionX="12" PositionY="-4" PositionZ="7.25"/>"#
+        r#"<Plane TheZ="1" TheC="0" TheT="0" DeltaT="3.5" DeltaTUnit="s" ExposureTime="0.125" ExposureTimeUnit="s" PositionX="12" PositionXUnit="reference frame" PositionY="-4" PositionYUnit="reference frame" PositionZ="7.25" PositionZUnit="reference frame"/>"#
     ));
 }
 

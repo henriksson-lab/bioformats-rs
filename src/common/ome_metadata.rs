@@ -194,6 +194,15 @@ pub struct OmeChannel {
     pub detector_settings_voltage: Option<f64>,
     /// `<DetectorSettings>` binning (e.g. "2x2").
     pub detector_settings_binning: Option<String>,
+    /// `<DetectorSettings>` ReadOutRate, in `detector_settings_read_out_rate_unit`.
+    #[serde(default)]
+    pub detector_settings_read_out_rate: Option<f64>,
+    /// Unit of `detector_settings_read_out_rate`, as Java's
+    /// `getDetectorSettingsReadOutRate().unit().getSymbol()` (a `UnitsFrequency`
+    /// symbol such as `"Hz"` or `"MHz"`), kept unconverted as Java keeps it.
+    /// `None`: the XSD default `"MHz"`.
+    #[serde(default)]
+    pub detector_settings_read_out_rate_unit: Option<String>,
     /// Referenced detector ID for `<DetectorSettings>`.
     pub detector_ref: Option<String>,
     /// Referenced LightSource LSID for `<LightSourceSettings>`.
@@ -475,6 +484,20 @@ pub struct OmePlate {
     pub description: Option<String>,
     pub rows: u32,
     pub columns: u32,
+    /// OME `Plate/@WellOriginX`, in `well_origin_x_unit` (Java
+    /// `setPlateWellOriginX`).
+    #[serde(default)]
+    pub well_origin_x: Option<f64>,
+    /// OME `Plate/@WellOriginY`, in `well_origin_y_unit`.
+    #[serde(default)]
+    pub well_origin_y: Option<f64>,
+    /// Unit of `well_origin_x`: a `UnitsLength` symbol kept unconverted.
+    /// `None`: the XSD default `"reference frame"`.
+    #[serde(default)]
+    pub well_origin_x_unit: Option<String>,
+    /// Unit of `well_origin_y`; see `well_origin_x_unit`.
+    #[serde(default)]
+    pub well_origin_y_unit: Option<String>,
     pub wells: Vec<OmeWell>,
     /// OME `Plate/PlateAcquisition` (Java `setPlateAcquisition*`).
     #[serde(default)]
@@ -516,6 +539,14 @@ pub struct OmeWellSample {
     pub image_ref: Option<usize>,
     pub position_x: Option<f64>,
     pub position_y: Option<f64>,
+    /// Unit of `position_x`, as Java's
+    /// `getWellSamplePositionX().unit().getSymbol()`: a `UnitsLength` symbol
+    /// kept unconverted. `None`: the XSD default `"reference frame"`.
+    #[serde(default)]
+    pub position_x_unit: Option<String>,
+    /// Unit of `position_y`; see `position_x_unit`.
+    #[serde(default)]
+    pub position_y_unit: Option<String>,
 }
 
 /// Screen metadata (collection of plates).
@@ -605,10 +636,28 @@ impl OmeMetadata {
             if let Some(v) = &plate.external_identifier {
                 let _ = write!(xml, r#" ExternalIdentifier="{}""#, xml_escape(v));
             }
+            // ome-xml writes every set quantity with its unit symbol
+            // (`Plate.asXMLElement`: WellOriginX + WellOriginXUnit).
+            if let Some(v) = plate.well_origin_x {
+                let unit = plate.well_origin_x_unit.as_deref().unwrap_or("reference frame");
+                let _ = write!(
+                    xml,
+                    r#" WellOriginX="{v}" WellOriginXUnit="{}""#,
+                    xml_escape(unit)
+                );
+            }
+            if let Some(v) = plate.well_origin_y {
+                let unit = plate.well_origin_y_unit.as_deref().unwrap_or("reference frame");
+                let _ = write!(
+                    xml,
+                    r#" WellOriginY="{v}" WellOriginYUnit="{}""#,
+                    xml_escape(unit)
+                );
+            }
             xml.push('>');
             // OME schema order: Description, Well*, AnnotationRef*, PlateAcquisition*.
             if let Some(v) = &plate.description {
-                let _ = write!(xml, "<Description>{}</Description>", xml_escape(v));
+                write_description_xml(&mut xml, v);
             }
             for (wi, well) in plate.wells.iter().enumerate() {
                 let default_id = create_lsid("Well", &[pi, wi]);
@@ -628,10 +677,20 @@ impl OmeMetadata {
                         sample.index
                     );
                     if let Some(v) = sample.position_x {
-                        let _ = write!(xml, r#" PositionX="{v}""#);
+                        let unit = sample.position_x_unit.as_deref().unwrap_or("reference frame");
+                        let _ = write!(
+                            xml,
+                            r#" PositionX="{v}" PositionXUnit="{}""#,
+                            xml_escape(unit)
+                        );
                     }
                     if let Some(v) = sample.position_y {
-                        let _ = write!(xml, r#" PositionY="{v}""#);
+                        let unit = sample.position_y_unit.as_deref().unwrap_or("reference frame");
+                        let _ = write!(
+                            xml,
+                            r#" PositionY="{v}" PositionYUnit="{}""#,
+                            xml_escape(unit)
+                        );
                     }
                     xml.push('>');
                     if let Some(i) = sample.image_ref.filter(|&i| i < self.images.len()) {
@@ -662,7 +721,7 @@ impl OmeMetadata {
                 }
                 xml.push('>');
                 if let Some(v) = &acquisition.description {
-                    let _ = write!(xml, "<Description>{}</Description>", xml_escape(v));
+                    write_description_xml(&mut xml, v);
                 }
                 for well_sample_ref in &acquisition.well_sample_refs {
                     let _ = write!(xml, r#"<WellSampleRef ID="{}"/>"#, xml_escape(well_sample_ref));
@@ -763,12 +822,12 @@ impl OmeMetadata {
                     }
                 }
                 if let Some(v) = ls.power {
-                    let _ = write!(xml, r#" Power="{v}""#);
+                    let _ = write!(xml, r#" Power="{v}" PowerUnit="mW""#);
                 }
                 // Wavelength is only valid on the OME <Laser> element.
                 if ls_tag == "Laser" {
                     if let Some(v) = ls.wavelength {
-                        let _ = write!(xml, r#" Wavelength="{v}""#);
+                        let _ = write!(xml, r#" Wavelength="{v}" WavelengthUnit="nm""#);
                     }
                 }
                 xml.push_str("/>");
@@ -843,7 +902,7 @@ impl OmeMetadata {
                     let _ = write!(xml, r#" Correction="{}""#, xml_escape(v));
                 }
                 if let Some(v) = obj.working_distance {
-                    let _ = write!(xml, r#" WorkingDistance="{v}""#);
+                    let _ = write!(xml, r#" WorkingDistance="{v}" WorkingDistanceUnit="µm""#);
                 }
                 xml.push_str("/>");
             }
@@ -895,10 +954,10 @@ impl OmeMetadata {
                 if filter.cut_in.is_some() || filter.cut_out.is_some() {
                     xml.push_str("><TransmittanceRange");
                     if let Some(v) = filter.cut_in {
-                        let _ = write!(xml, r#" CutIn="{v}""#);
+                        let _ = write!(xml, r#" CutIn="{v}" CutInUnit="nm""#);
                     }
                     if let Some(v) = filter.cut_out {
-                        let _ = write!(xml, r#" CutOut="{v}""#);
+                        let _ = write!(xml, r#" CutOut="{v}" CutOutUnit="nm""#);
                     }
                     xml.push_str("/></Filter>");
                 } else {
@@ -939,7 +998,7 @@ impl OmeMetadata {
                 );
             }
             if let Some(desc) = &img.description {
-                let _ = write!(xml, "<Description>{}</Description>", xml_escape(desc));
+                write_description_xml(&mut xml, desc);
             }
             // InstrumentRef
             if let Some(inst_idx) = img.instrument_ref {
@@ -983,22 +1042,16 @@ impl OmeMetadata {
                     xml_escape(stage_label.name.as_deref().unwrap_or(""))
                 );
                 if let Some(v) = stage_label.x {
-                    let _ = write!(xml, r#" X="{v}""#);
-                    if let Some(unit) = &stage_label.x_unit {
-                        let _ = write!(xml, r#" XUnit="{}""#, xml_escape(unit));
-                    }
+                    let unit = stage_label.x_unit.as_deref().unwrap_or("reference frame");
+                    let _ = write!(xml, r#" X="{v}" XUnit="{}""#, xml_escape(unit));
                 }
                 if let Some(v) = stage_label.y {
-                    let _ = write!(xml, r#" Y="{v}""#);
-                    if let Some(unit) = &stage_label.y_unit {
-                        let _ = write!(xml, r#" YUnit="{}""#, xml_escape(unit));
-                    }
+                    let unit = stage_label.y_unit.as_deref().unwrap_or("reference frame");
+                    let _ = write!(xml, r#" Y="{v}" YUnit="{}""#, xml_escape(unit));
                 }
                 if let Some(v) = stage_label.z {
-                    let _ = write!(xml, r#" Z="{v}""#);
-                    if let Some(unit) = &stage_label.z_unit {
-                        let _ = write!(xml, r#" ZUnit="{}""#, xml_escape(unit));
-                    }
+                    let unit = stage_label.z_unit.as_deref().unwrap_or("reference frame");
+                    let _ = write!(xml, r#" Z="{v}" ZUnit="{}""#, xml_escape(unit));
                 }
                 xml.push_str("/>");
             }
@@ -1065,13 +1118,16 @@ impl OmeMetadata {
                     let _ = write!(xml, r#" Color="{c}""#);
                 }
                 if let Some(v) = ch.emission_wavelength {
-                    let _ = write!(xml, r#" EmissionWavelength="{v}""#);
+                    let _ = write!(xml, r#" EmissionWavelength="{v}" EmissionWavelengthUnit="nm""#);
                 }
                 if let Some(v) = ch.excitation_wavelength {
-                    let _ = write!(xml, r#" ExcitationWavelength="{v}""#);
+                    let _ = write!(
+                        xml,
+                        r#" ExcitationWavelength="{v}" ExcitationWavelengthUnit="nm""#
+                    );
                 }
                 if let Some(v) = ch.pinhole_size {
-                    let _ = write!(xml, r#" PinholeSize="{v}""#);
+                    let _ = write!(xml, r#" PinholeSize="{v}" PinholeSizeUnit="µm""#);
                 }
                 if let Some(s) = &ch.fluor {
                     let _ = write!(xml, r#" Fluor="{}""#, xml_escape(s));
@@ -1094,6 +1150,7 @@ impl OmeMetadata {
                     || ch.detector_settings_offset.is_some()
                     || ch.detector_settings_voltage.is_some()
                     || ch.detector_settings_binning.is_some()
+                    || ch.detector_settings_read_out_rate.is_some()
                     || ch.detector_ref.is_some();
                 let has_light_path = light_path.is_some_and(|path| {
                     !path.excitation_filter_ids.is_empty()
@@ -1134,7 +1191,18 @@ impl OmeMetadata {
                             let _ = write!(xml, r#" Offset="{v}""#);
                         }
                         if let Some(v) = ch.detector_settings_voltage {
-                            let _ = write!(xml, r#" Voltage="{v}""#);
+                            let _ = write!(xml, r#" Voltage="{v}" VoltageUnit="V""#);
+                        }
+                        if let Some(v) = ch.detector_settings_read_out_rate {
+                            let unit = ch
+                                .detector_settings_read_out_rate_unit
+                                .as_deref()
+                                .unwrap_or("MHz");
+                            let _ = write!(
+                                xml,
+                                r#" ReadOutRate="{v}" ReadOutRateUnit="{}""#,
+                                xml_escape(unit)
+                            );
                         }
                         if let Some(s) = &ch.detector_settings_binning {
                             let _ = write!(xml, r#" Binning="{}""#, xml_escape(s));
@@ -1181,28 +1249,34 @@ impl OmeMetadata {
                     plane.the_z, plane.the_c, plane.the_t
                 );
                 if let Some(v) = plane.delta_t {
-                    let _ = write!(xml, r#" DeltaT="{v}""#);
+                    let _ = write!(xml, r#" DeltaT="{v}" DeltaTUnit="s""#);
                 }
                 if let Some(v) = plane.exposure_time {
-                    let _ = write!(xml, r#" ExposureTime="{v}""#);
+                    let _ = write!(xml, r#" ExposureTime="{v}" ExposureTimeUnit="s""#);
                 }
                 if let Some(v) = plane.position_x {
-                    let _ = write!(xml, r#" PositionX="{v}""#);
-                    if let Some(unit) = &plane.position_x_unit {
-                        let _ = write!(xml, r#" PositionXUnit="{}""#, xml_escape(unit));
-                    }
+                    let unit = plane.position_x_unit.as_deref().unwrap_or("reference frame");
+                    let _ = write!(
+                        xml,
+                        r#" PositionX="{v}" PositionXUnit="{}""#,
+                        xml_escape(unit)
+                    );
                 }
                 if let Some(v) = plane.position_y {
-                    let _ = write!(xml, r#" PositionY="{v}""#);
-                    if let Some(unit) = &plane.position_y_unit {
-                        let _ = write!(xml, r#" PositionYUnit="{}""#, xml_escape(unit));
-                    }
+                    let unit = plane.position_y_unit.as_deref().unwrap_or("reference frame");
+                    let _ = write!(
+                        xml,
+                        r#" PositionY="{v}" PositionYUnit="{}""#,
+                        xml_escape(unit)
+                    );
                 }
                 if let Some(v) = plane.position_z {
-                    let _ = write!(xml, r#" PositionZ="{v}""#);
-                    if let Some(unit) = &plane.position_z_unit {
-                        let _ = write!(xml, r#" PositionZUnit="{}""#, xml_escape(unit));
-                    }
+                    let unit = plane.position_z_unit.as_deref().unwrap_or("reference frame");
+                    let _ = write!(
+                        xml,
+                        r#" PositionZ="{v}" PositionZUnit="{}""#,
+                        xml_escape(unit)
+                    );
                 }
                 xml.push_str("/>");
             }
@@ -1335,6 +1409,19 @@ impl OmeMetadata {
 
         xml.push_str("</OME>");
         xml
+    }
+}
+
+/// ome-xml `Image/Plate/PlateAcquisition.asXMLElement` adds a `Description`
+/// child with `setTextContent(description)`; the JDK serializer emits an empty
+/// one as `<Description/>`. The text is written verbatim (no trimming).
+fn write_description_xml(xml: &mut String, description: &str) {
+    if description.is_empty() {
+        xml.push_str("<Description/>");
+    } else {
+        xml.push_str("<Description>");
+        xml.push_str(&xml_escape(description));
+        xml.push_str("</Description>");
     }
 }
 
@@ -1933,7 +2020,9 @@ impl OmeMetadata {
                 .unwrap_or(xml.len());
             let img_xml = &xml[img_start..img_end];
 
-            let description = xml_inner_text(img_xml, "Description");
+            // Image.update: Description_nodeList.get(0).getTextContent(),
+            // verbatim (whitespace kept, `<Description/>` is "").
+            let description = xml_text_content(img_xml, "Description");
             // Java upgrades older schemas through the ome-xml XSLT chain before
             // parsing: 2013-06 renamed AcquiredDate to AcquisitionDate, and the
             // 2003-FC..2008-09 CreationDate became AcquiredDate.
@@ -2237,7 +2326,7 @@ impl OmeMetadata {
                     id: xml_attr(tag, "ID"),
                     name: xml_attr(tag, "Name"),
                     external_identifier: xml_attr(tag, "ExternalIdentifier"),
-                    description: xml_inner_text(&body[..head_end], "Description"),
+                    description: xml_text_content(&body[..head_end], "Description"),
                     plate_acquisitions: all_tag_positions(body, "PlateAcquisition")
                         .into_iter()
                         .map(|p| {
@@ -2246,7 +2335,7 @@ impl OmeMetadata {
                             OmePlateAcquisition {
                                 id: xml_attr(tag, "ID"),
                                 name: xml_attr(tag, "Name"),
-                                description: xml_inner_text(acq, "Description"),
+                                description: xml_text_content(acq, "Description"),
                                 start_time: xml_attr(tag, "StartTime"),
                                 end_time: xml_attr(tag, "EndTime"),
                                 maximum_field_count: xml_attr(tag, "MaximumFieldCount")
@@ -2258,6 +2347,20 @@ impl OmeMetadata {
                             }
                         })
                         .collect(),
+                    // Plate.update: WellOriginXUnit, else the XSD default
+                    // "reference frame"; kept unconverted.
+                    well_origin_x: xml_attr(tag, "WellOriginX").and_then(|v| v.parse().ok()),
+                    well_origin_y: xml_attr(tag, "WellOriginY").and_then(|v| v.parse().ok()),
+                    well_origin_x_unit: xml_attr(tag, "WellOriginX").map(|_| {
+                        xml_attr(tag, "WellOriginXUnit")
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or_else(|| "reference frame".to_string())
+                    }),
+                    well_origin_y_unit: xml_attr(tag, "WellOriginY").map(|_| {
+                        xml_attr(tag, "WellOriginYUnit")
+                            .filter(|u| !u.is_empty())
+                            .unwrap_or_else(|| "reference frame".to_string())
+                    }),
                     rows: xml_attr(tag, "Rows")
                         .and_then(|v| v.parse().ok())
                         .unwrap_or(0),
@@ -2302,6 +2405,18 @@ impl OmeMetadata {
                                                 .and_then(|v| v.parse().ok()),
                                             position_y: xml_attr(tag, "PositionY")
                                                 .and_then(|v| v.parse().ok()),
+                                            // WellSample.update: PositionXUnit,
+                                            // else "reference frame".
+                                            position_x_unit: xml_attr(tag, "PositionX").map(|_| {
+                                                xml_attr(tag, "PositionXUnit")
+                                                    .filter(|u| !u.is_empty())
+                                                    .unwrap_or_else(|| "reference frame".into())
+                                            }),
+                                            position_y_unit: xml_attr(tag, "PositionY").map(|_| {
+                                                xml_attr(tag, "PositionYUnit")
+                                                    .filter(|u| !u.is_empty())
+                                                    .unwrap_or_else(|| "reference frame".into())
+                                            }),
                                         }
                                     })
                                     .collect(),
@@ -2382,8 +2497,17 @@ fn parse_channels(pixels_xml: &str) -> Vec<OmeChannel> {
                 .next()
                 .map(|p| start_tag_at(body, p))
                 .unwrap_or("");
+            // Channel/DetectorSettings.update read `<attr>Unit` (else the XSD
+            // default) into an ome.units quantity; the model keeps lengths in
+            // its documented unit, as `Length.value(UNITS.X)` would give.
+            let length = |t: &str, attr: &str, default_unit: &str, target: &str| {
+                let value = xml_attr(t, attr)?.parse::<f64>().ok()?;
+                let unit = xml_attr(t, &format!("{attr}Unit")).unwrap_or_else(|| default_unit.into());
+                Some(length_value(value, &unit, target))
+            };
+            let read_out_rate = xml_attr(detector, "ReadOutRate").and_then(|v| v.parse().ok());
             OmeChannel {
-                pinhole_size: xml_attr(tag, "PinholeSize").and_then(|v| v.parse().ok()),
+                pinhole_size: length(tag, "PinholeSize", "µm", "µm"),
                 fluor: xml_attr(tag, "Fluor"),
                 nd_filter: xml_attr(tag, "NDFilter").and_then(|v| v.parse().ok()),
                 illumination_type: xml_attr(tag, "IlluminationType"),
@@ -2393,8 +2517,24 @@ fn parse_channels(pixels_xml: &str) -> Vec<OmeChannel> {
                 detector_settings_gain: xml_attr(detector, "Gain").and_then(|v| v.parse().ok()),
                 detector_settings_offset: xml_attr(detector, "Offset").and_then(|v| v.parse().ok()),
                 detector_settings_voltage: xml_attr(detector, "Voltage")
-                    .and_then(|v| v.parse().ok()),
+                    .and_then(|v| v.parse().ok())
+                    .map(|value: f64| {
+                        match xml_attr(detector, "VoltageUnit").as_deref().unwrap_or("V") {
+                            "mV" => value / 1000.0,
+                            "µV" | "uV" => value / 1_000_000.0,
+                            "kV" => value * 1000.0,
+                            _ => value,
+                        }
+                    }),
                 detector_settings_binning: xml_attr(detector, "Binning"),
+                // DetectorSettings.update: ReadOutRateUnit, else the XSD
+                // default "MHz"; kept unconverted, as Java keeps the unit.
+                detector_settings_read_out_rate_unit: read_out_rate.map(|_: f64| {
+                    xml_attr(detector, "ReadOutRateUnit")
+                        .filter(|u| !u.is_empty())
+                        .unwrap_or_else(|| "MHz".to_string())
+                }),
+                detector_settings_read_out_rate: read_out_rate,
                 filter_set_ref: all_tag_positions(body, "FilterSetRef")
                     .into_iter()
                     .next()
@@ -2404,10 +2544,8 @@ fn parse_channels(pixels_xml: &str) -> Vec<OmeChannel> {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(1),
                 color: xml_attr(tag, "Color").and_then(|s| s.parse::<i32>().ok()),
-                emission_wavelength: xml_attr(tag, "EmissionWavelength")
-                    .and_then(|s| s.parse().ok()),
-                excitation_wavelength: xml_attr(tag, "ExcitationWavelength")
-                    .and_then(|s| s.parse().ok()),
+                emission_wavelength: length(tag, "EmissionWavelength", "nm", "nm"),
+                excitation_wavelength: length(tag, "ExcitationWavelength", "nm", "nm"),
                 light_source_settings_id: lss_id,
                 light_source_settings_attenuation: lss_atten,
             }
@@ -2756,8 +2894,14 @@ fn parse_instruments(xml: &str) -> Vec<OmeInstrument> {
                         lens_na: xml_attr(t, "LensNA").and_then(|s| s.parse().ok()),
                         immersion: xml_attr(t, "Immersion"),
                         correction: xml_attr(t, "Correction"),
+                        // Objective.update: WorkingDistanceUnit, else "µm".
                         working_distance: xml_attr(t, "WorkingDistance")
-                            .and_then(|s| s.parse().ok()),
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|v| {
+                                let unit = xml_attr(t, "WorkingDistanceUnit")
+                                    .unwrap_or_else(|| "µm".into());
+                                length_value(v, &unit, "µm")
+                            }),
                     }
                 })
                 .collect();
@@ -2812,8 +2956,26 @@ fn parse_instruments(xml: &str) -> Vec<OmeInstrument> {
                         laser_medium: xml_attr(t, "LaserMedium"),
                         serial_number: xml_attr(t, "SerialNumber"),
                         lot_number: xml_attr(t, "LotNumber"),
-                        power: xml_attr(t, "Power").and_then(|s| s.parse().ok()),
-                        wavelength: xml_attr(t, "Wavelength").and_then(|s| s.parse().ok()),
+                        // LightSource.update: PowerUnit, else "mW" (model: mW).
+                        power: xml_attr(t, "Power").and_then(|s| s.parse::<f64>().ok()).map(
+                            |value| match xml_attr(t, "PowerUnit").as_deref().unwrap_or("mW") {
+                                "W" => value * 1e3,
+                                "kW" => value * 1e6,
+                                "MW" => value * 1e9,
+                                "µW" | "uW" => value * 1e-3,
+                                "nW" => value * 1e-6,
+                                "pW" => value * 1e-9,
+                                _ => value,
+                            },
+                        ),
+                        // Laser.update: WavelengthUnit, else "nm" (model: nm).
+                        wavelength: xml_attr(t, "Wavelength")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|v| {
+                                let unit =
+                                    xml_attr(t, "WavelengthUnit").unwrap_or_else(|| "nm".into());
+                                length_value(v, &unit, "nm")
+                            }),
                     });
                 }
             }
@@ -2839,8 +3001,21 @@ fn parse_instruments(xml: &str) -> Vec<OmeInstrument> {
                         model: xml_attr(t, "Model"),
                         manufacturer: xml_attr(t, "Manufacturer"),
                         filter_type: xml_attr(t, "Type"),
-                        cut_in: xml_attr(range, "CutIn").and_then(|s| s.parse().ok()),
-                        cut_out: xml_attr(range, "CutOut").and_then(|s| s.parse().ok()),
+                        // TransmittanceRange.update: CutInUnit / CutOutUnit,
+                        // else "nm" (model: nm).
+                        cut_in: xml_attr(range, "CutIn")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|v| {
+                                let unit = xml_attr(range, "CutInUnit").unwrap_or_else(|| "nm".into());
+                                length_value(v, &unit, "nm")
+                            }),
+                        cut_out: xml_attr(range, "CutOut")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|v| {
+                                let unit =
+                                    xml_attr(range, "CutOutUnit").unwrap_or_else(|| "nm".into());
+                                length_value(v, &unit, "nm")
+                            }),
                     }
                 })
                 .collect();
@@ -3660,17 +3835,29 @@ fn generic_image_name_from_metadata(meta: &ImageMetadata) -> Option<String> {
     )
 }
 
+/// Image Description recorded by a reader. Java readers pass the string to
+/// `setImageDescription` verbatim: it is neither trimmed nor dropped when
+/// empty (TiffReader's "hello world; ", ImageJ's `<Description/>`). Only
+/// image/series-qualified keys match by suffix; a bare `description` must be
+/// the exact key (TiffReader's comment), since vendor keys such as
+/// `cellomics.plate.description` or `norpix.description` describe a plate,
+/// protocol or sequence and Java stores no Image Description for them.
 fn generic_image_description_from_metadata(meta: &ImageMetadata) -> Option<String> {
-    metadata_string_by_suffix(
-        &meta.series_metadata,
-        &[
-            "image.description",
-            "image_description",
-            "series.description",
-            "series_description",
-            "description",
-        ],
-    )
+    const QUALIFIED: [&str; 4] = [
+        "image.description",
+        "image_description",
+        "series.description",
+        "series_description",
+    ];
+    let value = QUALIFIED
+        .iter()
+        .chain(&["description"])
+        .find_map(|key| meta.series_metadata.get(*key))
+        .or_else(|| metadata_by_suffix(&meta.series_metadata, &QUALIFIED));
+    match value {
+        Some(MetadataValue::String(v)) => Some(v.clone()),
+        _ => None,
+    }
 }
 
 fn generic_acquisition_date_from_metadata(meta: &ImageMetadata) -> Option<String> {
@@ -4694,6 +4881,20 @@ fn xml_inner_text(xml: &str, tag: &str) -> Option<String> {
     Some(xml_unescape(xml[content_start..content_end].trim()))
 }
 
+/// DOM `Element.getTextContent()` of the first `<tag>` (case-insensitive), as
+/// ome-xml's `update(Element)` reads text children: untrimmed, and `""` for an
+/// empty or self-closing element.
+fn xml_text_content(xml: &str, tag: &str) -> Option<String> {
+    let tag_start = all_tag_positions(xml, tag).into_iter().next()?;
+    let start_tag = start_tag_at(xml, tag_start);
+    if start_tag.ends_with("/>") {
+        return Some(String::new());
+    }
+    let content_start = tag_start + start_tag.len();
+    let content_end = find_end_tag(xml, tag, content_start)?;
+    Some(xml_unescape(&xml[content_start..content_end]))
+}
+
 /// Return byte positions of every `<tag` occurrence (case-insensitive),
 /// being careful not to match longer tag names (e.g. `<Channel` vs `<Channels`).
 fn all_tag_positions(xml: &str, tag: &str) -> Vec<usize> {
@@ -4828,6 +5029,19 @@ pub(crate) fn microns_per_unit(unit: &str) -> Option<f64> {
     })
 }
 
+/// ome.units `Length.value(target)` for a value read in `unit`: convertible
+/// `UnitsLength` symbols are scaled to `target`; a non-convertible or unknown
+/// unit (`"pixel"`, `"reference frame"`) leaves the value as read.
+fn length_value(value: f64, unit: &str, target: &str) -> f64 {
+    if unit == target {
+        return value;
+    }
+    match (microns_per_unit(unit), microns_per_unit(target)) {
+        (Some(from), Some(to)) => value * from / to,
+        _ => value,
+    }
+}
+
 fn to_seconds(value: f64, unit: &str) -> f64 {
     match unit {
         "ms" => value * 1e-3,
@@ -4958,7 +5172,7 @@ mod tests {
     #[test]
     fn rich_ome_graph_roundtrip_and_optional_java_schema_validation() {
         // Arbitrary input image IDs ensure HCS refs resolve by ID, not a numeric suffix.
-        let input = r#"<OME><Plate ID="Plate:custom" Name="plate &amp; one" Rows="8" Columns="12" ExternalIdentifier="ext-1"><Description>plate desc</Description><Well ID="Well:custom" Row="2" Column="3"><WellSample ID="WellSample:custom" Index="7" PositionX="-1.5" PositionY="2.5"><ImageRef ID="Image:second"/></WellSample></Well><PlateAcquisition ID="PlateAcquisition:0:0" Name="run" EndTime="2017-08-08T02:00:00" StartTime="2017-08-08T01:51:39.113" MaximumFieldCount="4"><Description>acq desc</Description><WellSampleRef ID="WellSample:custom"/></PlateAcquisition></Plate><Screen ID="Screen:custom" Name="screen" ProtocolDescription="protocol"/><Instrument ID="Instrument:0"><Microscope Type="Other"/><Laser ID="LightSource:0" Type="Other" LaserMedium="Other"/><Detector ID="Detector:0" Type="PMT" Voltage="100"/><Objective ID="Objective:0" Immersion="Oil" Correction="PlanApo"/><FilterSet ID="FilterSet:0"><ExcitationFilterRef ID="Filter:0"/><DichroicRef ID="Dichroic:0"/><EmissionFilterRef ID="Filter:0"/></FilterSet><Filter ID="Filter:0" Type="BandPass"><TransmittanceRange CutIn="400" CutOut="500"/></Filter><Dichroic ID="Dichroic:0"/></Instrument><Image ID="Image:first"><AcquisitionDate>2026-10-26T12:00:00</AcquisitionDate><Description>description</Description><InstrumentRef ID="Instrument:0"/><ObjectiveSettings ID="Objective:0" RefractiveIndex="1.5"/><ImagingEnvironment Temperature="20"/><StageLabel Name="origin" X="1"/><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="3" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0" SamplesPerPixel="1"><LightSourceSettings ID="LightSource:0"/><DetectorSettings ID="Detector:0"/><FilterSetRef ID="FilterSet:0"/><LightPath><EmissionFilterRef ID="Filter:0"/></LightPath></Channel><MetadataOnly/><Plane TheZ="0" TheC="0" TheT="0"/></Pixels><ROIRef ID="ROI:0"/></Image><Image ID="Image:second"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="4" SizeY="5" SizeZ="2" SizeC="1" SizeT="1"><Channel ID="Channel:1" SamplesPerPixel="1"/><MetadataOnly/></Pixels></Image><StructuredAnnotations><CommentAnnotation ID="Annotation:0"><Value>annotation</Value></CommentAnnotation></StructuredAnnotations><ROI ID="ROI:0"><Union><Rectangle ID="Shape:0" X="1" Y="2" Width="3" Height="4" FontSize="12" StrokeWidth="0.5"><Transform A00="1" A01="0" A02="10" A10="0" A11="1" A12="20"/></Rectangle></Union></ROI></OME>"#;
+        let input = r#"<OME><Plate ID="Plate:custom" Name="plate &amp; one" Rows="8" Columns="12" ExternalIdentifier="ext-1" WellOriginX="0.5" WellOriginXUnit="mm" WellOriginY="1"><Description>plate desc</Description><Well ID="Well:custom" Row="2" Column="3"><WellSample ID="WellSample:custom" Index="7" PositionX="-1.5" PositionY="2.5" PositionYUnit="µm"><ImageRef ID="Image:second"/></WellSample></Well><PlateAcquisition ID="PlateAcquisition:0:0" Name="run" EndTime="2017-08-08T02:00:00" StartTime="2017-08-08T01:51:39.113" MaximumFieldCount="4"><Description>acq desc</Description><WellSampleRef ID="WellSample:custom"/></PlateAcquisition></Plate><Screen ID="Screen:custom" Name="screen" ProtocolDescription="protocol"/><Instrument ID="Instrument:0"><Microscope Type="Other"/><Laser ID="LightSource:0" Type="Other" LaserMedium="Other"/><Detector ID="Detector:0" Type="PMT" Voltage="100"/><Objective ID="Objective:0" Immersion="Oil" Correction="PlanApo"/><FilterSet ID="FilterSet:0"><ExcitationFilterRef ID="Filter:0"/><DichroicRef ID="Dichroic:0"/><EmissionFilterRef ID="Filter:0"/></FilterSet><Filter ID="Filter:0" Type="BandPass"><TransmittanceRange CutIn="400" CutOut="500"/></Filter><Dichroic ID="Dichroic:0"/></Instrument><Image ID="Image:first"><AcquisitionDate>2026-10-26T12:00:00</AcquisitionDate><Description>description</Description><InstrumentRef ID="Instrument:0"/><ObjectiveSettings ID="Objective:0" RefractiveIndex="1.5"/><ImagingEnvironment Temperature="20"/><StageLabel Name="origin" X="1"/><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="3" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0" SamplesPerPixel="1" EmissionWavelength="0.5" EmissionWavelengthUnit="µm" PinholeSize="1"><LightSourceSettings ID="LightSource:0"/><DetectorSettings ID="Detector:0" ReadOutRate="10" ReadOutRateUnit="Hz" Voltage="5"/><FilterSetRef ID="FilterSet:0"/><LightPath><EmissionFilterRef ID="Filter:0"/></LightPath></Channel><MetadataOnly/><Plane TheZ="0" TheC="0" TheT="0" DeltaT="2" ExposureTime="10" ExposureTimeUnit="ms" PositionX="3"/></Pixels><ROIRef ID="ROI:0"/></Image><Image ID="Image:second"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="4" SizeY="5" SizeZ="2" SizeC="1" SizeT="1"><Channel ID="Channel:1" SamplesPerPixel="1"/><MetadataOnly/></Pixels></Image><StructuredAnnotations><CommentAnnotation ID="Annotation:0"><Value>annotation</Value></CommentAnnotation></StructuredAnnotations><ROI ID="ROI:0"><Union><Rectangle ID="Shape:0" X="1" Y="2" Width="3" Height="4" FontSize="12" StrokeWidth="0.5"><Transform A00="1" A01="0" A02="10" A10="0" A11="1" A12="20"/></Rectangle></Union></ROI></OME>"#;
         let mut ome = OmeMetadata::from_ome_xml(input);
         ome.images[1].modulo_z = Some(crate::metadata::ModuloAnnotation {
             parent_dimension: "Z".into(),
@@ -5009,6 +5223,35 @@ mod tests {
             parsed.images[1].modulo_z.as_ref().unwrap().labels,
             ["first & zero", "second"]
         );
+        // ome-xml writes every set quantity with its unit (bf9 getOMEXML):
+        // XSD defaults are materialised, non-default units survive.
+        for attr in [
+            r#"WellOriginX="0.5" WellOriginXUnit="mm""#,
+            r#"WellOriginY="1" WellOriginYUnit="reference frame""#,
+            r#"PositionX="-1.5" PositionXUnit="reference frame""#,
+            r#"PositionY="2.5" PositionYUnit="µm""#,
+            r#"EmissionWavelength="500" EmissionWavelengthUnit="nm""#,
+            r#"PinholeSize="1" PinholeSizeUnit="µm""#,
+            r#"ReadOutRate="10" ReadOutRateUnit="Hz""#,
+            r#"Voltage="5" VoltageUnit="V""#,
+            r#"DeltaT="2" DeltaTUnit="s""#,
+            r#"ExposureTime="0.01" ExposureTimeUnit="s""#,
+            r#"PositionX="3" PositionXUnit="reference frame""#,
+            r#"CutIn="400" CutInUnit="nm""#,
+            r#"Temperature="20" TemperatureUnit="°C""#,
+            r#"X="1" XUnit="reference frame""#,
+        ] {
+            assert!(xml.contains(attr), "missing {attr} in {xml}");
+        }
+        let plate = &parsed.plates[0];
+        assert_eq!(plate.well_origin_x, Some(0.5));
+        assert_eq!(plate.well_origin_x_unit.as_deref(), Some("mm"));
+        assert_eq!(plate.well_origin_y_unit.as_deref(), Some("reference frame"));
+        assert_eq!(sample.position_y_unit.as_deref(), Some("µm"));
+        let channel = &parsed.images[0].channels[0];
+        assert_eq!(channel.emission_wavelength, Some(500.0));
+        assert_eq!(channel.detector_settings_read_out_rate, Some(10.0));
+        assert_eq!(channel.detector_settings_read_out_rate_unit.as_deref(), Some("Hz"));
         assert_eq!(xml.matches("<MetadataOnly/>").count(), 2);
         assert!(xml.find("<StructuredAnnotations>").unwrap() < xml.find("<ROI ID=").unwrap());
         assert!(xml.find("</Pixels>").unwrap() < xml.find("<ROIRef").unwrap());
@@ -5404,7 +5647,9 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         );
         assert_eq!(ome.images[0].stage_label.as_ref().unwrap().z, Some(42.5));
         let xml = ome.to_ome_xml(&meta);
-        assert!(xml.contains(r#"<StageLabel Name="Position" Z="42.5"/>"#));
+        // ome-xml writes the unit with every set quantity; no unit recorded
+        // is the XSD default.
+        assert!(xml.contains(r#"<StageLabel Name="Position" Z="42.5" ZUnit="reference frame"/>"#));
 
         let parsed = OmeMetadata::from_ome_xml(&xml);
         let parsed_label = parsed.images[0].stage_label.as_ref().unwrap();
@@ -5762,5 +6007,83 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         assert_eq!(stage_label.y, None);
         assert_eq!(stage_label.y_unit, None);
         assert_eq!(stage_label.z_unit.as_deref(), Some("reference frame"));
+    }
+
+    #[test]
+    fn ome_xml_parses_unit_attributes_into_model_units() {
+        // Each Unit attribute is honoured; the model keeps nm / µm / mW / V
+        // (Length.value(UNITS.X) etc.), positions keep their unit.
+        let input = r#"<OME><Instrument ID="Instrument:0"><Laser ID="LightSource:0" Power="0.5" PowerUnit="W" Wavelength="0.488" WavelengthUnit="µm"/><Objective ID="Objective:0" WorkingDistance="0.2" WorkingDistanceUnit="mm"/><Filter ID="Filter:0"><TransmittanceRange CutIn="0.4" CutInUnit="µm" CutOut="500"/></Filter></Instrument><Image ID="Image:0"><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="1" ExcitationWavelength="0.4" ExcitationWavelengthUnit="µm" PinholeSize="1000" PinholeSizeUnit="nm"><DetectorSettings ID="Detector:0" Voltage="500" VoltageUnit="mV" ReadOutRate="20"/></Channel><MetadataOnly/></Pixels></Image></OME>"#;
+        let ome = OmeMetadata::from_ome_xml(input);
+        let inst = &ome.instruments[0];
+        assert_eq!(inst.light_sources[0].power, Some(500.0));
+        assert!((inst.light_sources[0].wavelength.unwrap() - 488.0).abs() < 1e-9);
+        assert!((inst.objectives[0].working_distance.unwrap() - 200.0).abs() < 1e-9);
+        assert!((inst.filters[0].cut_in.unwrap() - 400.0).abs() < 1e-9);
+        assert_eq!(inst.filters[0].cut_out, Some(500.0));
+        let ch = &ome.images[0].channels[0];
+        assert!((ch.excitation_wavelength.unwrap() - 400.0).abs() < 1e-9);
+        assert!((ch.pinhole_size.unwrap() - 1.0).abs() < 1e-9);
+        assert_eq!(ch.detector_settings_voltage, Some(0.5));
+        // ReadOutRateUnit absent: the XSD default "MHz".
+        assert_eq!(ch.detector_settings_read_out_rate, Some(20.0));
+        assert_eq!(ch.detector_settings_read_out_rate_unit.as_deref(), Some("MHz"));
+        let xml = ome.to_ome_xml(&ImageMetadata::default());
+        assert!(xml.contains(r#"Power="500" PowerUnit="mW""#), "{xml}");
+        assert!(xml.contains(r#"WorkingDistanceUnit="µm""#), "{xml}");
+        assert!(xml.contains(r#"ReadOutRate="20" ReadOutRateUnit="MHz""#), "{xml}");
+        assert!(xml.contains(r#"Voltage="0.5" VoltageUnit="V""#), "{xml}");
+    }
+
+    #[test]
+    fn description_is_kept_verbatim_and_empty_is_self_closing() {
+        // bf9 getOMEXML: setImageDescription("") -> <Description/>; parsing
+        // "<Description>  two  spaces </Description>" keeps the whitespace.
+        let input = r#"<OME><Plate ID="Plate:0"><Description/></Plate><Image ID="Image:0"><Description>  two  spaces </Description><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="1" Name="DAPI 2 (387) "/><MetadataOnly/></Pixels></Image><Image ID="Image:1"><Description/><Pixels ID="Pixels:1" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><MetadataOnly/></Pixels></Image></OME>"#;
+        let ome = OmeMetadata::from_ome_xml(input);
+        assert_eq!(ome.images[0].description.as_deref(), Some("  two  spaces "));
+        assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI 2 (387) "));
+        assert_eq!(ome.images[1].description.as_deref(), Some(""));
+        assert_eq!(ome.plates[0].description.as_deref(), Some(""));
+        let xml = ome.to_ome_xml(&ImageMetadata::default());
+        assert!(xml.contains("<Description>  two  spaces </Description>"), "{xml}");
+        assert!(xml.contains(r#"Name="DAPI 2 (387) ""#), "{xml}");
+        assert_eq!(xml.matches("<Description/>").count(), 2, "{xml}");
+    }
+
+    #[test]
+    fn generic_description_is_verbatim_and_ignores_vendor_description_keys() {
+        let mut meta = ImageMetadata {
+            size_x: 1,
+            size_y: 1,
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            image_count: 1,
+            ..Default::default()
+        };
+        // Cellomics plate/protocol descriptions and Norpix's sequence
+        // description: Java stores no Image Description for these.
+        for key in ["cellomics.plate.description", "norpix.description"] {
+            meta.series_metadata
+                .insert(key.into(), MetadataValue::String("vendor".into()));
+        }
+        assert_eq!(OmeMetadata::from_image_metadata(&meta).images[0].description, None);
+        // SimplePCITiffReader: setImageDescription(MAGIC_STRING).
+        meta.series_metadata.insert(
+            "simplepci.image_description".into(),
+            MetadataValue::String("Created by Hamamatsu Inc. ".into()),
+        );
+        assert_eq!(
+            OmeMetadata::from_image_metadata(&meta).images[0].description.as_deref(),
+            Some("Created by Hamamatsu Inc. ")
+        );
+        // TiffReader: the exact "description" key wins, verbatim and even
+        // when empty (ImageJ: <Description/>).
+        meta.series_metadata
+            .insert("description".into(), MetadataValue::String(String::new()));
+        let ome = OmeMetadata::from_image_metadata(&meta);
+        assert_eq!(ome.images[0].description.as_deref(), Some(""));
+        assert!(ome.to_ome_xml(&meta).contains("<Description/>"));
     }
 }

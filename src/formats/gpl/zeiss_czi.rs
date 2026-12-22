@@ -390,6 +390,10 @@ struct CziParsed {
     max_resolution: i32,
     /// True when PALM data was detected and split into two series by stored size.
     palm: bool,
+    /// Java `mosaics` / `prestitched` after the series-count collapse, read by
+    /// translateInformation's scene CenterPosition fallback.
+    mosaics: i32,
+    prestitched: bool,
 }
 
 /// Counts of the CZI "extra" dimensions, computed like
@@ -1249,6 +1253,8 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
         rotation_axis: c.rotation_axis,
         max_resolution,
         palm,
+        mosaics: c.mosaics,
+        prestitched,
     })
 }
 
@@ -2101,6 +2107,9 @@ pub struct ZeissCziReader {
     rotation_axis: bool,
     /// Bio-Formats-style maxResolution from dimension parsing.
     max_resolution: i32,
+    /// Java `mosaics` / `prestitched` (see `CziParsed`).
+    mosaics: i32,
+    prestitched: bool,
     current_series: usize,
     current_resolution: usize,
 }
@@ -2125,6 +2134,8 @@ impl ZeissCziReader {
             phases: 1,
             rotation_axis: false,
             max_resolution: 0,
+            mosaics: 1,
+            prestitched: false,
             current_series: 0,
             current_resolution: 0,
         }
@@ -2778,6 +2789,8 @@ impl FormatReader for ZeissCziReader {
         self.phases = parsed.phases.max(1) as u32;
         self.rotation_axis = parsed.rotation_axis;
         self.max_resolution = parsed.max_resolution;
+        self.mosaics = parsed.mosaics;
+        self.prestitched = parsed.prestitched;
         self.current_series = 0;
         self.current_resolution = 0;
         self.meta_xml = parsed.meta_xml;
@@ -3305,12 +3318,13 @@ impl FormatReader for ZeissCziReader {
                     }
                 }
                 if let Some(microscope) = first_element_body(scope, "Microscope") {
-                    if let Some(manufacturer) = first_element_body(microscope, "Manufacturer") {
-                        instrument.microscope_model = child_value(manufacturer, "Model")
-                            .or(instrument.microscope_model.take());
-                        instrument.microscope_manufacturer =
-                            child_value(manufacturer, "Manufacturer");
-                    }
+                    // translateInformation: setMicroscopeManufacturer/Model(
+                    // getFirstNodeValue(manufacturerNode, ...)), null (not the
+                    // Microscope Name) when there is no <Manufacturer>.
+                    let manufacturer = first_element_body(microscope, "Manufacturer");
+                    instrument.microscope_model = manufacturer.and_then(|v| child_value(v, "Model"));
+                    instrument.microscope_manufacturer =
+                        manufacturer.and_then(|v| child_value(v, "Manufacturer"));
                     instrument.microscope_type = child_value(microscope, "Type");
                 }
                 for detector in &mut instrument.detectors {
@@ -3595,6 +3609,42 @@ impl FormatReader for ZeissCziReader {
             .and_then(|v| first_element_body(v, "Image"));
         let acquired_date = image_xml.and_then(|v| child_value(v, "AcquisitionDateAndTime"));
         let acquisition_start = acquired_date.as_deref().and_then(czi_timestamp_seconds);
+        // store.setImageAcquisitionDate(new Timestamp(acquiredDate), i): the
+        // Timestamp re-prints the UTC instant as ISO 8601, with milliseconds
+        // only when non-zero (".9017488Z" -> ".901").
+        let acquired_date = acquired_date.map(|value| match acquisition_start {
+            Some(seconds) => {
+                let millis = (seconds * 1000.0).round() as i64;
+                crate::common::date_tools::convert_date(
+                    millis,
+                    crate::common::date_tools::UNIX,
+                    if millis % 1000 != 0 {
+                        crate::common::date_tools::ISO8601_FORMAT_MS
+                    } else {
+                        crate::common::date_tools::ISO8601_FORMAT
+                    },
+                )
+            }
+            None => value,
+        });
+        // ZeissCZIReader.initFile ~1356-1363: Experimenter 0 from the
+        // translateInformation <User> values; UserName falls back to the
+        // <Document> UserName only when <User> has none.
+        let user = information.and_then(|v| first_element_body(v, "User"));
+        let document = information.and_then(|v| first_element_body(v, "Document"));
+        let user_value = |name: &str| user.and_then(|v| child_value(v, name));
+        let user_name = match user.and_then(|v| first_element_body(v, "UserName")) {
+            Some(_) => user_value("UserName"),
+            None => document.and_then(|v| child_value(v, "UserName")),
+        };
+        ome.experimenters = vec![crate::common::ome_metadata::OmeExperimenter {
+            id: Some(crate::common::ome_metadata::create_lsid("Experimenter", &[0])),
+            user_name,
+            first_name: user_value("FirstName"),
+            last_name: user_value("LastName"),
+            email: user_value("Email"),
+            institution: user_value("Institution"),
+        }];
         let objective_settings = image_xml.and_then(|v| first_element_body(v, "ObjectiveSettings"));
         let scene_xml = image_xml
             .and_then(|v| first_element_body(v, "Dimensions"))
@@ -3602,6 +3652,143 @@ impl FormatReader for ZeissCziReader {
         let scenes = scene_xml
             .map(|v| element_blocks(v, "Scene"))
             .unwrap_or_default();
+        // ZeissCZIReader.translateExperiment: positionsX/Y/Z are allocated with
+        // core.size() entries only when an <Experiment> exists; TilesSetup
+        // PositionGroup positions are in metres, RegionsSetup SingleTileRegion
+        // positions in micrometres.
+        let core_size: usize = self.series.iter().map(|s| s.resolutions.len().max(1)).sum();
+        let mut positions_x: Option<Vec<Option<(f64, &str)>>> = None;
+        let mut positions_y: Option<Vec<Option<(f64, &str)>>> = None;
+        let mut positions_z: Option<Vec<Option<(f64, &str)>>> = None;
+        if let Some(experiment) = first_element_body(&self.meta_xml, "Experiment") {
+            let mut px: Vec<Option<(f64, &str)>> = vec![None; core_size];
+            let mut py: Vec<Option<(f64, &str)>> = vec![None; core_size];
+            let mut pz: Vec<Option<(f64, &str)>> = vec![None; core_size];
+            let acquisition = first_element_body(experiment, "ExperimentBlocks")
+                .and_then(|v| first_element_body(v, "AcquisitionBlock"));
+            let tiles_setup = acquisition.and_then(|v| first_element_body(v, "TilesSetup"));
+            // getGrandchildren(tilesSetup, "PositionGroup"): null unless a
+            // <PositionGroups> element exists.
+            let groups = tiles_setup
+                .and_then(|v| first_element_body(v, "PositionGroups"))
+                .map(|v| element_blocks(v, "PositionGroup"));
+            if let Some(groups) = groups {
+                for (i, group) in groups.iter().enumerate() {
+                    let position = find_start_tag(group, "Position", 0)
+                        .and_then(|(start, _, _)| start_tag_slice(group, start));
+                    let tiles_x_value = first_element_body(group, "TilesX");
+                    let tiles_y_value = first_element_body(group, "TilesY");
+                    if let (Some(position), Some(tiles_x_value), Some(tiles_y_value)) =
+                        (position, tiles_x_value, tiles_y_value)
+                    {
+                        if tiles_x_value.is_empty() || tiles_y_value.is_empty() {
+                            continue;
+                        }
+                        let tiles_x = tiles_x_value.trim().parse::<usize>().ok();
+                        let tiles_y = tiles_y_value.trim().parse::<usize>().ok();
+                        // new Length(Double.valueOf(x), UNITS.METRE)
+                        let attr = |name: &str| {
+                            xml_start_tag_attr(position, name)
+                                .and_then(|v| v.trim().parse::<f64>().ok())
+                                .map(|v| (v, "m"))
+                        };
+                        let (x_pos, y_pos, z_pos) = (attr("X"), attr("Y"), attr("Z"));
+                        let (tiles_x, tiles_y) = (tiles_x.unwrap_or(0), tiles_y.unwrap_or(0));
+                        let num_tiles = tiles_x * tiles_y;
+                        for tile in 0..num_tiles {
+                            let mut index = i * tiles_x * tiles_y + tile;
+                            if groups.len() == core_size {
+                                index = i;
+                            }
+                            if index < px.len() {
+                                px[index] = x_pos;
+                                py[index] = y_pos;
+                                pz[index] = z_pos;
+                            }
+                        }
+                    }
+                }
+            } else if let Some((start, _, _)) =
+                acquisition.and_then(|v| find_start_tag(v, "RegionsSetup", 0))
+            {
+                let acquisition = acquisition.unwrap_or_default();
+                let activated = start_tag_slice(acquisition, start)
+                    .and_then(|tag| xml_start_tag_attr(tag, "IsActivated"));
+                let sample_holder = first_element_body(&acquisition[start..], "RegionsSetup")
+                    .and_then(|v| first_element_body(v, "SampleHolder"));
+                if let Some(sample_holder) = sample_holder
+                    .filter(|_| !activated.is_some_and(|v| v.eq_ignore_ascii_case("false")))
+                {
+                    let mut position_index = 0usize;
+                    for array in element_blocks(sample_holder, "SingleTileRegionArray") {
+                        for region in element_blocks(array, "SingleTileRegion") {
+                            // new Length(Double.valueOf(text), UNITS.MICROMETER)
+                            let text = |name: &str| {
+                                first_element_body(region, name)
+                                    .and_then(|v| v.trim().parse::<f64>().ok())
+                                    .map(|v| (v, "µm"))
+                            };
+                            if position_index < px.len() {
+                                px[position_index] = text("X");
+                                py[position_index] = text("Y");
+                                pz[position_index] = text("Z");
+                            }
+                            position_index += 1;
+                        }
+                    }
+                }
+            }
+            positions_x = Some(px);
+            positions_y = Some(py);
+            positions_z = Some(pz);
+        }
+        // ZeissCZIReader.translateInformation: scene <Position> (only into
+        // empty slots) or, without one, <CenterPosition> when
+        // mosaics <= 1 || prestitched; micrometres.
+        if let (Some(px), Some(py), Some(pz)) =
+            (positions_x.as_mut(), positions_y.as_mut(), positions_z.as_mut())
+        {
+            let mut next_position = 0usize;
+            for scene in &scenes {
+                let mut positions = 0usize;
+                let mut pos = 0usize;
+                while let Some((start, _, after_open)) = find_start_tag(scene, "Position", pos) {
+                    positions += 1;
+                    pos = after_open;
+                    let Some(position) = start_tag_slice(scene, start) else {
+                        continue;
+                    };
+                    let attr = |name: &str| {
+                        xml_start_tag_attr(position, name)
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .map(|v| (v, "µm"))
+                    };
+                    if next_position < px.len() && px[next_position].is_none() {
+                        px[next_position] = attr("X");
+                        py[next_position] = attr("Y");
+                        pz[next_position] = attr("Z");
+                        next_position += 1;
+                    }
+                }
+                if positions == 0 && (self.mosaics <= 1 || self.prestitched) {
+                    let center = first_element_body(scene, "CenterPosition");
+                    if let Some(center) = center.filter(|_| next_position < px.len()) {
+                        let pos: Vec<&str> = center.split(',').collect();
+                        px[next_position] = pos
+                            .first()
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .map(|v| (v, "µm"));
+                        py[next_position] = pos
+                            .get(1)
+                            .and_then(|v| v.trim().parse::<f64>().ok())
+                            .map(|v| (v, "µm"));
+                    }
+                    next_position += 1;
+                }
+            }
+        }
+        let z_step = czi_physical_size(&self.meta_xml, "Z");
+        let mut position_index: isize = -1;
         // Image index of each logical series' full-resolution image, i.e.
         // Java's coreIndexToSeries(img) for the base core index `img`.
         let mut series_base_images = Vec::with_capacity(self.series.len());
@@ -3653,6 +3840,11 @@ impl FormatReader for ZeissCziReader {
                         name: Some(name.clone()),
                         instrument_ref: (!ome.instruments.is_empty()).then_some(0),
                         acquisition_date: acquired_date.clone(),
+                        // translateScaling: an extra image (label/macro) is its
+                        // own base resolution, so the unscaled size is stored.
+                        physical_size_x: czi_physical_size(&self.meta_xml, "X"),
+                        physical_size_y: czi_physical_size(&self.meta_xml, "Y"),
+                        physical_size_z: czi_physical_size(&self.meta_xml, "Z"),
                         planes: czi_default_ome_planes(&meta),
                         ..Default::default()
                     });
@@ -3753,26 +3945,7 @@ impl FormatReader for ZeissCziReader {
                     image.instrument_ref = Some(0);
                 }
                 image.planes = czi_default_ome_planes(&meta);
-                let scene = scenes.get(logical_series).copied();
-                let position = scene.and_then(|v| {
-                    find_start_tag(v, "Position", 0)
-                        .and_then(|(start, _, _)| start_tag_slice(v, start))
-                });
-                let center: Vec<f64> = scene
-                    .and_then(|v| child_value(v, "CenterPosition"))
-                    .map(|v| v.split(',').filter_map(|n| n.trim().parse().ok()).collect())
-                    .unwrap_or_default();
-                let scene_x = position
-                    .and_then(|v| xml_start_tag_attr(v, "X"))
-                    .and_then(|v| v.parse().ok())
-                    .or_else(|| center.first().copied());
-                let scene_y = position
-                    .and_then(|v| xml_start_tag_attr(v, "Y"))
-                    .and_then(|v| v.parse().ok())
-                    .or_else(|| center.get(1).copied());
-                let scene_z = position
-                    .and_then(|v| xml_start_tag_attr(v, "Z"))
-                    .and_then(|v| v.parse::<f64>().ok());
+                let mut first_plane = true;
                 let mut start_time = acquisition_start;
                 for (plane_index, plane) in image.planes.iter_mut().enumerate() {
                     let Some(entries) = self.matching_entries_at_resolution(
@@ -3785,6 +3958,15 @@ impl FormatReader for ZeissCziReader {
                     let Some(first) = entries.first() else {
                         continue;
                     };
+                    if first_plane {
+                        if !self.flattened_resolutions {
+                            position_index = image_index as isize;
+                        } else if resolution == 0 {
+                            position_index += 1;
+                        }
+                        first_plane = false;
+                    }
+                    let slot = usize::try_from(position_index).ok();
                     let range_x = entries.iter().filter_map(|v| v.stage_x).fold(
                         None,
                         |range: Option<(f64, f64)>, v| {
@@ -3797,31 +3979,72 @@ impl FormatReader for ZeissCziReader {
                             Some(range.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))))
                         },
                     );
-                    let x = range_x.map(|(lo, hi)| (lo + hi) / 2.0).or(scene_x);
-                    let y = range_y.map(|(lo, hi)| (lo + hi) / 2.0).or(scene_y);
-                    plane.position_x = x.or(Some(first.dim_start("X") as f64));
-                    plane.position_y = y.or(Some(first.dim_start("Y") as f64));
-                    plane.position_x_unit = Some(
-                        if x.is_some() {
-                            "µm"
-                        } else {
-                            "reference frame"
+                    // ZeissCZIReader.initFile ~1551-1631: the subblock stage
+                    // range centre (stored back into positionsX/Y so every
+                    // pyramid resolution shares it), else the XML-defined
+                    // positionsX/Y[positionIndex], else the subblock column/row
+                    // as a reference-frame position.
+                    let x = if let Some((lo, hi)) = range_x {
+                        let x = (lo + (hi - lo) / 2.0, "µm");
+                        if let (Some(px), Some(slot)) = (positions_x.as_mut(), slot) {
+                            if let Some(entry) = px.get_mut(slot) {
+                                *entry = Some(x);
+                            }
                         }
-                        .into(),
-                    );
-                    plane.position_y_unit = Some(
-                        if y.is_some() {
-                            "µm"
-                        } else {
-                            "reference frame"
+                        x
+                    } else if let Some(p) = positions_x
+                        .as_ref()
+                        .zip(slot)
+                        .and_then(|(px, slot)| px.get(slot).copied().flatten())
+                    {
+                        p
+                    } else {
+                        (first.dim_start("X") as f64, "reference frame")
+                    };
+                    plane.position_x = Some(x.0);
+                    plane.position_x_unit = Some(x.1.into());
+
+                    let y = if let Some((lo, hi)) = range_y {
+                        let y = (lo + (hi - lo) / 2.0, "µm");
+                        if let (Some(py), Some(slot)) = (positions_y.as_mut(), slot) {
+                            if let Some(entry) = py.get_mut(slot) {
+                                *entry = Some(y);
+                            }
                         }
-                        .into(),
-                    );
-                    plane.position_z = first.stage_z.or_else(|| {
-                        scene_z
-                            .map(|v| v + plane.the_z as f64 * image.physical_size_z.unwrap_or(0.0))
-                    });
-                    plane.position_z_unit = plane.position_z.map(|_| "µm".into());
+                        y
+                    } else if let Some(p) = positions_y
+                        .as_ref()
+                        .zip(slot)
+                        .and_then(|(py, slot)| py.get(slot).copied().flatten())
+                    {
+                        p
+                    } else {
+                        (first.dim_start("Y") as f64, "reference frame")
+                    };
+                    plane.position_y = Some(y.0);
+                    plane.position_y_unit = Some(y.1.into());
+
+                    let z = if let Some(stage_z) = first.stage_z {
+                        Some((stage_z, "µm"))
+                    } else if let Some((value, unit)) = positions_z
+                        .as_ref()
+                        .zip(slot)
+                        .and_then(|(pz, slot)| pz.get(slot).copied().flatten())
+                    {
+                        let z_index = plane.the_z as f64;
+                        match z_step {
+                            // positionsZ.value(zStep.unit()) + zIndex * zStep
+                            Some(step) => {
+                                let value = if unit == "m" { value * 1_000_000.0 } else { value };
+                                Some((value + z_index * step, "µm"))
+                            }
+                            None => Some((value, unit)),
+                        }
+                    } else {
+                        None
+                    };
+                    plane.position_z = z.map(|v| v.0);
+                    plane.position_z_unit = z.map(|v| v.1.into());
                     if start_time.is_none() {
                         start_time = first.timestamp;
                     }
@@ -3855,6 +4078,10 @@ impl FormatReader for ZeissCziReader {
                 }
 
                 ome.images.push(image);
+                // Deliberate difference: Java stores SignificantBits before
+                // translateInformation reads ComponentBitCount, so it reports the
+                // full pixel-type depth (16) for e.g. 12-bit data; the real
+                // ComponentBitCount is kept here.
                 let _ = ome.populate_pixels(&meta, image_index);
             }
         }
@@ -4040,7 +4267,8 @@ fn czi_zct_coords(
     let mut z = 0usize;
     let mut c = 0usize;
     let mut t = 0usize;
-    for axis in axes.iter().rev() {
+    // FormatTools.getZCTCoords: the first axis after XY varies fastest.
+    for axis in axes.iter() {
         match axis {
             'Z' => {
                 z = rem % size_z;
@@ -4949,9 +5177,11 @@ mod tests {
         assert_eq!(image.objective_settings_refractive_index, Some(1.515));
         assert_eq!(image.objective_settings_correction_collar, Some(0.17));
         assert_eq!(image.objective_settings_medium.as_deref(), Some("Oil"));
+        // new Timestamp("2020-01-02T03:04:05Z") prints the UTC instant
+        // without a zone designator (and without zero milliseconds).
         assert_eq!(
             image.acquisition_date.as_deref(),
-            Some("2020-01-02T03:04:05Z")
+            Some("2020-01-02T03:04:05")
         );
         assert_eq!(
             (
@@ -6085,5 +6315,79 @@ mod tests {
         assert_eq!(reader.open_bytes(1).unwrap(), vec![3, 4]);
 
         fs::remove_file(path).unwrap();
+    }
+
+    fn czi_close(actual: Option<f64>, expected: f64) {
+        let actual = actual.unwrap_or(f64::NAN);
+        assert!(
+            (actual - expected).abs() <= 1e-6 * expected.abs().max(1.0),
+            "{actual} != {expected}"
+        );
+    }
+
+    /// Bio-Formats 9.0.0 oracle on testdata/czi/Plate1-Blue-A-25.czi
+    /// (XYCZT, 3 channels): plane (Z=0, C=1) has DeltaT 2.3899998664855957 and
+    /// PositionZ -3386.546 (getZCTCoords varies C fastest); the Experimenter
+    /// UserName is "Zeiss"; AcquisitionDate is new Timestamp(
+    /// "2013-12-10T17:25:08.9017488Z") = "2013-12-10T17:25:08.901". Java's
+    /// SignificantBits 16 is an ordering bug; the ComponentBitCount 12 is kept.
+    #[test]
+    fn czi_plate1_planes_experimenter_date_match_java() {
+        let path = Path::new("testdata/czi/Plate1-Blue-A-25.czi");
+        if !path.exists() {
+            return;
+        }
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        let plane = |z: u32, c: u32| {
+            image
+                .planes
+                .iter()
+                .find(|p| p.the_z == z && p.the_c == c && p.the_t == 0)
+                .unwrap()
+        };
+        assert_eq!((image.planes[1].the_z, image.planes[1].the_c), (0, 1));
+        czi_close(plane(0, 1).delta_t, 2.3899998664855957);
+        czi_close(plane(0, 1).position_z, -3386.5460000000003);
+        czi_close(plane(1, 0).delta_t, 2.736999988555908);
+        czi_close(plane(1, 0).position_z, -3386.196);
+        assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("Zeiss"));
+        assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
+        assert_eq!(image.acquisition_date.as_deref(), Some("2013-12-10T17:25:08.901"));
+        assert_eq!(image.pixels.as_ref().unwrap().bits_per_pixel, 12);
+    }
+
+    /// Bio-Formats 9.0.0 oracle on Zeiss-5-Cropped.czi: every pyramid level
+    /// of scene 0 reuses positionsX/Y[positionIndex] stored by the full
+    /// resolution (-40930.48535, 12051.05295 µm), not the XML scene position;
+    /// the label/macro images carry the unscaled physical size; Microscope has
+    /// no Model (Information <Microscope Name> is not a model).
+    #[test]
+    fn czi_pyramid_levels_share_full_resolution_position_like_java() {
+        let path = Path::new(
+            "external-fixtures/data/czi/openslide.cs.cmu.edu/download/openslide-testdata/Zeiss/Zeiss-5-Cropped.czi",
+        );
+        if !path.exists() {
+            return;
+        }
+        let mut reader = ZeissCziReader::new();
+        reader.set_id(path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        for image in &ome.images[0..6] {
+            let plane = &image.planes[0];
+            czi_close(plane.position_x, -40930.48535);
+            czi_close(plane.position_y, 12051.052950000001);
+            assert_eq!(plane.position_x_unit.as_deref(), Some("µm"));
+        }
+        czi_close(ome.images[6].planes[0].position_x, -27705.972999999998);
+        czi_close(ome.images[1].stage_label.as_ref().unwrap().x, -40930.48535);
+        for image in &ome.images[10..12] {
+            czi_close(image.physical_size_x, 0.17221300702379483);
+            czi_close(image.physical_size_y, 0.17221300702379483);
+        }
+        assert_eq!(ome.instruments[0].microscope_model, None);
+        assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("darkmaster"));
     }
 }

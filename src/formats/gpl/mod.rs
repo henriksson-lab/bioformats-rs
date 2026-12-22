@@ -23,6 +23,7 @@ pub mod leica_lms;
 pub mod lif;
 pub mod lim;
 pub mod metamorph;
+pub(crate) mod metamorph_handler;
 pub mod mias;
 pub mod mrc;
 pub mod nd2;

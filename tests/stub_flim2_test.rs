@@ -227,3 +227,180 @@ fn microct_wrapper_reads_vff_with_java_row_reversal() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+// ---------------------------------------------------------------------------
+// Bitplane Imaris 3 (TIFF)
+// ---------------------------------------------------------------------------
+
+/// Little-endian TIFF IFD entry (type 3 SHORT or 4 LONG, count 1).
+fn imaris_entry(out: &mut Vec<u8>, tag: u16, typ: u16, value: u32) {
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&typ.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    if typ == 3 {
+        out.extend_from_slice(&(value as u16).to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+    } else {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+}
+
+/// Imaris 3 TIFF layout seen in Convallaria_*_IMS3.ims: IFD 0 is a
+/// NewSubfileType=1 RGB thumbnail, then one tiled uint16 IFD per channel whose
+/// single tile is padded beyond ImageWidth/ImageLength.
+fn write_imaris3_tiff(path: &Path) {
+    const W: u32 = 3;
+    const H: u32 = 3;
+    const TILE: u32 = 16;
+    let mut buf = vec![0u8; 8];
+    buf[0..4].copy_from_slice(&[0x49, 0x49, 42, 0]);
+    // pixel data
+    let thumb_off = buf.len() as u32;
+    buf.extend_from_slice(&[7u8; 2 * 2 * 3]);
+    let mut tile_offs = Vec::new();
+    for ch in 0..2u16 {
+        tile_offs.push(buf.len() as u32);
+        for y in 0..TILE {
+            for x in 0..TILE {
+                let v: u16 = if x < W && y < H { 1000 * (ch + 1) + (y * W + x) as u16 } else { 0xffff };
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    let mut ifd_starts = Vec::new();
+    let tile_bytes = TILE * TILE * 2;
+    for ifd in 0..3 {
+        if buf.len() % 2 == 1 {
+            buf.push(0);
+        }
+        ifd_starts.push(buf.len() as u32);
+        let mut entries = Vec::new();
+        let n: u16;
+        if ifd == 0 {
+            n = 9;
+            imaris_entry(&mut entries, 254, 4, 1);
+            imaris_entry(&mut entries, 256, 4, 2);
+            imaris_entry(&mut entries, 257, 4, 2);
+            imaris_entry(&mut entries, 258, 3, 8);
+            imaris_entry(&mut entries, 259, 3, 1);
+            imaris_entry(&mut entries, 262, 3, 2);
+            imaris_entry(&mut entries, 273, 4, thumb_off);
+            imaris_entry(&mut entries, 277, 3, 3);
+            imaris_entry(&mut entries, 279, 4, 12);
+        } else {
+            n = 10;
+            imaris_entry(&mut entries, 256, 4, W);
+            imaris_entry(&mut entries, 257, 4, H);
+            imaris_entry(&mut entries, 258, 3, 16);
+            imaris_entry(&mut entries, 259, 3, 1);
+            imaris_entry(&mut entries, 262, 3, 1);
+            imaris_entry(&mut entries, 277, 3, 1);
+            imaris_entry(&mut entries, 322, 4, TILE);
+            imaris_entry(&mut entries, 323, 4, TILE);
+            imaris_entry(&mut entries, 324, 4, tile_offs[ifd - 1]);
+            imaris_entry(&mut entries, 325, 4, tile_bytes);
+        }
+        buf.extend_from_slice(&n.to_le_bytes());
+        buf.extend_from_slice(&entries);
+        buf.extend_from_slice(&0u32.to_le_bytes()); // next IFD, patched below
+    }
+    buf[4..8].copy_from_slice(&ifd_starts[0].to_le_bytes());
+    for i in 0..2 {
+        let start = ifd_starts[i] as usize;
+        let n = u16::from_le_bytes([buf[start], buf[start + 1]]) as usize;
+        let next = start + 2 + n * 12;
+        buf[next..next + 4].copy_from_slice(&ifd_starts[i + 1].to_le_bytes());
+    }
+    std::fs::write(path, buf).unwrap();
+}
+
+/// ImarisTiffReader.initFile: thumbnail IFDs removed (MinimalTiffReader), one
+/// series with sizeC = #IFDs, sizeZ = #tiles / sizeC; tiled IFDs use
+/// TILE_OFFSETS (IFD.getStripOffsets) and the padded tile is cropped.
+#[cfg(feature = "gpl")]
+#[test]
+fn imaris_tiff_tiled_channels_with_thumbnail_ifd_form_one_series() {
+    use bioformats::formats::flim2::ImarisTiffReader;
+    let path = temp_path("imaris3_tiled.ims");
+    write_imaris3_tiff(&path);
+    let mut reader = ImarisTiffReader::new();
+    reader.set_id(&path).unwrap();
+    assert_eq!(reader.series_count(), 1);
+    let m = reader.metadata().clone();
+    assert_eq!((m.size_x, m.size_y, m.size_z, m.size_c, m.size_t), (3, 3, 1, 2, 1));
+    assert_eq!(m.pixel_type, PixelType::Uint16);
+    assert!(!m.is_rgb);
+    for ch in 0..2u16 {
+        let plane = reader.open_bytes(ch as u32).unwrap();
+        let expected: Vec<u8> = (0..9u16)
+            .flat_map(|i| (1000 * (ch + 1) + i).to_le_bytes())
+            .collect();
+        assert_eq!(plane, expected, "channel {ch}");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// Oracle (Bio-Formats 9.0.0): Convallaria_3C_1T_2x2grid_confocal_IMS3.ims is
+/// 1 series, 1949x1949 uint16, Z=1 C=3 T=1, PhysicalSizeX 1.2060021984404887 µm.
+#[cfg(feature = "gpl")]
+#[test]
+fn imaris3_convallaria_grid_matches_java_core_metadata() {
+    let path = Path::new(
+        "/big/henriksson/ome_images/Imaris-IMS/davemason/Convallaria_3C_1T_2x2grid_confocal_IMS3.ims",
+    );
+    if !path.exists() {
+        eprintln!("skipping: {} not present", path.display());
+        return;
+    }
+    let mut reader = bioformats::formats::flim2::ImarisTiffReader::new();
+    reader.set_id(path).unwrap();
+    assert_eq!(reader.series_count(), 1);
+    let m = reader.metadata().clone();
+    assert_eq!((m.size_x, m.size_y, m.size_z, m.size_c, m.size_t), (1949, 1949, 1, 3, 1));
+    assert_eq!(m.pixel_type, PixelType::Uint16);
+    let ome = reader.ome_metadata().unwrap();
+    let px = ome.images[0].physical_size_x.unwrap();
+    assert!((px - 1.2060021984404887).abs() < 1e-9, "{px}");
+    assert_eq!(reader.open_bytes(1).unwrap().len(), 1949 * 1949 * 2);
+}
+
+/// Oracle (Bio-Formats 9.0.0) on 1202-interval_30sec_sequence_frame_z stack.oir:
+/// AcquisitionDate 2024-12-02T01:52:10.944, Plane DeltaT = t * 30000 ms,
+/// PositionZ = 4876.4 + z * 3.93 µm.
+#[cfg(feature = "gpl")]
+#[test]
+fn oir_z_stack_timelapse_matches_java_plane_timing() {
+    let path = Path::new(
+        "/big/henriksson/ome_images/Olympus-OIR/imagesc-105684/1202-interval_30sec_sequence_frame_z stack.oir",
+    );
+    if !path.exists() {
+        eprintln!("skipping: {} not present", path.display());
+        return;
+    }
+    let mut reader = OirReader::new();
+    reader.set_id(path).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    let image = &ome.images[0];
+    assert_eq!(image.acquisition_date.as_deref(), Some("2024-12-02T01:52:10.944"));
+    assert_eq!(image.planes.len(), 80);
+    for plane in &image.planes {
+        let delta_t = plane.delta_t.expect("DeltaT");
+        assert!((delta_t - plane.the_t as f64 * 30.0).abs() < 1e-9);
+        let z = plane.position_z.expect("PositionZ");
+        assert!((z - (4876.4 + plane.the_z as f64 * 3.93)).abs() < 1e-9);
+        assert_eq!(plane.position_z_unit.as_deref(), Some("µm"));
+    }
+    let last = image.planes.last().unwrap();
+    assert_eq!((last.the_z, last.the_c, last.the_t), (7, 1, 4));
+    assert_eq!(image.objective_settings_refractive_index, Some(1.0));
+    let objective = &ome.instruments[0].objectives[0];
+    assert_eq!(objective.immersion.as_deref(), Some("Air"));
+    assert!((objective.working_distance.unwrap() - 3100.0).abs() < 1e-9);
+    assert_eq!(ome.instruments[0].detectors.len(), 5);
+    // Channel.pinhole (fvCommonphase:pinholeDiameter, µm) and the first
+    // detector linked by channelId (Java: Detector:0:2 / Detector:0:3).
+    let channels = &image.channels;
+    assert_eq!(channels[0].pinhole_size, Some(130.0));
+    assert_eq!(channels[0].detector_ref.as_deref(), Some("Detector:0:2"));
+    assert_eq!(channels[1].detector_ref.as_deref(), Some("Detector:0:3"));
+}

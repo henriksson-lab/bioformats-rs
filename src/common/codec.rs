@@ -1229,7 +1229,9 @@ fn pack_jpeg2000_window(
                 coordinate(row, image.y0, component.dy, ch),
             )
         };
-        component.data[cy * cw + cx]
+        // openjpeg2-pure-rs `Samples`: components wider than 31 bits come back
+        // as i64; truncating keeps the 32-bit sample pattern for uint32 data.
+        component.data.get(cy * cw + cx).unwrap_or(0) as i32
     };
     let mut emit = |val: i32| {
         if little_endian {

@@ -2336,6 +2336,7 @@ impl FormatReader for FlexReader {
                 // Java sets WellSamplePosition{X,Y} from x/yPositions[pos[0]].
                 position_x: self.x_positions.get(pos[0] as usize).copied(),
                 position_y: self.y_positions.get(pos[0] as usize).copied(),
+                ..Default::default()
             });
         }
 

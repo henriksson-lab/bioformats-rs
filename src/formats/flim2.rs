@@ -8418,6 +8418,10 @@ struct ImarisPlane {
     width: u32,
     /// Rows covered by this strip (RowsPerStrip, clamped to the remaining rows).
     rows: u32,
+    /// Image extent the decoded strip/tile is cropped to (a tiled IFD's single
+    /// tile may be padded beyond ImageWidth/ImageLength).
+    image_width: u32,
+    image_length: u32,
 }
 
 #[cfg(feature = "gpl")]
@@ -8453,9 +8457,25 @@ impl ImarisTiffReader {
                 ok = false;
                 break;
             };
-            // Java IFD.getStripByteCounts/getStripOffsets: strips, not tiles.
-            let offsets = ifd.get_vec_u64(tag::STRIP_OFFSETS);
-            let byte_counts = ifd.get_vec_u64(tag::STRIP_BYTE_COUNTS);
+            // Java IFD.getStripByteCounts/getStripOffsets: TILE_* when the
+            // IFD is tiled (falling back to STRIP_*), else STRIP_*.
+            let tiled = ifd.is_tiled();
+            let mut offsets = if tiled {
+                ifd.get_vec_u64(tag::TILE_OFFSETS)
+            } else {
+                ifd.get_vec_u64(tag::STRIP_OFFSETS)
+            };
+            if tiled && offsets.is_empty() {
+                offsets = ifd.get_vec_u64(tag::STRIP_OFFSETS);
+            }
+            let mut byte_counts = if tiled {
+                ifd.get_vec_u64(tag::TILE_BYTE_COUNTS)
+            } else {
+                ifd.get_vec_u64(tag::STRIP_BYTE_COUNTS)
+            };
+            if tiled && byte_counts.is_empty() {
+                byte_counts = ifd.get_vec_u64(tag::STRIP_BYTE_COUNTS);
+            }
             if offsets.is_empty() || offsets.len() != byte_counts.len() {
                 ok = false;
                 break;
@@ -8467,8 +8487,19 @@ impl ImarisTiffReader {
             let spp = ifd.samples_per_pixel();
             let compression = ifd.compression();
             let predictor = ifd.predictor();
-            // RowsPerStrip (default = full image height = single strip).
-            let rows_per_strip = ifd.get_u32(tag::ROWS_PER_STRIP).unwrap_or(length).max(1);
+            // IFD.getRowsPerStrip: RowsPerStrip, else a fake entry of
+            // TileLength (or ImageLength when untiled).
+            let rows_per_strip = ifd
+                .get_u32(tag::ROWS_PER_STRIP)
+                .unwrap_or_else(|| ifd.tile_length().filter(|&l| l != 0).unwrap_or(length))
+                .max(1);
+            // Each new one-strip IFD keeps the source tile width: a tiled
+            // IFD decodes TileWidth-wide rows that are then cropped.
+            let decode_width = if tiled {
+                ifd.tile_width().filter(|&w| w != 0).unwrap_or(width)
+            } else {
+                width
+            };
 
             if i == 0 {
                 size_x = width;
@@ -8477,7 +8508,7 @@ impl ImarisTiffReader {
 
             // Java gives every strip its own IFD (one Z plane each); the tile
             // length is IFD.getRowsPerStrip()[0], clamped to ImageLength.
-            let rows = if length == 0 {
+            let rows = if length == 0 || (tiled && ifd.get_u32(tag::ROWS_PER_STRIP).is_none()) {
                 rows_per_strip
             } else {
                 rows_per_strip.min(length)
@@ -8490,8 +8521,10 @@ impl ImarisTiffReader {
                     predictor,
                     samples_per_pixel: spp,
                     bits_per_sample: bps,
-                    width,
+                    width: decode_width,
                     rows,
+                    image_width: width,
+                    image_length: length,
                 });
             }
         }
@@ -8509,6 +8542,24 @@ impl ImarisTiffReader {
         }
         let size_z = total / size_c;
 
+        // Java core.get(0, 0) is the single series MinimalTiffReader built from
+        // `ifds` (thumbnail IFDs removed); collapse the TIFF series list onto
+        // the series holding the first channel IFD.
+        let first_ifd = channel_ifds[0];
+        let Some(mut series) = self
+            .inner
+            .series_list()
+            .iter()
+            .find(|s| s.ifd_indices.contains(&first_ifd))
+            .cloned()
+        else {
+            return;
+        };
+        series.ifd_indices = channel_ifds.clone();
+        series.plane_ifd_indices.clear();
+        series.sub_resolutions.clear();
+        self.inner.replace_series(vec![series]);
+
         if let Some(s) = self.inner.series_list_mut().first_mut() {
             let m = &mut s.metadata;
             m.size_c = size_c;
@@ -8521,6 +8572,7 @@ impl ImarisTiffReader {
                 m.size_y = size_y;
             }
             m.image_count = size_c * size_z;
+            m.resolution_count = 1;
             m.dimension_order = crate::common::metadata::DimensionOrder::XYZCT;
             m.is_interleaved = false;
             // Java: rgb = imageCount != sizeZ*sizeC*sizeT, which is false here.
@@ -8731,6 +8783,31 @@ impl ImarisTiffReader {
         if out.len() > expected_len {
             out.truncate(expected_len);
         }
+        // A padded tile (TileWidth/TileLength beyond the image) is cropped to
+        // ImageWidth x ImageLength, as Java's tiled getSamples does.
+        let crop_w = if plane.image_width == 0 {
+            plane.width
+        } else {
+            plane.image_width.min(plane.width)
+        };
+        let crop_h = if plane.image_length == 0 {
+            plane.rows
+        } else {
+            plane.image_length.min(plane.rows)
+        };
+        if crop_w != plane.width || crop_h != plane.rows {
+            let pixel = plane.samples_per_pixel as usize * bytes_per_sample;
+            let src_row = plane.width as usize * pixel;
+            let dst_row = crop_w as usize * pixel;
+            let mut cropped = vec![0u8; dst_row * crop_h as usize];
+            for (y, dst) in cropped.chunks_mut(dst_row).enumerate() {
+                let start = y * src_row;
+                if start + dst_row <= out.len() {
+                    dst.copy_from_slice(&out[start..start + dst_row]);
+                }
+            }
+            out = cropped;
+        }
         Ok(out)
     }
 }
@@ -8893,6 +8970,21 @@ impl FormatReader for ImarisTiffReader {
     }
     fn set_resolution(&mut self, level: usize) -> Result<()> {
         self.inner.set_resolution(level)
+    }
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        // super.initFile: BaseTiffReader.initMetadataStore (physical sizes,
+        // creation date, ...), then this reader's own store calls.
+        let mut ome = self.inner.ome_metadata()?;
+        let meta = self.inner.metadata();
+        if let Some(image) = ome.images.get_mut(0) {
+            // store.setImageAcquisitionDate(new Timestamp(creationDate), 0)
+            if let Some(crate::common::metadata::MetadataValue::String(date)) =
+                meta.series_metadata.get("imaris.acquisition_date")
+            {
+                image.acquisition_date = Some(date.clone());
+            }
+        }
+        Some(ome)
     }
 }
 
@@ -9787,8 +9879,115 @@ impl XlefReader {
         }
 
         self.apply_xlef_project_excitation_projection(&mut metadata);
+        self.apply_xlef_project_field_position_projection(&mut metadata);
         self.project_metadata = metadata;
         Ok(())
+    }
+
+    /// MetadataStoreInitializer.initImageDetails plane positions against the
+    /// reader-wide `metaTemp.fieldPosX/fieldPosY` lists: every XLIF image
+    /// appended its stage/tile positions to one shared list (TileScanInfo
+    /// entries first pad it with nulls up to the image index), and each series
+    /// reads `fieldPosX.get(series)` by its global index, falling back to its
+    /// own posX/posY, then applies its own swapXY / flipX / flipY.
+    fn apply_xlef_project_field_position_projection(&self, metadata: &mut [ImageMetadata]) {
+        if metadata.is_empty()
+            || metadata
+                .iter()
+                .any(|meta| xlef_lms_metadata_int(meta, "xlef.lms.field_pos_x.len").is_none())
+        {
+            return;
+        }
+        // Rebuild the shared lists in image order; tile series 1.. of an
+        // XLIF belong to the image that started at tile 0.
+        let mut field_pos_x: Vec<Option<f64>> = Vec::new();
+        let mut field_pos_y: Vec<Option<f64>> = Vec::new();
+        let mut image = 0usize;
+        for (series, meta) in metadata.iter().enumerate() {
+            let tile = xlef_lms_metadata_int(meta, "xlef.project.tile_index").unwrap_or(0);
+            if tile > 0 && series > 0 {
+                continue;
+            }
+            let tile_scan_info = matches!(
+                meta.series_metadata.get("xlef.lms.field_pos.tile_scan_info"),
+                Some(MetadataValue::Bool(true))
+            );
+            for (axis, list) in [("x", &mut field_pos_x), ("y", &mut field_pos_y)] {
+                let len = xlef_lms_metadata_int(meta, &format!("xlef.lms.field_pos_{axis}.len"))
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                for k in 0..len {
+                    if tile_scan_info {
+                        while list.len() < image {
+                            list.push(None);
+                        }
+                    }
+                    list.push(xlef_lms_metadata_float(
+                        meta,
+                        &format!("xlef.lms.field_pos_{axis}.{k}"),
+                    ));
+                }
+            }
+            image += 1;
+        }
+
+        for (series, meta) in metadata.iter_mut().enumerate() {
+            let flag = |meta: &ImageMetadata, key: &str| {
+                matches!(meta.series_metadata.get(key), Some(MetadataValue::Bool(true)))
+            };
+            let mut x_pos = xlef_lms_metadata_float(meta, "xlef.lms.pos_x");
+            let mut y_pos = xlef_lms_metadata_float(meta, "xlef.lms.pos_y");
+            let mut x_unit = "reference frame";
+            let mut y_unit = "reference frame";
+            if let Some(Some(x)) = field_pos_x.get(series) {
+                x_pos = Some(*x);
+                x_unit = "m";
+            }
+            if let Some(Some(y)) = field_pos_y.get(series) {
+                y_pos = Some(*y);
+                y_unit = "m";
+            }
+            if flag(meta, "xlef.lms.swap_xy") {
+                std::mem::swap(&mut x_pos, &mut y_pos);
+                std::mem::swap(&mut x_unit, &mut y_unit);
+            }
+            if flag(meta, "xlef.lms.flip_x") {
+                x_pos = x_pos.map(|v| -v);
+            }
+            if flag(meta, "xlef.lms.flip_y") {
+                y_pos = y_pos.map(|v| -v);
+            }
+            // The OME projection reads xlef.lms.tile.<tile_index>.* first;
+            // drop those so the per-plane values below are authoritative.
+            let tile = xlef_lms_metadata_int(meta, "xlef.project.tile_index").unwrap_or(0);
+            for key in ["position_x", "position_x_unit", "position_y", "position_y_unit"] {
+                meta.series_metadata
+                    .remove(&format!("xlef.lms.tile.{tile}.{key}"));
+            }
+            for plane in 0..meta.image_count as usize {
+                let prefix = format!("xlef.lms.plane.{plane}");
+                for (axis, value, unit) in [("x", x_pos, x_unit), ("y", y_pos, y_unit)] {
+                    match value {
+                        Some(value) => {
+                            meta.series_metadata.insert(
+                                format!("{prefix}.position_{axis}"),
+                                MetadataValue::Float(value),
+                            );
+                            meta.series_metadata.insert(
+                                format!("{prefix}.position_{axis}_unit"),
+                                MetadataValue::String(unit.to_string()),
+                            );
+                        }
+                        None => {
+                            meta.series_metadata
+                                .remove(&format!("{prefix}.position_{axis}"));
+                            meta.series_metadata
+                                .remove(&format!("{prefix}.position_{axis}_unit"));
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn apply_xlef_project_excitation_projection(&self, metadata: &mut [ImageMetadata]) {
@@ -12054,10 +12253,14 @@ fn xlef_lms_ome_metadata(meta: &ImageMetadata) -> crate::common::ome_metadata::O
                     .filter(|v| *v > 0.0);
             // OME channel colour: the LMS extractor pre-packed the channel LUT into
             // the signed RGBA word (xlef.lms.channel.N.ome_color).
+            // MetadataStoreInitializer.initDetectorModels: "channel coloring is
+            // implicit if the image is stored as RGB" -> if (!r.isRGB()).
             if let Some(crate::common::metadata::MetadataValue::Int(packed)) =
                 meta.series_metadata.get(&format!("{prefix}.ome_color"))
             {
-                channel.color = Some(*packed as i32);
+                if !meta.is_rgb {
+                    channel.color = Some(*packed as i32);
+                }
             }
 
             // Per-channel light-source/detector settings (Java initLasers /
@@ -12113,13 +12316,25 @@ fn xlef_lms_ome_metadata(meta: &ImageMetadata) -> crate::common::ome_metadata::O
                 xlef_lms_metadata_string(meta, &format!("{tile_prefix}.position_x_unit"));
             let tile_y_unit =
                 xlef_lms_metadata_string(meta, &format!("{tile_prefix}.position_y_unit"));
+            // MetadataTools.populatePixels: setPlaneTheZ/C/T from
+            // reader.getZCTCoords(i) (effective sizeC = imageCount / (Z*T)).
+            let size_z = meta.size_z.max(1);
+            let size_t = meta.size_t.max(1);
+            let effective_size_c = (meta.image_count / (size_z * size_t)).max(1);
             let mut planes = Vec::with_capacity(meta.image_count as usize);
             for index in 0..meta.image_count as usize {
                 let prefix = format!("xlef.lms.plane.{index}");
+                let (the_z, the_c, the_t) = crate::common::ome_metadata::zct_coords_from_order(
+                    meta.dimension_order,
+                    size_z,
+                    effective_size_c,
+                    size_t,
+                    index as u32,
+                );
                 planes.push(crate::common::ome_metadata::OmePlane {
-                    the_z: 0,
-                    the_c: 0,
-                    the_t: 0,
+                    the_z,
+                    the_c,
+                    the_t,
                     delta_t: xlef_lms_metadata_float(meta, &format!("{prefix}.delta_t")),
                     exposure_time: xlef_lms_metadata_float(
                         meta,
@@ -12748,6 +12963,21 @@ struct OirPixelBlock {
     y_end: usize,
 }
 
+/// Java `OIRReader` instance fields consumed by the plane loop at the end of
+/// `initFile`: `acquisitionDate`, `zStart`, `zStep`, `tStart`, `tStep` and
+/// `timestampAdjustments`.
+#[derive(Debug, Clone, Default)]
+#[cfg(feature = "gpl")]
+struct OirTiming {
+    acquisition_date: Option<String>,
+    z_start: Option<f64>,
+    z_step: Option<f64>,
+    t_start: Option<f64>,
+    t_step: Option<f64>,
+    /// frame count -> interval (ms), from `specifiedFrameInterval`.
+    timestamp_adjustments: Vec<(i32, f64)>,
+}
+
 /// Resolved native-OIR state produced by `parse_oir_native`.
 #[cfg(feature = "gpl")]
 struct OirNative {
@@ -12758,6 +12988,11 @@ struct OirNative {
     /// `getSeriesUsedFiles(false)`.
     used_files: Vec<PathBuf>,
     instrument: crate::common::ome_metadata::OmeInstrument,
+    objective_settings_refractive_index: Option<f64>,
+    /// Per-channel Java `Channel.pinhole` (µm) and DetectorSettings ID.
+    channel_pinholes: Vec<Option<f64>>,
+    channel_detector_refs: Vec<Option<String>>,
+    timing: OirTiming,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -12771,6 +13006,7 @@ struct OirLaser {
 #[cfg(feature = "gpl")]
 struct OirDetector {
     id: Option<String>,
+    channel_id: Option<String>,
     voltage: Option<f64>,
     offset: Option<f64>,
     gain: Option<f64>,
@@ -12783,6 +13019,7 @@ struct OirObjective {
     magnification: Option<f64>,
     na: Option<f64>,
     wd: Option<f64>,
+    ri: Option<f64>,
     immersion: Option<String>,
 }
 
@@ -13202,10 +13439,12 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
         );
     }
 
-    let instrument = oir_instrument_from_xml(&xml_blocks);
+    let (instrument, objective_settings_refractive_index, detector_channel_ids) =
+        oir_instrument_from_xml(&xml_blocks);
 
     // Parse XML metadata for dimensions and channels.
-    oir_apply_xml(&xml_blocks, &mut meta, &mut channel_ids);
+    let mut timing = OirTiming::default();
+    oir_apply_xml(&xml_blocks, &mut meta, &mut channel_ids, &mut timing);
 
     if meta.size_x == 0 || meta.size_y == 0 {
         return Err(BioFormatsError::Format(
@@ -13223,7 +13462,24 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
             channel_ids = used_channel_ids;
         }
     }
+    let mut channel_pinholes: Vec<Option<f64>> = Vec::with_capacity(channel_ids.len());
+    let mut channel_detector_refs: Vec<Option<String>> = Vec::with_capacity(channel_ids.len());
     for (channel_index, channel_id) in channel_ids.iter().enumerate() {
+        // parseImageProperties: fvCommonphase:pinholeDiameter -> c.pinhole (µm).
+        channel_pinholes.push(oir_channel_block_for_id(&xml_blocks, channel_id).and_then(
+            |block| {
+                oir_xml_text_fragment(block, "fvCommonphase:pinholeDiameter")
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+            },
+        ));
+        // initFile: the first detector whose channelId equals ch.id gives
+        // setDetectorSettingsID(Detector:0:d).
+        channel_detector_refs.push(
+            detector_channel_ids
+                .iter()
+                .position(|id| id.as_deref() == Some(channel_id.as_str()))
+                .map(|d| crate::common::ome_metadata::create_lsid("Detector", &[0, d])),
+        );
         if let Some(name) = oir_channel_name_for_id(&xml_blocks, channel_id) {
             meta.series_metadata.insert(
                 format!("channel.{channel_index}.name"),
@@ -13353,6 +13609,10 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
         czt_blocks,
         used_files,
         instrument,
+        objective_settings_refractive_index,
+        channel_pinholes,
+        channel_detector_refs,
+        timing,
     })
 }
 
@@ -13375,7 +13635,12 @@ fn oir_push_unique_detector(detectors: &mut Vec<OirDetector>, detector: OirDetec
     if detector.id.is_none() {
         return;
     }
-    if detectors.iter().any(|existing| existing.id == detector.id) {
+    // Java adds one Detector per lsmparam:pmt (detectorId + channelId) of
+    // the parsed imageProperties; repeated XML copies are not new detectors.
+    if detectors
+        .iter()
+        .any(|existing| existing.id == detector.id && existing.channel_id == detector.channel_id)
+    {
         return;
     }
     detectors.push(detector);
@@ -13402,7 +13667,14 @@ fn oir_push_unique_objective(objectives: &mut Vec<OirObjective>, objective: OirO
 }
 
 #[cfg(feature = "gpl")]
-fn oir_instrument_from_xml(xml_blocks: &[String]) -> crate::common::ome_metadata::OmeInstrument {
+fn oir_instrument_from_xml(
+    xml_blocks: &[String],
+) -> (
+    crate::common::ome_metadata::OmeInstrument,
+    Option<f64>,
+    Vec<Option<String>>,
+) {
+    let mut objective_settings_refractive_index = None;
     let mut lasers = Vec::new();
     let mut detectors = Vec::new();
     let mut objectives = Vec::new();
@@ -13425,11 +13697,37 @@ fn oir_instrument_from_xml(xml_blocks: &[String]) -> crate::common::ome_metadata
                 model: objective.name,
                 nominal_magnification: objective.magnification,
                 lens_na: objective.na,
-                working_distance: objective.wd,
-                immersion: objective.immersion,
+                // FormatTools.createLength(objective.wd, UNITS.MILLIMETRE);
+                // the model stores micrometres.
+                working_distance: objective.wd.map(|wd| wd * 1000.0),
+                // MetadataTools.getImmersion (ImmersionEnumHandler patterns,
+                // case-insensitive; unmatched values become Other).
+                immersion: objective.immersion.map(|value| {
+                    let lower = value.trim().to_ascii_lowercase();
+                    match lower.as_str() {
+                        "oil" | "oi" => "Oil",
+                        "water" | "wl" | "w" => "Water",
+                        "waterdipping" => "WaterDipping",
+                        "air" | "dry" => "Air",
+                        "multi" => "Multi",
+                        "glycerol" => "Glycerol",
+                        _ if lower.contains("oil") || lower.contains("oel") => "Oil",
+                        _ if lower.contains("wasser") => "Water",
+                        _ if lower.contains("gly") => "Glycerol",
+                        _ => "Other",
+                    }
+                    .to_string()
+                }),
                 ..Default::default()
             });
+        if i == 0 {
+            // store.setObjectiveSettingsRefractiveIndex(objective.ri, 0)
+            objective_settings_refractive_index = objective.ri;
+        }
     }
+    // detectors.get(d).channelId, for the DetectorSettings channel linkage.
+    let detector_channel_ids: Vec<Option<String>> =
+        detectors.iter().map(|d| d.channel_id.clone()).collect();
     for (i, detector) in detectors.into_iter().enumerate() {
         instrument
             .detectors
@@ -13438,7 +13736,8 @@ fn oir_instrument_from_xml(xml_blocks: &[String]) -> crate::common::ome_metadata
                     "Detector",
                     &[0, i],
                 )),
-                model: detector.id,
+                // Java sets only ID, Offset, Voltage and Gain.
+                voltage: detector.voltage,
                 gain: detector.gain,
                 offset: detector.offset,
                 ..Default::default()
@@ -13457,7 +13756,7 @@ fn oir_instrument_from_xml(xml_blocks: &[String]) -> crate::common::ome_metadata
                 ..Default::default()
             });
     }
-    instrument
+    (instrument, objective_settings_refractive_index, detector_channel_ids)
 }
 
 #[cfg(feature = "gpl")]
@@ -13490,6 +13789,7 @@ fn oir_collect_instrument_xml(
                     b"lsmparam:pmt" => {
                         current_detector = Some(OirDetector {
                             id: oir_xml_attr_value(&e, b"detectorId"),
+                            channel_id: oir_xml_attr_value(&e, b"channelId"),
                             ..Default::default()
                         });
                         active_text_for = None;
@@ -13540,6 +13840,10 @@ fn oir_collect_instrument_xml(
                         active_text_for = Some("objective_immersion");
                         active_text.clear();
                     }
+                    b"opticalelement:refraction" if current_objective.is_some() => {
+                        active_text_for = Some("objective_ri");
+                        active_text.clear();
+                    }
                     _ => {
                         active_text_for = None;
                         active_text.clear();
@@ -13552,6 +13856,7 @@ fn oir_collect_instrument_xml(
                         detectors,
                         OirDetector {
                             id: oir_xml_attr_value(&e, b"detectorId"),
+                            channel_id: oir_xml_attr_value(&e, b"channelId"),
                             ..Default::default()
                         },
                     );
@@ -13626,6 +13931,11 @@ fn oir_collect_instrument_xml(
                             objective.wd = text.parse::<f64>().ok();
                         }
                     }
+                    (b"opticalelement:refraction", Some("objective_ri")) => {
+                        if let Some(objective) = current_objective.as_mut() {
+                            objective.ri = text.parse::<f64>().ok();
+                        }
+                    }
                     (b"opticalelement:immersion", Some("objective_immersion")) => {
                         if let Some(objective) = current_objective.as_mut() {
                             objective.immersion = (!text.is_empty()).then(|| text.to_string());
@@ -13667,7 +13977,12 @@ fn oir_collect_instrument_xml(
 
 /// Apply parsed OIR XML blocks to metadata (dimensions, pixel type, channels).
 #[cfg(feature = "gpl")]
-fn oir_apply_xml(xml_blocks: &[String], meta: &mut ImageMetadata, channel_ids: &mut Vec<String>) {
+fn oir_apply_xml(
+    xml_blocks: &[String],
+    meta: &mut ImageMetadata,
+    channel_ids: &mut Vec<String>,
+    timing: &mut OirTiming,
+) {
     for xml in xml_blocks {
         // frame:frameProperties -> imageDefinition width/height/depth/bitCounts
         if xml.contains("frameProperties") {
@@ -13723,8 +14038,58 @@ fn oir_apply_xml(xml_blocks: &[String], meta: &mut ImageMetadata, channel_ids: &
                     meta.size_y = h;
                 }
             }
-            oir_apply_axes(xml, meta);
+            // parseImageProperties: commonimage:general/base:creationDateTime
+            // -> acquisitionDate = new Timestamp(date).
+            if let Some(date) = oir_xml_text_fragment(xml, "commonimage:general")
+                .and_then(|general| oir_xml_text_fragment(&general, "base:creationDateTime"))
+            {
+                if let Some(date) = crate::formats::gpl::hcs2::java_timestamp(&date) {
+                    timing.acquisition_date = Some(date);
+                }
+            }
+            oir_apply_axes(xml, meta, timing);
             oir_apply_physical_sizes(xml, meta);
+            // imagingParam/fvCommonparam:specifiedFrameInterval: defined pauses
+            // between time points (timestampAdjustments.put(frameCount, interval)).
+            if let Some(frame_interval) =
+                oir_xml_text_fragment(xml, "fvCommonparam:specifiedFrameInterval")
+            {
+                let frame_count = oir_xml_text_fragment(&frame_interval, "commonparam:frameCount");
+                let interval = oir_xml_text_fragment(&frame_interval, "commonparam:interval");
+                if let (Some(frame_count), Some(interval)) = (frame_count, interval) {
+                    if let (Ok(frame), Ok(value)) =
+                        (frame_count.trim().parse::<i32>(), interval.trim().parse::<f64>())
+                    {
+                        timing.timestamp_adjustments.retain(|(f, _)| *f != frame);
+                        timing.timestamp_adjustments.push((frame, value));
+                    }
+                }
+            }
+            // configuration/lsmimage:scannerType selects the scannerSettings
+            // whose speedInformation/seriesInterval (ms) is the tStep fallback.
+            // (scannerType only occurs inside commonimage:configuration, whose
+            // start tag may carry attributes.)
+            if let Some(scanner_type) = oir_xml_text_fragment(xml, "lsmimage:scannerType") {
+                let open = format!("<lsmimage:scannerSettings type=\"{scanner_type}\">");
+                if let Some(start) = xml.find(&open) {
+                    let scanner = &xml[start..];
+                    let scanner = scanner
+                        .find("</lsmimage:scannerSettings>")
+                        .map(|end| &scanner[..end])
+                        .unwrap_or(scanner);
+                    let series_interval = oir_xml_text_fragment(scanner, "lsmparam:speed")
+                        .and_then(|speed| {
+                            oir_xml_text_fragment(&speed, "commonparam:speedInformation")
+                        })
+                        .and_then(|info| oir_xml_text_fragment(&info, "commonparam:seriesInterval"))
+                        .and_then(|value| value.trim().parse::<f64>().ok());
+                    if let Some(value) = series_interval {
+                        if timing.t_step.is_none() {
+                            timing.t_step = Some(value);
+                        }
+                    }
+                }
+            }
             oir_apply_channels(xml, channel_ids);
         }
     }
@@ -13817,13 +14182,16 @@ fn oir_channel_block_for_id<'a>(xml_blocks: &'a [String], channel_id: &str) -> O
 /// Parse `commonparam:axis` / `commonimage:axis` entries (ZSTACK/TIMELAPSE/
 /// LAMBDA) and update Z/T/C sizes, mirroring `OIRReader.parseAxis`.
 #[cfg(feature = "gpl")]
-fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
+fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata, timing: &mut OirTiming) {
     use quick_xml::events::Event;
     let mut reader = quick_xml::Reader::from_str(xml);
     // Collect axis blocks as (axisName, maxSize) by scanning for <...:axis>
     // wrappers that contain a nested <...:axis> name and <...:maxSize> value.
     let mut cur_axis_name: Option<String> = None;
     let mut cur_max_size: Option<u32> = None;
+    // commonparam:startPosition / commonparam:step of the same dimensionAxis.
+    let mut cur_start: Option<f64> = None;
+    let mut cur_step: Option<f64> = None;
     let mut in_axis_wrapper = 0i32;
     // OIRReader.parseImageProperties: only a `commonparam:axis` element with
     // enable="true" and (no paramEnable or paramEnable="true") is parsed.
@@ -13843,6 +14211,8 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
                         wrapper_enabled = Some(true);
                         cur_axis_name = None;
                         cur_max_size = None;
+                        cur_start = None;
+                        cur_step = None;
                     } else if let Some(enable) = oir_xml_attr_value(&e, b"enable") {
                         let param_enable = oir_xml_attr_value(&e, b"paramEnable");
                         wrapper_enabled = Some(
@@ -13850,12 +14220,20 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
                         );
                         cur_axis_name = None;
                         cur_max_size = None;
+                        cur_start = None;
+                        cur_step = None;
                     }
                     in_axis_wrapper += 1;
                     active_text_for = Some("axisname");
                     active_text.clear();
                 } else if local == "maxSize" {
                     active_text_for = Some("maxsize");
+                    active_text.clear();
+                } else if local == "startPosition" {
+                    active_text_for = Some("start");
+                    active_text.clear();
+                } else if local == "step" {
+                    active_text_for = Some("step");
                     active_text.clear();
                 } else {
                     active_text_for = None;
@@ -13888,7 +14266,10 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
                 let local = local_of(name.as_ref());
                 let closes_active = matches!(
                     (active_text_for, local),
-                    (Some("axisname"), "axis") | (Some("maxsize"), "maxSize")
+                    (Some("axisname"), "axis")
+                        | (Some("maxsize"), "maxSize")
+                        | (Some("start"), "startPosition")
+                        | (Some("step"), "step")
                 );
                 if closes_active {
                     let s = active_text.trim();
@@ -13896,20 +14277,31 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
                         cur_axis_name = Some(s.to_string());
                     } else if active_text_for == Some("maxsize") {
                         cur_max_size = s.parse::<u32>().ok();
+                    } else if active_text_for == Some("start") {
+                        cur_start = s.parse::<f64>().ok();
+                    } else if active_text_for == Some("step") {
+                        cur_step = s.parse::<f64>().ok();
                     }
                     active_text_for = None;
                     active_text.clear();
                 }
-                if cur_axis_name.is_some() && cur_max_size.is_some() {
-                    let name = cur_axis_name.take().unwrap();
-                    let size = cur_max_size.take().unwrap();
-                    if wrapper_enabled == Some(true) {
-                        oir_apply_one_axis(&name, size, meta);
-                    }
-                }
                 if local == "axis" {
                     in_axis_wrapper -= 1;
                     if in_axis_wrapper <= 0 {
+                        // End of the dimensionAxis: parseAxis(dimensionAxis).
+                        if let (Some(name), Some(size)) = (cur_axis_name.take(), cur_max_size.take())
+                        {
+                            if wrapper_enabled == Some(true) {
+                                oir_apply_one_axis(
+                                    &name,
+                                    size,
+                                    cur_start.take(),
+                                    cur_step.take(),
+                                    meta,
+                                    timing,
+                                );
+                            }
+                        }
                         in_axis_wrapper = 0;
                         wrapper_enabled = None;
                     }
@@ -13923,16 +14315,33 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
 }
 
 #[cfg(feature = "gpl")]
-fn oir_apply_one_axis(name: &str, size: u32, meta: &mut ImageMetadata) {
+fn oir_apply_one_axis(
+    name: &str,
+    size: u32,
+    start: Option<f64>,
+    step: Option<f64>,
+    meta: &mut ImageMetadata,
+    timing: &mut OirTiming,
+) {
     match name {
         "ZSTACK" => {
             if meta.size_z <= 1 {
                 meta.size_z = size.max(1);
+                timing.z_start = start;
+                timing.z_step = step;
             }
         }
         "TIMELAPSE" => {
             if meta.size_t <= 1 {
                 meta.size_t = size.max(1);
+                // units are expected to be seconds, multiply to get milliseconds
+                timing.t_start = start.map(|v| v * 1000.0);
+                if let Some(step_value) = step {
+                    // loci.common.Constants.EPSILON
+                    if step_value > 1.0e-6 {
+                        timing.t_step = Some(step_value * 1000.0);
+                    }
+                }
             }
         }
         "LAMBDA" => {
@@ -14380,15 +14789,54 @@ impl FormatReader for OirReader {
                 image.physical_size_z = Some(*value);
             }
             image.instrument_ref = Some(0);
+            let timing = match &self.state {
+                Some(OirState::Native(n)) => Some(&n.timing),
+                _ => None,
+            };
+            if let Some(date) = timing.and_then(|timing| timing.acquisition_date.clone()) {
+                image.acquisition_date = Some(date);
+            }
+            if let Some(OirState::Native(n)) = &self.state {
+                for (c, channel) in image.channels.iter_mut().enumerate() {
+                    if let Some(Some(pinhole)) = n.channel_pinholes.get(c) {
+                        // store.setChannelPinholeSize(ch.pinhole, 0, c)
+                        channel.pinhole_size = Some(*pinhole);
+                    }
+                    if let Some(Some(detector)) = n.channel_detector_refs.get(c) {
+                        channel.detector_ref = Some(detector.clone());
+                    }
+                }
+            }
             if image.planes.is_empty() {
                 for plane in 0..meta.image_count {
                     let (z, c, t) = oir_zct_coords(meta, plane);
-                    image.planes.push(crate::common::ome_metadata::OmePlane {
+                    let mut ome_plane = crate::common::ome_metadata::OmePlane {
                         the_z: z,
                         the_c: c,
                         the_t: t,
                         ..Default::default()
-                    });
+                    };
+                    if let Some(timing) = timing {
+                        if let (Some(z_start), Some(z_step)) = (timing.z_start, timing.z_step) {
+                            // setPlanePositionZ(zStart + z * zStep, MICROMETER)
+                            ome_plane.position_z = Some(z_start + z as f64 * z_step);
+                            ome_plane.position_z_unit = Some("µm".into());
+                        }
+                        if let Some(t_step) = timing.t_step {
+                            let mut delta_t = t as f64 * t_step;
+                            if let Some(t_start) = timing.t_start {
+                                delta_t += t_start;
+                            }
+                            for (frame, interval) in &timing.timestamp_adjustments {
+                                if t as i32 >= *frame {
+                                    delta_t += interval - t_step;
+                                }
+                            }
+                            // setPlaneDeltaT(deltaT, MILLISECOND); the model holds seconds.
+                            ome_plane.delta_t = Some(delta_t / 1000.0);
+                        }
+                    }
+                    image.planes.push(ome_plane);
                 }
             }
         }
@@ -14405,6 +14853,10 @@ impl FormatReader for OirReader {
             if has_objective {
                 if let Some(image) = ome.images.get_mut(0) {
                     image.objective_ref = Some(0);
+                    if let Some(OirState::Native(n)) = &self.state {
+                        image.objective_settings_refractive_index =
+                            n.objective_settings_refractive_index;
+                    }
                 }
             }
         }
@@ -16187,10 +16639,21 @@ impl<'a> VsiTagParser<'a> {
                 }
                 self.read_tags(cur, tag != 2037, &child_prefix);
             } else {
-                // Leaf field: read the value for the types we care about.
-                let mut value: Option<String> = None;
+                // Leaf field. Java: `String value = inlineData ?
+                // String.valueOf(dataSize) : " ";` -- an inline field stores its
+                // value in the dataSize slot (e.g. Microscope EXPOSURE_TIME,
+                // binning, bit depth), so it must reach the metadata dispatch.
+                let mut value: Option<String> = Some(if inline_data {
+                    data_size.to_string()
+                } else {
+                    " ".to_string()
+                });
                 if !inline_data && data_size > 0 {
-                    value = self.read_leaf_value(real_type, cur, data_size, tag, tag_prefix);
+                    if let Some(v) =
+                        self.read_leaf_value(real_type, cur, data_size, tag, tag_prefix)
+                    {
+                        value = Some(v);
+                    }
                 }
                 if let Some(v) = &value {
                     if tag_prefix == "Channel Wavelength " && tag == VSI_VALUE {
@@ -17514,13 +17977,14 @@ impl CellSensReader {
         let mut file = BufReader::new(File::open(&path)?);
         let scan = read_bytes_at(&mut file, offsets[0], counts[0] as usize)?;
         let combined = merge_jpeg_tables(&tables, &scan);
-        let mut decoder = jpeg_decoder::Decoder::new(combined.as_slice());
-        // PhotometricInterpretation RGB (2): the stored components already ARE RGB,
-        // so suppress jpeg_decoder's default YCbCr->RGB transform (matches Java's
-        // ImageIO, which emits the components as-is). YCbCr keeps the default.
-        if photometric == 2 {
-            decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
+        // TiffParser.getTile sets `codecOptions.ycbcr` only for
+        // PhotometricInterpretation YCbCr (6); every other photometric value
+        // goes through JPEGCodec/ImageIO marker rules, which the shared
+        // `decompress_jpeg` mirrors.
+        if photometric != 6 {
+            return Ok(Some(crate::common::codec::decompress_jpeg(&combined)?));
         }
+        let mut decoder = jpeg_decoder::Decoder::new(combined.as_slice());
         let pixels = decoder
             .decode()
             .map_err(|e| BioFormatsError::Codec(e.to_string()))?;
@@ -17727,7 +18191,9 @@ impl CellSensReader {
         for t in 0..size_t {
             for z in 0..size_z {
                 for c in 0..size_c {
-                    let plane_index = ((t * size_z + z) * size_c + c) as usize;
+                    // Java: reorderedPlane = FormatTools.positionToRaster(
+                    //   {sizeT, sizeZ, sizeC}, {t, z, c}) indexes tValues.
+                    let reordered_plane = (t + size_t * (z + size_z * c)) as usize;
                     let exposure_us = meta
                         .exposure_times
                         .get(c as usize)
@@ -17751,7 +18217,8 @@ impl CellSensReader {
                         position_x_unit: meta.origin_x.map(|_| "µm".to_string()),
                         position_y_unit: meta.origin_y.map(|_| "µm".to_string()),
                         position_z_unit: position_z.map(|_| "µm".to_string()),
-                        delta_t: meta.t_values.get(plane_index).map(|v| *v / 1000.0),
+                        // tValues are milliseconds (UNITS.MILLISECOND); OmePlane is seconds.
+                        delta_t: meta.t_values.get(reordered_plane).map(|v| *v / 1000.0),
                     });
                 }
             }
@@ -20622,7 +21089,14 @@ impl FormatReader for SpcReader {
 
             let frame_length = end_of_frame_pos - frame_clock_pos;
 
-            // Clear and size the histogram buffer for this frame.
+            // DELIBERATE DIFFERENCE from SPCReader.java: Java never clears
+            // `Tstore` before `processBuffer`, so each newly loaded frame adds
+            // its photons on top of every previously loaded frame and the
+            // returned plane depends on the access order (verified against
+            // 9.0.0 on conv-256x256.spc: reading planes 0, 2528, 5055 in one
+            // reader gives frame0+39 and frame0+39+78 histograms). Zeroing
+            // here yields exactly what Java returns from a fresh reader for
+            // every plane (all 5056 planes match a fresh-reader-per-frame run).
             if let Some(ref mut tstore) = self.tstore {
                 for b in tstore.iter_mut() {
                     *b = 0;
@@ -20834,7 +21308,7 @@ mod tests {
         let mut meta = ImageMetadata::default();
         meta.size_c = 1;
 
-        oir_apply_axes(xml, &mut meta);
+        oir_apply_axes(xml, &mut meta, &mut OirTiming::default());
 
         assert_eq!(meta.size_c, 3);
     }
@@ -20863,7 +21337,7 @@ mod tests {
         meta.size_z = 1;
         meta.size_t = 1;
 
-        oir_apply_axes(xml, &mut meta);
+        oir_apply_axes(xml, &mut meta, &mut OirTiming::default());
 
         assert_eq!((meta.size_c, meta.size_z, meta.size_t), (1, 5, 1));
     }
@@ -20950,6 +21424,8 @@ mod tests {
         <opticalelement:magnification>20</opticalelement:magnification>
         <opticalelement:naValue>0.8</opticalelement:naValue>
         <opticalelement:wdValue>0.6</opticalelement:wdValue>
+        <opticalelement:refraction>1.0</opticalelement:refraction>
+        <opticalelement:immersion>DRY</opticalelement:immersion>
       </commonimage:objectiveLens>
     </commonimage:microscopeConfiguration>
     <lsmimage:imagingParam>
@@ -20962,14 +21438,21 @@ mod tests {
     </lsmimage:imagingParam>
   </commonimage:acquisition>
 </root>"#;
-        let instrument = oir_instrument_from_xml(&[xml.to_string(), xml.to_string()]);
+        let (instrument, refractive_index, detector_channel_ids) =
+            oir_instrument_from_xml(&[xml.to_string(), xml.to_string()]);
+        assert_eq!(
+            detector_channel_ids,
+            vec![Some("c0".to_string()), Some("c1".to_string())]
+        );
 
         assert_eq!(instrument.id.as_deref(), Some("Instrument:0"));
         assert_eq!(instrument.light_sources.len(), 2);
         assert_eq!(instrument.detectors.len(), 2);
         assert_eq!(instrument.objectives.len(), 1);
         assert_eq!(instrument.light_sources[0].model.as_deref(), Some("LD405"));
-        assert_eq!(instrument.detectors[0].model.as_deref(), Some("PMT-A"));
+        // OIRReader stores only Detector ID/Offset/Voltage/Gain, no Model.
+        assert_eq!(instrument.detectors[0].model, None);
+        assert_eq!(instrument.detectors[0].voltage, Some(700.0));
         assert_eq!(instrument.detectors[0].gain, Some(2.5));
         assert_eq!(instrument.detectors[0].offset, Some(1.5));
         assert_eq!(
@@ -20978,6 +21461,57 @@ mod tests {
         );
         assert_eq!(instrument.objectives[0].nominal_magnification, Some(20.0));
         assert_eq!(instrument.objectives[0].lens_na, Some(0.8));
+        // createLength(wd, MILLIMETRE) -> 600 µm; getImmersion("DRY") -> Air.
+        assert_eq!(instrument.objectives[0].working_distance, Some(600.0));
+        assert_eq!(instrument.objectives[0].immersion.as_deref(), Some("Air"));
+        assert_eq!(refractive_index, Some(1.0));
+    }
+
+    /// OIRReader.parseImageProperties/parseAxis: creationDateTime becomes the
+    /// acquisition date (UTC), ZSTACK/TIMELAPSE start+step feed zStart/zStep
+    /// and tStart/tStep (seconds -> ms), specifiedFrameInterval feeds
+    /// timestampAdjustments, and seriesInterval only backs a missing tStep.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn oir_image_properties_timing_follows_java() {
+        let xml = r#"<lsmimage:imageProperties>
+  <commonimage:general><base:creationDateTime>2024-12-02T09:52:10.944+08:00</base:creationDateTime></commonimage:general>
+  <commonimage:imageInfo>
+    <commonimage:axis><commonparam:axis>TIMELAPSE</commonparam:axis><commonparam:startPosition>0.5</commonparam:startPosition><commonparam:endPosition>150.0</commonparam:endPosition><commonparam:step>30.0</commonparam:step><commonparam:maxSize>5</commonparam:maxSize></commonimage:axis>
+    <commonimage:axis><commonparam:axis>ZSTACK</commonparam:axis><commonparam:startPosition>4876.4</commonparam:startPosition><commonparam:endPosition>4903.91</commonparam:endPosition><commonparam:step>3.93</commonparam:step><commonparam:maxSize>8</commonparam:maxSize></commonimage:axis>
+  </commonimage:imageInfo>
+  <commonimage:acquisition><lsmimage:imagingParam>
+    <fvCommonparam:specifiedFrameInterval><commonparam:frameCount>3</commonparam:frameCount><commonparam:interval>45000.0</commonparam:interval></fvCommonparam:specifiedFrameInterval>
+  </lsmimage:imagingParam>
+  <commonimage:configuration><lsmimage:scannerType>Galvano</lsmimage:scannerType></commonimage:configuration>
+  <lsmimage:scannerSettings type="Galvano"><lsmimage:param><lsmparam:speed><commonparam:speedInformation><commonparam:seriesInterval>18179.0</commonparam:seriesInterval></commonparam:speedInformation></lsmparam:speed></lsmimage:param></lsmimage:scannerSettings>
+  </commonimage:acquisition>
+</lsmimage:imageProperties>"#;
+        let mut meta = ImageMetadata {
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            ..ImageMetadata::default()
+        };
+        let mut channel_ids = Vec::new();
+        let mut timing = OirTiming::default();
+        oir_apply_xml(&[xml.to_string()], &mut meta, &mut channel_ids, &mut timing);
+        assert_eq!((meta.size_z, meta.size_t), (8, 5));
+        assert_eq!(
+            timing.acquisition_date.as_deref(),
+            Some("2024-12-02T01:52:10.944")
+        );
+        assert_eq!((timing.z_start, timing.z_step), (Some(4876.4), Some(3.93)));
+        // TIMELAPSE wins over the scanner seriesInterval fallback.
+        assert_eq!((timing.t_start, timing.t_step), (Some(500.0), Some(30000.0)));
+        assert_eq!(timing.timestamp_adjustments, vec![(3, 45000.0)]);
+
+        // Without a TIMELAPSE axis tStep comes from seriesInterval (ms).
+        let no_axis = xml.replace("TIMELAPSE", "OTHER");
+        let mut meta = ImageMetadata::default();
+        let mut timing = OirTiming::default();
+        oir_apply_xml(&[no_axis], &mut meta, &mut Vec::new(), &mut timing);
+        assert_eq!((timing.t_start, timing.t_step), (None, Some(18179.0)));
     }
 
     #[cfg(feature = "gpl")]
@@ -25016,8 +25550,8 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         let xml = ome.to_ome_xml(reader.metadata());
         assert!(xml.contains("<Description>Imaris notes</Description>"));
         assert!(xml.contains("<AcquisitionDate>2024-01-02T03:04:05</AcquisitionDate>"));
-        assert!(xml.contains(r#"Name="DAPI" EmissionWavelength="460" ExcitationWavelength="405""#));
-        assert!(xml.contains(r#"Name="FITC" EmissionWavelength="525" ExcitationWavelength="488""#));
+        assert!(xml.contains(r#"Name="DAPI" EmissionWavelength="460" EmissionWavelengthUnit="nm" ExcitationWavelength="405" ExcitationWavelengthUnit="nm""#));
+        assert!(xml.contains(r#"Name="FITC" EmissionWavelength="525" EmissionWavelengthUnit="nm" ExcitationWavelength="488" ExcitationWavelengthUnit="nm""#));
 
         let _ = std::fs::remove_file(ims);
     }
@@ -27795,6 +28329,61 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         assert_eq!(m.exposure_times, vec![25000]);
     }
 
+    /// Inline fields carry their value in the dataSize slot. Java:
+    /// `String value = inlineData ? String.valueOf(dataSize) : " ";`. Real
+    /// cellSens files store Microscope EXPOSURE_TIME / binning / bit depth this
+    /// way (Image_V4.1_BF.vsi: "Microscope Exposure time (microseconds): 20000"
+    /// -> Plane ExposureTime 0.02 s in Bio-Formats 9.0.0).
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn vsi_inline_field_value_is_data_size() {
+        let inline = 0x4000_0000;
+        let fields = vec![
+            VsiField {
+                field_type: VSI_INT,
+                tag: VSI_IMAGE_FRAME_VOLUME,
+                data: 0i32.to_le_bytes().to_vec(),
+            },
+            VsiField {
+                field_type: VSI_INT,
+                tag: VSI_EXTERNAL_FILE_PROPERTIES,
+                data: 0i32.to_le_bytes().to_vec(),
+            },
+            VsiField {
+                field_type: VSI_INT | inline,
+                tag: VSI_EXPOSURE_TIME,
+                data: Vec::new(),
+            },
+            VsiField {
+                field_type: VSI_INT | inline,
+                tag: VSI_BIT_DEPTH,
+                data: Vec::new(),
+            },
+        ];
+        let mut stream = build_vsi_tag_stream(&fields);
+        // Patch the dataSize slot (record offset +12) of the inline fields.
+        let mut rel = 8 + 24usize;
+        for (f, value) in fields.iter().zip([None, None, Some(20000i32), Some(8i32)]) {
+            if let Some(v) = value {
+                stream[rel + 12..rel + 16].copy_from_slice(&v.to_le_bytes());
+            }
+            rel += 16 + f.data.len();
+        }
+        // The last record has no payload; pad so it is not at end-of-stream.
+        stream.extend_from_slice(&[0u8; 16]);
+        let mut parser = VsiTagParser::new(&stream);
+        parser.read_tags(8, true, "Microscope ");
+
+        let m = &parser.pyramids[0].meta;
+        assert_eq!(m.default_exposure_time, Some(20000));
+        assert_eq!(m.other_exposure_times, vec![20000]);
+        assert_eq!(m.bit_depth, Some(8));
+        assert!(m.named_tags.contains(&(
+            "Microscope Exposure time (microseconds)".to_string(),
+            "20000".to_string()
+        )));
+    }
+
     #[cfg(feature = "gpl")]
     #[test]
     fn vsi_captures_fill_color_and_calibration_summary() {
@@ -28230,6 +28819,20 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         assert_eq!(image.planes[1].exposure_time, Some(0.125));
         assert_eq!(image.planes[2].position_z, Some(30.5));
         assert_eq!(image.planes[7].delta_t, Some(0.07));
+        // tValues index = positionToRaster({sizeT,sizeZ,sizeC}, {t,z,c}) =
+        // t + sizeT*(z + sizeZ*c) (CellSensReader initFile), not the plane
+        // index: plane 1 is (z0,c1,t0) -> tValues[4]; plane 4 is (z0,c0,t1) ->
+        // tValues[1]. Verified against 9.0.0 on metadataTest_01.vsi.
+        assert_eq!(
+            (image.planes[1].the_z, image.planes[1].the_c, image.planes[1].the_t),
+            (0, 1, 0)
+        );
+        assert_eq!(image.planes[1].delta_t, Some(0.04));
+        assert_eq!(
+            (image.planes[4].the_z, image.planes[4].the_c, image.planes[4].the_t),
+            (0, 0, 1)
+        );
+        assert_eq!(image.planes[4].delta_t, Some(0.01));
     }
 
     /// Prefix-gated VALUE metadata: the same VALUE tag is disambiguated entirely
@@ -28485,6 +29088,74 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         assert!(
             matches!(err, BioFormatsError::Format(message) if message.contains("outside image bounds"))
         );
+
+        let _ = std::fs::remove_file(&spc_path);
+        let _ = std::fs::remove_file(&set_path);
+    }
+
+    /// Photon word in channel 0 with ADC = 4095 (microTime 0 -> timebin 0).
+    #[cfg(feature = "gpl")]
+    fn spc_photon_bin0() -> [u8; 4] {
+        spc_word(0, 0x00, 0xFF, 0x0F)
+    }
+
+    /// Frame histograms must not leak into each other when switching frames:
+    /// the result equals what Java returns from a fresh reader (see the
+    /// DELIBERATE DIFFERENCE note in `open_bytes_region`; Java accumulates).
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn spc_frame_reload_does_not_accumulate_previous_frames() {
+        let mut data = vec![0u8, 0u8, 0u8, 0x08u8];
+        let words: Vec<[u8; 4]> = vec![
+            spc_frame(),       // frameClock[0]
+            spc_line(),        // endOfFrame[0], frame 0 line 0
+            spc_photon_bin0(), // frame 0 (0,0)
+            spc_pixel(),
+            spc_pixel(),
+            spc_line(), // line 1
+            spc_pixel(),
+            spc_pixel(),
+            spc_frame(), // frameClock[1], nLines = 2
+            spc_line(),  // endOfFrame[1], nPixels = 2, frame 1 line 0
+            spc_pixel(),
+            spc_pixel(),
+            spc_line(), // line 1
+            spc_pixel(),
+            spc_photon_bin0(), // frame 1 (1,1)
+            spc_pixel(),
+            spc_frame(), // frameClock[2]
+            spc_line(),  // endOfFrame[2]
+            spc_pixel(),
+            spc_pixel(),
+            spc_line(),
+            spc_pixel(),
+            spc_pixel(),
+            spc_frame(), // frameClock[3]
+            spc_line(),  // endOfFrame[3] -> nFrames = 2
+        ];
+        for w in words {
+            data.extend_from_slice(&w);
+        }
+        let base = unique_spc_base();
+        let spc_path = base.with_extension("spc");
+        let set_path = base.with_extension("set");
+        File::create(&spc_path).unwrap().write_all(&data).unwrap();
+        File::create(&set_path)
+            .unwrap()
+            .write_all(&build_set_file())
+            .unwrap();
+
+        let mut reader = SpcReader::new();
+        reader.set_id(&spc_path).unwrap();
+        assert_eq!(reader.n_frames, 2);
+        assert_eq!(reader.metadata().image_count, 128);
+
+        let frame0 = vec![1u8, 0, 0, 0, 0, 0, 0, 0];
+        let frame1 = vec![0u8, 0, 0, 0, 0, 0, 1, 0];
+        assert_eq!(reader.open_bytes(0).unwrap(), frame0);
+        // Java (accumulating) would return frame0 + frame1 here.
+        assert_eq!(reader.open_bytes(64).unwrap(), frame1);
+        assert_eq!(reader.open_bytes(0).unwrap(), frame0);
 
         let _ = std::fs::remove_file(&spc_path);
         let _ = std::fs::remove_file(&set_path);

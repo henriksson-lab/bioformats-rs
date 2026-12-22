@@ -1056,10 +1056,25 @@ impl VectraReader {
                 if core_index >= ome_image_count {
                     break;
                 }
-                if let Some(name) = self.inner.ifd(channel).and_then(qptiff_channel_name) {
+                let channel_metadata = self.inner.ifd(channel).and_then(qptiff_channel_metadata);
+                if let Some((Some(name), _, _, _)) = &channel_metadata {
                     meta.series_metadata.insert(
                         format!("channel.{channel}.name"),
-                        MetadataValue::String(name),
+                        MetadataValue::String(name.clone()),
+                    );
+                }
+                if let Some((_, _, Some(color), _)) = &channel_metadata {
+                    meta.series_metadata.insert(
+                        format!("channel.{channel}.color"),
+                        MetadataValue::Int(i64::from(*color)),
+                    );
+                }
+                // store.setPlaneExposureTime(exposure, 0, c): image 0 only.
+                if let Some((_, Some(exposure), _, _)) = channel_metadata.filter(|_| core_index == 0)
+                {
+                    meta.series_metadata.insert(
+                        format!("channel.{channel}.exposure_time"),
+                        MetadataValue::Float(exposure),
                     );
                 }
             }
@@ -1155,12 +1170,19 @@ fn qptiff_xml_text(xml: &str, tag: &str) -> Option<String> {
 }
 
 #[cfg(feature = "gpl")]
-fn qptiff_channel_name(ifd: &crate::tiff::ifd::Ifd) -> Option<String> {
+#[allow(clippy::type_complexity)]
+fn qptiff_channel_metadata(
+    ifd: &crate::tiff::ifd::Ifd,
+) -> Option<(Option<String>, Option<f64>, Option<i32>, Option<String>)> {
     use quick_xml::events::Event;
     // VectraReader.initMetadataStore walks only the direct children of the
     // description root (root.getChildNodes()); a <Name> nested inside
     // <ScanProfile> is not a channel name. The last "Name"/"Biomarker"
-    // child wins, and Biomarker is preferred when non-empty.
+    // child wins, and Biomarker is preferred when non-empty. A direct
+    // <ExposureTime> child is the plane exposure in microseconds
+    // (new Time(DataTools.parseDouble(value), UNITS.MICROSECOND)), <Color>
+    // "r,g,b" the channel colour (new Color(r, g, b, 255)) and <Objective>
+    // the objective model (used for channel 0 only).
     let xml = ifd
         .get(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
         .and_then(|value| value.as_str())?
@@ -1168,17 +1190,23 @@ fn qptiff_channel_name(ifd: &crate::tiff::ifd::Ifd) -> Option<String> {
         .replace("utf-16", "utf-8");
     let mut reader = quick_xml::Reader::from_str(&xml);
     let mut depth = 0usize;
-    let mut current: Option<(bool, String)> = None;
+    let mut current: Option<(u8, String)> = None;
     let mut stored_channel_name: Option<String> = None;
     let mut biomarker: Option<String> = None;
+    let mut exposure: Option<f64> = None;
+    let mut color: Option<i32> = None;
+    let mut objective: Option<String> = None;
     loop {
         match reader.read_event().ok()? {
             Event::Start(e) => {
                 depth += 1;
                 if depth == 2 {
                     current = match e.local_name().as_ref() {
-                        b"Name" => Some((false, String::new())),
-                        b"Biomarker" => Some((true, String::new())),
+                        b"Name" => Some((0u8, String::new())),
+                        b"Biomarker" => Some((1, String::new())),
+                        b"ExposureTime" => Some((2, String::new())),
+                        b"Color" => Some((3, String::new())),
+                        b"Objective" => Some((4, String::new())),
                         _ => None,
                     };
                 }
@@ -1191,8 +1219,21 @@ fn qptiff_channel_name(ifd: &crate::tiff::ifd::Ifd) -> Option<String> {
             Event::End(_) => {
                 if depth == 2 {
                     match current.take() {
-                        Some((true, value)) => biomarker = Some(value),
-                        Some((false, value)) => stored_channel_name = Some(value),
+                        Some((1, value)) => biomarker = Some(value),
+                        Some((0, value)) => stored_channel_name = Some(value),
+                        // DataTools.parseDouble(value)
+                        Some((2, value)) => exposure = value.trim().parse::<f64>().ok(),
+                        Some((3, value)) => {
+                            let components: Vec<&str> = value.split(',').collect();
+                            let component =
+                                |i: usize| components.get(i).and_then(|v| v.parse::<u8>().ok());
+                            if let (Some(r), Some(g), Some(b)) =
+                                (component(0), component(1), component(2))
+                            {
+                                color = Some(i32::from_be_bytes([r, g, b, 255]));
+                            }
+                        }
+                        Some((_, value)) => objective = Some(value),
                         None => {}
                     }
                 }
@@ -1217,9 +1258,10 @@ fn qptiff_channel_name(ifd: &crate::tiff::ifd::Ifd) -> Option<String> {
             _ => {}
         }
     }
-    biomarker
+    let name = biomarker
         .filter(|value| !value.is_empty())
-        .or(stored_channel_name.filter(|value| !value.is_empty()))
+        .or(stored_channel_name.filter(|value| !value.is_empty()));
+    Some((name, exposure, color, objective))
 }
 
 #[cfg(feature = "gpl")]
@@ -1262,8 +1304,9 @@ mod qptiff_tests {
         let mut software = b"PerkinElmer-QPI".to_vec();
         software.push(0);
         let descriptions: Vec<Vec<u8>> = [
-            "<Root><Biomarker>C0</Biomarker></Root>",
-            "<Root><Biomarker>C1</Biomarker></Root>",
+            "<Root><Biomarker>C0</Biomarker><ExposureTime>1592</ExposureTime>\
+             <Color>0,0,255</Color><Objective>20x</Objective></Root>",
+            "<Root><Biomarker>C1</Biomarker><ExposureTime>0</ExposureTime></Root>",
         ]
             .into_iter()
             .map(|s| {
@@ -1273,12 +1316,14 @@ mod qptiff_tests {
             })
             .collect();
 
+        let date_time = b"2017:10:05 09:23:03\0".to_vec();
         let ifd_count = 5usize;
-        let entries = 18u32;
+        let entries = 19u32;
         let ifd_size = 2 + entries * 12 + 4;
         let ifd_offsets: Vec<u32> = (0..ifd_count).map(|i| 8 + i as u32 * ifd_size).collect();
         let software_offset = ifd_offsets[ifd_count - 1] + ifd_size;
-        let desc0_offset = software_offset + software.len() as u32;
+        let date_time_offset = software_offset + software.len() as u32;
+        let desc0_offset = date_time_offset + date_time.len() as u32;
         let desc1_offset = desc0_offset + descriptions[0].len() as u32;
         let pixel0 = desc1_offset + descriptions[1].len() as u32;
         let pixel1 = pixel0 + 4;
@@ -1361,6 +1406,7 @@ mod qptiff_tests {
                 if i == 0 { software.len() as u32 } else { 1 },
                 if i == 0 { software_offset } else { 0 },
             );
+            push_entry(&mut bytes, 306, 2, date_time.len() as u32, date_time_offset);
             let next = if i + 1 < ifd_count {
                 ifd_offsets[i + 1]
             } else {
@@ -1369,6 +1415,7 @@ mod qptiff_tests {
             bytes.extend_from_slice(&next.to_le_bytes());
         }
         bytes.extend_from_slice(&software);
+        bytes.extend_from_slice(&date_time);
         bytes.extend_from_slice(&descriptions[0]);
         bytes.extend_from_slice(&descriptions[1]);
         bytes.extend_from_slice(&[10, 11, 12, 13]);
@@ -1396,7 +1443,7 @@ mod qptiff_tests {
         );
         let ifd = Ifd { entries };
 
-        assert_eq!(qptiff_channel_name(&ifd).as_deref(), Some("CD3"));
+        assert_eq!(qptiff_channel_metadata(&ifd).unwrap().0.as_deref(), Some("CD3"));
     }
 
     #[test]
@@ -1408,7 +1455,7 @@ mod qptiff_tests {
         );
         let ifd = Ifd { entries };
 
-        assert_eq!(qptiff_channel_name(&ifd).as_deref(), Some("Opal 520"));
+        assert_eq!(qptiff_channel_metadata(&ifd).unwrap().0.as_deref(), Some("Opal 520"));
     }
 
     /// Java reads only the root's direct children: the brightfield <Name>
@@ -1427,7 +1474,7 @@ mod qptiff_tests {
         );
         let ifd = Ifd { entries };
 
-        assert_eq!(qptiff_channel_name(&ifd), None);
+        assert_eq!(qptiff_channel_metadata(&ifd).unwrap().0, None);
     }
 
     #[test]
@@ -1519,6 +1566,23 @@ mod qptiff_tests {
             assert_eq!(plane.position_x_unit.as_deref(), Some("µm"));
             assert_eq!(plane.position_y_unit.as_deref(), Some("µm"));
         }
+        // VectraReader.initMetadataStore: <ExposureTime> microseconds per
+        // channel on image 0 (Java writes ExposureTime="0.0" for a 0 value);
+        // BaseTiffReader: DateTime -> AcquisitionDate (oracle on
+        // LuCa-7color_Scan1.qptiff: 2017-10-05T09:23:03, 1592.0 µs).
+        assert_eq!(image.planes[0].exposure_time, Some(1592.0 / 1_000_000.0));
+        assert_eq!(image.planes[1].exposure_time, Some(0.0));
+        assert_eq!(image.acquisition_date.as_deref(), Some("2017-10-05T09:23:03"));
+        assert_eq!(ome.images[1].planes[0].exposure_time, None);
+        assert_eq!(ome.images[1].acquisition_date, None);
+        // <Color>0,0,255</Color> -> new Color(0, 0, 255, 255) = 65535 (oracle:
+        // LuCa-7color channel 0 Color="65535"); <Objective>20x</Objective> of
+        // channel 0 -> Objective Model / NominalMagnification.
+        assert_eq!(image.channels[0].color, Some(65535));
+        assert_eq!(image.channels[1].color, None);
+        let objective = &ome.instruments[0].objectives[0];
+        assert_eq!(objective.model.as_deref(), Some("20x"));
+        assert_eq!(objective.nominal_magnification, Some(20.0));
 
         let _ = std::fs::remove_file(path);
     }
@@ -2237,6 +2301,16 @@ impl FormatReader for VectraReader {
             return None;
         }
         let mut ome = OmeMetadata::default();
+        // VectraReader.initMetadataStore: <Objective> of channel 0 is the
+        // objective model; its magnification is parsed from e.g. "20x".
+        let objective_model = self
+            .inner
+            .ifd(0)
+            .and_then(qptiff_channel_metadata)
+            .and_then(|(_, _, _, objective)| objective);
+        let nominal_magnification = objective_model
+            .as_deref()
+            .and_then(|v| v.to_lowercase().replace('x', "").trim().parse::<f64>().ok());
         ome.instruments.push(OmeInstrument {
             id: Some(create_lsid("Instrument", &[0])),
             detectors: vec![OmeDetector {
@@ -2245,6 +2319,8 @@ impl FormatReader for VectraReader {
             }],
             objectives: vec![OmeObjective {
                 id: Some(create_lsid("Objective", &[0, 0])),
+                model: objective_model,
+                nominal_magnification,
                 ..Default::default()
             }],
             ..Default::default()
@@ -2268,12 +2344,29 @@ impl FormatReader for VectraReader {
                 }
                 image.instrument_ref = Some(0);
                 image.objective_ref = Some(0);
+                // BaseTiffReader.initMetadataStore (super): getImageCreationDate()
+                // formatted with DATE_FORMATS becomes image 0's AcquisitionDate.
+                if image_index == 0 {
+                    image.acquisition_date = self.inner.get_image_creation_date().and_then(|date| {
+                        crate::common::date_tools::format_date_formats(
+                            date,
+                            &crate::tiff::DATE_FORMATS,
+                            Some("."),
+                        )
+                    });
+                }
                 for (channel_index, channel) in image.channels.iter_mut().enumerate() {
                     if let Some(MetadataValue::String(name)) = meta
                         .series_metadata
                         .get(&format!("channel.{channel_index}.name"))
                     {
                         channel.name = Some(name.clone());
+                    }
+                    if let Some(MetadataValue::Int(color)) = meta
+                        .series_metadata
+                        .get(&format!("channel.{channel_index}.color"))
+                    {
+                        channel.color = Some(*color as i32);
                     }
                     channel.detector_ref = Some(create_lsid("Detector", &[0, 0]));
                 }
@@ -2292,6 +2385,14 @@ impl FormatReader for VectraReader {
                     _ => None,
                 };
                 for plane in &mut image.planes {
+                    // VectraReader.initMetadataStore: ExposureTime (µs) is
+                    // stored for image 0 only; OmePlane keeps seconds.
+                    if let Some(MetadataValue::Float(exposure)) = meta
+                        .series_metadata
+                        .get(&format!("channel.{}.exposure_time", plane.the_c))
+                    {
+                        plane.exposure_time = Some(*exposure / 1_000_000.0);
+                    }
                     plane.position_x = position("PlanePositionX");
                     plane.position_y = position("PlanePositionY");
                     // VectraReader: FormatTools.getPhysicalSizeX/Y(position), i.e. UNITS.MICROMETER
@@ -9050,6 +9151,7 @@ impl FormatReader for CellomicsReader {
                             image_ref: Some(series_index),
                             position_x: None,
                             position_y: None,
+                            ..Default::default()
                         });
                     }
                 }
@@ -10141,6 +10243,7 @@ impl CV7000Reader {
                         image_ref: Some(next_image),
                         position_x: None,
                         position_y: None,
+                        ..Default::default()
                     };
                     let name = format!(
                         "Well {}{}, Field {}",

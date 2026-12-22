@@ -2733,7 +2733,7 @@ mod tests {
         assert!(xml.contains(r#"<ObjectiveSettings ID="Objective:0:0" RefractiveIndex="1.515"/>"#));
         assert!(xml.contains(r#"<DetectorSettings ID="Detector:0:0"/>"#));
         assert!(xml.contains(
-            r#"<Plane TheZ="0" TheC="0" TheT="0" DeltaT="0" ExposureTime="0.25" PositionX="123.25" PositionXUnit="reference frame" PositionY="-45.5" PositionYUnit="reference frame"/>"#
+            r#"<Plane TheZ="0" TheC="0" TheT="0" DeltaT="0" DeltaTUnit="s" ExposureTime="0.25" ExposureTimeUnit="s" PositionX="123.25" PositionXUnit="reference frame" PositionY="-45.5" PositionYUnit="reference frame"/>"#
         ));
         assert!(xml.contains(r#"<EmissionFilterRef ID="Filter:0:0"/>"#));
         let original_metadata = ome

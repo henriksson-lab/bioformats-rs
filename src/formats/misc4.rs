@@ -2000,6 +2000,7 @@ impl FormatReader for JdceReader {
                     image_ref: Some(image_index),
                     position_x: first_plane.and_then(|p| p.position_x),
                     position_y: first_plane.and_then(|p| p.position_y),
+                    ..Default::default()
                 });
             }
         }
@@ -2335,7 +2336,7 @@ impl JpxReader {
         for y in 0..h {
             for x in 0..w {
                 for component in components.iter().take(nc) {
-                    let value = component.data[y * w + x];
+                    let value = component.data.get(y * w + x).unwrap_or(0) as i32;
                     append_jpx_sample(&mut pixels, value, bytes_per_sample, signed);
                 }
             }

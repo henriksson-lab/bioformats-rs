@@ -918,3 +918,165 @@ fn public_ome_leica_xlef_fixture_opens_when_downloaded() {
         path.display()
     );
 }
+
+/// MetadataTools.populatePixels sets Plane TheZ/TheC/TheT from
+/// getZCTCoords(i); XLEF planes were all emitted as (0,0,0).
+#[test]
+fn xlef_ome_planes_carry_java_zct_coords() {
+    let xlef = temp_path("plane_zct_project.xlef");
+    let lms = xlef.with_extension("lms");
+    let raw = xlef.with_file_name("plane_zct.raw");
+    std::fs::write(&raw, vec![0u8; 32]).unwrap();
+    std::fs::write(
+        &lms,
+        r#"<LMSDataContainerHeader><Element Name="plane zct"><Data><Image Name="raw scan">
+<ImageDescription>
+<Channels>
+<ChannelDescription Name="C0" Resolution="8" BytesInc="0"/>
+<ChannelDescription Name="C1" Resolution="8" BytesInc="16"/>
+</Channels>
+<Dimensions>
+<DimensionDescription DimID="1" NumberOfElements="2" BytesInc="1"/>
+<DimensionDescription DimID="2" NumberOfElements="2" BytesInc="4"/>
+<DimensionDescription DimID="3" NumberOfElements="2" BytesInc="8"/>
+<DimensionDescription DimID="5" NumberOfElements="2" BytesInc="16"/>
+</Dimensions>
+<Storage FileName="plane_zct.raw"/>
+</ImageDescription>
+</Image></Data></Element></LMSDataContainerHeader>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &xlef,
+        format!(
+            r#"<XLEF><Image File="{}"/></XLEF>"#,
+            lms.file_name().unwrap().to_string_lossy()
+        ),
+    )
+    .unwrap();
+
+    let mut reader = XlefReader::new();
+    reader.set_id(&xlef).unwrap();
+    let meta = reader.metadata().clone();
+    let ome = reader.ome_metadata().expect("XLEF OME metadata");
+    let planes = &ome.images[0].planes;
+    assert_eq!(planes.len(), meta.image_count as usize);
+    let zct: Vec<(u32, u32, u32)> = planes.iter().map(|p| (p.the_z, p.the_c, p.the_t)).collect();
+    let expected: Vec<(u32, u32, u32)> = (0..meta.image_count)
+        .map(|i| {
+            let (z, c) = match meta.dimension_order {
+                bioformats::DimensionOrder::XYCZT => (i / 2, i % 2),
+                _ => (i % 2, i / 2),
+            };
+            (z, c, 0)
+        })
+        .collect();
+    assert_eq!(zct, expected);
+    assert!(zct.iter().any(|&(z, _, _)| z == 1));
+    assert!(zct.iter().any(|&(_, c, _)| c == 1));
+
+    let _ = std::fs::remove_file(xlef);
+    let _ = std::fs::remove_file(lms);
+    let _ = std::fs::remove_file(raw);
+}
+
+/// Oracle (Bio-Formats 9.0.0 ImageInfo -omexml) on the public U2OS XLEF-LOF
+/// sample: XYCZT, Z=8 C=6 T=1, planes enumerate C fastest then Z.
+#[test]
+fn public_u2os_xlef_planes_match_java_zct() {
+    let root = std::env::var_os("BIOFORMATS_RS_EXTERNAL_FIXTURES")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("external-fixtures/data"));
+    let path = root.join(
+        "leica-xlef/downloads.openmicroscopy.org/2020_06_23_sample%203%20U2OS/XLEF-LOF%202020_06_23_sample%203%20U2OS/XLEF-LOF%202020_06_23_sample%203%20U2OS.xlef",
+    );
+    if !path.exists() {
+        eprintln!("skipping missing public Leica-XLEF fixture {}", path.display());
+        return;
+    }
+    let reader = ImageReader::open(&path).unwrap();
+    let ome = reader.ome_metadata().expect("XLEF OME metadata");
+    let planes = &ome.images[0].planes;
+    assert_eq!(planes.len(), 48);
+    for (i, plane) in planes.iter().enumerate() {
+        let i = i as u32;
+        assert_eq!((plane.the_z, plane.the_c, plane.the_t), (i / 6, i % 6, 0), "plane {i}");
+    }
+}
+
+fn ome_images_xlef(rel: &str) -> Option<bioformats::OmeMetadata> {
+    let path = PathBuf::from("/big/henriksson/ome_images/Leica-XLEF").join(rel);
+    if !path.exists() {
+        eprintln!("skipping missing Leica-XLEF sample {}", path.display());
+        return None;
+    }
+    let reader = ImageReader::open(&path).unwrap();
+    reader.ome_metadata()
+}
+
+/// Oracle (Bio-Formats 9.0.0): MetadataStoreInitializer reads
+/// fieldPosX/fieldPosY from the reader-wide MetadataTempBuffer by global
+/// series index, so Series009 (series 2) takes the stage position appended by
+/// image 1 and Series003_Crop001 (series 4) the one appended by image 2.
+#[test]
+fn xlef_shared_field_position_list_matches_java() {
+    let Some(ome) = ome_images_xlef("tau_selection/XLEF-LOF tau_selection/tau_selection.xlef")
+    else {
+        return;
+    };
+    let expect = [
+        (2usize, 0.03934657653423, -0.05200105247701),
+        (3, -0.03934657653423, -0.05200105247701),
+        (4, -0.04401561222962, -0.06557308654375),
+    ];
+    for (image, x, y) in expect {
+        let plane = &ome.images[image].planes[0];
+        assert!((plane.position_x.unwrap() - x).abs() < 1e-12, "image {image} x");
+        assert!((plane.position_y.unwrap() - y).abs() < 1e-12, "image {image} y");
+        assert_eq!(plane.position_x_unit.as_deref(), Some("m"));
+    }
+}
+
+/// Oracle: initFilterModels trims every cut-in when filterModels is empty
+/// (cutIns.size() >= 0 * 2), so initDetectorModels' emission filter refs
+/// start at Filter:0:0 and match the instrument's filters.
+#[test]
+fn xlef_emission_filter_refs_with_empty_filter_models_match_java() {
+    let Some(ome) = ome_images_xlef(
+        "Lysosomes actin in motion/XLEF-LOF Lysosomes_actin_in_motion/Lysosomes_actin_in_motion.xlef",
+    ) else {
+        return;
+    };
+    let refs: Vec<Vec<String>> = ome.images[0]
+        .light_paths
+        .iter()
+        .map(|lp| lp.emission_filter_ids.clone())
+        .collect();
+    assert_eq!(refs, vec![vec!["Filter:0:0".to_string()], vec!["Filter:0:1".to_string()]]);
+    let filters: Vec<_> = ome.instruments[0].filters.iter().map(|f| f.id.clone().unwrap()).collect();
+    assert_eq!(filters, vec!["Filter:0:0", "Filter:0:1"]);
+}
+
+/// Oracle: "channel coloring is implicit if the image is stored as RGB" —
+/// Java sets no Channel Color on RGB series.
+#[test]
+fn xlef_rgb_series_have_no_channel_color_like_java() {
+    let Some(ome) = ome_images_xlef("format test/format test JPEG/format-test jpeg.xlef") else {
+        return;
+    };
+    assert!(ome.images[0].channels.iter().all(|c| c.color.is_none()));
+}
+
+/// Oracle: an empty `<TimeStampList NumberOfTimeStamps="0"/>` still yields
+/// timestamps[0] (Java "".split(" ") is [""]), so plane 0 has DeltaT 0.
+#[test]
+fn xlef_empty_timestamp_list_gives_zero_delta_t_like_java() {
+    let Some(ome) = ome_images_xlef(
+        "2020_06_23_sample 3 U2OS/XLEF-LOF 2020_06_23_sample 3 U2OS/XLEF-LOF 2020_06_23_sample 3 U2OS.xlef",
+    ) else {
+        return;
+    };
+    for image in 3..=5 {
+        assert_eq!(ome.images[image].planes[0].delta_t, Some(0.0), "image {image}");
+    }
+}

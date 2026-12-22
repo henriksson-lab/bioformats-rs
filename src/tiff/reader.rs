@@ -1013,7 +1013,7 @@ impl TiffReader {
     /// `ifds.get(0)` (the first main IFD that is not a NewSubfileType == 1
     /// thumbnail). Java returns element 0 of a multi-string value; Rust's ASCII
     /// view joins segments with '\n'.
-    fn get_image_creation_date(&self) -> Option<&str> {
+    pub(crate) fn get_image_creation_date(&self) -> Option<&str> {
         self.first_ifd()?
             .get_str(tag::DATE_TIME)?
             .split('\n')
@@ -9132,8 +9132,8 @@ mod tests {
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
         assert_eq!(image.acquisition_date.as_deref(), Some("2019-03-04T05:06:07"));
-        // Java: "hello world; "; the shared OmeMetadata builder trims values.
-        assert_eq!(image.description.as_deref(), Some("hello world;"));
+        // Java: "hello world; " (setImageDescription stores it verbatim).
+        assert_eq!(image.description.as_deref(), Some("hello world; "));
         let experimenter = &ome.experimenters[0];
         assert_eq!(experimenter.first_name.as_deref(), Some("Jane"));
         assert_eq!(experimenter.last_name.as_deref(), Some("Q Doe"));
@@ -9150,8 +9150,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for (name, comment, expected) in [
             ("single.tif", "just one line", Some("just one line")),
-            // Java: "line one; line two; " (OmeMetadata trims the trailing space).
-            ("ini.tif", "[Section]\na=1\nline one\nline two\n", Some("line one; line two;")),
+            // Java: "line one; line two; " (stored verbatim).
+            ("ini.tif", "[Section]\na=1\nline one\nline two\n", Some("line one; line two; ")),
         ] {
             let path = dir.path().join(name);
             fs::write(&path, tiny_tiff_with_ascii_tags(&[(tag::IMAGE_DESCRIPTION, comment)]))

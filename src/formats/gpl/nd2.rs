@@ -7180,8 +7180,13 @@ impl FormatReader for Nd2Reader {
                 if let Some(&value) = gain.get(index) {
                     channel.detector_settings_gain = Some(value);
                 }
-                // handler.getSpeeds() -> DetectorSettings ReadOutRate: the OME
-                // model here has no ReadOutRate field yet.
+                // store.setDetectorSettingsReadOutRate(new Frequency(
+                //     speed.get(index), UNITS.HERTZ), i, c): the "Readout Speed"
+                // number with its text unit stripped, stored as hertz.
+                if let Some(&Some(value)) = handler.speed.get(index) {
+                    channel.detector_settings_read_out_rate = Some(value);
+                    channel.detector_settings_read_out_rate_unit = Some("Hz".to_string());
+                }
                 channel.detector_ref = Some(detector_id.clone());
             }
             if let Some(&Some(temp)) = temperature.get(i * size_c) {
@@ -8183,6 +8188,8 @@ mod tests {
         handler.modality = vec!["Widefield Fluorescence".into()];
         handler.binning = vec!["2x2".into()];
         handler.temperature = vec![Some(-30.3)];
+        // "Readout Speed: 10 MHz" -> speed 10, stored as 10 Hz by Java.
+        handler.speed = vec![Some(10.0)];
         let mut backup = Nd2Handler::new(true);
         backup.exposure_time = vec![0.0035, 0.0035];
         reader.handler = Some(handler);
@@ -8197,9 +8204,14 @@ mod tests {
         assert_eq!(ch0.detector_settings_binning.as_deref(), Some("2x2"));
         assert_eq!(ch0.detector_settings_gain, Some(-1.0));
         assert_eq!(ch0.detector_settings_voltage, Some(0.0));
+        assert_eq!(ch0.detector_settings_read_out_rate, Some(10.0));
+        assert_eq!(ch0.detector_settings_read_out_rate_unit.as_deref(), Some("Hz"));
         let ch1 = &image.channels[1];
         assert_eq!(ch1.acquisition_mode, None);
         assert_eq!(ch1.detector_settings_voltage, None);
+        assert_eq!(ch1.detector_settings_read_out_rate, None);
+        let xml = ome.to_ome_xml(&reader.meta[0]);
+        assert!(xml.contains(r#"ReadOutRate="10" ReadOutRateUnit="Hz""#), "{xml}");
         let instrument = &ome.instruments[0];
         assert_eq!(
             instrument.detectors[0].model.as_deref(),

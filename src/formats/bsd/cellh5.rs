@@ -1244,6 +1244,7 @@ impl FormatReader for CellH5Reader {
                     image_ref: Some(0),
                     position_x: None,
                     position_y: None,
+                    ..Default::default()
                 }],
             }],
             ..Default::default()
