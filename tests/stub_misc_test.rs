@@ -194,6 +194,104 @@ fn minc1_netcdf_keeps_java_big_endian_and_vertical_flip() {
     let _ = std::fs::remove_file(path);
 }
 
+fn nc_double_attr(out: &mut Vec<u8>, name: &str, value: f64) {
+    nc_name(out, name);
+    out.extend_from_slice(&6u32.to_be_bytes()); // NC_DOUBLE
+    out.extend_from_slice(&1u32.to_be_bytes());
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
+fn nc_text_attr(out: &mut Vec<u8>, name: &str, value: &str) {
+    nc_name(out, name);
+    out.extend_from_slice(&2u32.to_be_bytes()); // NC_CHAR
+    out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+    out.extend_from_slice(value.as_bytes());
+    while out.len() % 4 != 0 {
+        out.push(0);
+    }
+}
+
+#[test]
+fn minc1_netcdf_physical_sizes_and_plane_positions_follow_java_axis_attributes() {
+    // Java MINCReader (non-MINC2): getStepSize/getStart on /xspace, /yspace,
+    // /zspace; PlanePositionZ = zstart + z * |zstep|.
+    let mut out = Vec::new();
+    out.extend_from_slice(b"CDF\x01");
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&10u32.to_be_bytes());
+    out.extend_from_slice(&3u32.to_be_bytes());
+    nc_name(&mut out, "zspace");
+    out.extend_from_slice(&2u32.to_be_bytes());
+    nc_name(&mut out, "yspace");
+    out.extend_from_slice(&1u32.to_be_bytes());
+    nc_name(&mut out, "xspace");
+    out.extend_from_slice(&2u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+
+    out.extend_from_slice(&11u32.to_be_bytes()); // NC_VARIABLE
+    out.extend_from_slice(&3u32.to_be_bytes());
+    let mut begins = Vec::new();
+    for (name, step, start) in [("xspace", 0.5, 1.5), ("zspace", -2.0, -10.0)] {
+        nc_name(&mut out, name);
+        out.extend_from_slice(&0u32.to_be_bytes()); // scalar
+        out.extend_from_slice(&12u32.to_be_bytes());
+        out.extend_from_slice(&3u32.to_be_bytes());
+        nc_double_attr(&mut out, "step", step);
+        nc_double_attr(&mut out, "start", start);
+        nc_text_attr(&mut out, "units", "mm");
+        out.extend_from_slice(&6u32.to_be_bytes()); // NC_DOUBLE
+        out.extend_from_slice(&8u32.to_be_bytes());
+        begins.push(out.len());
+        out.extend_from_slice(&0u32.to_be_bytes());
+    }
+    nc_name(&mut out, "image");
+    out.extend_from_slice(&3u32.to_be_bytes());
+    for dim in [0u32, 1, 2] {
+        out.extend_from_slice(&dim.to_be_bytes());
+    }
+    out.extend_from_slice(&12u32.to_be_bytes());
+    out.extend_from_slice(&1u32.to_be_bytes());
+    nc_text_attr(&mut out, "signtype", "unsigned");
+    out.extend_from_slice(&3u32.to_be_bytes()); // NC_SHORT
+    out.extend_from_slice(&8u32.to_be_bytes());
+    begins.push(out.len());
+    out.extend_from_slice(&0u32.to_be_bytes());
+
+    for (i, begin_pos) in begins.iter().enumerate() {
+        let begin = out.len() as u32;
+        out[*begin_pos..*begin_pos + 4].copy_from_slice(&begin.to_be_bytes());
+        if i < 2 {
+            out.extend_from_slice(&0f64.to_be_bytes());
+        } else {
+            for value in [1u16, 2, 3, 4] {
+                out.extend_from_slice(&value.to_be_bytes());
+            }
+        }
+    }
+    let path = write_temp("minc1_axes.mnc", &out);
+
+    let mut reader = MincReader::new();
+    reader.set_id(&path).unwrap();
+    assert_eq!(reader.metadata().size_z, 2);
+    let ome = reader.ome_metadata().unwrap();
+    let image = &ome.images[0];
+    // 0.5 mm -> 500 um; |-2 mm| -> 2000 um; no yspace variable.
+    assert_eq!(image.physical_size_x, Some(500.0));
+    assert_eq!(image.physical_size_y, None);
+    assert_eq!(image.physical_size_z, Some(2000.0));
+    assert_eq!(image.planes.len(), 2);
+    assert_eq!(image.planes[0].position_x, Some(1.5));
+    assert_eq!(image.planes[0].position_x_unit.as_deref(), Some("mm"));
+    assert_eq!(image.planes[0].position_y, None);
+    assert_eq!(image.planes[0].position_z, Some(-10.0));
+    assert_eq!(image.planes[1].position_z, Some(-8.0));
+    assert_eq!(image.planes[1].the_z, 1);
+    assert_eq!(reader.open_bytes(1).unwrap(), vec![0, 3, 0, 4]);
+
+    let _ = std::fs::remove_file(path);
+}
+
 // --- MNG -------------------------------------------------------------------
 
 #[test]
@@ -359,6 +457,33 @@ fn build_openlab_v2_named_planes(names: &[&str]) -> Vec<u8> {
         write_openlab_v2_plane_tag(&mut data, tag_offset, next_tag, 3, name, 1, 1);
     }
     data
+}
+
+#[test]
+fn openlab_v2_ome_metadata_lists_every_series_like_java_store() {
+    // Two planes with different dimensions -> two series. Java populates one
+    // MetadataStore with an Image per series, regardless of the current one.
+    let tag_stride = 360usize;
+    let mut data = vec![0u8; 24 + 2 * tag_stride + 128];
+    data[0..8].copy_from_slice(&[0x00, 0x00, 0xff, 0xff, 0x69, 0x6d, 0x70, 0x72]);
+    data[8..12].copy_from_slice(&2i32.to_be_bytes());
+    data[12..14].copy_from_slice(&2i16.to_be_bytes());
+    data[16..20].copy_from_slice(&24i32.to_be_bytes());
+    write_openlab_v2_plane_tag(&mut data, 24, (24 + tag_stride) as i32, 3, "", 1, 1);
+    write_openlab_v2_plane_tag(&mut data, 24 + tag_stride, 100_000, 3, "", 2, 1);
+    let path = write_temp("openlab_two_series.liff", &data);
+
+    let mut reader = OpenlabReader::new();
+    reader.set_id(&path).unwrap();
+    assert_eq!(reader.series_count(), 2);
+    for series in 0..2 {
+        reader.set_series(series).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 2, "current series {series}");
+        let pixels = |i: usize| ome.images[i].pixels.as_ref().unwrap().size_x;
+        assert_eq!((pixels(0), pixels(1)), (1, 2));
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 fn build_openlab_v2_with_calibration(name: &str, xcal: f32, ycal: f32) -> Vec<u8> {

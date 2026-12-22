@@ -5,6 +5,7 @@
 //! module only decode documented/simple payload cases.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::common::codec::decompress_rpza;
@@ -299,6 +300,11 @@ pub struct QtReader {
     path: Option<PathBuf>,
     series: Vec<QuickTimeParsed>,
     current_series: usize,
+    /// Java QTReader.prevPlane / prevPixels: the last decoded sample of the
+    /// current series, so sequential delta-coded (RLE/Cinepak) reads only
+    /// decode one sample.
+    prev_plane: Option<(usize, usize)>,
+    prev_pixels: Option<Vec<u8>>,
 }
 
 impl QtReader {
@@ -307,6 +313,8 @@ impl QtReader {
             path: None,
             series: Vec::new(),
             current_series: 0,
+            prev_plane: None,
+            prev_pixels: None,
         }
     }
 }
@@ -356,8 +364,50 @@ impl FormatReader for QtReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let parsed = parse_quicktime(&data)?;
+        // Java QTReader.parse walks the atoms through a RandomAccessInputStream
+        // and only records the mdat position. Load the header atoms but never
+        // the (pixel-sized) mdat/free payloads.
+        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut data = Vec::new();
+        let mut pos = 0u64;
+        while pos + 8 <= file_len {
+            let mut header = [0u8; 16];
+            let header_len = (file_len - pos).min(16) as usize;
+            file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+            file.read_exact(&mut header[..header_len])
+                .map_err(BioFormatsError::Io)?;
+            let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
+            let size = match size32 {
+                0 => file_len - pos,
+                1 if header_len == 16 => u64::from_be_bytes([
+                    header[8], header[9], header[10], header[11], header[12], header[13],
+                    header[14], header[15],
+                ]),
+                _ => size32,
+            };
+            let kind = &header[4..8];
+            if size < 8 || pos.checked_add(size).is_none_or(|end| end > file_len) {
+                // Leave the malformed tail for scan_atoms to report.
+                let mut tail = Vec::new();
+                file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+                file.by_ref()
+                    .take(64)
+                    .read_to_end(&mut tail)
+                    .map_err(BioFormatsError::Io)?;
+                data.extend_from_slice(&tail);
+                break;
+            }
+            if !matches!(kind, b"mdat" | b"free" | b"skip" | b"wide") {
+                let start = data.len();
+                data.resize(start + size as usize, 0);
+                file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+                file.read_exact(&mut data[start..])
+                    .map_err(BioFormatsError::Io)?;
+            }
+            pos += size;
+        }
+        let parsed = parse_quicktime(&data, &mut file, file_len)?;
         self.path = Some(path.to_path_buf());
         self.series = parsed;
         self.current_series = 0;
@@ -368,6 +418,8 @@ impl FormatReader for QtReader {
         self.path = None;
         self.series.clear();
         self.current_series = 0;
+        self.prev_plane = None;
+        self.prev_pixels = None;
         Ok(())
     }
 
@@ -558,25 +610,85 @@ impl FormatReader for QtReader {
             .as_ref()
             .and_then(|order| order.get(index).copied())
             .unwrap_or(index);
-        let offset = series.sample_offsets[sample_index];
-        let sample_size = series.sample_sizes[sample_index] as usize;
-        let data = std::fs::read(self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?)
-            .map_err(BioFormatsError::Io)?;
-        let start = offset as usize;
-        let end = start
-            .checked_add(sample_size)
-            .ok_or_else(|| BioFormatsError::Format("QuickTime sample offset overflows".into()))?;
-        if end > data.len() {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "QuickTime sample {sample_index} extends past end of file"
-            )));
-        }
-        let sample = &data[start..end];
+        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        // Java: in.seek(pixelOffset + offset); in.read(pixs) -- one sample only.
+        let mut read_sample = |current: usize| -> Result<Vec<u8>> {
+            let offset = series.sample_offsets[current];
+            let size = series.sample_sizes[current] as u64;
+            let end = offset.checked_add(size).ok_or_else(|| {
+                BioFormatsError::Format("QuickTime sample offset overflows".into())
+            })?;
+            if end > file_len {
+                return Err(BioFormatsError::UnsupportedFormat(format!(
+                    "QuickTime sample {current} extends past end of file"
+                )));
+            }
+            let mut pixs = vec![0u8; size as usize];
+            file.seek(SeekFrom::Start(offset))
+                .map_err(BioFormatsError::Io)?;
+            file.read_exact(&mut pixs).map_err(BioFormatsError::Io)?;
+            Ok(pixs)
+        };
         let sample_codec = series
             .sample_codecs
             .get(sample_index)
             .copied()
             .unwrap_or(series.codec);
+        let delta_depth = match sample_codec {
+            QuickTimeCodec::AnimationRle { depth } | QuickTimeCodec::Cinepak { depth } => {
+                Some(depth)
+            }
+            _ => None,
+        };
+        if let Some(depth) = delta_depth {
+            // Delta-coded samples depend on the previous decoded sample. Java
+            // reuses prevPixels only when prevPlane == no - 1; decode forward
+            // from the cached sample (or from 0) so random access stays exact.
+            let series_index = self.current_series;
+            let (mut current, mut previous) = match (self.prev_plane, self.prev_pixels.take()) {
+                (Some((s, p)), Some(pixels)) if s == series_index && p <= sample_index => {
+                    (p, Some(pixels))
+                }
+                _ => (0, None),
+            };
+            if previous.is_some() && current == sample_index {
+                let pixels = previous.unwrap();
+                self.prev_pixels = Some(pixels.clone());
+                return Ok(pixels);
+            }
+            if previous.is_some() {
+                current += 1;
+            }
+            self.prev_plane = None;
+            while current <= sample_index {
+                let pixs = read_sample(current)?;
+                previous = Some(match sample_codec {
+                    QuickTimeCodec::Cinepak { .. } => quicktime_decompress_cinepak(
+                        &pixs,
+                        meta,
+                        current as u32,
+                        depth,
+                        previous.as_deref(),
+                    )?,
+                    _ => quicktime_decompress_qtrle(
+                        &pixs,
+                        meta,
+                        current as u32,
+                        depth,
+                        previous.as_deref(),
+                    )?,
+                });
+                current += 1;
+            }
+            let pixels = previous.ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+            self.prev_plane = Some((series_index, sample_index));
+            self.prev_pixels = Some(pixels.clone());
+            return Ok(pixels);
+        }
+        let sample = read_sample(sample_index)?;
+        let sample = sample.as_slice();
         match sample_codec {
             QuickTimeCodec::UncompressedRgb | QuickTimeCodec::UncompressedGray => {
                 let sample_depth = series
@@ -602,53 +714,8 @@ impl FormatReader for QtReader {
                 let _ = quicktime_decompress_rpza(sample, meta, sample_index as u32)?;
                 quicktime_java_rpza_output(meta)
             }
-            QuickTimeCodec::AnimationRle { depth } => {
-                let mut previous = None;
-                for current in 0..=sample_index {
-                    let offset = series.sample_offsets[current] as usize;
-                    let end = offset
-                        .checked_add(series.sample_sizes[current] as usize)
-                        .ok_or_else(|| {
-                            BioFormatsError::Format("QuickTime sample offset overflows".into())
-                        })?;
-                    if end > data.len() {
-                        return Err(BioFormatsError::UnsupportedFormat(format!(
-                            "QuickTime sample {current} extends past end of file"
-                        )));
-                    }
-                    previous = Some(quicktime_decompress_qtrle(
-                        &data[offset..end],
-                        meta,
-                        current as u32,
-                        depth,
-                        previous.as_deref(),
-                    )?);
-                }
-                previous.ok_or(BioFormatsError::PlaneOutOfRange(plane_index))
-            }
-            QuickTimeCodec::Cinepak { depth } => {
-                let mut previous = None;
-                for current in 0..=sample_index {
-                    let offset = series.sample_offsets[current] as usize;
-                    let end = offset
-                        .checked_add(series.sample_sizes[current] as usize)
-                        .ok_or_else(|| {
-                            BioFormatsError::Format("QuickTime sample offset overflows".into())
-                        })?;
-                    if end > data.len() {
-                        return Err(BioFormatsError::UnsupportedFormat(format!(
-                            "QuickTime sample {current} extends past end of file"
-                        )));
-                    }
-                    previous = Some(quicktime_decompress_cinepak(
-                        &data[offset..end],
-                        meta,
-                        current as u32,
-                        depth,
-                        previous.as_deref(),
-                    )?);
-                }
-                previous.ok_or(BioFormatsError::PlaneOutOfRange(plane_index))
+            QuickTimeCodec::AnimationRle { .. } | QuickTimeCodec::Cinepak { .. } => {
+                unreachable!("delta-coded samples are decoded above")
             }
         }
     }
@@ -2872,7 +2939,11 @@ fn quicktime_edit_presentation_times(
     }
 }
 
-fn parse_quicktime(data: &[u8]) -> Result<Vec<QuickTimeParsed>> {
+fn parse_quicktime(
+    data: &[u8],
+    file: &mut std::fs::File,
+    file_len: u64,
+) -> Result<Vec<QuickTimeParsed>> {
     if scan_atoms(data, 0)?.is_empty() {
         return Err(BioFormatsError::UnsupportedFormat(
             "QuickTime file has no atoms".into(),
@@ -2903,7 +2974,8 @@ fn parse_quicktime(data: &[u8]) -> Result<Vec<QuickTimeParsed>> {
     let mut parsed_tracks = Vec::with_capacity(video_tracks.len());
     for (track_index, (trak, stsd, stsz)) in video_tracks.iter().copied().enumerate() {
         parsed_tracks.push(parse_quicktime_track(
-            data,
+            file,
+            file_len,
             trak,
             stsd,
             stsz,
@@ -2960,7 +3032,8 @@ fn quicktime_tracks_are_compatible(tracks: &[QuickTimeParsed]) -> bool {
 }
 
 fn parse_quicktime_track(
-    data: &[u8],
+    file: &mut std::fs::File,
+    file_len: u64,
     trak: Atom<'_>,
     stsd: Atom<'_>,
     stsz: Atom<'_>,
@@ -3089,14 +3162,18 @@ fn parse_quicktime_track(
         let end = offset
             .checked_add(*size as u64)
             .ok_or_else(|| BioFormatsError::Format("QuickTime sample offset overflows".into()))?;
-        if end > data.len() as u64 {
+        if end > file_len {
             return Err(BioFormatsError::UnsupportedFormat(
                 "QuickTime sample extends past end of file".into(),
             ));
         }
     }
-    let first_sample =
-        &data[sample_offsets[0] as usize..sample_offsets[0] as usize + sample_sizes[0] as usize];
+    let mut first_sample = vec![0u8; sample_sizes[0] as usize];
+    file.seek(SeekFrom::Start(sample_offsets[0]))
+        .map_err(BioFormatsError::Io)?;
+    file.read_exact(&mut first_sample)
+        .map_err(BioFormatsError::Io)?;
+    let first_sample = first_sample.as_slice();
     match qt_codec {
         QuickTimeCodec::Jpeg => {
             let mut decoder =
@@ -3480,7 +3557,7 @@ fn parse_quicktime_track(
         pixel_type,
         bits_per_pixel: 8,
         image_count: displayed_sample_count as u32,
-        dimension_order: DimensionOrder::XYZCT,
+        dimension_order: DimensionOrder::XYCZT,
         is_rgb: samples_per_pixel >= 3,
         is_interleaved: samples_per_pixel > 1,
         is_indexed: false,
@@ -4262,8 +4339,19 @@ impl FormatReader for MngReader {
         }
         let (offset, end) = (s.offsets[no], s.lengths[no]);
         let (bands, pt) = (s.meta.size_c, s.meta.pixel_type);
-        let data = std::fs::read(&path).map_err(BioFormatsError::Io)?;
-        let img = Self::decode_frame(&data, offset, end, self.is_jng)?;
+        // Java: in.seek(offset); in.read(b) for this frame's chunk range only.
+        let mut file = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        if end <= offset || end as u64 > file_len {
+            return Err(BioFormatsError::InvalidData(
+                "MNG frame range is outside the file".into(),
+            ));
+        }
+        let mut data = vec![0u8; end - offset];
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(BioFormatsError::Io)?;
+        file.read_exact(&mut data).map_err(BioFormatsError::Io)?;
+        let img = Self::decode_frame(&data, 0, end - offset, self.is_jng)?;
         Ok(Self::frame_to_planar(&img, bands, pt))
     }
     fn open_bytes_region(
@@ -4882,16 +4970,23 @@ impl FormatReader for SlidebookReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let (offset, plane_bytes) = (s.plane_offsets[no], s.plane_bytes);
-        let data = std::fs::read(&path).map_err(BioFormatsError::Io)?;
+        // Java: in.seek(planeOffset[series][no]); readPlane(...) -- read only
+        // this plane rather than the whole file.
+        let mut file = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
         let end = offset
             .checked_add(plane_bytes)
             .ok_or_else(|| BioFormatsError::Format("3i SlideBook plane offset overflows".into()))?;
-        if end > data.len() {
+        if end as u64 > file_len {
             return Err(BioFormatsError::InvalidData(
                 "3i SlideBook plane extends past end of file".into(),
             ));
         }
-        Ok(data[offset..end].to_vec())
+        let mut plane = vec![0u8; plane_bytes];
+        file.seek(SeekFrom::Start(offset as u64))
+            .map_err(BioFormatsError::Io)?;
+        file.read_exact(&mut plane).map_err(BioFormatsError::Io)?;
+        Ok(plane)
     }
 
     fn open_bytes_region(
@@ -4969,6 +5064,24 @@ mod netcdf3 {
                     .trim_end_matches('\0')
                     .to_string(),
                 _ => String::new(),
+            }
+        }
+
+        /// First numeric value of the attribute (NetCDFService returns the
+        /// value array; MINCReader parses its first element as a double).
+        pub fn as_f64(&self) -> Option<f64> {
+            let b = &self.raw;
+            match self.nc_type {
+                NC_DOUBLE if b.len() >= 8 => Some(f64::from_be_bytes(b[..8].try_into().ok()?)),
+                NC_FLOAT if b.len() >= 4 => {
+                    Some(f32::from_be_bytes(b[..4].try_into().ok()?) as f64)
+                }
+                NC_INT if b.len() >= 4 => Some(i32::from_be_bytes(b[..4].try_into().ok()?) as f64),
+                NC_SHORT if b.len() >= 2 => {
+                    Some(i16::from_be_bytes(b[..2].try_into().ok()?) as f64)
+                }
+                NC_CHAR => self.as_string().trim().parse().ok(),
+                _ => None,
             }
         }
     }
@@ -5224,6 +5337,12 @@ mod netcdf3 {
 /// service that transparently reads either backing format.
 pub struct MincReader {
     flipped: [bool; 3],
+    /// Java xPosition/yPosition/zPosition: each axis `start` with its stage
+    /// unit (`units` attribute, or "reference frame" when absent/unknown).
+    positions: [Option<(f64, String)>; 3],
+    /// Java physicalZ in the axis' own unit (|zspace step|), used to advance
+    /// PlanePositionZ per Z index.
+    physical_z_step: Option<f64>,
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     pixel_data: Option<Vec<u8>>,
@@ -5233,10 +5352,23 @@ impl MincReader {
     pub fn new() -> Self {
         MincReader {
             flipped: [false; 3],
+            positions: [None, None, None],
+            physical_z_step: None,
             path: None,
             meta: None,
             pixel_data: None,
         }
+    }
+
+    /// Java getStart: FormatTools.getStagePosition(start, units). An unknown
+    /// or missing unit falls back to the reference frame unit.
+    fn get_start(start: Option<f64>, units: Option<&str>) -> Option<(f64, String)> {
+        let start = start.filter(|v| v.is_finite())?;
+        let unit = units
+            .map(|u| u.trim_matches(|c: char| c == '"' || c == '\0').trim())
+            .filter(|u| crate::common::ome_metadata::microns_per_unit(u).is_some())
+            .unwrap_or("reference frame");
+        Some((start, unit.to_string()))
     }
 
     /// Read a classic NetCDF-3 MINC-1 file.
@@ -5249,6 +5381,8 @@ impl MincReader {
     /// big-endian byte order on disk.
     fn set_id_netcdf3(&mut self, path: &Path) -> Result<()> {
         self.flipped = [false; 3];
+        self.positions = [None, None, None];
+        self.physical_z_step = None;
         use netcdf3::{NetCdf3, NC_BYTE, NC_CHAR, NC_DOUBLE, NC_FLOAT, NC_INT, NC_SHORT};
         use std::io::Read as _;
 
@@ -5333,6 +5467,31 @@ impl MincReader {
         // bytes.
         let pixels = raw.to_vec();
 
+        // Java MINCReader.initFile (non-MINC2): getStepSize / getStart on the
+        // /xspace, /yspace and /zspace variable attributes.
+        let mut minc_metadata = HashMap::new();
+        for (index, axis) in ["xspace", "yspace", "zspace"].into_iter().enumerate() {
+            let Some(var) = nc.variable(axis) else {
+                continue;
+            };
+            let attr = |name: &str| var.attrs.iter().find(|a| a.name == name);
+            let units = attr("units").map(|a| a.as_string());
+            if let Some(step) = attr("step").and_then(|a| a.as_f64()) {
+                if index == 2 {
+                    self.physical_z_step = Some(step.abs()).filter(|v| *v > 0.0);
+                }
+                if let Some((value, _)) = crate::common::ome_metadata::get_physical_size(
+                    step.abs(),
+                    Some(units.as_deref().unwrap_or("").trim_matches('\0')),
+                ) {
+                    let key = ["PhysicalSizeX", "PhysicalSizeY", "PhysicalSizeZ"][index];
+                    minc_metadata.insert(key.into(), MetadataValue::Float(value));
+                }
+            }
+            self.positions[index] =
+                Self::get_start(attr("start").and_then(|a| a.as_f64()), units.as_deref());
+        }
+
         let bits = (elem_size * 8) as u8;
         let image_count = size_z * size_t; // size_c == 1
         self.path = Some(path.to_path_buf());
@@ -5354,7 +5513,7 @@ impl MincReader {
             resolution_count: 1,
             thumbnail: false,
             false_color: true,
-            series_metadata: HashMap::new(),
+            series_metadata: minc_metadata,
             lookup_table: None,
             modulo_z: None,
             modulo_c: None,
@@ -5383,6 +5542,42 @@ impl FormatReader for MincReader {
                 if let Some(MetadataValue::Float(value)) = meta.series_metadata.get(key) {
                     *target = Some(*value);
                 }
+            }
+            // Java: populatePixels(store, this, any position present), then
+            // PlanePositionX/Y = start and PlanePositionZ = zstart + z*|zstep|.
+            if self.positions.iter().any(Option::is_some) {
+                image.planes = (0..meta.image_count)
+                    .map(|i| {
+                        // XYZCT with sizeC == 1.
+                        let the_z = i % meta.size_z.max(1);
+                        let the_t = i / meta.size_z.max(1);
+                        let mut plane = crate::common::ome_metadata::OmePlane {
+                            the_z,
+                            the_c: 0,
+                            the_t,
+                            ..Default::default()
+                        };
+                        if let Some((x, unit)) = &self.positions[0] {
+                            plane.position_x = Some(*x);
+                            plane.position_x_unit = Some(unit.clone());
+                        }
+                        if let Some((y, unit)) = &self.positions[1] {
+                            plane.position_y = Some(*y);
+                            plane.position_y_unit = Some(unit.clone());
+                        }
+                        if let Some((z, unit)) = &self.positions[2] {
+                            let mut pos = *z;
+                            if let Some(step) = self.physical_z_step {
+                                if the_z > 0 {
+                                    pos += the_z as f64 * step;
+                                }
+                            }
+                            plane.position_z = Some(pos);
+                            plane.position_z_unit = Some(unit.clone());
+                        }
+                        plane
+                    })
+                    .collect();
             }
         }
         Some(ome)
@@ -5609,9 +5804,18 @@ impl FormatReader for MincReader {
 
         let mut minc_metadata = HashMap::new();
         self.flipped = [false; 3];
+        self.positions = [None, None, None];
+        self.physical_z_step = None;
         if is_minc2 {
             for (index, axis) in ["xspace", "yspace", "zspace"].into_iter().enumerate() {
                 if let Ok(dimension) = file.dataset(&format!("/minc-2.0/dimensions/{axis}")) {
+                    let units = dimension.attr("units").ok().map(|a| a.read_string());
+                    let start = dimension
+                        .attr("start")
+                        .ok()
+                        .and_then(|a| a.read::<f64>().ok())
+                        .and_then(|v| v.first().copied());
+                    self.positions[index] = Self::get_start(start, units.as_deref());
                     if let Some(step) = dimension
                         .attr("step")
                         .ok()
@@ -5619,6 +5823,9 @@ impl FormatReader for MincReader {
                         .and_then(|v| v.first().copied())
                     {
                         self.flipped[index] = step < 0.0;
+                        if index == 2 {
+                            self.physical_z_step = Some(step.abs()).filter(|v| *v > 0.0);
+                        }
                         let unit = dimension
                             .attr("units")
                             .ok()
@@ -5669,6 +5876,8 @@ impl FormatReader for MincReader {
 
     fn close(&mut self) -> Result<()> {
         self.flipped = [false; 3];
+        self.positions = [None, None, None];
+        self.physical_z_step = None;
         self.path = None;
         self.meta = None;
         self.pixel_data = None;
@@ -6547,10 +6756,11 @@ impl OpenlabReader {
             }
             data[first..end].to_vec()
         } else {
-            // version 5: LZO-compressed.
+            // version 5: LZO-compressed. Java: in.seek(first + 16) then reads
+            // (last - first) bytes, i.e. [first + 16, last + 16).
             let last = first + plane_size * 2;
             let comp_start = (first + 16).min(data.len());
-            let comp_end = last.min(data.len());
+            let comp_end = (last + 16).min(data.len());
             let comp = &data[comp_start..comp_end.max(comp_start)];
             let b = crate::common::codec::decompress_lzo(comp)
                 .map_err(|e| BioFormatsError::Codec(format!("Openlab LZO: {e}")))?;
@@ -6665,9 +6875,43 @@ impl FormatReader for OpenlabReader {
         if no >= list.len() {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        let plane = self.planes[list[no]].clone();
+        let mut plane = self.planes[list[no]].clone();
         let meta = self.metas[self.current].clone();
-        let data = std::fs::read(&path).map_err(BioFormatsError::Io)?;
+        // Java seeks to planeInfo.planeOffset and reads at most
+        // (last - first) = 2 * planeSize bytes (+16 for the LZO header skip).
+        // Read just that window instead of the whole file.
+        let channels = if meta.is_rgb { meta.size_c as u64 } else { 1 };
+        let plane_size = meta.size_x as u64
+            * meta.size_y as u64
+            * meta.pixel_type.bytes_per_sample() as u64
+            * channels;
+        let mut file = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let first = plane.plane_offset as u64;
+        let window = if plane.pict {
+            // An embedded PICT carries its own header/colour table, which for
+            // small planes exceeds Java's 2 * planeSize window; bound it by the
+            // next plane block (or EOF) instead.
+            self.planes
+                .iter()
+                .map(|p| p.plane_offset as u64)
+                .filter(|&offset| offset > first)
+                .min()
+                .unwrap_or(file_len)
+                .min(file_len)
+                .saturating_sub(first)
+        } else {
+            plane_size
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(16))
+                .ok_or_else(|| BioFormatsError::Format("Openlab plane size overflows".into()))?
+                .min(file_len.saturating_sub(first))
+        };
+        let mut data = vec![0u8; window as usize];
+        file.seek(SeekFrom::Start(first.min(file_len)))
+            .map_err(BioFormatsError::Io)?;
+        file.read_exact(&mut data).map_err(BioFormatsError::Io)?;
+        plane.plane_offset = 0;
         self.read_plane(&data, &plane, &meta)
     }
 
@@ -6723,46 +6967,32 @@ impl FormatReader for OpenlabReader {
         let stage_y = read_pos("openlab.stage_position_y");
         let stage_z = read_pos("openlab.stage_position_z");
 
-        let mut ome = OmeMetadata::from_image_metadata(meta);
-
-        // Detector projection (Java: Instrument + Detector type "Other" +
-        // DetectorSettings gain/offset). We attach gain/offset to the single
-        // detector with type "Other".
-        if gain.is_some() || detector_offset.is_some() {
-            let instrument_index = ome.instruments.len();
-            ome.instruments.push(OmeInstrument {
-                id: Some(create_lsid("Instrument", &[0])),
-                detectors: vec![OmeDetector {
-                    id: Some(create_lsid("Detector", &[0, 0])),
-                    detector_type: Some("Other".into()),
-                    gain,
-                    offset: detector_offset,
-                    ..Default::default()
-                }],
-                ..Default::default()
-            });
-            if let Some(image) = ome.images.get_mut(0) {
-                image.instrument_ref = Some(instrument_index);
-            }
-        }
-
-        if let Some(image) = ome.images.get_mut(0) {
+        // Java populates one store for every series (populatePixels over all
+        // series, stage positions on every plane of every series); physical
+        // sizes, instrument and detector settings are attached to image 0.
+        let mut ome = OmeMetadata::default();
+        for (series, series_meta) in self.metas.iter().enumerate() {
+            let mut image = OmeMetadata::from_image_metadata(series_meta)
+                .images
+                .into_iter()
+                .next()
+                .unwrap_or_default();
             if let Some(MetadataValue::String(name)) =
-                meta.series_metadata.get("openlab.image_name")
+                series_meta.series_metadata.get("openlab.image_name")
             {
                 image.name = Some(name.clone());
             }
             if let Some(MetadataValue::Float(v)) =
-                meta.series_metadata.get("openlab.physical_size_x")
+                series_meta.series_metadata.get("openlab.physical_size_x")
             {
                 image.physical_size_x = Some(*v);
             }
             if let Some(MetadataValue::Float(v)) =
-                meta.series_metadata.get("openlab.physical_size_y")
+                series_meta.series_metadata.get("openlab.physical_size_y")
             {
                 image.physical_size_y = Some(*v);
             }
-            if let Some(Some(coords)) = self.plane_zct.get(self.current) {
+            if let Some(Some(coords)) = self.plane_zct.get(series) {
                 image.planes = coords
                     .iter()
                     .map(|&(the_z, the_c, the_t)| OmePlane {
@@ -6789,6 +7019,28 @@ impl FormatReader for OpenlabReader {
                     plane.position_y_unit = stage_y.map(|_| "reference frame".to_string());
                     plane.position_z_unit = stage_z.map(|_| "reference frame".to_string());
                 }
+            }
+            ome.images.push(image);
+        }
+
+        // Detector projection (Java: Instrument + Detector type "Other" +
+        // DetectorSettings gain/offset). We attach gain/offset to the single
+        // detector with type "Other".
+        if gain.is_some() || detector_offset.is_some() {
+            let instrument_index = ome.instruments.len();
+            ome.instruments.push(OmeInstrument {
+                id: Some(create_lsid("Instrument", &[0])),
+                detectors: vec![OmeDetector {
+                    id: Some(create_lsid("Detector", &[0, 0])),
+                    detector_type: Some("Other".into()),
+                    gain,
+                    offset: detector_offset,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            if let Some(image) = ome.images.get_mut(0) {
+                image.instrument_ref = Some(instrument_index);
             }
         }
 

@@ -408,6 +408,61 @@ fn pci_detection() {
 }
 
 #[test]
+fn pci_ole_projects_java_bits_physical_size_delta_t_and_date() {
+    use std::io::Write;
+    let path = unique_path("pci", "cxd");
+    {
+        let mut comp = cfb::create(&path).unwrap();
+        let mut put = |name: &str, bytes: &[u8]| {
+            let parent = &name[..name.rfind('/').unwrap()];
+            if !parent.is_empty() {
+                comp.create_storage_all(parent).unwrap();
+            }
+            comp.create_stream(name).unwrap().write_all(bytes).unwrap();
+        };
+        put("/Field Count", &2i32.to_le_bytes());
+        put("/Details/Image_Width", &4f64.to_le_bytes());
+        put("/Details/Image_Height", &2f64.to_le_bytes());
+        put("/Details/Image_Depth", &12f64.to_le_bytes());
+        put("/Details/Comments", b"factor=0.5;\nmagnification=2;\n");
+        // COBOL seconds -> 2001-09-09T01:46:40 (Unix 1e9).
+        put(
+            "/First Field Date & Time",
+            &(11_644_473_600f64 + 1.0e9).to_le_bytes(),
+        );
+        put("/Field Data/Field 1/Details/Time_From_Start", &0f64.to_le_bytes());
+        put("/Field Data/Field 2/Details/Time_From_Start", &1.5f64.to_le_bytes());
+        put("/Field Data/Field 1/Image1/Data", &[1u8; 16]);
+        put("/Field Data/Field 2/Image1/Data", &[2u8; 16]);
+        comp.flush().unwrap();
+    }
+
+    let mut reader = PciReader::new();
+    reader.set_id(&path).unwrap();
+    let meta = reader.metadata().clone();
+    assert_eq!((meta.size_x, meta.size_y, meta.image_count), (4, 2, 2));
+    assert_eq!(meta.pixel_type, PixelType::Uint16);
+    // Java: m.bitsPerPixel = Image_Depth.
+    assert_eq!(meta.bits_per_pixel, 12);
+    assert_eq!(reader.open_bytes(1).unwrap(), vec![2u8; 16]);
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![1u8; 16]);
+
+    let ome = reader.ome_metadata().unwrap();
+    let image = &ome.images[0];
+    // scaleFactor * magnification, in micrometres.
+    assert_eq!(image.physical_size_x, Some(1.0));
+    assert_eq!(image.physical_size_y, Some(1.0));
+    assert_eq!(
+        image.acquisition_date.as_deref(),
+        Some("2001-09-09T01:46:40")
+    );
+    assert_eq!(image.planes.len(), 2);
+    assert_eq!(image.planes[0].delta_t, Some(0.0));
+    assert_eq!(image.planes[1].delta_t, Some(1.5));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn jdce_detection_and_bad_json() {
     let r = JdceReader::new();
     assert!(r.is_this_type_by_name(Path::new("plate.jdce")));

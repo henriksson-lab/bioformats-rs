@@ -2646,6 +2646,18 @@ fn emit_lms_hardware_metadata(extractor: &LmsMetadataExtractor, meta: &mut Image
     if let Some(desc) = &buffer.description {
         put_str(meta, "xlef.lms.description", Some(desc));
     }
+    // MetadataStoreInitializer.initImageDetails: acquiredDate (seconds since
+    // the COBOL epoch, from the first TimeStamp) -> setImageAcquisitionDate.
+    if buffer.acquired_date > 0.0 {
+        meta.series_metadata.insert(
+            "xlef.lms.acquisition_date".into(),
+            MetadataValue::String(crate::common::date_tools::convert_date(
+                (buffer.acquired_date * 1000.0) as i64,
+                crate::common::date_tools::COBOL,
+                crate::common::date_tools::ISO8601_FORMAT,
+            )),
+        );
+    }
     put_str(
         meta,
         "xlef.lms.microscope.0.name",
@@ -3209,28 +3221,31 @@ fn emit_lms_channel_detectors(extractor: &LmsMetadataExtractor, meta: &mut Image
 
 /// Mirror of MetadataStoreInitializer.initImageDetails' plane loop — plane
 /// positions, deltaT (from timestamps), and exposure times via getZCTCoords.
-/// Emits xlef.lms.plane.N.* alias keys (one per image plane).
+/// Emits xlef.lms.plane.N.* alias keys (one per image plane, tile series 0)
+/// plus xlef.lms.tile.S.position_x/y for every tile series S, because Java
+/// picks `fieldPosX.get(series)` / `fieldPosY.get(series)` per series while
+/// this per-XLIF metadata is shared by all of the XLIF's tile series.
 fn emit_lms_planes(extractor: &LmsMetadataExtractor, meta: &mut ImageMetadata) {
     let buffer = &extractor.buffer;
     let image_count = extractor.get_image_count();
 
-    for image in 0..image_count {
-        let prefix = format!("xlef.lms.plane.{image}");
-        // posX/posY (field positions override; series 0 here), swap/flip handling.
-        let mut x_pos = buffer.pos_x;
-        let mut y_pos = buffer.pos_y;
+    let series_count = (buffer.tile_count.max(1) as usize)
+        .max(buffer.field_pos_x.len())
+        .max(buffer.field_pos_y.len());
+    for series in 0..series_count {
+        // Length xPos = posX[index]; if (series < fieldPosX.size() && fieldPosX.get(series) != null) ...
         // The Length unit travels with the value: posX/posY are
         // new Length(number, UNITS.REFERENCEFRAME) (LMSMetadataExtractor.java:692/698),
         // fieldPosX/Y are new Length(number, UNITS.METER) (:386/396/428/434).
+        let mut x_pos = buffer.pos_x;
+        let mut y_pos = buffer.pos_y;
         let mut x_unit = "reference frame";
         let mut y_unit = "reference frame";
-        // fieldPos override only applies for series < fieldPos.size(); single image
-        // (series 0) — use index 0 if present.
-        if let Some(Some(fx)) = buffer.field_pos_x.first() {
+        if let Some(Some(fx)) = buffer.field_pos_x.get(series) {
             x_pos = Some(*fx);
             x_unit = "m";
         }
-        if let Some(Some(fy)) = buffer.field_pos_y.first() {
+        if let Some(Some(fy)) = buffer.field_pos_y.get(series) {
             y_pos = Some(*fy);
             y_unit = "m";
         }
@@ -3245,22 +3260,32 @@ fn emit_lms_planes(extractor: &LmsMetadataExtractor, meta: &mut ImageMetadata) {
             y_pos = y_pos.map(|v| -v);
         }
 
-        if let Some(x) = x_pos {
-            meta.series_metadata
-                .insert(format!("{prefix}.position_x"), MetadataValue::Float(x));
-            meta.series_metadata.insert(
-                format!("{prefix}.position_x_unit"),
-                MetadataValue::String(x_unit.to_string()),
-            );
+        let mut prefixes = vec![format!("xlef.lms.tile.{series}")];
+        if series == 0 {
+            prefixes.extend((0..image_count).map(|image| format!("xlef.lms.plane.{image}")));
         }
-        if let Some(y) = y_pos {
-            meta.series_metadata
-                .insert(format!("{prefix}.position_y"), MetadataValue::Float(y));
-            meta.series_metadata.insert(
-                format!("{prefix}.position_y_unit"),
-                MetadataValue::String(y_unit.to_string()),
-            );
+        for prefix in prefixes {
+            if let Some(x) = x_pos {
+                meta.series_metadata
+                    .insert(format!("{prefix}.position_x"), MetadataValue::Float(x));
+                meta.series_metadata.insert(
+                    format!("{prefix}.position_x_unit"),
+                    MetadataValue::String(x_unit.to_string()),
+                );
+            }
+            if let Some(y) = y_pos {
+                meta.series_metadata
+                    .insert(format!("{prefix}.position_y"), MetadataValue::Float(y));
+                meta.series_metadata.insert(
+                    format!("{prefix}.position_y_unit"),
+                    MetadataValue::String(y_unit.to_string()),
+                );
+            }
         }
+    }
+
+    for image in 0..image_count {
+        let prefix = format!("xlef.lms.plane.{image}");
         if let Some(z) = buffer.pos_z {
             meta.series_metadata
                 .insert(format!("{prefix}.position_z"), MetadataValue::Float(z));
@@ -3434,6 +3459,53 @@ mod tests {
         assert!(
             matches!(meta.series_metadata.get("xlef.lms.objective.0.correction"), Some(MetadataValue::String(value)) if value == "PlanApo")
         );
+    }
+
+    #[test]
+    fn lms_first_timestamp_becomes_cobol_acquisition_date_like_java() {
+        // LAS AF 3.1 hex FILETIME ticks for 2020-01-01T00:00:00Z.
+        let ticks: i64 = (11_644_473_600 + 1_577_836_800) * 10_000_000;
+        let xml = format!(
+            r#"<Image><TimeStampList NumberOfTimeStamps="1">{ticks:x}</TimeStampList></Image>"#
+        );
+        let node = parse_dom(&xml).unwrap();
+        let image = if node.name == "Image" { &node } else { get_nodes(&node, "Image")[0] };
+        let mut extractor = LmsMetadataExtractor::new();
+        extractor.core_size_c = 1;
+        extractor.translate_timestamps(image);
+        let mut meta = ImageMetadata::default();
+        emit_lms_hardware_metadata(&extractor, &mut meta);
+        assert!(
+            matches!(meta.series_metadata.get("xlef.lms.acquisition_date"), Some(MetadataValue::String(v)) if v == "2020-01-01T00:00:00"),
+            "{:?}",
+            meta.series_metadata.get("xlef.lms.acquisition_date")
+        );
+    }
+
+    #[test]
+    fn lms_tile_series_get_their_own_field_position_like_java() {
+        let xml = r#"<Image><Attachment Name="TileScanInfo"><Tile PosX="0.001" PosY="0.002"/><Tile PosX="0.003" PosY="0.004"/><Tile PosX="0.005" PosY="0.006"/><Tile PosX="0.007" PosY="0.008"/></Attachment></Image>"#;
+        let node = parse_dom(xml).unwrap();
+        let image = if node.name == "Image" { &node } else { get_nodes(&node, "Image")[0] };
+        let mut extractor = LmsMetadataExtractor::new();
+        extractor.core_size_c = 1;
+        extractor.buffer.tile_count = 4;
+        extractor.translate_image_extras(image);
+        let mut meta = ImageMetadata::default();
+        emit_lms_planes(&extractor, &mut meta);
+        let float = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) => *v,
+            other => panic!("{key}: {other:?}"),
+        };
+        for (tile, (x, y)) in [(0.001, 0.002), (0.003, 0.004), (0.005, 0.006), (0.007, 0.008)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(float(&format!("xlef.lms.tile.{tile}.position_x")), x);
+            assert_eq!(float(&format!("xlef.lms.tile.{tile}.position_y")), y);
+        }
+        // Tile series 0 plane keys keep tile 0's position.
+        assert_eq!(float("xlef.lms.plane.0.position_x"), 0.001);
     }
 
     #[test]

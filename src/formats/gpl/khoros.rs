@@ -10,7 +10,7 @@
 //! (`sizeZ = imageCount`).
 
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{BioFormatsError, Result};
@@ -38,8 +38,11 @@ struct ViffParsed {
     offset: u64,
 }
 
-fn parse_khoros(data: &[u8]) -> Result<ViffParsed> {
-    // Need at least the fixed 1024-byte header.
+fn parse_khoros(f: &mut std::fs::File, file_len: u64) -> Result<ViffParsed> {
+    // Java reads the fixed 1024-byte header (and the LUT, when present)
+    // through a RandomAccessInputStream; never buffer the pixel payload.
+    let mut data = vec![0u8; file_len.min(1024) as usize];
+    f.read_exact(&mut data).map_err(BioFormatsError::Io)?;
     if data.len() < 584 {
         return Err(BioFormatsError::Format(
             "VIFF/Khoros header too short".into(),
@@ -49,7 +52,7 @@ fn parse_khoros(data: &[u8]) -> Result<ViffParsed> {
     // Java does `skipBytes(4); order(true); dependency = readInt()`: the
     // dependency word itself is always read little-endian, and then selects the
     // byte order for the remaining header fields.
-    let dependency = read_i32(data, 4, true);
+    let dependency = read_i32(&data, 4, true);
 
     // Comment block: readString(512) at pos 8..520.
     let comment = String::from_utf8_lossy(&data[8..520])
@@ -59,16 +62,16 @@ fn parse_khoros(data: &[u8]) -> Result<ViffParsed> {
     // Remaining reads use little-endian iff dependency is 4 or 8.
     let little = dependency == 4 || dependency == 8;
 
-    let size_x = positive_i32_dim(read_i32(data, 520, little), "width")?;
-    let size_y = positive_i32_dim(read_i32(data, 524, little), "height")?;
+    let size_x = positive_i32_dim(read_i32(&data, 520, little), "width")?;
+    let size_y = positive_i32_dim(read_i32(&data, 524, little), "height")?;
     // skipBytes(28) -> pos 556
-    let image_count = match read_i32(data, 556, little) {
+    let image_count = match read_i32(&data, 556, little) {
         0 => 1,
         value => positive_i32_dim(value, "image count")?,
     };
-    let header_size_c = read_i32(data, 560, little);
+    let header_size_c = read_i32(&data, 560, little);
 
-    let type_code = read_i32(data, 564, little);
+    let type_code = read_i32(&data, 564, little);
     let pixel_type = match type_code {
         0 => PixelType::Int8,
         1 => PixelType::Uint8,
@@ -84,7 +87,7 @@ fn parse_khoros(data: &[u8]) -> Result<ViffParsed> {
     };
 
     // read lookup table: skipBytes(12) -> pos 580; c = readInt() at 580.
-    let lut_c = read_i32(data, 580, little);
+    let lut_c = read_i32(&data, 580, little);
     let mut lookup_table = None;
     let final_size_c_from_header: u32;
     let offset: u64;
@@ -97,7 +100,7 @@ fn parse_khoros(data: &[u8]) -> Result<ViffParsed> {
                 "VIFF/Khoros header too short for LUT".into(),
             ));
         }
-        let n = read_i32(data, 584, little);
+        let n = read_i32(&data, 584, little);
         if n < 0 {
             return Err(BioFormatsError::UnsupportedFormat(
                 "VIFF/Khoros LUT has negative entry count".into(),
@@ -112,11 +115,14 @@ fn parse_khoros(data: &[u8]) -> Result<ViffParsed> {
         let lut_end = lut_start
             .checked_add(lut_bytes)
             .ok_or_else(|| BioFormatsError::Format("VIFF/Khoros LUT size overflow".into()))?;
-        if lut_end > data.len() {
+        if lut_end as u64 > file_len || data.len() < lut_start {
             return Err(BioFormatsError::Format(
                 "VIFF/Khoros LUT extends past end of file".into(),
             ));
         }
+        data.resize(lut_end, 0);
+        f.read_exact(&mut data[lut_start..])
+            .map_err(BioFormatsError::Io)?;
         // lut[c][n]: build an RGB LookupTable from the first three bands when
         // available (n entries per band). Java exposes it as a c x n table; we
         // map bands 0/1/2 to R/G/B for the common 3-band palette case.
@@ -194,7 +200,7 @@ fn parse_khoros(data: &[u8]) -> Result<ViffParsed> {
         modulo_t: None,
     };
 
-    validate_viff_payload(data.len() as u64, offset, &meta)?;
+    validate_viff_payload(file_len, offset, &meta)?;
 
     Ok(ViffParsed { meta, offset })
 }
@@ -253,14 +259,6 @@ impl Default for KhorosReader {
     }
 }
 
-impl KhorosReader {
-    /// Bytes for a single Z plane (sizeX * sizeY * sizeC * bytesPerSample).
-    fn plane_bytes(meta: &ImageMetadata) -> usize {
-        let bps = meta.pixel_type.bytes_per_sample();
-        meta.size_x as usize * meta.size_y as usize * meta.size_c as usize * bps
-    }
-}
-
 impl FormatReader for KhorosReader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
@@ -279,8 +277,9 @@ impl FormatReader for KhorosReader {
         self.path = None;
         self.meta = None;
         self.data_offset = 1024;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let parsed = parse_khoros(&data)?;
+        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let parsed = parse_khoros(&mut f, file_len)?;
         self.path = Some(path.to_path_buf());
         self.data_offset = parsed.offset;
         self.meta = Some(parsed.meta);
@@ -318,19 +317,8 @@ impl FormatReader for KhorosReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let plane_bytes = Self::plane_bytes(meta);
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(
-            self.data_offset + plane_index as u64 * plane_bytes as u64,
-        ))
-        .map_err(BioFormatsError::Io)?;
-        let mut buf = vec![0u8; plane_bytes];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-        Ok(buf)
+        let (w, h) = (meta.size_x, meta.size_y);
+        self.open_bytes_region(plane_index, 0, 0, w, h)
     }
 
     fn open_bytes_region(
@@ -341,38 +329,32 @@ impl FormatReader for KhorosReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        {
-            let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-            validate_region("VIFF", meta.size_x, meta.size_y, x, y, w, h)?;
-        }
-        let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let bps = meta.pixel_type.bytes_per_sample();
-        // Planar (non-interleaved) layout: each channel is a separate plane.
-        let channels = meta.size_c as usize;
-        let plane = meta
-            .size_x
-            .checked_mul(meta.size_y)
-            .and_then(|px| (px as usize).checked_mul(bps))
-            .ok_or_else(|| BioFormatsError::Format("VIFF plane is too large".into()))?;
-        let row = (meta.size_x as usize)
-            .checked_mul(bps)
-            .ok_or_else(|| BioFormatsError::Format("VIFF row is too large".into()))?;
-        let out_row = (w as usize)
-            .checked_mul(bps)
-            .ok_or_else(|| BioFormatsError::Format("VIFF region row is too large".into()))?;
-        let out_plane = (w as usize)
-            .checked_mul(h as usize)
-            .and_then(|px| px.checked_mul(bps))
-            .ok_or_else(|| BioFormatsError::Format("VIFF region is too large".into()))?;
-        let mut out = vec![0u8; out_plane * channels];
-        for c in 0..channels {
-            let src_plane = &full[c * plane..(c + 1) * plane];
-            for r in 0..h as usize {
-                let src = (y as usize + r) * row + x as usize * bps;
-                let dst = c * out_plane + r * out_row;
-                out[dst..dst + out_row].copy_from_slice(&src_plane[src..src + out_row]);
-            }
+        if plane_index >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        validate_region("VIFF", meta.size_x, meta.size_y, x, y, w, h)?;
+        // Java: in.seek(offset + no * planeSize); readPlane(in, x, y, w, h, buf)
+        // -- planar (non-interleaved) channels, only the window's rows are read.
+        let bps = meta.pixel_type.bytes_per_sample() as u64;
+        let channels = meta.size_c as u64;
+        let row = u64::from(meta.size_x) * bps;
+        let channel_plane = row * u64::from(meta.size_y);
+        let plane_start = self.data_offset + u64::from(plane_index) * channel_plane * channels;
+        let out_row = (w as u64 * bps) as usize;
+        let out_plane = out_row * h as usize;
+        let mut out = vec![0u8; out_plane * channels as usize];
+        if out.is_empty() {
+            return Ok(out);
+        }
+        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        for (c, dst) in out.chunks_exact_mut(out_plane).enumerate() {
+            let start = plane_start
+                + c as u64 * channel_plane
+                + u64::from(y) * row
+                + u64::from(x) * bps;
+            crate::common::io::read_raw_rows(&mut f, start, row, out_row, dst)?;
         }
         Ok(out)
     }
@@ -397,5 +379,35 @@ mod tests {
         assert!(reader.is_this_type_by_name(Path::new("image.XV")));
         assert!(!reader.is_this_type_by_name(Path::new("image.viff")));
         assert!(!reader.is_this_type_by_name(Path::new("image.xv.txt")));
+    }
+
+    #[test]
+    fn set_id_reads_header_only_not_whole_payload() {
+        // 8 GiB sparse payload: buffering the whole file (as the old
+        // std::fs::read did) would allocate the full pixel payload.
+        let path = std::env::temp_dir().join(format!(
+            "bioformats_khoros_sparse_{}.xv",
+            std::process::id()
+        ));
+        let mut header = vec![0u8; 1024];
+        header[..2].copy_from_slice(&[0xab, 0x01]);
+        let be = |b: &mut Vec<u8>, off: usize, v: i32| {
+            b[off..off + 4].copy_from_slice(&v.to_be_bytes())
+        };
+        be(&mut header, 520, 65536);
+        be(&mut header, 524, 32768);
+        be(&mut header, 556, 4);
+        be(&mut header, 560, 1);
+        be(&mut header, 564, 1);
+        std::fs::write(&path, &header).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_len(1024 + 65536u64 * 32768 * 4).unwrap();
+        drop(f);
+
+        let mut reader = KhorosReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 4);
+        assert_eq!(reader.open_bytes_region(3, 0, 0, 2, 1).unwrap(), vec![0, 0]);
+        let _ = std::fs::remove_file(path);
     }
 }

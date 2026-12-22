@@ -20,10 +20,9 @@ use crate::common::reader::FormatReader;
 use crate::stitcher::{FilePattern, FileStitcher};
 
 fn checked_plane_len(meta: &ImageMetadata) -> Result<usize> {
-    let bytes_per_pixel = (meta.bits_per_pixel as usize)
-        .checked_div(8)
-        .filter(|bps| *bps > 0)
-        .ok_or_else(|| BioFormatsError::Format("invalid bits per pixel".to_string()))?;
+    // FormatTools.getPlaneSize: bytes per sample come from the pixel type, not
+    // from bitsPerPixel (12-bit data is stored in 16-bit samples).
+    let bytes_per_pixel = meta.pixel_type.bytes_per_sample();
     (meta.size_x as usize)
         .checked_mul(meta.size_y as usize)
         .and_then(|px| px.checked_mul(bytes_per_pixel))
@@ -45,7 +44,7 @@ fn crop_plane(
             "requested region is outside the image bounds".to_string(),
         ));
     }
-    let bytes_per_pixel = (meta.bits_per_pixel / 8) as usize;
+    let bytes_per_pixel = meta.pixel_type.bytes_per_sample();
     let row_bytes = meta.size_x as usize * bytes_per_pixel;
     let crop_row_bytes = w as usize * bytes_per_pixel;
     let x_offset = x as usize * bytes_per_pixel;
@@ -355,6 +354,11 @@ macro_rules! placeholder_reader {
 struct AplSeries {
     meta: ImageMetadata,
     tiff_path: PathBuf,
+    /// Java store.setImageName(row[imageName].trim(), i).
+    image_name: Option<String>,
+    /// Java FormatTools.getPhysicalSizeX/Y(calibrated / size, units), in µm.
+    physical_size_x: Option<f64>,
+    physical_size_y: Option<f64>,
 }
 
 pub struct AplReader {
@@ -504,6 +508,10 @@ impl FormatReader for AplReader {
         let columns = &table.columns;
         let data_rows = &table.rows;
 
+        let calibration_unit = Self::index_of(columns, "Calibration Unit");
+        let calibrated_height = Self::index_of(columns, "Height");
+        let calibrated_width = Self::index_of(columns, "Width");
+        let image_name = Self::index_of(columns, "Image Name");
         let color_channels = Self::index_of(columns, "Color Channels");
         let frames = Self::index_of(columns, "Frames");
         let path_idx =
@@ -618,6 +626,12 @@ impl FormatReader for AplReader {
             let little_endian = tm.is_little_endian;
             let is_rgb = tm.is_rgb;
             let image_count = tm.image_count;
+            // Pixels come straight from the TIFF reader, so keep its sample
+            // layout (interleaving / palette) alongside Java's ms.rgb/indexed.
+            let is_interleaved = tm.is_interleaved;
+            let is_indexed = tm.is_indexed;
+            let lookup_table = tm.lookup_table.clone();
+            let bits_per_pixel = tm.bits_per_pixel;
 
             // Reconcile dimensions with the IFD count (Java's correction).
             let effective_c = if is_rgb { 1 } else { size_c };
@@ -633,14 +647,40 @@ impl FormatReader for AplReader {
                 size_c,
                 size_t,
                 pixel_type,
-                bits_per_pixel: (pixel_type.bytes_per_sample() * 8) as u16,
+                bits_per_pixel,
                 image_count,
                 dimension_order: DimensionOrder::XYCZT,
                 is_rgb,
+                is_interleaved,
+                is_indexed,
+                lookup_table,
                 is_little_endian: little_endian,
                 ..ImageMetadata::default()
             };
-            self.series_list.push(AplSeries { meta, tiff_path });
+            // Java: px = Double.parseDouble(row[Width]) / sizeX, likewise Y,
+            // then FormatTools.getPhysicalSizeX/Y(px, row[Calibration Unit]).
+            let units = Self::cell(row3, calibration_unit).to_string();
+            let physical = |column: Option<usize>, size: u32| {
+                let real = Self::cell(row3, column).parse::<f64>().ok()?;
+                crate::common::ome_metadata::get_physical_size(
+                    real / size as f64,
+                    Some(units.as_str()),
+                )
+                .map(|(value, _)| value)
+                .filter(|v| *v > 0.0)
+            };
+            let physical_size_x = physical(calibrated_width, size_x);
+            let physical_size_y = physical(calibrated_height, size_y);
+            let name = image_name
+                .and_then(|i| row3.get(i))
+                .map(|s| s.trim().to_string());
+            self.series_list.push(AplSeries {
+                meta,
+                tiff_path,
+                image_name: name,
+                physical_size_x,
+                physical_size_y,
+            });
         }
 
         Ok(())
@@ -704,13 +744,39 @@ impl FormatReader for AplReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let meta = self
+        // Java: parser.getSamples(ifd, buf, x, y, w, h) -- let the TIFF reader
+        // crop, so RGB/interleaved strides are handled.
+        let series = self
             .series_list
             .get(self.series)
-            .map(|s| s.meta.clone())
             .ok_or(BioFormatsError::NotInitialized)?;
-        let plane = self.open_bytes(plane_index)?;
-        crop_plane(&plane, &meta, x, y, w, h)
+        if plane_index >= series.meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        let tiff_path = series.tiff_path.clone();
+        let needs_open = !matches!(&self.cache, Some((s, _)) if *s == self.series);
+        if needs_open {
+            let mut tiff = crate::tiff::TiffReader::new();
+            tiff.set_id(&tiff_path)?;
+            self.cache = Some((self.series, tiff));
+        }
+        let tiff = &mut self.cache.as_mut().unwrap().1;
+        tiff.open_bytes_region(plane_index, x, y, w, h)
+    }
+
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        if self.series_list.is_empty() {
+            return None;
+        }
+        let mut ome = OmeMetadata::default();
+        for (i, series) in self.series_list.iter().enumerate() {
+            let _ = ome.populate_pixels(&series.meta, i);
+            let image = &mut ome.images[i];
+            image.name = series.image_name.clone();
+            image.physical_size_x = series.physical_size_x;
+            image.physical_size_y = series.physical_size_y;
+        }
+        Some(ome)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -1845,7 +1911,9 @@ impl FormatReader for JdceReader {
                     the_c,
                     the_t,
                     delta_t: p.and_then(|p| p.timestamp),
-                    exposure_time: p.and_then(|p| p.exposure_time_ms),
+                    // Java: FormatTools.createTime(ExposureTimeMs, UNITS.MILLISECOND);
+                    // OmePlane.exposure_time is in seconds.
+                    exposure_time: p.and_then(|p| p.exposure_time_ms).map(|ms| ms / 1000.0),
                     position_x: p.and_then(|p| p.position_x),
                     position_y: p.and_then(|p| p.position_y),
                     position_z: p.and_then(|p| p.position_z),
@@ -2042,14 +2110,15 @@ mod jdce_tests {
         assert_eq!(image.planes[1].the_c, 1);
         assert_eq!(image.planes[2].the_t, 1);
         assert_eq!(image.planes[0].delta_t, Some(0.0));
-        assert_eq!(image.planes[0].exposure_time, Some(25.0));
+        // 25 ms in the CSV -> 0.025 s (Java: ExposureTime=25, unit ms).
+        assert_eq!(image.planes[0].exposure_time, Some(0.025));
         assert_eq!(image.planes[0].position_x, Some(10.0));
         assert_eq!(image.planes[0].position_x_unit.as_deref(), Some("µm"));
         assert_eq!(image.planes[0].position_z_unit.as_deref(), Some("µm"));
         assert_eq!(image.planes[1].position_x_unit, None);
         assert_eq!(image.planes[2].delta_t, Some(5.0));
 
-        assert_eq!(image.planes[2].exposure_time, Some(30.0));
+        assert_eq!(image.planes[2].exposure_time, Some(0.030));
 
         assert_eq!(ome.plates.len(), 1);
         let plate = &ome.plates[0];
@@ -2091,30 +2160,63 @@ impl JpxReader {
         }
     }
 
-    fn find_pixel_offsets(data: &[u8]) -> Vec<u64> {
-        data.windows(4)
-            .enumerate()
-            .filter_map(|(i, w)| (w == [0xff, 0x4f, 0xff, 0x51]).then_some(i as u64))
-            .collect()
+    /// Java JPXReader.findPixelOffsets: stream the file in 8 KiB blocks with
+    /// a 3-byte overlap, recording every `FF 4F FF 51` codestream start.
+    fn find_pixel_offsets(file: &mut std::fs::File) -> Result<Vec<u64>> {
+        const OVERLAP: usize = 3;
+        let mut offsets = Vec::new();
+        file.seek(SeekFrom::Start(0)).map_err(BioFormatsError::Io)?;
+        let mut buf = vec![0u8; 8192];
+        let mut carried = 0usize;
+        let mut consumed = 0u64;
+        loop {
+            let n = file
+                .read(&mut buf[carried..])
+                .map_err(BioFormatsError::Io)?;
+            if n == 0 {
+                break;
+            }
+            let valid = carried + n;
+            let base = consumed - carried as u64;
+            for i in 0..valid.saturating_sub(OVERLAP) {
+                if buf[i..i + 4] == [0xff, 0x4f, 0xff, 0x51] {
+                    offsets.push(base + i as u64);
+                }
+            }
+            consumed += n as u64;
+            carried = valid.min(OVERLAP);
+            buf.copy_within(valid - carried..valid, 0);
+        }
+        Ok(offsets)
     }
 
-    fn codestream_slice<'a>(&self, data: &'a [u8], plane_index: u32) -> Result<&'a [u8]> {
+    /// Java: in.seek(pixelOffsets.get(no)) and decode the codestream there.
+    /// Read only that codestream (up to the next start / EOC), not the file.
+    fn read_codestream(&self, path: &Path, plane_index: u32) -> Result<Vec<u8>> {
+        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
         let start = *self
             .pixel_offsets
             .get(plane_index as usize)
-            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))? as usize;
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
         let next = self
             .pixel_offsets
             .get(plane_index as usize + 1)
-            .map(|o| *o as usize)
-            .unwrap_or(data.len());
-        let mut end = next.min(data.len());
-        if let Some(eoc) = data[start..end].windows(2).position(|w| w == [0xff, 0xd9]) {
-            end = start + eoc + 2;
+            .copied()
+            .unwrap_or(file_len)
+            .min(file_len);
+        if start > next {
+            return Err(BioFormatsError::Format(
+                "JPX codestream offset is outside the file".to_string(),
+            ));
         }
-        data.get(start..end).ok_or_else(|| {
-            BioFormatsError::Format("JPX codestream offset is outside the file".to_string())
-        })
+        let mut data = vec![0u8; (next - start) as usize];
+        file.seek(SeekFrom::Start(start)).map_err(BioFormatsError::Io)?;
+        file.read_exact(&mut data).map_err(BioFormatsError::Io)?;
+        if let Some(eoc) = data.windows(2).position(|w| w == [0xff, 0xd9]) {
+            data.truncate(eoc + 2);
+        }
+        Ok(data)
     }
 
     fn decode_plane_from_slice(slice: &[u8]) -> Result<(Vec<u8>, ImageMetadata)> {
@@ -2203,8 +2305,8 @@ impl FormatReader for JpxReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let pixel_offsets = Self::find_pixel_offsets(&data);
+        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let pixel_offsets = Self::find_pixel_offsets(&mut file)?;
         if pixel_offsets.is_empty() {
             return Err(BioFormatsError::Format(
                 "JPX: no JPEG 2000 codestreams found".to_string(),
@@ -2212,8 +2314,8 @@ impl FormatReader for JpxReader {
         }
 
         self.pixel_offsets = pixel_offsets;
-        let first = self.codestream_slice(&data, 0)?;
-        let (plane, mut meta) = Self::decode_plane_from_slice(first)?;
+        let first = self.read_codestream(path, 0)?;
+        let (plane, mut meta) = Self::decode_plane_from_slice(&first)?;
         meta.size_t = self.pixel_offsets.len() as u32;
         meta.image_count = meta.size_t;
         self.path = Some(path.to_path_buf());
@@ -2263,9 +2365,8 @@ impl FormatReader for JpxReader {
             }
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let slice = self.codestream_slice(&data, plane_index)?;
-        let (plane, _) = Self::decode_plane_from_slice(slice)?;
+        let slice = self.read_codestream(path, plane_index)?;
+        let (plane, _) = Self::decode_plane_from_slice(&slice)?;
         self.last_plane = Some((plane_index, plane.clone()));
         Ok(plane)
     }
@@ -2393,6 +2494,8 @@ pub struct PciReader {
     meta: Option<ImageMetadata>,
     /// Plane index -> OLE2 stream path holding that plane's pixels.
     image_files: HashMap<u32, String>,
+    /// Java `poi`: the open compound document, kept across openBytes calls.
+    poi: Option<crate::common::ole::OleFile>,
 }
 
 impl PciReader {
@@ -2401,6 +2504,7 @@ impl PciReader {
             path: None,
             meta: None,
             image_files: HashMap::new(),
+            poi: None,
         }
     }
 
@@ -2626,6 +2730,7 @@ impl FormatReader for PciReader {
         self.path = None;
         self.meta = None;
         self.image_files.clear();
+        self.poi = None;
 
         let mut ole = crate::common::ole::OleFile::open(path)?;
         let all_files = ole.document_list();
@@ -2911,7 +3016,13 @@ impl FormatReader for PciReader {
             size_c: size_c.max(1) as u32,
             size_t: size_t as u32,
             pixel_type,
-            bits_per_pixel: (pixel_type.bytes_per_sample() * 8) as u16,
+            // Java m.bitsPerPixel = Image_Depth (divided by 3 for RGB); an
+            // unset (0) value falls back to the pixel type's width.
+            bits_per_pixel: if bits_per_pixel > 0 {
+                bits_per_pixel as u16
+            } else {
+                (pixel_type.bytes_per_sample() * 8) as u16
+            },
             image_count: image_count.max(0) as u32,
             dimension_order,
             is_rgb: rgb,
@@ -2927,7 +3038,7 @@ impl FormatReader for PciReader {
             modulo_c: None,
             modulo_t: None,
         });
-        let _ = bits_per_pixel;
+        self.poi = Some(ole);
         Ok(())
     }
 
@@ -2935,7 +3046,66 @@ impl FormatReader for PciReader {
         self.path = None;
         self.meta = None;
         self.image_files.clear();
+        self.poi = None;
         Ok(())
+    }
+
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        // Java PCIReader.initFile: populatePixels(store, this, true) followed by
+        // the AcquisitionDate / PhysicalSize / DeltaT / TimeIncrement /
+        // Detector binning store calls.
+        let mut ome = OmeMetadata::default();
+        let _ = ome.populate_pixels(meta, 0);
+        let float = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) => Some(*v),
+            _ => None,
+        };
+        let image = &mut ome.images[0];
+        if let Some(MetadataValue::String(date)) = meta.series_metadata.get("Acquisition Date") {
+            image.acquisition_date = Some(date.clone());
+        }
+        // FormatTools.getPhysicalSizeX/Y(scaleFactor): positive finite only.
+        image.physical_size_x = float("PhysicalSizeX").filter(|v| v.is_finite() && *v > 0.0);
+        image.physical_size_y = float("PhysicalSizeY").filter(|v| v.is_finite() && *v > 0.0);
+        image.time_increment = float("TimeIncrement");
+        let effective_c = if meta.is_rgb { 1 } else { meta.size_c.max(1) };
+        image.planes = (0..meta.image_count)
+            .map(|i| {
+                // FormatTools.getZCTCoords for XYCZT / XYCTZ.
+                let c = effective_c;
+                let the_c = i % c;
+                let (the_z, the_t) = if meta.dimension_order == DimensionOrder::XYCZT {
+                    ((i / c) % meta.size_z.max(1), i / (c * meta.size_z.max(1)))
+                } else {
+                    (i / (c * meta.size_t.max(1)), (i / c) % meta.size_t.max(1))
+                };
+                OmePlane {
+                    the_z,
+                    the_c,
+                    the_t,
+                    delta_t: float(&format!("DeltaT {i}")),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        if let Some(MetadataValue::String(binning)) = meta.series_metadata.get("Binning") {
+            ome.instruments.push(crate::common::ome_metadata::OmeInstrument {
+                id: Some(create_lsid("Instrument", &[0])),
+                detectors: vec![crate::common::ome_metadata::OmeDetector {
+                    id: Some(create_lsid("Detector", &[0])),
+                    detector_type: Some("Other".to_string()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            image.instrument_ref = Some(0);
+            for channel in image.channels.iter_mut().take(effective_c as usize) {
+                channel.detector_ref = Some(create_lsid("Detector", &[0]));
+                channel.detector_settings_binning = Some(binning.clone());
+            }
+        }
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -2985,9 +3155,15 @@ impl FormatReader for PciReader {
             .get(&plane_index)
             .cloned()
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut ole = crate::common::ole::OleFile::open(path)?;
-        self.read_image_stream(&mut ole, &file, x, y, w, h)
+        let mut ole = match self.poi.take() {
+            Some(ole) => ole,
+            None => crate::common::ole::OleFile::open(
+                self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?,
+            )?,
+        };
+        let result = self.read_image_stream(&mut ole, &file, x, y, w, h);
+        self.poi = Some(ole);
+        result
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -3479,6 +3655,10 @@ pub struct HisReader {
     metas: Vec<ImageMetadata>,
     pixel_offsets: Vec<u64>,
     packed_12_bit: Vec<bool>,
+    date: Vec<Option<String>>,
+    binning: Vec<Option<String>>,
+    detector_offset: Vec<f64>,
+    exposure_time: Vec<f64>,
     current_series: usize,
 }
 
@@ -3489,6 +3669,10 @@ impl HisReader {
             metas: Vec::new(),
             pixel_offsets: Vec::new(),
             packed_12_bit: Vec::new(),
+            date: Vec::new(),
+            binning: Vec::new(),
+            detector_offset: Vec::new(),
+            exposure_time: Vec::new(),
             current_series: 0,
         }
     }
@@ -3540,16 +3724,31 @@ impl FormatReader for HisReader {
         self.metas.clear();
         self.pixel_offsets.clear();
         self.packed_12_bit.clear();
+        self.date.clear();
+        self.binning.clear();
+        self.detector_offset.clear();
+        self.exposure_time.clear();
         self.current_series = 0;
 
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if data.len() < 16 || &data[..2] != b"IM" {
+        // Java reads the headers through a RandomAccessInputStream; seek to
+        // each 64-byte header and comment block instead of loading the whole
+        // (pixel-dominated) file.
+        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut read_at = |pos: u64, len: usize| -> Result<Vec<u8>> {
+            let mut buf = vec![0u8; len];
+            file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+            file.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
+            Ok(buf)
+        };
+        let head = if file_len >= 16 { read_at(0, 16)? } else { Vec::new() };
+        if head.len() < 16 || &head[..2] != b"IM" {
             return Err(BioFormatsError::UnsupportedFormat(
                 "HIS header missing IM magic".to_string(),
             ));
         }
 
-        let series_count = u16::from_le_bytes([data[14], data[15]]) as usize;
+        let series_count = u16::from_le_bytes([head[14], head[15]]) as usize;
         if series_count == 0 {
             return Err(BioFormatsError::UnsupportedFormat(
                 "HIS header declares zero image series".to_string(),
@@ -3568,13 +3767,18 @@ impl FormatReader for HisReader {
         // offset, and latch `adjusted_bit_depth` so the 12-bit data types (6 and
         // 14) are treated as 16-bit for the remainder of the file.
         let mut adjusted_bit_depth = false;
+        let mut date: Vec<Option<String>> = vec![None; series_count];
+        let mut binning: Vec<Option<String>> = vec![None; series_count];
+        let mut detector_offset: Vec<f64> = vec![0.0; series_count];
+        let mut exposure_time: Vec<f64> = vec![0.0; series_count];
         for series in 0..series_count {
-            if offset.checked_add(64).is_none_or(|end| end > data.len()) {
+            if (offset as u64).checked_add(64).is_none_or(|end| end > file_len) {
                 return Err(BioFormatsError::UnsupportedFormat(format!(
                     "HIS series {series} header is truncated"
                 )));
             }
-            if &data[offset..offset + 2] != b"IM" {
+            let mut header = read_at(offset as u64, 64)?;
+            if &header[..2] != b"IM" {
                 // Mirror Java: only the previous series being 12-bit allows us to
                 // recover; otherwise the magic really is missing/corrupt.
                 if series > 0 && metas[series - 1].bits_per_pixel == 12 {
@@ -3598,12 +3802,13 @@ impl FormatReader for HisReader {
                     offset = (prev_pixel_offset + total_bytes) as usize;
                     adjusted_bit_depth = true;
 
-                    if offset.checked_add(64).is_none_or(|end| end > data.len()) {
+                    if (offset as u64).checked_add(64).is_none_or(|end| end > file_len) {
                         return Err(BioFormatsError::UnsupportedFormat(format!(
                             "HIS series {series} header is truncated"
                         )));
                     }
-                    if &data[offset..offset + 2] != b"IM" {
+                    header = read_at(offset as u64, 64)?;
+                    if &header[..2] != b"IM" {
                         return Err(BioFormatsError::UnsupportedFormat(format!(
                             "HIS series {series} missing IM magic"
                         )));
@@ -3615,10 +3820,10 @@ impl FormatReader for HisReader {
                 }
             }
 
-            let comment_bytes = u16::from_le_bytes([data[offset + 2], data[offset + 3]]) as usize;
-            let w = u16::from_le_bytes([data[offset + 4], data[offset + 5]]) as u32;
-            let h = u16::from_le_bytes([data[offset + 6], data[offset + 7]]) as u32;
-            let data_type = u16::from_le_bytes([data[offset + 12], data[offset + 13]]);
+            let comment_bytes = u16::from_le_bytes([header[2], header[3]]) as usize;
+            let w = u16::from_le_bytes([header[4], header[5]]) as u32;
+            let h = u16::from_le_bytes([header[6], header[7]]) as u32;
+            let data_type = u16::from_le_bytes([header[12], header[13]]);
             if w == 0 || h == 0 {
                 return Err(BioFormatsError::UnsupportedFormat(
                     "HIS header is missing image dimensions".to_string(),
@@ -3673,7 +3878,7 @@ impl FormatReader for HisReader {
                 .ok_or_else(|| {
                     BioFormatsError::Format("HIS image plane is too large".to_string())
                 })?;
-            if next_offset > data.len() as u64 {
+            if next_offset > file_len {
                 return Err(BioFormatsError::UnsupportedFormat(
                     "HIS payload is shorter than declared image dimensions".to_string(),
                 ));
@@ -3681,13 +3886,43 @@ impl FormatReader for HisReader {
 
             let mut series_metadata = HashMap::new();
             if comment_bytes > 0 {
-                let comment_end = pixel_offset;
-                let comment_start = comment_end - comment_bytes;
-                let comment = String::from_utf8_lossy(&data[comment_start..comment_end]);
+                let comment_bytes = read_at((offset + 64) as u64, comment_bytes)?;
+                let comment = String::from_utf8_lossy(&comment_bytes);
                 for token in comment.split(';') {
                     if let Some((key, value)) = token.split_once('=') {
                         series_metadata
                             .insert(key.to_string(), MetadataValue::String(value.to_string()));
+
+                        // Java HISReader.initFile: per-series date, offset,
+                        // binning and exposure for the OME store.
+                        if key == "vDate" {
+                            date[series] = Some(value.to_string());
+                        } else if key == "vTime" {
+                            let joined = format!(
+                                "{} {value}",
+                                date[series].as_deref().unwrap_or("null")
+                            );
+                            date[series] = crate::common::date_tools::format_date(
+                                &joined,
+                                "yyyy/MM/dd HH:mm:ss",
+                                None,
+                            );
+                        } else if key == "vOffset" {
+                            if let Ok(v) = value.trim().parse::<f64>() {
+                                detector_offset[series] = v;
+                            }
+                        } else if key == "vBinX" {
+                            binning[series] = Some(value.to_string());
+                        } else if key == "vBinY" {
+                            binning[series] = Some(format!(
+                                "{}x{value}",
+                                binning[series].as_deref().unwrap_or("null")
+                            ));
+                        } else if key == "vExpTim1" {
+                            if let Ok(v) = value.trim().parse::<f64>() {
+                                exposure_time[series] = v * 100.0;
+                            }
+                        }
                     }
                 }
             }
@@ -3724,8 +3959,52 @@ impl FormatReader for HisReader {
         self.metas = metas;
         self.pixel_offsets = pixel_offsets;
         self.packed_12_bit = packed_12_bit;
+        self.date = date;
+        self.binning = binning;
+        self.detector_offset = detector_offset;
+        self.exposure_time = exposure_time;
         self.current_series = 0;
         Ok(())
+    }
+
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        if self.metas.is_empty() {
+            return None;
+        }
+        // Java HISReader.initFile store block (MetadataLevel != MINIMUM).
+        let mut ome = OmeMetadata::default();
+        let instrument_id = create_lsid("Instrument", &[0]);
+        let mut instrument = crate::common::ome_metadata::OmeInstrument {
+            id: Some(instrument_id),
+            ..Default::default()
+        };
+        for (i, meta) in self.metas.iter().enumerate() {
+            let _ = ome.populate_pixels(meta, i);
+            let image = &mut ome.images[i];
+            image.instrument_ref = Some(0);
+            if let Some(date) = self.date.get(i).cloned().flatten() {
+                image.acquisition_date = Some(date);
+            }
+            image.planes = vec![OmePlane {
+                exposure_time: self.exposure_time.get(i).copied(),
+                ..Default::default()
+            }];
+            let detector_id = create_lsid("Detector", &[0, i]);
+            instrument
+                .detectors
+                .push(crate::common::ome_metadata::OmeDetector {
+                    id: Some(detector_id.clone()),
+                    offset: self.detector_offset.get(i).copied(),
+                    detector_type: Some("Other".to_string()),
+                    ..Default::default()
+                });
+            if let Some(channel) = image.channels.get_mut(0) {
+                channel.detector_ref = Some(detector_id);
+                channel.detector_settings_binning = self.binning.get(i).cloned().flatten();
+            }
+        }
+        ome.instruments.push(instrument);
+        Some(ome)
     }
 
     fn close(&mut self) -> Result<()> {
@@ -3733,6 +4012,10 @@ impl FormatReader for HisReader {
         self.metas.clear();
         self.pixel_offsets.clear();
         self.packed_12_bit.clear();
+        self.date.clear();
+        self.binning.clear();
+        self.detector_offset.clear();
+        self.exposure_time.clear();
         self.current_series = 0;
         Ok(())
     }
@@ -4055,6 +4338,26 @@ impl FormatReader for HrdgdfReader {
         self.meta
             .as_ref()
             .unwrap_or(crate::common::reader::uninitialized_metadata())
+    }
+
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        // Java HRDGDFReader: physicalSize = parseDouble(DX km) * 1e9 (µm),
+        // FormatTools.getPhysicalSizeX/Y keeps positive finite values only.
+        let mut ome = OmeMetadata::default();
+        let _ = ome.populate_pixels(meta, 0);
+        let physical = match meta.series_metadata.get("DX (kilometers)") {
+            Some(MetadataValue::String(dx)) => dx
+                .trim()
+                .parse::<f64>()
+                .ok()
+                .map(|km| km * 1_000_000_000.0)
+                .filter(|v| v.is_finite() && *v > 0.0),
+            _ => None,
+        };
+        ome.images[0].physical_size_x = physical;
+        ome.images[0].physical_size_y = physical;
+        Some(ome)
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
@@ -6605,6 +6908,9 @@ pub struct ObfReader {
     stacks: Vec<ObfStack>,
     ome_pixels: Vec<ObfOmePixels>,
     embedded_ome: Option<OmeMetadata>,
+    /// Per-series stack "Lengths" (Java seriesMetadata "Lengths"), used for
+    /// physical sizes when no OME-XML block is present.
+    lengths: Vec<Vec<f64>>,
     state: Option<ObfReadState>,
     series: usize,
 }
@@ -6617,6 +6923,7 @@ impl ObfReader {
             stacks: Vec::new(),
             ome_pixels: Vec::new(),
             embedded_ome: None,
+            lengths: Vec::new(),
             state: None,
             series: 0,
         }
@@ -6759,6 +7066,7 @@ impl ObfReader {
             "Lengths".into(),
             MetadataValue::String(obf_metadata_list(&lengths)),
         );
+        self.lengths.push(lengths);
 
         let mut offsets = Vec::with_capacity(num_dims);
         for dimension in 0..OBF_MAX_DIMS {
@@ -7118,6 +7426,7 @@ impl FormatReader for ObfReader {
         self.stacks.clear();
         self.ome_pixels.clear();
         self.embedded_ome = None;
+        self.lengths.clear();
         self.state = None;
         self.series = 0;
 
@@ -7173,6 +7482,7 @@ impl FormatReader for ObfReader {
         self.stacks.clear();
         self.ome_pixels.clear();
         self.embedded_ome = None;
+        self.lengths.clear();
         self.state = None;
         self.series = 0;
         Ok(())
@@ -7253,9 +7563,32 @@ impl FormatReader for ObfReader {
             return None;
         }
         let mut ome = OmeMetadata::default();
-        for meta in &self.metas {
+        for (series, meta) in self.metas.iter().enumerate() {
             let one = OmeMetadata::from_image_metadata(meta);
             if let Some(mut image) = one.images.into_iter().next() {
+                // Java OBFReader.initFile (ome_meta_data == null): physical
+                // sizes from the stack Lengths, metres promoted to micrometres.
+                let lengths = self.lengths.get(series).map(Vec::as_slice).unwrap_or(&[]);
+                let sizes = [meta.size_x, meta.size_y, meta.size_z];
+                let mut physical = [None; 3];
+                for (d, slot) in physical.iter_mut().enumerate() {
+                    if let Some(length) = lengths.get(d) {
+                        let mut length = length.abs();
+                        if length < 0.01 {
+                            length *= 1_000_000.0;
+                        }
+                        if length > 0.0 {
+                            // FormatTools.getPhysicalSize*: positive finite only.
+                            let value = length / sizes[d] as f64;
+                            if value.is_finite() && value > 0.0 {
+                                *slot = Some(value);
+                            }
+                        }
+                    }
+                }
+                image.physical_size_x = physical[0];
+                image.physical_size_y = physical[1];
+                image.physical_size_z = physical[2];
                 if image.name.is_none() {
                     image.name = meta
                         .series_metadata
@@ -7472,6 +7805,62 @@ mod pds_tests {
             );
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn obf_without_ome_xml_derives_physical_sizes_from_lengths() {
+        // Java OBFReader.initFile: |length| < 0.01 is metres -> micrometres,
+        // physical size = length / size.
+        let path = unique_base("lengths").with_extension("obf");
+        let mut v = OBF_FILE_MAGIC.to_vec();
+        v.extend(OBF_MAGIC_NUMBER.to_le_bytes());
+        push_i32(&mut v, 1);
+        let start = v.len() + 12;
+        push_i64(&mut v, start as i64);
+        push_i32(&mut v, 0);
+        v.extend(OBF_STACK_MAGIC);
+        v.extend(OBF_MAGIC_NUMBER.to_le_bytes());
+        push_i32(&mut v, 1);
+        push_i32(&mut v, 3);
+        for size in [4, 2, 2] {
+            push_i32(&mut v, size);
+        }
+        for _ in 3..OBF_MAX_DIMS {
+            push_i32(&mut v, 1);
+        }
+        for length in [-4e-6, 1.0, 0.0] {
+            push_f64(&mut v, length);
+        }
+        for _ in 3..2 * OBF_MAX_DIMS {
+            push_f64(&mut v, 0.);
+        }
+        for n in [1, 0, 0, 4, 0] {
+            push_i32(&mut v, n);
+        }
+        push_i64(&mut v, 0);
+        push_i64(&mut v, 16);
+        push_i64(&mut v, 0);
+        v.extend_from_slice(b"Name");
+        v.extend((0..16).map(|i| i as u8));
+        push_i32(&mut v, (4 + 8 * OBF_MAX_DIMS) as i32);
+        for _ in 0..2 * OBF_MAX_DIMS {
+            push_i32(&mut v, 0);
+        }
+        for label in ["X", "Y", "Z"] {
+            push_obf_string(&mut v, label);
+        }
+        std::fs::write(&path, v).unwrap();
+
+        let mut reader = ObfReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.name.as_deref(), Some("Name"));
+        assert!((image.physical_size_x.unwrap() - 1.0).abs() < 1e-12);
+        assert!((image.physical_size_y.unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(image.physical_size_z, None);
+        assert_eq!(reader.open_bytes(1).unwrap(), (8..16).collect::<Vec<u8>>());
+        std::fs::remove_file(path).unwrap();
     }
 
     fn minimal_obf_v2_with_ome_pixels() -> PathBuf {
@@ -8103,6 +8492,25 @@ impl FormatReader for MolecularImagingReader {
             .unwrap_or(crate::common::reader::uninitialized_metadata())
     }
 
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        // Java MolecularImagingReader.initFile: AcquisitionDate (DATE_FORMAT)
+        // and PhysicalSizeX/Y = length_x / samples_x (getPhysicalSizeX: µm).
+        let mut ome = OmeMetadata::default();
+        let _ = ome.populate_pixels(meta, 0);
+        let image = &mut ome.images[0];
+        if let Some(MetadataValue::String(date)) = meta.series_metadata.get("Acquisition Date") {
+            image.acquisition_date = Some(date.clone());
+        }
+        let float = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::Float(v)) if v.is_finite() && *v > 0.0 => Some(*v),
+            _ => None,
+        };
+        image.physical_size_x = float("PhysicalSizeX");
+        image.physical_size_y = float("PhysicalSizeY");
+        Some(ome)
+    }
+
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         if plane_index >= meta.image_count {
@@ -8286,5 +8694,68 @@ mod molecular_imaging_tests {
         assert_eq!(region, expect(&[10, 20]));
 
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod apl_tests {
+    use super::*;
+    use crate::common::writer::FormatWriter;
+
+    #[test]
+    fn apl_rgb_regions_and_layout_follow_the_tiff_samples() {
+        // Java APLReader.openBytes: parser.getSamples(ifd, buf, x, y, w, h).
+        // An RGB TIFF must be cropped with its channel stride and keep the
+        // TIFF reader's interleaving flag.
+        let tif = std::env::temp_dir().join(format!("bf_apl_rgb_{}.tif", std::process::id()));
+        let mut writer = crate::tiff::TiffWriter::new();
+        let meta = ImageMetadata {
+            size_x: 3,
+            size_y: 2,
+            size_c: 3,
+            image_count: 1,
+            pixel_type: PixelType::Uint8,
+            bits_per_pixel: 8,
+            is_rgb: true,
+            is_interleaved: true,
+            ..Default::default()
+        };
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&tif).unwrap();
+        writer.save_bytes(0, &(0..18).collect::<Vec<u8>>()).unwrap();
+        writer.close().unwrap();
+
+        let mut tiff = crate::tiff::TiffReader::new();
+        tiff.set_id(&tif).unwrap();
+        let tm = tiff.metadata().clone();
+        let expected_region = tiff.open_bytes_region(0, 1, 1, 2, 1).unwrap();
+        let expected_plane = tiff.open_bytes(0).unwrap();
+
+        let mut reader = AplReader::new();
+        reader.series_list.push(AplSeries {
+            meta: ImageMetadata {
+                size_x: tm.size_x,
+                size_y: tm.size_y,
+                size_c: 3,
+                image_count: 1,
+                pixel_type: tm.pixel_type,
+                bits_per_pixel: tm.bits_per_pixel,
+                is_rgb: tm.is_rgb,
+                is_interleaved: tm.is_interleaved,
+                ..Default::default()
+            },
+            tiff_path: tif.clone(),
+            image_name: Some("Image 1".into()),
+            physical_size_x: Some(0.5),
+            physical_size_y: Some(0.25),
+        });
+        assert_eq!(reader.open_bytes(0).unwrap(), expected_plane);
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), expected_region);
+        assert_eq!(expected_region.len(), 6);
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].name.as_deref(), Some("Image 1"));
+        assert_eq!(ome.images[0].physical_size_x, Some(0.5));
+        assert_eq!(ome.images[0].physical_size_y, Some(0.25));
+        let _ = std::fs::remove_file(tif);
     }
 }

@@ -636,6 +636,8 @@ fn read_u32_at(buf: &[u8], off: usize) -> Option<u32> {
 #[derive(Clone, Copy, Debug)]
 struct SdtMeasureInfo {
     meas_mode: i16,
+    tac_r: f32,
+    tac_g: i16,
     adc_re: i16,
     stopt: i16,
     incr: u16,
@@ -739,6 +741,9 @@ fn parse_sdt_measure_info(mb: &[u8]) -> SdtMeasureInfo {
     // Field offsets within MeasureInfo (see SDTInfo.java order):
     //   9 (time) + 11 (date) + 16 (modSerNo) = 36; measMode short at 36.
     let meas_mode = r_i16_le(mb, 36);
+    // tacR / tacG (SDTInfo.java:662-663), used for SDTReader's "time base".
+    let tac_r = r_f32_le(mb, 64);
+    let tac_g = r_i16_le(mb, 68);
     // adcRE short at offset 36+2 + 6*float(4)=24 + short(2)+float(4)
     //   + float(4)+short(2)+float(4)+float(4)+float(4) ... compute directly:
     // Build cumulative offset from the documented field sequence:
@@ -796,6 +801,8 @@ fn parse_sdt_measure_info(mb: &[u8]) -> SdtMeasureInfo {
 
     SdtMeasureInfo {
         meas_mode,
+        tac_r,
+        tac_g,
         adc_re,
         stopt,
         incr,
@@ -1713,6 +1720,16 @@ impl FormatReader for SdtReader {
         let size_t = info.time_bins.saturating_mul(timepoints).max(1);
         let disk_plane_bytes = padded_width(info.width as usize) as u64 * info.height as u64 * 2;
         let base_image_count = size_t.saturating_mul(info.channels);
+        // SDTReader.initFile: timeBase = 1e9 * info.tacR / info.tacG (from the
+        // first MeasureInfo; 0/0 when absent), moduloT.step = timeBase * 1000 /
+        // timeBins in ps.
+        let (tac_r, tac_g) = info
+            .meas_infos
+            .first()
+            .map(|m| (m.tac_r, m.tac_g))
+            .unwrap_or((0.0, 0));
+        let time_base = 1e9 * f64::from(tac_r) / f64::from(tac_g);
+        let modulo_step = time_base * 1000.0 / f64::from(info.time_bins);
 
         // Each data block becomes its own series.
         let mut series = Vec::with_capacity(info.block_offsets.len());
@@ -1735,6 +1752,8 @@ impl FormatReader for SdtReader {
                 MetadataValue::Int(info.time_bins as i64),
             );
             meta_map.insert("channels".into(), MetadataValue::Int(info.channels as i64));
+            meta_map.insert("time bins".into(), MetadataValue::Int(info.time_bins as i64));
+            meta_map.insert("time base".into(), MetadataValue::Float(time_base));
             meta_map.insert("incr".into(), MetadataValue::Int(info.incr as i64));
             meta_map.insert(
                 "sdt_block_type".into(),
@@ -2037,6 +2056,20 @@ impl FormatReader for SdtReader {
                 );
             }
 
+            // moduloT: LIFETIME along T (parent SPECTRA, "TCSPC"), start 0,
+            // end = step * (sizeT - 1) -- recomputed per series for MCS-TA.
+            let modulo_t = (matches!(layout, "image" | "mcs_ta" | "unsupported")
+                && modulo_step.is_finite()
+                && series_t > 0)
+                .then(|| ModuloAnnotation {
+                    parent_dimension: "T".into(),
+                    modulo_type: "lifetime".into(),
+                    start: 0.0,
+                    step: modulo_step,
+                    end: modulo_step * f64::from(series_t - 1),
+                    unit: "ps".into(),
+                    labels: Vec::new(),
+                });
             let meta = ImageMetadata {
                 size_x: series_size_x,
                 size_y: series_size_y,
@@ -2058,7 +2091,7 @@ impl FormatReader for SdtReader {
                 lookup_table: None,
                 modulo_z: None,
                 modulo_c: None,
-                modulo_t: None,
+                modulo_t,
             };
 
             series.push(SdtSeries {
@@ -3127,6 +3160,53 @@ mod sdt_tests {
     }
 
     #[test]
+    fn sdt_sets_lifetime_modulo_t_from_tac_range_like_java() {
+        let path = temp_sdt_path("modulo_lifetime.sdt");
+        let setup = synthetic_setup(3, 2, 5);
+        let mut measure_info = synthetic_measure_info(13, 3, 2, 5, 2);
+        // tacR = 50 ns, tacG = 4: timeBase = 1e9 * tacR / tacG = 12.5 ns.
+        measure_info[64..68].copy_from_slice(&50e-9f32.to_le_bytes());
+        measure_info[68..70].copy_from_slice(&4i16.to_le_bytes());
+        let payload = padded_decay_payload(3, 2, 5, 20);
+        write_single_block_sdt_with_measure_info(&path, &setup, &measure_info, &payload);
+
+        let mut reader = SdtReader::new();
+        reader.set_id(&path).unwrap();
+        let meta = reader.metadata();
+        let modulo = meta.modulo_t.as_ref().expect("SDT moduloT");
+        assert_eq!(modulo.modulo_type, "lifetime");
+        assert_eq!(modulo.unit, "ps");
+        assert_eq!(modulo.start, 0.0);
+        // step = timeBase * 1000 / timeBins, end = step * (sizeT - 1)
+        assert!((modulo.step - 2500.0).abs() < 1e-3, "{}", modulo.step);
+        let end = modulo.step * f64::from(meta.size_t - 1);
+        assert!((modulo.end - end).abs() < 1e-6);
+        let ome = reader.ome_metadata().unwrap();
+        assert!(ome.images[0].modulo_t.is_some());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn sdt_real_file_modulo_t_matches_java_oracle() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
+            "userdata/openmicroscopy-images/SDT/gh-4198/FocalCheck_A1_20x_8xzoom_800nm.sdt",
+        );
+        if !path.exists() {
+            return;
+        }
+        let mut reader = SdtReader::new();
+        reader.set_id(&path).unwrap();
+        for series in 0..2 {
+            reader.set_series(series).unwrap();
+            // Java 8.5.0 ImageInfo -omexml: <ModuloAlongT End="12505.339625152115"
+            // Start="0.0" Step="3.0538069902691367" Type="lifetime" Unit="ps"/>
+            let modulo = reader.metadata().modulo_t.clone().unwrap();
+            assert!((modulo.step - 3.0538069902691367).abs() < 1e-9);
+            assert!((modulo.end - 12505.339625152115).abs() < 1e-6);
+        }
+    }
+
+    #[test]
     fn sdt_mode13_single_channel_block_reads_first_plane_with_descriptor_channels() {
         let path = temp_sdt_path("mode13_single_channel_block.sdt");
         let setup = synthetic_mode13_setup(3, 2, 5);
@@ -3338,6 +3418,9 @@ pub struct LiFlimReader {
     data_offset: u64,
     layouts: Vec<LiFlimLayout>,
     current_series: usize,
+    /// Java `gz` / `gzPos`: the open gzip stream and its decoded position, so
+    /// sequential planes do not re-inflate the stream from the start.
+    gz: Option<(usize, flate2::read::MultiGzDecoder<std::io::BufReader<File>>)>,
 }
 
 impl LiFlimReader {
@@ -3349,6 +3432,7 @@ impl LiFlimReader {
             data_offset: 0,
             layouts: Vec::new(),
             current_series: 0,
+            gz: None,
         }
     }
 }
@@ -3389,6 +3473,7 @@ impl FormatReader for LiFlimReader {
         self.data_offset = data_offset;
         self.layouts = layouts;
         self.current_series = 0;
+        self.gz = None;
         self.path = Some(path.to_path_buf());
         Ok(())
     }
@@ -3400,6 +3485,7 @@ impl FormatReader for LiFlimReader {
         self.data_offset = 0;
         self.layouts.clear();
         self.current_series = 0;
+        self.gz = None;
         Ok(())
     }
 
@@ -3453,45 +3539,64 @@ impl FormatReader for LiFlimReader {
             liflim_preceding_series_bytes(&self.metas, &self.layouts, self.current_series)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
 
-        let mut payload = Vec::new();
-        File::open(path)
-            .map_err(BioFormatsError::Io)?
-            .read_to_end(&mut payload)
-            .map_err(BioFormatsError::Io)?;
-        let data = payload
-            .get(self.data_offset as usize..)
-            .ok_or_else(|| BioFormatsError::Format("LI-FLIM data offset is beyond EOF".into()))?;
-        let decoded = match layout.compression.as_str() {
-            "0" => data.to_vec(),
-            "1" => {
-                let mut decoder = flate2::read::GzDecoder::new(Cursor::new(data));
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out).map_err(|e| {
-                    BioFormatsError::Codec(format!("LI-FLIM gzip decode failed: {e}"))
-                })?;
-                out
-            }
-            other => {
-                return Err(BioFormatsError::UnsupportedFormat(format!(
-                    "LI-FLIM unknown compression type: {other}"
-                )));
-            }
-        };
-
         let plane_offset = (plane_index as usize)
             .checked_mul(stored_plane_bytes)
             .ok_or_else(|| BioFormatsError::Format("LI-FLIM plane offset overflow".into()))?;
         let offset = preceding_bytes
             .checked_add(plane_offset)
             .ok_or_else(|| BioFormatsError::Format("LI-FLIM plane offset overflow".into()))?;
-        let end = offset
-            .checked_add(stored_plane_bytes)
-            .ok_or_else(|| BioFormatsError::Format("LI-FLIM plane end overflow".into()))?;
-        let stored = decoded.get(offset..end).ok_or_else(|| {
-            BioFormatsError::InvalidData(format!(
-                "LI-FLIM payload shorter than declared plane {plane_index}"
-            ))
-        })?;
+        let mut stored = vec![0u8; stored_plane_bytes];
+        match layout.compression.as_str() {
+            "0" => {
+                // Java: in.seek(dataOffset + planeSize * no) (+ preceding series)
+                let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+                f.seek(SeekFrom::Start(self.data_offset + offset as u64))
+                    .map_err(BioFormatsError::Io)?;
+                if layout.uint12_packed {
+                    // UINT12stream.readFully: a short final plane stays zero-padded.
+                    read_up_to(&mut f, &mut stored)?;
+                } else {
+                    f.read_exact(&mut stored).map_err(|_| {
+                        BioFormatsError::InvalidData(format!(
+                            "LI-FLIM payload shorter than declared plane {plane_index}"
+                        ))
+                    })?;
+                }
+            }
+            "1" => {
+                // prepareGZipStream: reuse the stream when reading forward,
+                // reinitialise from dataOffset otherwise.
+                if self.gz.as_ref().is_none_or(|(pos, _)| *pos > offset) {
+                    let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+                    f.seek(SeekFrom::Start(self.data_offset))
+                        .map_err(BioFormatsError::Io)?;
+                    self.gz = Some((
+                        0,
+                        flate2::read::MultiGzDecoder::new(std::io::BufReader::new(f)),
+                    ));
+                }
+                let (pos, gz) = self.gz.as_mut().expect("gzip stream initialised");
+                let skip = (offset - *pos) as u64;
+                let skipped = std::io::copy(&mut gz.by_ref().take(skip), &mut std::io::sink())
+                    .map_err(|e| BioFormatsError::Codec(format!("LI-FLIM gzip decode failed: {e}")))?;
+                if skipped != skip {
+                    self.gz = None;
+                    return Err(BioFormatsError::InvalidData(format!(
+                        "LI-FLIM payload shorter than declared plane {plane_index}"
+                    )));
+                }
+                // gz.readFully: EOFException is logged and the rest stays zero.
+                let n = read_up_to(gz, &mut stored)
+                    .map_err(|e| BioFormatsError::Codec(format!("LI-FLIM gzip decode failed: {e}")))?;
+                *pos = offset + n;
+            }
+            other => {
+                return Err(BioFormatsError::UnsupportedFormat(format!(
+                    "LI-FLIM unknown compression type: {other}"
+                )));
+            }
+        }
+        let stored = &stored[..];
 
         if layout.uint12_packed {
             let unpacked = if layout.packing.eq_ignore_ascii_case("msb") {
@@ -3590,15 +3695,43 @@ impl FormatReader for LiFlimReader {
 }
 
 fn read_liflim_header(file: &mut File) -> Result<(String, u64)> {
+    // Java: in.findString("{END}") -- scan forward in blocks, keeping only the
+    // header text, never the pixel payload that follows.
+    const MARKER: &[u8] = b"{END}";
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(BioFormatsError::Io)?;
-    let end = bytes
-        .windows(b"{END}".len())
-        .position(|w| w == b"{END}")
-        .ok_or_else(|| BioFormatsError::Format("LI-FLIM header missing {END}".into()))?;
-    let data_offset = end + b"{END}".len();
-    let header = String::from_utf8_lossy(&bytes[..end]).into_owned();
-    Ok((header, data_offset as u64))
+    let mut block = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut block).map_err(BioFormatsError::Io)?;
+        if n == 0 {
+            return Err(BioFormatsError::Format("LI-FLIM header missing {END}".into()));
+        }
+        let search_from = bytes.len().saturating_sub(MARKER.len() - 1);
+        bytes.extend_from_slice(&block[..n]);
+        if let Some(pos) = bytes[search_from..]
+            .windows(MARKER.len())
+            .position(|w| w == MARKER)
+        {
+            let end = search_from + pos;
+            let data_offset = end + MARKER.len();
+            let header = String::from_utf8_lossy(&bytes[..end]).into_owned();
+            return Ok((header, data_offset as u64));
+        }
+    }
+}
+
+/// `DataInputStream.readFully` that tolerates EOF (Java catches the
+/// EOFException and keeps the zero-filled remainder); returns bytes read.
+fn read_up_to(input: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match input.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(BioFormatsError::Io(e)),
+        }
+    }
+    Ok(filled)
 }
 
 fn parse_liflim_ini(text: &str) -> HashMap<String, HashMap<String, String>> {
@@ -4157,6 +4290,45 @@ mod liflim_tests {
         bytes.extend_from_slice(b"{END}");
         bytes.extend_from_slice(payload);
         std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn liflim_gzip_planes_stream_forward_and_reopen_backwards_like_java() {
+        use std::io::Write;
+        let path = temp_path("gz.fli");
+        let header = "\
+[FLIMIMAGE: INFO]
+version=1.0
+compression=1
+[FLIMIMAGE: LAYOUT]
+datatype=UINT16
+packing=lsb
+channels=1
+x=3
+y=2
+z=1
+phases=1
+frequencies=1
+timestamps=3
+";
+        let mut payload = Vec::new();
+        for value in 1u16..=18 {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(&payload).unwrap();
+        write_liflim(&path, header, &gz.finish().unwrap());
+
+        let mut reader = LiFlimReader::new();
+        reader.set_id(&path).unwrap();
+        for no in [1usize, 2, 0, 2] {
+            assert_eq!(
+                reader.open_bytes(no as u32).unwrap(),
+                payload[no * 12..(no + 1) * 12].to_vec(),
+                "plane {no}"
+            );
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

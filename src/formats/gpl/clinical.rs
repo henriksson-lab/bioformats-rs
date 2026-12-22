@@ -843,9 +843,15 @@ impl FormatReader for Ecat7Reader {
                 .and_then(|name| name.to_str())
                 .map(str::to_string);
         }
-        image.physical_size_x = self.physical_size_x;
-        image.physical_size_y = self.physical_size_y;
-        image.physical_size_z = self.physical_size_z;
+        // Java (level != MINIMUM): store.setImageDescription(description, 0)
+        // and FormatTools.getPhysicalSize{X,Y,Z}, which drop values <= 0.
+        if let Some(MetadataValue::String(description)) = meta.series_metadata.get("Description") {
+            image.description = Some(description.clone());
+        }
+        let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+        image.physical_size_x = positive(self.physical_size_x);
+        image.physical_size_y = positive(self.physical_size_y);
+        image.physical_size_z = positive(self.physical_size_z);
         Some(ome)
     }
 }
@@ -1186,6 +1192,10 @@ struct InveonHeader {
     physical_size_x: Option<f64>,
     physical_size_y: Option<f64>,
     physical_size_z: Option<f64>,
+    /// "scan_time" value (Java `date`).
+    date: Option<String>,
+    /// "study" value (Java `description`).
+    description: Option<String>,
     metadata: HashMap<String, MetadataValue>,
 }
 
@@ -1222,6 +1232,8 @@ fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
     let mut physical_size_x = None;
     let mut physical_size_y = None;
     let mut physical_size_z = None;
+    let mut date: Option<String> = None;
+    let mut description: Option<String> = None;
     let mut meta: HashMap<String, MetadataValue> = HashMap::new();
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -1293,7 +1305,15 @@ fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
                     data_offsets.push(offset);
                 }
             }
-        } else if lo.starts_with("pixel_size_x") {
+        } else if let Some((key, value)) = t.split_once(' ') {
+            // Java: key = line.substring(0, space); value = line.substring(space + 1)
+            if key == "scan_time" {
+                date = Some(value.to_string());
+            } else if key == "study" {
+                description = Some(value.to_string());
+            }
+        }
+        if lo.starts_with("pixel_size_x") {
             physical_size_x = parts
                 .get(1)
                 .and_then(|s| s.parse::<f64>().ok())
@@ -1366,6 +1386,8 @@ fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
         physical_size_x,
         physical_size_y,
         physical_size_z,
+        date,
+        description,
         metadata: meta,
     })
 }
@@ -1379,6 +1401,8 @@ pub struct InveonReader {
     physical_size_x: Option<f64>,
     physical_size_y: Option<f64>,
     physical_size_z: Option<f64>,
+    acquisition_date: Option<String>,
+    description: Option<String>,
 }
 
 impl InveonReader {
@@ -1392,6 +1416,8 @@ impl InveonReader {
             physical_size_x: None,
             physical_size_y: None,
             physical_size_z: None,
+            acquisition_date: None,
+            description: None,
         }
     }
 
@@ -1536,6 +1562,12 @@ impl FormatReader for InveonReader {
         self.physical_size_x = header.physical_size_x;
         self.physical_size_y = header.physical_size_y;
         self.physical_size_z = header.physical_size_z;
+        // DateTools.formatDate(date, "EEE MMM dd HH:mm:ss yyyy")
+        self.acquisition_date = header
+            .date
+            .as_deref()
+            .and_then(|d| crate::common::date_tools::format_date(d, "EEE MMM dd HH:mm:ss yyyy", None));
+        self.description = header.description;
         Ok(())
     }
 
@@ -1548,6 +1580,8 @@ impl FormatReader for InveonReader {
         self.physical_size_x = None;
         self.physical_size_y = None;
         self.physical_size_z = None;
+        self.acquisition_date = None;
+        self.description = None;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -1636,9 +1670,16 @@ impl FormatReader for InveonReader {
         let meta = self.metas.get(self.current_series)?;
         let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
         if let Some(image) = ome.images.first_mut() {
-            image.physical_size_x = self.physical_size_x;
-            image.physical_size_y = self.physical_size_y;
-            image.physical_size_z = self.physical_size_z;
+            if self.acquisition_date.is_some() {
+                image.acquisition_date = self.acquisition_date.clone();
+            }
+            if self.description.is_some() {
+                image.description = self.description.clone();
+            }
+            let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+            image.physical_size_x = positive(self.physical_size_x);
+            image.physical_size_y = positive(self.physical_size_y);
+            image.physical_size_z = positive(self.physical_size_z);
         }
         Some(ome)
     }
@@ -1683,6 +1724,8 @@ struct FdfHeader {
     physical_size_x: Option<f64>,
     physical_size_y: Option<f64>,
     physical_size_z: Option<f64>,
+    /// origin[] (Java originX/Y/Z, UNITS.REFERENCEFRAME).
+    origin: [Option<f64>; 3],
     multifile: bool,
 }
 
@@ -1698,14 +1741,16 @@ fn fdf_physical_size(length: u32, physical_length: &str, unit: Option<&str>) -> 
 }
 
 fn parse_fdf_header(path: &Path) -> Result<FdfHeader> {
-    let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+    // Java: in.readString("\f") -- read the text header up to the form feed
+    // only; the pixel payload is never buffered here.
+    let f = File::open(path).map_err(BioFormatsError::Io)?;
     let mut buf = Vec::new();
-    f.read_to_end(&mut buf).map_err(BioFormatsError::Io)?;
+    BufReader::new(f)
+        .read_until(0x0C, &mut buf)
+        .map_err(BioFormatsError::Io)?;
     let n = buf.len();
-
-    let ff_pos = buf.iter().position(|&b| b == 0x0C);
-    let (header_bytes, data_offset) = if let Some(pos) = ff_pos {
-        (&buf[..pos], (pos + 1) as u64)
+    let (header_bytes, data_offset) = if buf.last() == Some(&0x0C) {
+        (&buf[..n - 1], n as u64)
     } else {
         (&buf[..n], n as u64)
     };
@@ -1730,6 +1775,7 @@ fn parse_fdf_header(path: &Path) -> Result<FdfHeader> {
     let mut physical_size_y = None;
     let mut physical_size_z = None;
     let mut multifile = false;
+    let mut origin: [Option<f64>; 3] = [None; 3];
     let mut metadata = HashMap::new();
 
     for line in text.lines() {
@@ -1822,6 +1868,22 @@ fn parse_fdf_header(path: &Path) -> Result<FdfHeader> {
             if let Some(v) = values.get(2) {
                 physical_size_z = fdf_physical_size(size_z, v, units.get(2).map(String::as_str));
             }
+        } else if var == "origin[]" {
+            // origin = computePhysicalSize(1, value, unit) in REFERENCEFRAME
+            let values = parse_fdf_array(value);
+            for (axis, slot) in origin.iter_mut().enumerate() {
+                if let Some(v) = values.get(axis) {
+                    *slot = fdf_physical_size(1, v, units.get(axis).map(String::as_str));
+                }
+            }
+            for (axis, slot) in origin.iter().enumerate() {
+                if let Some(v) = slot {
+                    metadata.insert(
+                        format!("{} position for position #1", ["X", "Y", "Z"][axis]),
+                        MetadataValue::Float(*v),
+                    );
+                }
+            }
         } else if var == "bigendian" {
             little_endian = value == "0";
         }
@@ -1857,6 +1919,7 @@ fn parse_fdf_header(path: &Path) -> Result<FdfHeader> {
         physical_size_x,
         physical_size_y,
         physical_size_z,
+        origin,
         multifile,
     })
 }
@@ -1891,6 +1954,7 @@ pub struct VarianFdfReader {
     physical_size_x: Option<f64>,
     physical_size_y: Option<f64>,
     physical_size_z: Option<f64>,
+    origin: [Option<f64>; 3],
 }
 
 impl VarianFdfReader {
@@ -1903,6 +1967,7 @@ impl VarianFdfReader {
             physical_size_x: None,
             physical_size_y: None,
             physical_size_z: None,
+            origin: [None; 3],
         }
     }
 }
@@ -2086,6 +2151,7 @@ impl FormatReader for VarianFdfReader {
         self.physical_size_x = header.physical_size_x;
         self.physical_size_y = header.physical_size_y;
         self.physical_size_z = header.physical_size_z;
+        self.origin = header.origin;
         self.path = Some(path.to_path_buf());
         Ok(())
     }
@@ -2093,6 +2159,7 @@ impl FormatReader for VarianFdfReader {
     fn close(&mut self) -> Result<()> {
         self.path = None;
         self.meta = None;
+        self.origin = [None; 3];
         self.plane_offsets.clear();
         self.physical_size_x = None;
         self.physical_size_y = None;
@@ -2174,9 +2241,33 @@ impl FormatReader for VarianFdfReader {
         let meta = self.meta.as_ref()?;
         let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
         let image = &mut ome.images[0];
-        image.physical_size_x = self.physical_size_x;
-        image.physical_size_y = self.physical_size_y;
-        image.physical_size_z = self.physical_size_z;
+        // FormatTools.getPhysicalSize{X,Y,Z}(double): null unless > 0.
+        let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+        image.physical_size_x = positive(self.physical_size_x);
+        image.physical_size_y = positive(self.physical_size_y);
+        image.physical_size_z = positive(self.physical_size_z);
+        // populatePixels(store, this, true) + setPlanePosition{X,Y,Z}(origin)
+        // for every plane.
+        if self.origin.iter().any(Option::is_some) {
+            let size_z = meta.size_z.max(1);
+            let size_t = meta.size_t.max(1);
+            let unit = || Some("reference frame".to_string());
+            image.planes = (0..meta.image_count)
+                .map(|i| crate::common::ome_metadata::OmePlane {
+                    // XYTZC
+                    the_t: i % size_t,
+                    the_z: (i / size_t) % size_z,
+                    the_c: 0,
+                    position_x: self.origin[0],
+                    position_y: self.origin[1],
+                    position_z: self.origin[2],
+                    position_x_unit: self.origin[0].and(unit()),
+                    position_y_unit: self.origin[1].and(unit()),
+                    position_z_unit: self.origin[2].and(unit()),
+                    ..Default::default()
+                })
+                .collect();
+        }
         Some(ome)
     }
 }
@@ -2202,6 +2293,30 @@ mod clinical_metadata_tests {
             nanos,
             name
         ))
+    }
+
+    #[test]
+    fn varian_origin_sets_plane_positions_like_java() {
+        let dir = tmp_path("origin_fdf");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("img.fdf");
+        let mut bytes = b"#!/usr/local/fdf/startup\nint matrix[] = {2, 2};\nint bits = 8;\nchar *abscissa[] = {\"cm\", \"cm\"};\nfloat span[] = {0.002, 0};\nfloat origin[] = {-1.5, 0.25};\n\x0c".to_vec();
+        bytes.extend_from_slice(&[1, 2, 3, 4]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = VarianFdfReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![3, 4, 1, 2]);
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.physical_size_x, Some(1.0));
+        // span 0 -> getPhysicalSizeY(0.0) == null
+        assert_eq!(image.physical_size_y, None);
+        assert_eq!(image.planes.len(), 1);
+        assert_eq!(image.planes[0].position_x, Some(-1500.0));
+        assert_eq!(image.planes[0].position_y, Some(250.0));
+        assert_eq!(image.planes[0].position_z, None);
+        assert_eq!(image.planes[0].position_x_unit.as_deref(), Some("reference frame"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2493,6 +2608,29 @@ mod clinical_metadata_tests {
             meta_str(&meta.series_metadata, "file_type").as_deref(),
             Some("Image data")
         );
+        let _ = std::fs::remove_file(&hdr);
+        let _ = std::fs::remove_file(&img);
+    }
+
+    #[test]
+    fn inveon_scan_time_and_study_reach_ome_like_java() {
+        let base = tmp_path("scan_date");
+        let hdr = base.with_extension("hdr");
+        let img = base.with_extension("img");
+        std::fs::write(
+            &hdr,
+            b"x_dimension 2\ny_dimension 1\ndata_type 2\n\
+              study My Study\nscan_time Thu Feb 07 14:21:33 2008\npixel_size_x 0.5\n",
+        )
+        .unwrap();
+        std::fs::write(&img, [1u8, 0, 2, 0]).unwrap();
+        let mut reader = InveonReader::new();
+        reader.set_id(&hdr).expect("inveon set_id");
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.acquisition_date.as_deref(), Some("2008-02-07T14:21:33"));
+        assert_eq!(image.description.as_deref(), Some("My Study"));
+        assert_eq!(image.physical_size_x, Some(500.0));
         let _ = std::fs::remove_file(&hdr);
         let _ = std::fs::remove_file(&img);
     }

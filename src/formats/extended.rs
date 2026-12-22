@@ -9204,8 +9204,6 @@ pub struct CellomicsReader {
     metas: Vec<ImageMetadata>,
     current_series: usize,
     pixel_offset: u64,
-    /// Decoded (decompressed for .c01, raw for .dib) file bytes.
-    data: Vec<u8>,
     series_sources: Vec<Vec<CellomicsDecodedSource>>,
     series_planes: Vec<Vec<CellomicsPlaneSource>>,
 }
@@ -9218,7 +9216,6 @@ impl CellomicsReader {
             metas: Vec::new(),
             current_series: 0,
             pixel_offset: 52,
-            data: Vec::new(),
             series_sources: Vec::new(),
             series_planes: Vec::new(),
         }
@@ -9272,8 +9269,9 @@ struct CellomicsParsedHeader {
 #[derive(Debug, Clone)]
 #[cfg(feature = "gpl")]
 struct CellomicsDecodedSource {
+    /// Decoded on demand by `open_bytes` (Java `getDecompressedStream`), never
+    /// held: a plate holds thousands of files.
     path: PathBuf,
-    data: Vec<u8>,
     pixel_offset: u64,
 }
 
@@ -9304,8 +9302,7 @@ struct CellomicsPlateAssembly {
 struct CellomicsCandidate {
     path: PathBuf,
     metadata: CellomicsFilenameMetadata,
-    data: Vec<u8>,
-    header: CellomicsParsedHeader,
+    pixel_offset: u64,
     row: u32,
     col: u32,
     field: u32,
@@ -9570,22 +9567,6 @@ fn cellomics_well_name(row: i32, col: i32) -> String {
 }
 
 #[cfg(feature = "gpl")]
-fn cellomics_headers_match_for_plate_assembly(
-    left: &CellomicsParsedHeader,
-    right: &CellomicsParsedHeader,
-) -> bool {
-    left.image_count == 1
-        && right.image_count == 1
-        && left.width == right.width
-        && left.height == right.height
-        && left.pixel_type == right.pixel_type
-        && left.bits_per_pixel == right.bits_per_pixel
-        && left.pixel_offset == right.pixel_offset
-        && left.dib_header_size == right.dib_header_size
-        && left.dib_compression == right.dib_compression
-}
-
-#[cfg(feature = "gpl")]
 fn cellomics_supported_pixel_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
@@ -9597,8 +9578,7 @@ fn cellomics_supported_pixel_extension(path: &Path) -> bool {
 fn cellomics_plate_candidate(
     path: PathBuf,
     metadata: CellomicsFilenameMetadata,
-    data: Vec<u8>,
-    header: CellomicsParsedHeader,
+    pixel_offset: u64,
 ) -> Option<CellomicsCandidate> {
     let (row, col) = cellomics_well_row_col(&metadata)?;
     Some(CellomicsCandidate {
@@ -9606,8 +9586,7 @@ fn cellomics_plate_candidate(
         field: metadata.field_index.unwrap_or(0),
         channel: metadata.channel_index?,
         metadata,
-        data,
-        header,
+        pixel_offset,
         row,
         col,
     })
@@ -9617,7 +9596,6 @@ fn cellomics_plate_candidate(
 fn cellomics_plate_assembly(
     path: &Path,
     current_metadata: &CellomicsFilenameMetadata,
-    current_data: Vec<u8>,
     current_header: &CellomicsParsedHeader,
 ) -> Option<CellomicsPlateAssembly> {
     current_metadata.plate.as_ref()?;
@@ -9630,8 +9608,7 @@ fn cellomics_plate_assembly(
     candidates.push(cellomics_plate_candidate(
         path.to_path_buf(),
         current_metadata.clone(),
-        current_data,
-        current_header.clone(),
+        current_header.pixel_offset,
     )?);
 
     let entries = std::fs::read_dir(dir).ok()?;
@@ -9647,18 +9624,11 @@ fn cellomics_plate_assembly(
         if parsed.channel_prefix != current_metadata.channel_prefix {
             continue;
         }
-        let data = match decode_cellomics_file(&candidate_path) {
-            Ok(data) => data,
-            Err(_) => continue,
-        };
-        let header = match parse_cellomics_decoded_header(&data) {
-            Ok(header) => header,
-            Err(_) => continue,
-        };
-        if !cellomics_headers_match_for_plate_assembly(current_header, &header) {
-            continue;
-        }
-        if let Some(candidate) = cellomics_plate_candidate(candidate_path, parsed, data, header) {
+        // Java groups sibling files by name only and reads their pixels (all
+        // at offset 52) on demand; it never decodes them during initFile.
+        if let Some(candidate) =
+            cellomics_plate_candidate(candidate_path, parsed, current_header.pixel_offset)
+        {
             candidates.push(candidate);
         }
     }
@@ -9752,8 +9722,7 @@ fn cellomics_plate_series_from_group(
         let channel = candidate.channel;
         sources.push(CellomicsDecodedSource {
             path: candidate.path,
-            data: candidate.data,
-            pixel_offset: candidate.header.pixel_offset,
+            pixel_offset: candidate.pixel_offset,
         });
         planes.push(CellomicsPlaneSource {
             source_index,
@@ -10369,7 +10338,6 @@ fn cellomics_ome_color(value: i64) -> Option<i32> {
 fn cellomics_matching_channel_sources(
     path: &Path,
     current_metadata: &CellomicsFilenameMetadata,
-    current_data: Vec<u8>,
     current_header: &CellomicsParsedHeader,
 ) -> (
     Vec<CellomicsDecodedSource>,
@@ -10381,7 +10349,6 @@ fn cellomics_matching_channel_sources(
         return (
             vec![CellomicsDecodedSource {
                 path: path.to_path_buf(),
-                data: current_data,
                 pixel_offset: current_header.pixel_offset,
             }],
             (0..current_header.image_count)
@@ -10398,7 +10365,6 @@ fn cellomics_matching_channel_sources(
         return (
             vec![CellomicsDecodedSource {
                 path: path.to_path_buf(),
-                data: current_data,
                 pixel_offset: current_header.pixel_offset,
             }],
             (0..current_header.image_count)
@@ -10416,7 +10382,6 @@ fn cellomics_matching_channel_sources(
         return (
             vec![CellomicsDecodedSource {
                 path: path.to_path_buf(),
-                data: current_data,
                 pixel_offset: current_header.pixel_offset,
             }],
             vec![CellomicsPlaneSource {
@@ -10435,7 +10400,6 @@ fn cellomics_matching_channel_sources(
     let mut candidates = vec![(
         current_channel,
         path.to_path_buf(),
-        current_data,
         current_header.pixel_offset,
     )];
 
@@ -10443,7 +10407,6 @@ fn cellomics_matching_channel_sources(
         return (
             vec![CellomicsDecodedSource {
                 path: path.to_path_buf(),
-                data: candidates.remove(0).2,
                 pixel_offset: current_header.pixel_offset,
             }],
             vec![CellomicsPlaneSource {
@@ -10480,39 +10443,22 @@ fn cellomics_matching_channel_sources(
         };
         if candidates
             .iter()
-            .any(|(known_channel, _, _, _)| *known_channel == channel)
+            .any(|(known_channel, _, _)| *known_channel == channel)
         {
             continue;
         }
-        let Ok(data) = decode_cellomics_file(&candidate_path) else {
-            continue;
-        };
-        let Ok(header) = parse_cellomics_decoded_header(&data) else {
-            continue;
-        };
-        if header.image_count != 1
-            || header.width != current_header.width
-            || header.height != current_header.height
-            || header.pixel_type != current_header.pixel_type
-            || header.bits_per_pixel != current_header.bits_per_pixel
-            || header.pixel_offset != current_header.pixel_offset
-            || header.dib_header_size != current_header.dib_header_size
-            || header.dib_compression != current_header.dib_compression
-        {
-            continue;
-        }
-        candidates.push((channel, candidate_path, data, header.pixel_offset));
+        // Java reads sibling pixels on demand and never decodes them here.
+        candidates.push((channel, candidate_path, current_header.pixel_offset));
     }
 
-    candidates.sort_by_key(|(channel, _, _, _)| *channel);
+    candidates.sort_by_key(|(channel, _, _)| *channel);
     let mut sources = Vec::with_capacity(candidates.len());
     let mut planes = Vec::with_capacity(candidates.len());
-    for (source_index, (channel, source_path, data, pixel_offset)) in
+    for (source_index, (channel, source_path, pixel_offset)) in
         candidates.into_iter().enumerate()
     {
         sources.push(CellomicsDecodedSource {
             path: source_path,
-            data,
             pixel_offset,
         });
         planes.push(CellomicsPlaneSource {
@@ -10964,6 +10910,48 @@ mod cellomics_mdb_tests {
         assert_eq!(cellomics_ome_color(0x336699), Some(0x996633ffu32 as i32));
     }
 
+    /// Java decodes each sibling file in openBytes (getDecompressedStream);
+    /// the old port decompressed every plate file at set_id and kept all of
+    /// them in memory. Rewriting a sibling after set_id must be visible.
+    #[test]
+    fn cellomics_plate_siblings_are_decoded_on_demand() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("bioformats_cellomics_lazy_{unique}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dib = |pixels: [u8; 4]| {
+            let mut data = vec![0u8; 52];
+            data[0..4].copy_from_slice(&40u32.to_le_bytes());
+            data[4..8].copy_from_slice(&2i32.to_le_bytes());
+            data[8..12].copy_from_slice(&2i32.to_le_bytes());
+            data[12..14].copy_from_slice(&1u16.to_le_bytes());
+            data[14..16].copy_from_slice(&8u16.to_le_bytes());
+            data.extend_from_slice(&pixels);
+            let mut c01 = vec![0, 0, 0, 16];
+            let mut enc =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &data).unwrap();
+            c01.extend(enc.finish().unwrap());
+            c01
+        };
+        let names = ["P_A01f00d0.C01", "P_A01f00d1.C01", "P_B02f00d0.C01", "P_B02f00d1.C01"];
+        for (i, name) in names.iter().enumerate() {
+            let v = 10 * i as u8;
+            std::fs::write(dir.join(name), dib([v, v + 1, v + 2, v + 3])).unwrap();
+        }
+        let mut reader = CellomicsReader::new();
+        reader.set_id(&dir.join(names[0])).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.metadata().size_c, 2);
+        std::fs::write(dir.join(names[3]), dib([7, 7, 7, 7])).unwrap();
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![20, 21, 22, 23]);
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![7, 7, 7, 7]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn cellomics_reader_assembles_matching_sibling_channel_files() {
         let unique = SystemTime::now()
@@ -11082,8 +11070,7 @@ impl FormatReader for CellomicsReader {
         let header = parse_cellomics_decoded_header(&data)?;
         let filename_metadata = cellomics_filename_metadata(path);
         let mdb_metadata = read_cellomics_mdb_metadata(path);
-        let plate_assembly =
-            cellomics_plate_assembly(path, &filename_metadata, data.clone(), &header);
+        let plate_assembly = cellomics_plate_assembly(path, &filename_metadata, &header);
         let mut metas = Vec::new();
         let mut series_sources = Vec::new();
         let mut series_planes = Vec::new();
@@ -11134,7 +11121,7 @@ impl FormatReader for CellomicsReader {
             }
         } else {
             let (sources, planes, assembly_metadata) =
-                cellomics_matching_channel_sources(path, &filename_metadata, data.clone(), &header);
+                cellomics_matching_channel_sources(path, &filename_metadata, &header);
             let image_count = planes.len() as u32;
             let assembled_channels = assembly_metadata.contains_key("cellomics.assembly");
             let mut series_metadata = mdb_metadata;
@@ -11188,7 +11175,7 @@ impl FormatReader for CellomicsReader {
         self.path = Some(path.to_path_buf());
         self.current_series = 0;
         self.pixel_offset = header.pixel_offset;
-        self.data = data;
+        drop(data);
         self.metas = metas;
         self.series_sources = series_sources;
         self.series_planes = series_planes;
@@ -11200,7 +11187,6 @@ impl FormatReader for CellomicsReader {
         self.metas.clear();
         self.current_series = 0;
         self.pixel_offset = 52;
-        self.data = Vec::new();
         self.series_sources = Vec::new();
         self.series_planes = Vec::new();
         Ok(())
@@ -11426,7 +11412,9 @@ impl FormatReader for CellomicsReader {
         let source = sources
             .get(plane_source.source_index)
             .ok_or_else(|| BioFormatsError::Format("Cellomics source index is invalid".into()))?;
-        // Pixel data lives in the decoded (decompressed for .c01) buffer.
+        // Java openBytes: getDecompressedStream(file.filename), seek, readPlane.
+        let data = decode_cellomics_file(&source.path)?;
+        parse_cellomics_decoded_header(&data)?;
         let plane_offset = source
             .pixel_offset
             .checked_add(
@@ -11439,12 +11427,12 @@ impl FormatReader for CellomicsReader {
             .ok_or_else(|| {
                 BioFormatsError::Format("Cellomics plane offset overflows".to_string())
             })? as usize;
-        if plane_offset + n_bytes > source.data.len() {
+        if plane_offset + n_bytes > data.len() {
             return Err(BioFormatsError::InvalidData(
                 "Cellomics plane extends beyond decoded payload".to_string(),
             ));
         }
-        Ok(source.data[plane_offset..plane_offset + n_bytes].to_vec())
+        Ok(data[plane_offset..plane_offset + n_bytes].to_vec())
     }
 
     fn open_bytes_region(
@@ -11844,131 +11832,269 @@ impl FormatReader for MrwReader {
 // ---------------------------------------------------------------------------
 // 8. Yokogawa CV7000/8000 HCS — XML index + TIFF images
 // ---------------------------------------------------------------------------
-/// Yokogawa CV7000/8000 HCS reader (`.wpi`).
+/// Yokogawa CV7000/8000 HCS reader (`.wpi`), a translation of upstream Java
+/// `CV7000Reader` (one Rust function per Java method).
 ///
-/// Ported from the upstream Java `CV7000Reader`. A CV7000 acquisition is a
-/// directory of single-plane TIFFs indexed by three XML files:
-///   - `*.wpi`         — the entry point; describes the well plate (rows/cols).
-///   - `MeasurementData.mlf`   — one `bts:MeasurementRecord` per acquired image,
-///     giving its well row/column, field, Z, channel, timepoint and the TIFF
-///     filename.
+/// A CV7000 acquisition is a directory of single-plane TIFFs indexed by XML:
+///   - `*.wpi`                 — the entry point; describes the well plate.
+///   - `MeasurementData.mlf`   — one `bts:MeasurementRecord` per image.
 ///   - `MeasurementDetail.mrf` — the acquired channels (pixel sizes etc.).
+///   - `*.mes` (named by the `.mrf`) — measurement settings: light sources,
+///     per-channel objective/exposure/colour, and the timeline/action
+///     structure that decides how a channel acquired in several actions is
+///     split into separate OME channels.
 ///
-/// Each (well, field) combination becomes a series; planes within a series are
-/// addressed in XYCZT order. `open_bytes` delegates to the per-plane TIFF.
+/// Deliberate Rust leniencies where Java throws a NullPointerException: a
+/// missing `.mrf` (Java NPEs in `channels.sort`) falls back to the raw
+/// `bts:Ch` channel number, and a missing `.mes` (Java NPEs on
+/// `lightSources.size()`) is treated as an empty light-source list.
 #[cfg(feature = "gpl")]
-pub struct YokogawaReader {
-    inner: crate::tiff::TiffReader,
-    tiff_loaded: bool,
-    series: Vec<ImageMetadata>,
-    current_series: usize,
-    /// For each series, plane_index -> TIFF file (None for missing planes).
-    plane_files: Vec<Vec<Option<PathBuf>>>,
-    plate: YokogawaPlate,
-    /// For each series: (well_ordinal, field) for OME mapping.
-    series_well_field: Vec<(usize, usize)>,
-    /// Populated wells in raster order, each (row, col).
-    wells: Vec<(u32, u32)>,
-    fields: usize,
-    /// Physical pixel size (X, Y) in micrometres from the first channel, if any.
-    physical_size_x: Option<f64>,
-    physical_size_y: Option<f64>,
-    channel_names: Vec<String>,
+#[allow(dead_code)]
+pub struct CV7000Reader {
+    // FormatReader state
+    current_id: Option<PathBuf>,
+    core: Vec<ImageMetadata>,
+    series: usize,
+    metadata_options: MetadataOptions,
+    store: Option<OmeMetadata>,
+    // CV7000Reader fields
+    all_files: Vec<PathBuf>,
+    reader: Option<crate::tiff::TiffReader>,
+    /// `reader.getCurrentFile()`: Java `setId` is a no-op for the open file.
+    reader_id: Option<PathBuf>,
+    wpp_path: Option<String>,
+    detail_path: Option<PathBuf>,
+    measurement_path: Option<PathBuf>,
+    settings_path: Option<String>,
+    plane_data: Vec<CV7000Plane>,
+    reverse_plane_lookup: Vec<Vec<i32>>,
+    light_sources: Option<Vec<CV7000LightSource>>,
+    channels: Option<Vec<CV7000Channel>>,
+    fields: i32,
+    start_time: Option<String>,
+    end_time: Option<String>,
+    extra_files: Vec<PathBuf>,
+    acquired_wells: HashMap<String, bool>,
+    /// `addGlobalMeta` entries.
+    global_meta: Vec<(String, String)>,
 }
 
-#[derive(Default, Clone)]
+/// Backwards-compatible name used by the registry.
 #[cfg(feature = "gpl")]
-struct YokogawaPlate {
-    name: Option<String>,
-    rows: u32,
-    columns: u32,
-}
+pub type YokogawaReader = CV7000Reader;
 
-#[derive(Clone)]
 #[cfg(feature = "gpl")]
-struct YokogawaPlane {
-    row: u32,
-    column: u32,
-    field: u32,
-    z: i32,
-    channel: i32,
-    timepoint: i32,
-    action_index: i32,
-    timeline_index: i32,
-    file: Option<PathBuf>,
-}
+const CV7000_MEASUREMENT_FILE: &str = "MeasurementData.mlf";
+#[cfg(feature = "gpl")]
+const CV7000_MEASUREMENT_DETAIL: &str = "MeasurementDetail.mrf";
 
+/// Java `CV7000Reader.LightSource`.
 #[derive(Clone, Default)]
 #[cfg(feature = "gpl")]
-struct YokogawaChannel {
-    target: Option<String>,
-    index: i32,
-    action_index: i32,
+#[allow(dead_code)]
+struct CV7000LightSource {
+    name: Option<String>,
+    light_type: Option<String>,
+    wavelength: Option<f64>,
+    power: Option<f64>,
+}
+
+/// Java `CV7000Reader.Channel`. `light_source_refs` is shared between a
+/// channel and its duplicates, exactly like the Java copy constructor.
+#[derive(Clone)]
+#[cfg(feature = "gpl")]
+#[allow(dead_code)]
+struct CV7000Channel {
     timeline_index: i32,
-    camera_number: i32,
+    action_index: i32,
+    index: i32,
     x_size: Option<f64>,
     y_size: Option<f64>,
+    camera_number: i32,
+    correction_file: Option<String>,
+    light_source_refs: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+    excitation: Option<f64>,
+    objective_id: Option<String>,
+    objective: Option<String>,
+    magnification: Option<f64>,
+    exposure_time: Option<f64>,
+    binning: Option<String>,
+    color: Option<i32>,
+    fluor: Option<String>,
+    target: Option<String>,
 }
 
 #[cfg(feature = "gpl")]
-impl YokogawaReader {
-    pub fn new() -> Self {
-        YokogawaReader {
-            inner: crate::tiff::TiffReader::new(),
-            tiff_loaded: false,
-            series: Vec::new(),
-            current_series: 0,
-            plane_files: Vec::new(),
-            plate: YokogawaPlate::default(),
-            series_well_field: Vec::new(),
-            wells: Vec::new(),
-            fields: 1,
-            physical_size_x: None,
-            physical_size_y: None,
-            channel_names: Vec::new(),
-        }
-    }
-}
-
-#[cfg(feature = "gpl")]
-impl Default for YokogawaReader {
+impl Default for CV7000Channel {
     fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// Read every `name="value"` style attribute from the start tag and return the
-/// requested one. `bts:` prefixes are preserved by quick_xml.
-#[cfg(feature = "gpl")]
-fn yk_attr(
-    e: &quick_xml::events::BytesStart,
-    decoder: quick_xml::encoding::Decoder,
-    name: &str,
-) -> Option<String> {
-    for a in e.attributes().flatten() {
-        if a.key.as_ref() == name.as_bytes() {
-            return crate::common::xml::decode_xml_attr(a, decoder);
+        CV7000Channel {
+            timeline_index: -1,
+            action_index: -1,
+            index: 0,
+            x_size: None,
+            y_size: None,
+            camera_number: 0,
+            correction_file: None,
+            light_source_refs: Default::default(),
+            excitation: None,
+            objective_id: None,
+            objective: None,
+            magnification: None,
+            exposure_time: None,
+            binning: None,
+            color: None,
+            fluor: None,
+            target: None,
         }
     }
-    None
+}
+
+/// Java `CV7000Reader.Plane`.
+#[derive(Clone, Default)]
+#[cfg(feature = "gpl")]
+#[allow(dead_code)]
+struct CV7000Plane {
+    file: Option<PathBuf>,
+    timestamp: Option<String>,
+    field: CV7000Field,
+    timepoint: i32,
+    z: i32,
+    channel: i32,
+    channel_index: i32,
+    xpos: Option<f64>,
+    ypos: Option<f64>,
+    zpos: Option<f64>,
+    series: i32,
+    no: i32,
+    action_index: i32,
+    timeline_index: i32,
+}
+
+/// Java `CV7000Reader.Field`.
+#[derive(Clone, Default)]
+#[cfg(feature = "gpl")]
+struct CV7000Field {
+    row: i32,
+    column: i32,
+    field: i32,
+}
+
+/// Java `CV7000Reader.MinMax`.
+#[cfg(feature = "gpl")]
+#[allow(dead_code)]
+struct CV7000MinMax {
+    min_z: i32,
+    max_z: i32,
+    min_c: i32,
+    max_c: i32,
+    min_t: i32,
+    max_t: i32,
 }
 
 #[cfg(feature = "gpl")]
-fn yk_attr_int(
-    e: &quick_xml::events::BytesStart,
-    decoder: quick_xml::encoding::Decoder,
-    name: &str,
-) -> Option<i64> {
-    yk_attr(e, decoder, name).and_then(|s| s.trim().parse::<i64>().ok())
+impl Default for CV7000MinMax {
+    fn default() -> Self {
+        CV7000MinMax {
+            min_z: i32::MAX,
+            max_z: 0,
+            min_c: i32::MAX,
+            max_c: 0,
+            min_t: i32::MAX,
+            max_t: 0,
+        }
+    }
 }
 
+/// SAX attribute list (`org.xml.sax.Attributes`).
 #[cfg(feature = "gpl")]
-fn yk_attr_positive_i64(
-    e: &quick_xml::events::BytesStart,
-    decoder: quick_xml::encoding::Decoder,
-    name: &str,
-) -> Result<i64> {
-    let value = yk_attr_int(e, decoder, name).unwrap_or(1);
+struct CV7000Attributes(Vec<(String, String)>);
+
+#[cfg(feature = "gpl")]
+impl CV7000Attributes {
+    fn get_value(&self, q_name: &str) -> Option<String> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == q_name)
+            .map(|(_, v)| v.clone())
+    }
+}
+
+/// `loci.common.xml.BaseHandler` (SAX `DefaultHandler`).
+#[cfg(feature = "gpl")]
+trait CV7000Handler {
+    fn start_element(&mut self, q_name: &str, attributes: &CV7000Attributes) -> Result<()>;
+    fn characters(&mut self, _value: &str) {}
+    fn end_element(&mut self, _q_name: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Adapter for Java `XMLTools.parseXML(String, DefaultHandler)` on quick_xml.
+#[cfg(feature = "gpl")]
+fn cv7000_parse_xml(xml: &str, handler: &mut dyn CV7000Handler) -> Result<()> {
+    use quick_xml::events::Event;
+    let mut reader = quick_xml::Reader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let attributes = |e: &quick_xml::events::BytesStart, d| {
+        CV7000Attributes(
+            e.attributes()
+                .flatten()
+                .filter_map(|a| {
+                    let key = String::from_utf8_lossy(a.key.as_ref()).into_owned();
+                    crate::common::xml::decode_xml_attr(a, d).map(|v| (key, v))
+                })
+                .collect(),
+        )
+    };
+    loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => return Ok(()),
+            Err(e) => {
+                return Err(BioFormatsError::Format(format!(
+                    "Yokogawa CV7000 XML parse error: {e}"
+                )))
+            }
+            Ok(Event::Start(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                handler.start_element(&name, &attributes(e, reader.decoder()))?;
+            }
+            Ok(Event::Empty(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                handler.start_element(&name, &attributes(e, reader.decoder()))?;
+                handler.end_element(&name)?;
+            }
+            Ok(Event::End(ref e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).into_owned();
+                handler.end_element(&name)?;
+            }
+            Ok(Event::Text(t)) => {
+                handler.characters(&crate::common::xml::decode_xml_text(&t).unwrap_or_default());
+            }
+            Ok(Event::CData(t)) => {
+                handler.characters(&String::from_utf8_lossy(&t));
+            }
+            Ok(Event::GeneralRef(r)) => {
+                handler.characters(&crate::common::xml::decode_xml_ref(&r).unwrap_or_default());
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Java `DataTools.parseDouble`: `null` for missing or unparseable values.
+#[cfg(feature = "gpl")]
+fn cv7000_parse_double(value: Option<&str>) -> Option<f64> {
+    value.and_then(|v| v.trim().replace(',', ".").parse::<f64>().ok())
+}
+
+/// Java `Integer.parseInt(attributes.getValue(name))`. Rust additionally
+/// requires the 1-based indexes to be positive.
+#[cfg(feature = "gpl")]
+fn cv7000_parse_index(attributes: &CV7000Attributes, name: &str) -> Result<i32> {
+    let value = attributes
+        .get_value(name)
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .unwrap_or(1);
     if value <= 0 {
         return Err(BioFormatsError::Format(format!(
             "Yokogawa CV7000 attribute {name} must be positive, got {value}"
@@ -11978,454 +12104,962 @@ fn yk_attr_positive_i64(
 }
 
 #[cfg(feature = "gpl")]
-fn yk_attr_f64(
-    e: &quick_xml::events::BytesStart,
-    decoder: quick_xml::encoding::Decoder,
-    name: &str,
-) -> Option<f64> {
-    yk_attr(e, decoder, name).and_then(|s| s.trim().parse::<f64>().ok())
-}
-
-/// Read a file and strip a stray trailing '>' (mirrors readSanitizedXML).
-#[cfg(feature = "gpl")]
-fn yk_read_sanitized(path: &Path) -> Result<String> {
-    let mut s = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
-    let trimmed = s.trim_end();
-    if trimmed.ends_with(">>") {
-        s = trimmed[..trimmed.len() - 1].to_string();
-    } else {
-        s = trimmed.to_string();
-    }
-    Ok(s)
-}
-
-#[cfg(feature = "gpl")]
-fn yk_parse_wpi(xml: &str) -> YokogawaPlate {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut plate = YokogawaPlate::default();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.name().as_ref() == b"bts:WellPlate" {
-                    plate.name = yk_attr(e, reader.decoder(), "bts:Name");
-                    plate.rows = yk_attr_int(e, reader.decoder(), "bts:Rows").unwrap_or(0) as u32;
-                    plate.columns =
-                        yk_attr_int(e, reader.decoder(), "bts:Columns").unwrap_or(0) as u32;
-                }
-            }
-            _ => {}
+impl CV7000Reader {
+    pub fn new() -> Self {
+        CV7000Reader {
+            current_id: None,
+            core: Vec::new(),
+            series: 0,
+            metadata_options: MetadataOptions::default(),
+            store: None,
+            all_files: Vec::new(),
+            reader: None,
+            reader_id: None,
+            wpp_path: None,
+            detail_path: None,
+            measurement_path: None,
+            settings_path: None,
+            plane_data: Vec::new(),
+            reverse_plane_lookup: Vec::new(),
+            light_sources: None,
+            channels: None,
+            fields: 0,
+            start_time: None,
+            end_time: None,
+            extra_files: Vec::new(),
+            acquired_wells: HashMap::new(),
+            global_meta: Vec::new(),
         }
     }
-    plate
-}
 
-#[cfg(feature = "gpl")]
-fn yk_parse_mlf(xml: &str, parent: &Path) -> Result<Vec<YokogawaPlane>> {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut planes: Vec<YokogawaPlane> = Vec::new();
-    let mut current_text = String::new();
-    let mut in_img_record = false;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(BioFormatsError::Format(format!(
-                    "Yokogawa CV7000 MeasurementData.mlf XML parse error: {e}"
-                )));
-            }
-            Ok(Event::Start(ref e)) => {
-                if e.name().as_ref() == b"bts:MeasurementRecord" {
-                    current_text.clear();
-                    let bts_type = yk_attr(e, reader.decoder(), "bts:Type").unwrap_or_default();
-                    if bts_type == "IMG" {
-                        in_img_record = true;
-                        // attributes are 1-based in the file; convert to 0-based.
-                        let p = YokogawaPlane {
-                            row: (yk_attr_positive_i64(e, reader.decoder(), "bts:Row")? - 1) as u32,
-                            column: (yk_attr_positive_i64(e, reader.decoder(), "bts:Column")? - 1)
-                                as u32,
-                            field: (yk_attr_positive_i64(e, reader.decoder(), "bts:FieldIndex")?
-                                - 1) as u32,
-                            z: (yk_attr_positive_i64(e, reader.decoder(), "bts:ZIndex")? - 1)
-                                as i32,
-                            channel: (yk_attr_positive_i64(e, reader.decoder(), "bts:Ch")? - 1)
-                                as i32,
-                            timepoint: (yk_attr_positive_i64(e, reader.decoder(), "bts:TimePoint")?
-                                - 1) as i32,
-                            action_index: (yk_attr_positive_i64(
-                                e,
-                                reader.decoder(),
-                                "bts:ActionIndex",
-                            )? - 1) as i32,
-                            timeline_index: (yk_attr_positive_i64(
-                                e,
-                                reader.decoder(),
-                                "bts:TimelineIndex",
-                            )? - 1) as i32,
-                            file: None,
-                        };
-                        planes.push(p);
-                    } else {
-                        in_img_record = false;
-                    }
-                }
-            }
-            Ok(Event::Text(t)) => {
-                if in_img_record {
-                    current_text
-                        .push_str(&crate::common::xml::decode_xml_text(&t).unwrap_or_default());
-                }
-            }
-            Ok(Event::GeneralRef(r)) => {
-                if in_img_record {
-                    current_text
-                        .push_str(&crate::common::xml::decode_xml_ref(&r).unwrap_or_default());
-                }
-            }
-            Ok(Event::End(ref e)) => {
-                if e.name().as_ref() == b"bts:MeasurementRecord" && in_img_record {
-                    let value = current_text.trim();
-                    if !value.is_empty() {
-                        let img = parent.join(value);
-                        if let Some(last) = planes.last_mut() {
-                            if img.exists() {
-                                last.file = Some(img);
-                            }
-                        }
-                    }
-                    in_img_record = false;
-                    current_text.clear();
-                }
-            }
-            _ => {}
-        }
+    /// `duplicatePlanes()`: the `cv7000.duplicate_missing_planes` option,
+    /// which has no Rust MetadataOptions equivalent and keeps its default.
+    fn duplicate_planes(&self) -> bool {
+        true
     }
-    Ok(planes)
-}
 
-#[cfg(feature = "gpl")]
-fn yk_parse_mrf(xml: &str) -> Vec<YokogawaChannel> {
-    use quick_xml::events::Event;
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-    let mut channels: Vec<YokogawaChannel> = Vec::new();
-    loop {
-        match reader.read_event() {
-            Ok(Event::Eof) | Err(_) => break,
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
-                if e.name().as_ref() == b"bts:MeasurementChannel" {
-                    channels.push(YokogawaChannel {
-                        target: yk_attr(e, reader.decoder(), "bts:Target"),
-                        index: (yk_attr_int(e, reader.decoder(), "bts:Ch").unwrap_or(1) - 1) as i32,
-                        action_index: 0,
-                        timeline_index: 0,
-                        camera_number: yk_attr_int(e, reader.decoder(), "bts:CameraNumber")
-                            .unwrap_or(0) as i32,
-                        x_size: yk_attr_f64(e, reader.decoder(), "bts:HorizontalPixelDimension"),
-                        y_size: yk_attr_f64(e, reader.decoder(), "bts:VerticalPixelDimension"),
-                    });
-                }
-            }
-            _ => {}
-        }
+    /// `getEffectiveSizeC()`.
+    fn get_effective_size_c(&self) -> i32 {
+        let m = &self.core[self.series];
+        (m.image_count / (m.size_z * m.size_t).max(1)).max(1) as i32
     }
-    channels
-}
 
-#[cfg(feature = "gpl")]
-impl YokogawaReader {
-    fn build(&mut self, wpi_path: &Path) -> Result<()> {
-        let parent = wpi_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
+    /// `getZCTCoords(no)` for this reader's fixed XYCZT order.
+    fn get_zct_coords(&self, no: i32) -> [i32; 3] {
+        let size_c = self.get_effective_size_c();
+        let size_z = self.core[self.series].size_z.max(1) as i32;
+        [(no / size_c) % size_z, no % size_c, no / (size_c * size_z)]
+    }
 
-        let plate = yk_parse_wpi(&yk_read_sanitized(wpi_path)?);
-        if plate.rows == 0 || plate.columns == 0 {
+    /// `getIndex(z, c, t)` for XYCZT.
+    fn get_index(&self, z: i32, c: i32, t: i32) -> i32 {
+        let size_c = self.get_effective_size_c();
+        let size_z = self.core[self.series].size_z.max(1) as i32;
+        c + size_c * (z + size_z * t)
+    }
+
+    /// `initFile(String)`.
+    fn init_file(&mut self, id: &Path) -> Result<()> {
+        self.current_id = Some(id.to_path_buf());
+        let mut plate = CV7000WPIHandler::default();
+        let wpi_xml = Self::read_sanitized_xml(id)?;
+        cv7000_parse_xml(&wpi_xml, &mut plate)?;
+        if plate.plate_rows <= 0 || plate.plate_columns <= 0 {
             return Err(BioFormatsError::Format(
                 "Yokogawa CV7000: plate rows and columns must be positive".into(),
             ));
         }
 
-        // MeasurementData.mlf is required.
-        let mlf_path = parent.join("MeasurementData.mlf");
-        if !mlf_path.exists() {
-            return Err(BioFormatsError::UnsupportedFormat(
-                "Yokogawa CV7000: missing MeasurementData.mlf index file".into(),
-            ));
+        let abs = std::fs::canonicalize(id).unwrap_or_else(|_| id.to_path_buf());
+        let parent = abs
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut listed_files: Vec<String> = std::fs::read_dir(&parent)
+            .map_err(BioFormatsError::Io)?
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| !n.starts_with('.'))
+            .collect();
+        listed_files.sort();
+        for name in &listed_files {
+            let file = parent.join(name);
+            if file.is_file() {
+                self.all_files.push(file);
+            }
         }
-        let planes = yk_parse_mlf(&yk_read_sanitized(&mlf_path)?, &parent)?;
+        let measurement_data = parent.join(CV7000_MEASUREMENT_FILE);
+        if !measurement_data.exists() {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "Missing {CV7000_MEASUREMENT_FILE} file"
+            )));
+        }
+        self.measurement_path = Some(measurement_data.clone());
+        let mut measurement_handler = CV7000MeasurementDataHandler::new(parent.clone());
+        cv7000_parse_xml(
+            &Self::read_sanitized_xml(&measurement_data)?,
+            &mut measurement_handler,
+        )?;
+        self.plane_data = measurement_handler.planes;
 
-        // MeasurementDetail.mrf is optional (channels / pixel sizes).
-        let mrf_path = parent.join("MeasurementDetail.mrf");
-        let channels = if mrf_path.exists() {
-            yk_parse_mrf(&yk_read_sanitized(&mrf_path)?)
+        let measurement_detail = parent.join(CV7000_MEASUREMENT_DETAIL);
+        if !measurement_detail.exists() {
+            log::warn!("Missing {CV7000_MEASUREMENT_DETAIL} file");
         } else {
-            Vec::new()
-        };
-
-        let plate_columns = plate.columns.max(1);
-
-        // Determine acquired wells, fields, channels and per-well Z/T ranges.
-        use std::collections::{HashMap, HashSet};
-        let mut unique_wells: HashSet<u32> = HashSet::new();
-        let mut unique_channels: HashSet<i32> = HashSet::new();
-        let mut unique_targets = HashSet::new();
-        let mut fields = 0usize;
-        // per-well min/max Z and T
-        let mut zmin: HashMap<u32, i32> = HashMap::new();
-        let mut zmax: HashMap<u32, i32> = HashMap::new();
-        let mut tmin: HashMap<u32, i32> = HashMap::new();
-        let mut tmax: HashMap<u32, i32> = HashMap::new();
-        let mut first_file: Option<PathBuf> = None;
-        let mut acquired_wells: HashSet<u32> = HashSet::new();
-
-        for p in &planes {
-            if p.file.is_some() {
-                acquired_wells.insert(p.row * plate_columns + p.column);
+            self.channels = Some(Vec::new());
+            self.detail_path = Some(measurement_detail.clone());
+            let xml = Self::read_sanitized_xml(&measurement_detail)?;
+            cv7000_parse_xml(&xml, &mut CV7000MeasurementDetailHandler { reader: self })?;
+            if let Some(wpp) = &self.wpp_path {
+                self.wpp_path = Some(parent.join(wpp).to_string_lossy().into_owned());
+            }
+            if let Some(settings) = &self.settings_path {
+                self.settings_path = Some(parent.join(settings).to_string_lossy().into_owned());
             }
         }
 
-        for p in &planes {
-            if p.row >= plate.rows || p.column >= plate.columns {
-                return Err(BioFormatsError::Format(format!(
-                    "Yokogawa CV7000 plane references well row {}, column {} outside declared plate {}x{}",
-                    p.row + 1,
-                    p.column + 1,
-                    plate.rows,
-                    plate.columns
-                )));
+        if let Some(settings) = self.settings_path.clone() {
+            if Path::new(&settings).exists() {
+                self.light_sources = Some(Vec::new());
+                let xml = Self::read_sanitized_xml(Path::new(&settings))?;
+                if !xml.is_empty() {
+                    cv7000_parse_xml(&xml, &mut CV7000MeasurementSettingsHandler::new(self))?;
+                }
             }
-            let well_number = p.row * plate_columns + p.column;
-            if !acquired_wells.contains(&well_number) {
+        }
+
+        if let Some(channels) = self.channels.as_mut() {
+            channels.sort_by(|c1, c2| {
+                if c1.action_index != c2.action_index {
+                    return c1.action_index.cmp(&c2.action_index);
+                }
+                c1.index.cmp(&c2.index)
+            });
+            for ch in channels.iter_mut() {
+                if let Some(cf) = &ch.correction_file {
+                    ch.correction_file = Some(parent.join(cf).to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        let mut first_file: Option<PathBuf> = None;
+        let mut min_max: HashMap<i32, CV7000MinMax> = HashMap::new();
+
+        self.fields = 0;
+        let mut unique_wells: std::collections::HashSet<i32> = Default::default();
+        let mut unique_channels: std::collections::HashSet<i32> = Default::default();
+
+        // in some datasets, the "bts:Target" is equal in all channels
+        // in that case we do not want to use it to set the channel name
+        // in other datasets, "bts:Target" is unique for each channel
+        // so it makes a more informative channel name than the channel/camera index
+        let mut unique_targets: std::collections::HashSet<Option<String>> = Default::default();
+
+        for i in 0..self.plane_data.len() {
+            let (row, column) = (self.plane_data[i].field.row, self.plane_data[i].field.column);
+            if !self.is_well_acquired(row, column) {
                 continue;
             }
-            if first_file.is_none() && p.file.is_some() {
+            if let Some(file) = self.plane_data[i].file.clone() {
+                if !self.all_files.contains(&file) {
+                    self.all_files.push(file);
+                }
+            }
+
+            let channel_index = self.get_channel_index(&self.plane_data[i]);
+            let p = &mut self.plane_data[i];
+            p.channel_index = channel_index;
+
+            let well_index = p.field.row * plate.plate_columns + p.field.column;
+            let m = min_max.entry(well_index).or_default();
+
+            if p.file.is_some() && first_file.is_none() {
                 first_file = p.file.clone();
             }
-            unique_wells.insert(well_number);
-            unique_channels.insert(p.channel);
-            unique_targets.insert(yk_lookup_channel(p, &channels).and_then(|ch| ch.target.clone()));
-            if (p.field as usize) + 1 > fields {
-                fields = p.field as usize + 1;
+
+            if p.timepoint > m.max_t {
+                m.max_t = p.timepoint;
             }
-            *zmin.entry(well_number).or_insert(i32::MAX) =
-                (*zmin.get(&well_number).unwrap_or(&i32::MAX)).min(p.z);
-            *zmax.entry(well_number).or_insert(i32::MIN) =
-                (*zmax.get(&well_number).unwrap_or(&i32::MIN)).max(p.z);
-            *tmin.entry(well_number).or_insert(i32::MAX) =
-                (*tmin.get(&well_number).unwrap_or(&i32::MAX)).min(p.timepoint);
-            *tmax.entry(well_number).or_insert(i32::MIN) =
-                (*tmax.get(&well_number).unwrap_or(&i32::MIN)).max(p.timepoint);
+            if p.timepoint < m.min_t {
+                m.min_t = p.timepoint;
+            }
+            if p.z > m.max_z {
+                m.max_z = p.z;
+            }
+            if p.z < m.min_z {
+                m.min_z = p.z;
+            }
+
+            // min and max channel indexes not currently used,
+            // but continue to calculate for completeness
+            if p.channel_index > m.max_c {
+                m.max_c = p.channel_index;
+            }
+            if p.channel_index < m.min_c {
+                m.min_c = p.channel_index;
+            }
+            unique_channels.insert(p.channel_index);
+            unique_targets.insert(
+                self.channels
+                    .as_ref()
+                    .and_then(|c| usize::try_from(p.channel_index).ok().and_then(|i| c.get(i)))
+                    .and_then(|c| c.target.clone()),
+            );
+
+            if p.field.field >= self.fields {
+                self.fields = p.field.field + 1;
+            }
+
+            unique_wells.insert(well_index);
         }
-        let fields = fields.max(1);
+        let use_target_channel_names = unique_targets.len() == unique_channels.len();
 
         let first_file = first_file.ok_or_else(|| {
             BioFormatsError::UnsupportedFormat(
                 "Yokogawa CV7000: MeasurementData.mlf referenced no existing image files".into(),
             )
         })?;
+        let mut reader = crate::tiff::TiffReader::new();
+        reader.set_id(&first_file)?;
+        let reader_size_c = reader.metadata().size_c.max(1);
+        self.core.clear();
+        let mut core0 = reader.metadata().clone();
+        // MinimalTiffReader populates no series metadata.
+        core0.series_metadata.clear();
+        core0.dimension_order = DimensionOrder::XYCZT;
+        self.core.push(core0);
+        self.reader = Some(reader);
+        self.reader_id = Some(first_file);
 
-        // Probe the first TIFF for pixel parameters.
-        let mut probe = crate::tiff::TiffReader::new();
-        probe.set_id(&first_file)?;
-        let pm = probe.metadata().clone();
-        let _ = probe.close();
-        let tiff_c = pm.size_c.max(1);
-
-        // Sorted unique wells and channels.
-        let mut wells: Vec<u32> = unique_wells.into_iter().collect();
+        let real_wells = unique_wells.len();
+        let mut wells: Vec<i32> = unique_wells.into_iter().collect();
         wells.sort_unstable();
-        let use_target_channel_names = unique_targets.len() == unique_channels.len();
-        let mut channel_indexes: Vec<i32> = unique_channels.into_iter().collect();
+        let fields = self.fields as usize;
+        self.reverse_plane_lookup = vec![Vec::new(); real_wells * fields];
+
+        let mut channel_indexes: Vec<i32> = unique_channels.iter().copied().collect();
         channel_indexes.sort_unstable();
-        let n_channels = channel_indexes.len().max(1) as u32;
-        let mut channel_names = Vec::with_capacity(channel_indexes.len());
-        for channel_index in &channel_indexes {
-            let plane = planes
-                .iter()
-                .find(|p| yk_channel_index(p, &channels) == *channel_index);
-            let name = plane
-                .and_then(|p| {
-                    yk_lookup_channel(p, &channels).map(|ch| {
-                        if use_target_channel_names {
-                            if let Some(target) = &ch.target {
-                                return target.clone();
+
+        for i in 0..real_wells * fields {
+            if i > 0 {
+                let copy = self.core[0].clone();
+                self.core.push(copy);
+            }
+            let well_index = wells[i / fields];
+            let m = &min_max[&well_index];
+            let c = &mut self.core[i];
+            c.size_z = (m.max_z - m.min_z + 1) as u32;
+            c.size_t = (m.max_t - m.min_t + 1) as u32;
+            c.size_c = reader_size_c * unique_channels.len() as u32;
+            c.image_count = c.size_z * c.size_t * (c.size_c / reader_size_c);
+            self.reverse_plane_lookup[i] = vec![-1; c.image_count as usize];
+        }
+
+        self.extra_files.clear();
+        for i in 0..self.plane_data.len() {
+            // reindex so that the plane's channel index is into
+            // the list of unique acquired channels, not the list of all channels
+            // that might have been acquired
+            let p = &self.plane_data[i];
+            let channel_index = match channel_indexes.binary_search(&p.channel_index) {
+                Ok(v) => v as i32,
+                Err(v) => -(v as i32) - 1,
+            };
+            let (row, column, field) = (p.field.row, p.field.column, p.field.field);
+            self.plane_data[i].channel_index = channel_index;
+            if !self.is_well_acquired(row, column) {
+                continue;
+            }
+            let well_number = row * plate.plate_columns + column;
+            let well_index = wells.binary_search(&well_number).unwrap_or(0) as i32;
+            // positionToRaster({fields, realWells}, {field, wellIndex})
+            let series = field + self.fields * well_index;
+            let m = &min_max[&well_number];
+            let s = &self.core[series as usize];
+            let plane_c = (s.size_c / reader_size_c) as i32;
+            let plane_z = s.size_z as i32;
+            let p = &mut self.plane_data[i];
+            p.series = series;
+            // positionToRaster({C, Z, T}, {channel, z - minZ, t - minT})
+            p.no = p.channel_index + plane_c * ((p.z - m.min_z) + plane_z * (p.timepoint - m.min_t));
+
+            let slot = &mut self.reverse_plane_lookup[p.series as usize][p.no as usize];
+            if *slot < 0 {
+                *slot = i as i32;
+            } else {
+                log::warn!("Ignoring file {:?}", p.file);
+                if let Some(f) = &p.file {
+                    self.extra_files.push(f.clone());
+                }
+            }
+        }
+
+        // populate the MetadataStore
+
+        for (key, value) in &self.global_meta {
+            for c in &mut self.core {
+                c.series_metadata
+                    .insert(key.clone(), MetadataValue::String(value.clone()));
+            }
+        }
+
+        let mut store = OmeMetadata::default();
+        let plate_rows = plate.plate_rows as u32;
+        let plate_columns = plate.plate_columns as u32;
+        let mut ome_plate = OmePlate {
+            id: Some(create_lsid("Plate", &[0])),
+            name: plate.name.clone(),
+            rows: plate_rows,
+            columns: plate_columns,
+            wells: Vec::new(),
+        };
+
+        let mut next_well = 0usize;
+        let mut next_image = 0usize;
+        for row in 0..plate.plate_rows {
+            for col in 0..plate.plate_columns {
+                let mut well = OmeWell {
+                    id: Some(create_lsid("Well", &[0, next_well])),
+                    row: row as u32,
+                    column: col as u32,
+                    well_samples: Vec::new(),
+                };
+
+                if !self.is_well_acquired(row, col) {
+                    ome_plate.wells.push(well);
+                    next_well += 1;
+                    continue;
+                }
+
+                for field in 0..fields {
+                    let mut sample = OmeWellSample {
+                        id: Some(create_lsid("WellSample", &[0, next_well, field])),
+                        index: next_image as u32,
+                        image_ref: Some(next_image),
+                        position_x: None,
+                        position_y: None,
+                    };
+                    let name = format!(
+                        "Well {}{}, Field {}",
+                        cv7000_well_row_name(row),
+                        col + 1,
+                        field + 1
+                    );
+                    store.images.push(OmeImage {
+                        name: Some(name),
+                        ..Default::default()
+                    });
+
+                    self.series = next_image;
+
+                    // find the first valid plane to set WellSample positions
+                    let image_count = self.core[next_image].image_count as i32;
+                    let mut p = None;
+                    for no in 0..image_count {
+                        p = self.lookup_plane(next_image, no);
+                        if p.is_some() {
+                            break;
+                        }
+                    }
+                    if let Some(p) = p {
+                        sample.position_x = p.xpos;
+                        sample.position_y = p.ypos;
+                    }
+                    well.well_samples.push(sample);
+
+                    next_image += 1;
+                }
+                ome_plate.wells.push(well);
+                next_well += 1;
+            }
+        }
+        self.series = 0;
+
+        // MetadataTools.populatePixels(store, this, true): one Plane per index.
+        for (i, image) in store.images.iter_mut().enumerate() {
+            self.series = i;
+            let count = self.core[i].image_count as i32;
+            image.planes = (0..count)
+                .map(|no| {
+                    let [z, c, t] = self.get_zct_coords(no);
+                    OmePlane {
+                        the_z: z as u32,
+                        the_c: c as u32,
+                        the_t: t as u32,
+                        ..Default::default()
+                    }
+                })
+                .collect();
+            image.channels = (0..(count / (self.core[i].size_z * self.core[i].size_t).max(1) as i32))
+                .map(|_| OmeChannel {
+                    samples_per_pixel: reader_size_c,
+                    ..Default::default()
+                })
+                .collect();
+        }
+        self.series = 0;
+
+        if self.metadata_options.level != MetadataLevel::Minimal {
+            let mut used_objective_ids: Vec<String> = Vec::new();
+            let light_sources = self.light_sources.clone().unwrap_or_default();
+            let channels = self.channels.clone();
+            if !light_sources.is_empty() {
+                let mut instrument = OmeInstrument {
+                    id: Some(create_lsid("Instrument", &[0])),
+                    ..Default::default()
+                };
+
+                let mut next_light_source = 0usize;
+                for l in &light_sources {
+                    if l.light_type.as_deref() == Some("Laser") {
+                        instrument.light_sources.push(crate::common::ome_metadata::OmeLightSource {
+                            id: Some(create_lsid("LightSource", &[0, next_light_source])),
+                            light_source_type: Some("Laser".into()),
+                            wavelength: l.wavelength,
+                            power: l.power,
+                            ..Default::default()
+                        });
+                        next_light_source += 1;
+                    }
+                }
+
+                for c in channels.iter().flatten() {
+                    if let Some(objective_id) = &c.objective_id {
+                        if !used_objective_ids.contains(objective_id) {
+                            let index = used_objective_ids.len();
+                            instrument.objectives.push(OmeObjective {
+                                id: Some(create_lsid("Objective", &[0, index])),
+                                model: c.objective.clone(),
+                                ..Default::default()
+                            });
+                            used_objective_ids.push(objective_id.clone());
+                        }
+                    }
+                }
+                store.instruments.push(instrument);
+            }
+
+            for i in 0..self.core.len() {
+                self.series = i;
+                if channels.is_some() {
+                    let effective_c = (self.core[i].image_count
+                        / (self.core[i].size_z * self.core[i].size_t).max(1))
+                        as i32;
+                    for c in 0..effective_c {
+                        let Some(p) = self.lookup_plane(i, c) else {
+                            // There was likely an error during acquisition for this
+                            // particular plane.  Skip it.
+                            continue;
+                        };
+                        let Some(channel) = self.lookup_channel(p).cloned() else {
+                            continue;
+                        };
+                        let action_index = p.action_index;
+                        let image = &mut store.images[i];
+
+                        if c == 0 {
+                            image.physical_size_x =
+                                channel.x_size.filter(|v| *v > 0.0 && v.is_finite());
+                            image.physical_size_y =
+                                channel.y_size.filter(|v| *v > 0.0 && v.is_finite());
+                        }
+
+                        let objective = channel
+                            .objective_id
+                            .as_ref()
+                            .and_then(|id| used_objective_ids.iter().position(|u| u == id));
+
+                        if let (Some(mag), Some(objective)) = (channel.magnification, objective) {
+                            store.instruments[0].objectives[objective].nominal_magnification =
+                                Some(mag);
+                        }
+                        let image = &mut store.images[i];
+                        if let Some(objective) = objective {
+                            image.objective_ref = Some(objective);
+                        }
+
+                        let ch = &mut image.channels[c as usize];
+                        if use_target_channel_names && channel.target.is_some() {
+                            ch.name = channel.target.clone();
+                        } else {
+                            // the index here is the original bts:Ch index in
+                            // the *.mes and *.mrf files
+                            ch.name = Some(format!(
+                                "Action #{}, Channel #{}, Camera #{}",
+                                action_index + 1,
+                                channel.index + 1,
+                                channel.camera_number
+                            ));
+                        }
+
+                        if channel.color.is_some() {
+                            ch.color = channel.color;
+                        }
+                        if channel.fluor.as_deref().is_some_and(|f| !f.is_empty()) {
+                            ch.fluor = channel.fluor.clone();
+                        }
+
+                        if let Some(excitation) = channel.excitation {
+                            let mut index: i32 = -1;
+                            for &light_source in channel.light_source_refs.lock().unwrap().iter() {
+                                let l = &light_sources[light_source];
+                                if l.light_type.as_deref() == Some("Laser")
+                                    && l.wavelength.is_some_and(|w| w < excitation)
+                                {
+                                    index = light_source as i32;
+                                }
+                            }
+                            if index >= 0 {
+                                ch.light_source_settings_id =
+                                    Some(create_lsid("LightSource", &[0, index as usize]));
+                                ch.excitation_wavelength = Some(excitation);
                             }
                         }
-                        yk_channel_name(p, ch)
-                    })
-                })
-                .unwrap_or_else(|| format!("Channel #{}", channel_index + 1));
-            channel_names.push(name);
+
+                        if let Some(exposure) = channel.exposure_time {
+                            for z in 0..self.core[i].size_z as i32 {
+                                for t in 0..self.core[i].size_t as i32 {
+                                    let plane = self.get_index(z, c, t) as usize;
+                                    if let Some(pl) = store.images[i].planes.get_mut(plane) {
+                                        // OmePlane exposure is in seconds.
+                                        pl.exposure_time = Some(exposure / 1000.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for no in 0..self.core[i].image_count as i32 {
+                    let Some(plane) = self.lookup_plane(i, no) else {
+                        continue;
+                    };
+                    let pl = &mut store.images[i].planes[no as usize];
+                    pl.position_x = plane.xpos;
+                    pl.position_y = plane.ypos;
+                    pl.position_z = plane.zpos;
+                    pl.position_x_unit = plane.xpos.map(|_| "reference frame".to_string());
+                    pl.position_y_unit = plane.ypos.map(|_| "reference frame".to_string());
+                    pl.position_z_unit = plane.zpos.map(|_| "reference frame".to_string());
+                }
+            }
+            self.series = 0;
         }
 
-        let real_wells = wells.len();
-        let series_count = real_wells * fields;
+        store.plates.push(ome_plate);
+        self.store = Some(store);
+        Ok(())
+    }
 
-        // Build per-series metadata and plane-file lookup.
-        let mut series = Vec::with_capacity(series_count);
-        let mut plane_files: Vec<Vec<Option<PathBuf>>> = Vec::with_capacity(series_count);
-        let mut series_well_field = Vec::with_capacity(series_count);
-        for s in 0..series_count {
-            let well_ordinal = s / fields;
-            let field = s % fields;
-            let well_number = wells[well_ordinal];
-            let size_z = (zmax.get(&well_number).copied().unwrap_or(0)
-                - zmin.get(&well_number).copied().unwrap_or(0)
-                + 1)
-            .max(1) as u32;
-            let size_t = (tmax.get(&well_number).copied().unwrap_or(0)
-                - tmin.get(&well_number).copied().unwrap_or(0)
-                + 1)
-            .max(1) as u32;
-            let size_c = tiff_c * n_channels;
-            let planes_per_series = (size_z * size_t * n_channels) as usize;
-
-            let mut meta = pm.clone();
-            meta.size_z = size_z;
-            meta.size_t = size_t;
-            meta.size_c = size_c;
-            meta.image_count = size_z * size_t * n_channels;
-            meta.dimension_order = DimensionOrder::XYCZT;
-            meta.series_metadata.insert(
-                "format".into(),
-                crate::common::metadata::MetadataValue::String("Yokogawa CV7000".into()),
-            );
-            series.push(meta);
-            plane_files.push(vec![None; planes_per_series]);
-            series_well_field.push((well_ordinal, field));
+    /// `getChannelIndex(Plane)`.
+    fn get_channel_index(&self, p: &CV7000Plane) -> i32 {
+        let Some(channels) = self.channels.as_ref() else {
+            // Rust leniency: Java NPEs without MeasurementDetail.mrf.
+            return p.channel;
+        };
+        let mut index = -1;
+        for action in 0..=p.action_index {
+            for ch in channels {
+                if ch.timeline_index == p.timeline_index && ch.action_index == action {
+                    index += 1;
+                    if ch.index == p.channel && ch.action_index == p.action_index {
+                        return index;
+                    }
+                }
+            }
         }
+        if index < 0 {
+            // Rust leniency: without the .mes settings no channel carries
+            // timeline/action indexes and Java's channels.get(-1) throws; use
+            // the plane's channel position in the .mrf list instead.
+            return channels
+                .iter()
+                .position(|ch| ch.index == p.channel)
+                .map(|v| v as i32)
+                .unwrap_or(p.channel);
+        }
+        index
+    }
 
-        // Map each plane record into (series, no) and record its file.
-        for p in &planes {
-            let well_number = p.row * plate_columns + p.column;
-            if !acquired_wells.contains(&well_number) {
-                continue;
+    /// `lookupChannel(Plane)`.
+    fn lookup_channel(&self, p: &CV7000Plane) -> Option<&CV7000Channel> {
+        self.channels.as_ref()?.iter().find(|ch| ch.index == p.channel)
+    }
+
+    /// `readSanitizedXML(String)`.
+    fn read_sanitized_xml(filename: &Path) -> Result<String> {
+        let bytes = std::fs::read(filename).map_err(BioFormatsError::Io)?;
+        let mut xml = String::from_utf8_lossy(&bytes).trim().to_string();
+        if xml.ends_with(">>") {
+            xml.pop();
+        }
+        Ok(xml)
+    }
+
+    /// `isWellAcquired(int, int)`.
+    fn is_well_acquired(&mut self, row: i32, col: i32) -> bool {
+        let key = format!("{row}-{col}");
+        if let Some(&v) = self.acquired_wells.get(&key) {
+            return v;
+        }
+        for p in &self.plane_data {
+            if p.file.is_some() && p.field.row == row && p.field.column == col {
+                self.acquired_wells.insert(key, true);
+                return true;
             }
-            let Ok(well_ordinal) = wells.binary_search(&well_number) else {
-                continue;
-            };
-            if (p.field as usize) >= fields {
-                continue;
-            }
-            let series_index = well_ordinal * fields + p.field as usize;
-            if series_index >= series_count {
-                continue;
-            }
-            // channel index into the unique acquired channels
-            let channel_index = channel_indexes
-                .binary_search(&yk_channel_index(p, &channels))
+        }
+        self.acquired_wells.insert(key, false);
+        false
+    }
+
+    /// `lookupPlane(int, int)`.
+    fn lookup_plane(&self, series: usize, no: i32) -> Option<&CV7000Plane> {
+        let index = *self.reverse_plane_lookup.get(series)?.get(usize::try_from(no).ok()?)?;
+        if index < 0 || index as usize >= self.plane_data.len() {
+            return None;
+        }
+        let p = &self.plane_data[index as usize];
+        if p.series != series as i32 || p.no != no {
+            return None;
+        }
+        Some(p)
+    }
+}
+
+#[cfg(feature = "gpl")]
+impl Default for CV7000Reader {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Java `FormatTools.getWellRowName`.
+#[cfg(feature = "gpl")]
+fn cv7000_well_row_name(row: i32) -> String {
+    let mut n = row as i64;
+    let mut s = String::new();
+    loop {
+        let rem = (n % 26) as u8;
+        s.insert(0, (b'A' + rem) as char);
+        n = n / 26 - 1;
+        if n < 0 {
+            break;
+        }
+    }
+    s
+}
+
+/// Java `CV7000Reader.WPIHandler`.
+#[derive(Default)]
+#[cfg(feature = "gpl")]
+#[allow(dead_code)]
+struct CV7000WPIHandler {
+    plate_rows: i32,
+    plate_columns: i32,
+    name: Option<String>,
+    plate_id: Option<String>,
+}
+
+#[cfg(feature = "gpl")]
+impl CV7000Handler for CV7000WPIHandler {
+    fn start_element(&mut self, q_name: &str, attributes: &CV7000Attributes) -> Result<()> {
+        if q_name == "bts:WellPlate" {
+            self.name = attributes.get_value("bts:Name");
+            self.plate_id = attributes.get_value("bts:ProductID");
+            self.plate_rows = attributes
+                .get_value("bts:Rows")
+                .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(0);
-            let m = &series[series_index];
-            let plane_c = (m.size_c / tiff_c).max(1);
-            let plane_z = m.size_z.max(1);
-            let z = (p.z - zmin.get(&well_number).copied().unwrap_or(0)).max(0) as u32;
-            let t = (p.timepoint - tmin.get(&well_number).copied().unwrap_or(0)).max(0) as u32;
-            // positionToRaster([C, Z, T], [channel, z, t]) for XYCZT order:
-            // index = channel + plane_c*(z + plane_z*t)
-            let no = channel_index as u32 + plane_c * (z + plane_z * t);
-            if let Some(slot) = plane_files
-                .get_mut(series_index)
-                .and_then(|v| v.get_mut(no as usize))
-            {
-                if slot.is_none() {
-                    *slot = p.file.clone();
-                }
-            }
+            self.plate_columns = attributes
+                .get_value("bts:Columns")
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
         }
-
-        for files in &plane_files {
-            for file in files.iter().flatten() {
-                let mut tr = crate::tiff::TiffReader::new();
-                tr.set_id(file).map_err(|e| {
-                    BioFormatsError::Format(format!(
-                        "Yokogawa CV7000 companion TIFF {} could not be initialized: {e}",
-                        file.display()
-                    ))
-                })?;
-                if tr.metadata().image_count == 0 {
-                    return Err(BioFormatsError::Format(format!(
-                        "Yokogawa CV7000 companion TIFF {} has no image pages",
-                        file.display()
-                    )));
-                }
-                let _ = tr.close();
-            }
-        }
-
-        self.series = series;
-        self.plane_files = plane_files;
-        self.plate = plate;
-        self.series_well_field = series_well_field;
-        self.wells = wells
-            .iter()
-            .map(|&w| (w / plate_columns, w % plate_columns))
-            .collect();
-        self.fields = fields;
-        self.physical_size_x = channels.first().and_then(|c| c.x_size).filter(|&v| v > 0.0);
-        self.physical_size_y = channels.first().and_then(|c| c.y_size).filter(|&v| v > 0.0);
-        self.channel_names = channel_names;
-        self.current_series = 0;
         Ok(())
     }
 }
 
-/// Compute the channel index of a plane within the list of acquired channels,
-/// mirroring CV7000Reader.getChannelIndex (simplified: when channel metadata is
-/// missing, fall back to the raw channel number).
+/// Java `CV7000Reader.MeasurementDataHandler`.
 #[cfg(feature = "gpl")]
-fn yk_channel_index(p: &YokogawaPlane, channels: &[YokogawaChannel]) -> i32 {
-    if channels.is_empty() {
-        return p.channel;
+struct CV7000MeasurementDataHandler {
+    current_value: String,
+    bts_type: Option<String>,
+    planes: Vec<CV7000Plane>,
+    parent_dir: PathBuf,
+}
+
+#[cfg(feature = "gpl")]
+impl CV7000MeasurementDataHandler {
+    fn new(parent_dir: PathBuf) -> Self {
+        CV7000MeasurementDataHandler {
+            current_value: String::new(),
+            bts_type: None,
+            planes: Vec::new(),
+            parent_dir,
+        }
     }
-    let mut index = -1i32;
-    for action in 0..=p.action_index {
-        for ch in channels {
-            if ch.timeline_index == p.timeline_index && ch.action_index == action {
-                index += 1;
-                if ch.index == p.channel && ch.action_index == p.action_index {
-                    return index;
+}
+
+#[cfg(feature = "gpl")]
+impl CV7000Handler for CV7000MeasurementDataHandler {
+    fn characters(&mut self, value: &str) {
+        self.current_value.push_str(value);
+    }
+
+    fn start_element(&mut self, q_name: &str, attributes: &CV7000Attributes) -> Result<()> {
+        self.current_value.clear();
+        self.bts_type = attributes.get_value("bts:Type");
+        if q_name == "bts:MeasurementRecord" && self.bts_type.as_deref() == Some("IMG") {
+            // When the instrument is recording an acquisition error the "type"
+            // will be "ERR" so we can skip those.
+            let p = CV7000Plane {
+                field: CV7000Field {
+                    row: cv7000_parse_index(attributes, "bts:Row")? - 1,
+                    column: cv7000_parse_index(attributes, "bts:Column")? - 1,
+                    field: cv7000_parse_index(attributes, "bts:FieldIndex")? - 1,
+                },
+                timepoint: cv7000_parse_index(attributes, "bts:TimePoint")? - 1,
+                z: cv7000_parse_index(attributes, "bts:ZIndex")? - 1,
+                channel: cv7000_parse_index(attributes, "bts:Ch")? - 1,
+                action_index: cv7000_parse_index(attributes, "bts:ActionIndex")? - 1,
+                timeline_index: cv7000_parse_index(attributes, "bts:TimelineIndex")? - 1,
+                xpos: cv7000_parse_double(attributes.get_value("bts:X").as_deref()),
+                ypos: cv7000_parse_double(attributes.get_value("bts:Y").as_deref()),
+                zpos: cv7000_parse_double(attributes.get_value("bts:Z").as_deref()),
+                timestamp: attributes.get_value("bts:Time"),
+                ..Default::default()
+            };
+            self.planes.push(p);
+        }
+        Ok(())
+    }
+
+    fn end_element(&mut self, q_name: &str) -> Result<()> {
+        let value = self.current_value.trim();
+        if q_name == "bts:MeasurementRecord"
+            && self.bts_type.as_deref() == Some("IMG")
+            && !value.is_empty()
+        {
+            let img_file = self.parent_dir.join(value);
+            if img_file.exists() {
+                if let Some(last) = self.planes.last_mut() {
+                    last.file = Some(img_file);
                 }
             }
         }
-    }
-    if index < 0 {
-        p.channel
-    } else {
-        index
+        Ok(())
     }
 }
 
+/// Java `CV7000Reader.MeasurementDetailHandler`.
 #[cfg(feature = "gpl")]
-fn yk_lookup_channel<'a>(
-    p: &YokogawaPlane,
-    channels: &'a [YokogawaChannel],
-) -> Option<&'a YokogawaChannel> {
-    channels.iter().find(|ch| {
-        ch.index == p.channel
-            && ch.timeline_index == p.timeline_index
-            && ch.action_index == p.action_index
-    })
+struct CV7000MeasurementDetailHandler<'a> {
+    reader: &'a mut CV7000Reader,
 }
 
 #[cfg(feature = "gpl")]
-fn yk_channel_name(p: &YokogawaPlane, channel: &YokogawaChannel) -> String {
-    format!(
-        "Action #{}, Channel #{}, Camera #{}",
-        p.action_index + 1,
-        channel.index + 1,
-        channel.camera_number
-    )
+impl CV7000Handler for CV7000MeasurementDetailHandler<'_> {
+    fn start_element(&mut self, q_name: &str, attributes: &CV7000Attributes) -> Result<()> {
+        if q_name == "bts:MeasurementSamplePlate" {
+            self.reader.wpp_path = attributes
+                .get_value("bts:WellPlateProductFileName")
+                .filter(|v| !v.trim().is_empty());
+        } else if q_name == "bts:MeasurementChannel" {
+            let c = CV7000Channel {
+                index: attributes
+                    .get_value("bts:Ch")
+                    .and_then(|v| v.trim().parse::<i32>().ok())
+                    .unwrap_or(1)
+                    - 1,
+                x_size: cv7000_parse_double(
+                    attributes.get_value("bts:HorizontalPixelDimension").as_deref(),
+                ),
+                y_size: cv7000_parse_double(
+                    attributes.get_value("bts:VerticalPixelDimension").as_deref(),
+                ),
+                camera_number: attributes
+                    .get_value("bts:CameraNumber")
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0),
+                correction_file: attributes
+                    .get_value("bts:ShadingCorrectionSource")
+                    .filter(|v| !v.trim().is_empty()),
+                ..Default::default()
+            };
+            self.reader.channels.get_or_insert_with(Vec::new).push(c);
+        } else if q_name == "bts:MeasurementDetail" {
+            self.reader.start_time = attributes.get_value("bts:BeginTime");
+            self.reader.end_time = attributes.get_value("bts:EndTime");
+            self.reader.settings_path = attributes.get_value("bts:MeasurementSettingFileName");
+
+            let system = attributes.get_value("bts:TargetSystem");
+            if let Some(system) = system {
+                self.reader
+                    .global_meta
+                    .push(("Acquisition system".into(), system.clone()));
+                if !system.to_lowercase().starts_with("cv7000") {
+                    log::warn!("Found data from {system}; this is not well-supported");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Java `CV7000Reader.MeasurementSettingsHandler`.
+#[cfg(feature = "gpl")]
+struct CV7000MeasurementSettingsHandler<'a> {
+    reader: &'a mut CV7000Reader,
+    current_channel: Option<usize>,
+    current_value: String,
+    timeline_index: i32,
+    action_index: i32,
 }
 
 #[cfg(feature = "gpl")]
-impl FormatReader for YokogawaReader {
+impl<'a> CV7000MeasurementSettingsHandler<'a> {
+    fn new(reader: &'a mut CV7000Reader) -> Self {
+        CV7000MeasurementSettingsHandler {
+            reader,
+            current_channel: None,
+            current_value: String::new(),
+            timeline_index: -1,
+            action_index: -1,
+        }
+    }
+}
+
+#[cfg(feature = "gpl")]
+impl CV7000Handler for CV7000MeasurementSettingsHandler<'_> {
+    fn characters(&mut self, value: &str) {
+        self.current_value.push_str(value);
+    }
+
+    fn start_element(&mut self, q_name: &str, attributes: &CV7000Attributes) -> Result<()> {
+        self.current_value.clear();
+        if q_name == "bts:LightSource" {
+            let l = CV7000LightSource {
+                name: attributes.get_value("bts:Name"),
+                light_type: attributes.get_value("bts:Type"),
+                wavelength: cv7000_parse_double(attributes.get_value("bts:WaveLength").as_deref()),
+                power: cv7000_parse_double(attributes.get_value("bts:Power").as_deref()),
+            };
+            self.reader.light_sources.get_or_insert_with(Vec::new).push(l);
+        } else if q_name == "bts:Channel" {
+            let Some(ch) = attributes.get_value("bts:Ch") else {
+                return Ok(());
+            };
+            let index = ch
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| BioFormatsError::Format(format!("CV7000: invalid bts:Ch {ch}")))?
+                - 1;
+            let channels = self.reader.channels.get_or_insert_with(Vec::new);
+            if index >= 0 && (index as usize) < channels.len() {
+                self.current_channel = Some(index as usize);
+                let current = &mut channels[index as usize];
+
+                current.objective_id = attributes.get_value("bts:ObjectiveID");
+                current.objective = attributes.get_value("bts:Objective");
+                current.binning = attributes.get_value("bts:Binning");
+
+                current.magnification =
+                    cv7000_parse_double(attributes.get_value("bts:Magnification").as_deref());
+                current.exposure_time =
+                    cv7000_parse_double(attributes.get_value("bts:ExposureTime").as_deref());
+
+                if let Some(color) = attributes.get_value("bts:Color") {
+                    let color = color.replace('#', "");
+                    // ignore unless at least R, G, B are defined
+                    if color.len() >= 6 {
+                        let mut colors = Vec::with_capacity(color.len() / 2);
+                        let mut i = 0;
+                        while i + 2 <= color.len() {
+                            colors.push(
+                                i32::from_str_radix(&color[i..i + 2], 16).map_err(|_| {
+                                    BioFormatsError::Format(format!(
+                                        "CV7000: invalid bts:Color {color}"
+                                    ))
+                                })?,
+                            );
+                            i += 2;
+                        }
+                        let n = colors.len();
+                        let alpha = if n == 4 { colors[0] } else { 255 };
+                        let red = colors[n - 3];
+                        let green = colors[n - 2];
+                        let blue = colors[n - 1];
+                        // ome.xml.model.primitives.Color(r, g, b, a).getValue()
+                        current.color = Some((red << 24) | (green << 16) | (blue << 8) | alpha);
+                    }
+                }
+
+                if let Some(acquisition) = attributes.get_value("bts:Acquisition") {
+                    if acquisition.find('/').is_some_and(|i| i > 0) {
+                        let acquisition = acquisition.replace("BP", "");
+                        let wave = &acquisition[..acquisition.find('/').unwrap_or(0)];
+                        current.excitation = cv7000_parse_double(Some(wave));
+                    }
+                }
+
+                current.fluor = attributes.get_value("bts:Fluorophore");
+                current.target = attributes.get_value("bts:Target");
+            }
+        } else if q_name == "bts:Timeline" {
+            self.timeline_index += 1;
+            self.action_index = -1;
+        } else if q_name.starts_with("bts:ActionAcquire") {
+            self.action_index += 1;
+        }
+        Ok(())
+    }
+
+    fn end_element(&mut self, q_name: &str) -> Result<()> {
+        let value = self.current_value.clone();
+
+        if q_name == "bts:LightSourceName" {
+            if let Some(current) = self.current_channel {
+                let mut index = None;
+                for (i, l) in self.reader.light_sources.iter().flatten().enumerate() {
+                    if l.name.as_deref() == Some(value.as_str()) {
+                        index = Some(i);
+                    }
+                }
+                if let (Some(index), Some(channels)) = (index, self.reader.channels.as_ref()) {
+                    channels[current].light_source_refs.lock().unwrap().push(index);
+                }
+            }
+        } else if q_name == "bts:Ch" {
+            let channel_index = value
+                .trim()
+                .parse::<i32>()
+                .map_err(|_| BioFormatsError::Format(format!("CV7000: invalid bts:Ch {value}")))?
+                - 1;
+            let channels = self.reader.channels.get_or_insert_with(Vec::new);
+            if channel_index >= 0 && (channel_index as usize) < channels.len() {
+                // the same channel may be acquired multiple times
+                // if this is the first time the channel is acquired, set the indexes
+                // if this is the second (or more) time the channel is acquired,
+                // duplicate the channel so that each action has its own copy with
+                // the correct indexes
+                let ch = &mut channels[channel_index as usize];
+                if ch.timeline_index == -1 && ch.action_index == -1 {
+                    ch.timeline_index = self.timeline_index;
+                    ch.action_index = self.action_index;
+                } else {
+                    let mut duplicate = ch.clone();
+                    duplicate.timeline_index = self.timeline_index;
+                    duplicate.action_index = self.action_index;
+                    channels.push(duplicate);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "gpl")]
+impl FormatReader for CV7000Reader {
     fn is_this_type_by_name(&self, path: &Path) -> bool {
         let ext = path
             .extension()
@@ -12438,208 +13072,111 @@ impl FormatReader for YokogawaReader {
         false
     }
 
+    fn set_metadata_options(&mut self, options: MetadataOptions) {
+        self.metadata_options = options;
+    }
+
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        self.build(path)?;
-        if self.series.is_empty() {
-            return Err(BioFormatsError::UnsupportedFormat(
-                "Yokogawa CV7000: no series could be assembled from the index files".into(),
-            ));
+        let result = self.init_file(path);
+        if result.is_err() {
+            let _ = self.close();
         }
-        self.tiff_loaded = false;
+        result
+    }
+
+    /// `close(false)`.
+    fn close(&mut self) -> Result<()> {
+        if let Some(mut reader) = self.reader.take() {
+            let _ = reader.close();
+        }
+        let options = self.metadata_options.clone();
+        *self = CV7000Reader::new();
+        self.metadata_options = options;
         Ok(())
     }
 
-    fn close(&mut self) -> Result<()> {
-        self.series.clear();
-        self.plane_files.clear();
-        self.series_well_field.clear();
-        self.wells.clear();
-        self.plate = YokogawaPlate::default();
-        self.fields = 1;
-        self.physical_size_x = None;
-        self.physical_size_y = None;
-        self.channel_names.clear();
-        self.current_series = 0;
-        if self.tiff_loaded {
-            let _ = self.inner.close();
-            self.tiff_loaded = false;
-        }
-        Ok(())
-    }
     fn series_count(&self) -> usize {
-        self.series.len()
+        self.core.len()
     }
+
     fn set_series(&mut self, s: usize) -> Result<()> {
-        if self.series.is_empty() {
+        if self.core.is_empty() {
             Err(BioFormatsError::NotInitialized)
-        } else if s >= self.series.len() {
+        } else if s >= self.core.len() {
             Err(BioFormatsError::SeriesOutOfRange(s))
         } else {
-            self.current_series = s;
+            self.series = s;
             Ok(())
         }
     }
+
     fn series(&self) -> usize {
-        self.current_series
-    }
-    fn metadata(&self) -> &ImageMetadata {
         self.series
-            .get(self.current_series)
+    }
+
+    fn metadata(&self) -> &ImageMetadata {
+        self.core
+            .get(self.series)
             .unwrap_or(crate::common::reader::uninitialized_metadata())
     }
-    fn open_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
-        let meta = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        if p >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(p));
-        }
-        let plane_bytes =
-            meta.size_x as usize * meta.size_y as usize * meta.pixel_type.bytes_per_sample();
-        let file = self
-            .plane_files
-            .get(self.current_series)
-            .and_then(|v| v.get(p as usize))
-            .cloned()
-            .flatten();
-        let Some(file) = file else {
-            // Java fills the requested buffer, then by default duplicates the
-            // first Z/T plane in the same channel for missing planes.
-            if p > 0 {
-                let plane_c = (meta.image_count / (meta.size_z.max(1) * meta.size_t.max(1))).max(1);
-                let duplicate = p % plane_c;
-                if duplicate != p {
-                    return self.open_bytes(duplicate);
-                }
-                return self.open_bytes(0);
-            }
-            return Ok(vec![0u8; plane_bytes]);
+
+    fn open_bytes(&mut self, no: u32) -> Result<Vec<u8>> {
+        let (w, h) = {
+            let m = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+            (m.size_x, m.size_y)
         };
-        if self.tiff_loaded {
-            let _ = self.inner.close();
+        self.open_bytes_region(no, 0, 0, w, h)
+    }
+
+    /// `openBytes(int, byte[], int, int, int, int)`.
+    fn open_bytes_region(&mut self, no: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
+        let meta = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+        if no >= meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(no));
         }
-        self.inner.set_id(&file)?;
-        self.tiff_loaded = true;
-        self.inner.open_bytes(0)
-    }
-    fn open_bytes_region(&mut self, p: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-        let full = self.open_bytes(p)?;
-        let meta = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?
-            .clone();
-        crop_full_plane("Yokogawa CV7000", &full, &meta, 1, x, y, w, h)
-    }
-    fn open_thumb_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
-        let meta = self
-            .series
-            .get(self.current_series)
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let tw = meta.size_x.min(256);
-        let th = meta.size_y.min(256);
-        let tx = (meta.size_x - tw) / 2;
-        let ty = (meta.size_y - th) / 2;
-        self.open_bytes_region(p, tx, ty, tw, th)
-    }
-    fn resolution_count(&self) -> usize {
-        1
-    }
-    fn set_resolution(&mut self, level: usize) -> Result<()> {
-        if level != 0 {
-            Err(BioFormatsError::Format(format!(
-                "resolution {} out of range",
-                level
-            )))
+        crate::common::region::validate_region("Yokogawa CV7000", meta.size_x, meta.size_y, x, y, w, h)?;
+        let rgb = if meta.is_rgb {
+            (meta.size_c / (meta.image_count / (meta.size_z * meta.size_t).max(1)).max(1)).max(1)
         } else {
-            Ok(())
-        }
-    }
-
-    /// Build OME HCS metadata: one Plate with Wells/WellSamples mapping each
-    /// (well, field) series to an Image. Mirrors CV7000Reader's MetadataStore.
-    fn ome_metadata(&self) -> Option<OmeMetadata> {
-        if self.series.is_empty() {
-            return None;
-        }
-        let mut images = Vec::with_capacity(self.series.len());
-        for (s, (well_ordinal, field)) in self.series_well_field.iter().enumerate() {
-            let (row, col) = self.wells.get(*well_ordinal).copied().unwrap_or((0, 0));
-            let name = format!("Well {}{}, Field {}", yk_row_name(row), col + 1, field + 1);
-            let _ = s;
-            images.push(OmeImage {
-                name: Some(name),
-                physical_size_x: self.physical_size_x,
-                physical_size_y: self.physical_size_y,
-                channels: self
-                    .channel_names
-                    .iter()
-                    .map(|name| OmeChannel {
-                        name: Some(name.clone()),
-                        samples_per_pixel: 1,
-                        ..Default::default()
-                    })
-                    .collect(),
-                ..Default::default()
-            });
-        }
-
-        let mut wells = Vec::with_capacity(self.wells.len());
-        for (well_ordinal, &(row, col)) in self.wells.iter().enumerate() {
-            let mut well_samples = Vec::with_capacity(self.fields);
-            for field in 0..self.fields {
-                let series = well_ordinal * self.fields + field;
-                if series >= self.series.len() {
-                    continue;
-                }
-                well_samples.push(OmeWellSample {
-                    id: Some(create_lsid("WellSample", &[0, well_ordinal, field])),
-                    index: series as u32,
-                    image_ref: Some(series),
-                    position_x: None,
-                    position_y: None,
-                });
-            }
-            wells.push(OmeWell {
-                id: Some(create_lsid("Well", &[0, well_ordinal])),
-                row,
-                column: col,
-                well_samples,
-            });
-        }
-
-        let plate = OmePlate {
-            id: Some(create_lsid("Plate", &[0])),
-            name: self.plate.name.clone(),
-            rows: self.plate.rows,
-            columns: self.plate.columns,
-            wells,
+            1
         };
+        let len = w as usize * h as usize * rgb as usize * meta.pixel_type.bytes_per_sample();
 
-        Some(OmeMetadata {
-            images,
-            plates: vec![plate],
-            ..Default::default()
-        })
-    }
-}
+        let buf = vec![0u8; len];
+        let file = self.lookup_plane(self.series, no as i32).and_then(|p| p.file.clone());
+        if let Some(file) = file {
+            let reader = self.reader.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+            if self.reader_id.as_deref() != Some(file.as_path()) {
+                let _ = reader.close();
+                self.reader_id = None;
+                reader.set_id(&file)?;
+                self.reader_id = Some(file);
+            }
+            return reader.open_bytes_region(0, x, y, w, h);
+        } else if self.duplicate_planes() && no > 0 {
+            let zct = self.get_zct_coords(no as i32);
+            // pick the first plane in the same channel
+            let mut dup_plane = self.get_index(0, zct[1], 0);
 
-/// Well row letter (0 -> "A", 25 -> "Z", 26 -> "AA", ...).
-#[cfg(feature = "gpl")]
-fn yk_row_name(row: u32) -> String {
-    let mut n = row as i64;
-    let mut s = String::new();
-    loop {
-        let rem = (n % 26) as u8;
-        s.insert(0, (b'A' + rem) as char);
-        n = n / 26 - 1;
-        if n < 0 {
-            break;
+            // very unlikely to happen, but catching the case
+            // where no is the first plane in the channel prevents
+            // a potential infinite loop
+            if dup_plane == no as i32 {
+                dup_plane = 0;
+            }
+            return self.open_bytes_region(dup_plane as u32, x, y, w, h);
         }
+        Ok(buf)
     }
-    s
+
+    fn open_thumb_bytes(&mut self, no: u32) -> Result<Vec<u8>> {
+        crate::common::thumbnail::open_thumb_bytes(self, no, None)
+    }
+
+    fn ome_metadata(&self) -> Option<OmeMetadata> {
+        self.store.clone()
+    }
 }
 
 #[cfg(feature = "gpl")]
@@ -12681,8 +13218,10 @@ mod yokogawa_tests {
                 ],
             ),
         ] {
-            std::fs::write(dir.join("MeasurementDetail.mrf"), format!(r#"<root><bts:MeasurementChannel bts:Ch="1" bts:CameraNumber="2" bts:Target="DAPI"/><bts:MeasurementChannel bts:Ch="2" bts:CameraNumber="2" bts:Target="{second}"/></root>"#)).unwrap();
-            let mut reader = YokogawaReader::new();
+            // Java reads bts:Target from the .mes settings, not the .mrf.
+            std::fs::write(dir.join("MeasurementDetail.mrf"), r#"<bts:MeasurementDetail bts:MeasurementSettingFileName="s.mes"><bts:MeasurementChannel bts:Ch="1" bts:CameraNumber="2"/><bts:MeasurementChannel bts:Ch="2" bts:CameraNumber="2"/></bts:MeasurementDetail>"#).unwrap();
+            std::fs::write(dir.join("s.mes"), format!(r#"<root><bts:Timeline><bts:ActionAcquire2D><bts:Ch>1</bts:Ch><bts:Ch>2</bts:Ch></bts:ActionAcquire2D></bts:Timeline><bts:Channel bts:Ch="1" bts:Target="DAPI"/><bts:Channel bts:Ch="2" bts:Target="{second}"/></root>"#)).unwrap();
+            let mut reader = CV7000Reader::new();
             reader.set_id(&wpi).unwrap();
             let ome = reader.ome_metadata().unwrap();
             let names: Vec<_> = ome.images[0]
@@ -12697,64 +13236,102 @@ mod yokogawa_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A channel acquired in two actions becomes two OME channels (Java
+    /// MeasurementSettingsHandler duplicates it per action); the old port keyed
+    /// channels by raw bts:Ch, merged them and dropped the second action's plane.
     #[test]
-    fn cv7000_ome_metadata_projects_channel_names_like_java() {
-        let mut reader = YokogawaReader::new();
-        reader.series = vec![ImageMetadata {
+    fn cv7000_channel_reacquired_in_second_action_is_a_separate_channel() {
+        let dir = std::env::temp_dir().join(format!("bf_cv7000_actions_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("P.wpi"), r#"<bts:WellPlate bts:Name="PlateX" bts:Rows="2" bts:Columns="3"/>"#).unwrap();
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            image_count: 1,
+            pixel_type: PixelType::Uint8,
+            bits_per_pixel: 8,
+            ..Default::default()
+        };
+        let mut records = String::new();
+        for (row, col) in [(1, 1), (2, 2)] {
+            for (action, ch, v) in [(1, 1, 10u8), (1, 2, 20), (2, 1, 30)] {
+                let name = format!("r{row}c{col}a{action}ch{ch}.tif");
+                crate::ImageWriter::save(&dir.join(&name), &meta, &[vec![v + row as u8, 0]]).unwrap();
+                records.push_str(&format!(r#"<bts:MeasurementRecord bts:Type="IMG" bts:Row="{row}" bts:Column="{col}" bts:FieldIndex="1" bts:ZIndex="1" bts:Ch="{ch}" bts:TimePoint="1" bts:ActionIndex="{action}" bts:TimelineIndex="1" bts:X="{x}" bts:Y="2.5" bts:Z="-8.5">{name}</bts:MeasurementRecord>"#, x = row * 100));
+            }
+        }
+        std::fs::write(dir.join("MeasurementData.mlf"), format!("<root>{records}</root>")).unwrap();
+        std::fs::write(dir.join("MeasurementDetail.mrf"), r#"<bts:MeasurementDetail bts:TargetSystem="CV7000" bts:MeasurementSettingFileName="S.mes"><bts:MeasurementChannel bts:Ch="1" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="1"/><bts:MeasurementChannel bts:Ch="2" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="2"/></bts:MeasurementDetail>"#).unwrap();
+        std::fs::write(dir.join("S.mes"), r##"<bts:MeasurementSetting><bts:LightSource bts:Name="405nm" bts:Type="Laser" bts:WaveLength="405" bts:Power="100"/><bts:Timeline><bts:ActionAcquire2D><bts:Ch>1</bts:Ch><bts:Ch>2</bts:Ch></bts:ActionAcquire2D><bts:ActionAcquire2D><bts:Ch>1</bts:Ch></bts:ActionAcquire2D></bts:Timeline><bts:Channel bts:Ch="1" bts:Target="DAPI" bts:ExposureTime="100" bts:Acquisition="BP445/45" bts:Color="#FF0000FF"><bts:LightSourceName>405nm</bts:LightSourceName></bts:Channel><bts:Channel bts:Ch="2" bts:Target="FITC" bts:ExposureTime="200"/></bts:MeasurementSetting>"##).unwrap();
+
+        let mut reader = CV7000Reader::new();
+        reader.set_id(&dir.join("P.wpi")).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.metadata().size_c, 3);
+        assert_eq!(reader.metadata().image_count, 3);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![11, 0]);
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![21, 0]);
+        assert_eq!(reader.open_bytes(2).unwrap(), vec![31, 0]);
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.open_bytes(2).unwrap(), vec![32, 0]);
+        assert!(reader.metadata().series_metadata.get("ImageDescription").is_none());
+
+        let ome = reader.ome_metadata().unwrap();
+        // Java: the duplicate is cloned before the ChannelList sets Target, so
+        // targets {DAPI, FITC, null} are as many as the channels.
+        let names: Vec<_> = ome.images[0].channels.iter().map(|c| c.name.clone().unwrap()).collect();
+        assert_eq!(names, ["DAPI", "FITC", "DAPI"]);
+        assert_eq!(ome.images[0].physical_size_x, Some(0.65));
+        assert_eq!(ome.images[0].channels[0].color, Some(65535));
+        assert_eq!(ome.images[0].channels[0].excitation_wavelength, Some(445.0));
+        assert_eq!(ome.images[0].planes[1].exposure_time, Some(0.2));
+        assert_eq!(ome.images[1].planes[2].position_x, Some(200.0));
+        let plate = &ome.plates[0];
+        // Java creates a Well for every plate position: B2 is Well:0:4.
+        assert_eq!(plate.wells.len(), 6);
+        assert_eq!(plate.wells[4].id.as_deref(), Some("Well:0:4"));
+        assert_eq!(plate.wells[4].well_samples[0].id.as_deref(), Some("WellSample:0:4:0"));
+        assert_eq!(plate.wells[4].well_samples[0].position_x, Some(200.0));
+        assert_eq!(ome.instruments[0].light_sources[0].wavelength, Some(405.0));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cv7000_channel_name_uses_original_channel_index_and_camera_like_java() {
+        let dir = std::env::temp_dir().join(format!("bf_cv7000_names_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wpi = dir.join("plate.wpi");
+        std::fs::write(&wpi, r#"<bts:WellPlate bts:Rows="1" bts:Columns="1"/>"#).unwrap();
+        let meta = ImageMetadata {
             size_x: 2,
             size_y: 2,
             size_z: 1,
             size_c: 1,
             size_t: 1,
+            image_count: 1,
             pixel_type: PixelType::Uint8,
             bits_per_pixel: 8,
-            image_count: 1,
-            dimension_order: DimensionOrder::XYCZT,
-            is_little_endian: true,
             ..Default::default()
-        }];
-        reader.series_well_field = vec![(0, 0)];
-        reader.wells = vec![(0, 0)];
-        reader.fields = 1;
-        reader.plate = YokogawaPlate {
-            name: Some("Plate".to_string()),
-            rows: 1,
-            columns: 1,
         };
-        reader.channel_names = vec!["Action #1, Channel #2, Camera #3".to_string()];
-
+        crate::ImageWriter::save(&dir.join("plane.tif"), &meta, &[vec![1, 2, 3, 4]]).unwrap();
+        std::fs::write(
+            dir.join("MeasurementData.mlf"),
+            r#"<root><bts:MeasurementRecord bts:Type="IMG" bts:Row="1" bts:Column="1" bts:FieldIndex="1" bts:ZIndex="1" bts:Ch="2" bts:TimePoint="1" bts:ActionIndex="1" bts:TimelineIndex="1">plane.tif</bts:MeasurementRecord></root>"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("MeasurementDetail.mrf"), r#"<root><bts:MeasurementChannel bts:Ch="1" bts:CameraNumber="1"/><bts:MeasurementChannel bts:Ch="2" bts:CameraNumber="3"/></root>"#).unwrap();
+        let mut reader = CV7000Reader::new();
+        reader.set_id(&wpi).unwrap();
         let ome = reader.ome_metadata().unwrap();
-
         assert_eq!(
             ome.images[0].channels[0].name.as_deref(),
             Some("Action #1, Channel #2, Camera #3")
         );
         assert_eq!(ome.images[0].channels[0].samples_per_pixel, 1);
-    }
-
-    #[test]
-    fn cv7000_channel_name_uses_original_channel_index_and_camera_like_java() {
-        let plane = YokogawaPlane {
-            row: 0,
-            column: 0,
-            field: 0,
-            z: 0,
-            channel: 1,
-            timepoint: 0,
-            action_index: 0,
-            timeline_index: 0,
-            file: None,
-        };
-        let channel = YokogawaChannel {
-            index: 1,
-            camera_number: 3,
-            ..Default::default()
-        };
-
-        assert_eq!(
-            yk_channel_name(&plane, &channel),
-            "Action #1, Channel #2, Camera #3"
-        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 
@@ -15225,7 +15802,8 @@ impl FormatWriter for ApngWriter {
 pub struct PovrayReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
-    pixel_data: Option<Vec<u8>>,
+    /// Java `in`: planes are read on demand, never held in memory.
+    file: Option<File>,
 }
 
 #[cfg(feature = "gpl")]
@@ -15234,7 +15812,7 @@ impl PovrayReader {
         PovrayReader {
             path: None,
             meta: None,
-            pixel_data: None,
+            file: None,
         }
     }
 }
@@ -15262,12 +15840,15 @@ impl FormatReader for PovrayReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        if data.len() < 6 {
+        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
+        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        if file_len < 6 {
             return Err(BioFormatsError::Format(
                 "DF3 file too short (need at least 6-byte header)".to_string(),
             ));
         }
+        let mut data = [0u8; 6];
+        file.read_exact(&mut data).map_err(BioFormatsError::Io)?;
 
         let size_x = u16::from_be_bytes([data[0], data[1]]) as u32;
         let size_y = u16::from_be_bytes([data[2], data[3]]) as u32;
@@ -15288,7 +15869,8 @@ impl FormatReader for PovrayReader {
 
         // Java ref (PovrayReader.java:92-95): nBytes = (fileLength - HEADER_SIZE) / (X*Y*Z),
         // pixelType = pixelTypeFromBytes(nBytes, false, false) -> 1=Uint8, 2=Uint16, 4=Uint32.
-        let payload = data.len() - 6;
+        let payload = usize::try_from(file_len - 6)
+            .map_err(|_| BioFormatsError::Format("DF3 file length overflows".into()))?;
         let n_bytes = payload / total_voxels;
         let (pixel_type, bits_per_pixel) = match n_bytes {
             1 => (PixelType::Uint8, 8),
@@ -15311,11 +15893,10 @@ impl FormatReader for PovrayReader {
             )));
         }
 
-        let pixel_data = data[6..6 + expected_bytes].to_vec();
         let image_count = size_z.max(1);
 
         self.path = Some(path.to_path_buf());
-        self.pixel_data = Some(pixel_data);
+        self.file = Some(file);
         self.meta = Some(ImageMetadata {
             size_x,
             size_y,
@@ -15345,7 +15926,7 @@ impl FormatReader for PovrayReader {
     fn close(&mut self) -> Result<()> {
         self.path = None;
         self.meta = None;
-        self.pixel_data = None;
+        self.file = None;
         Ok(())
     }
 
@@ -15373,20 +15954,8 @@ impl FormatReader for PovrayReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index >= meta.image_count {
-            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-        }
-        let pixels = self
-            .pixel_data
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?;
-        let plane_bytes =
-            meta.size_x as usize * meta.size_y as usize * meta.pixel_type.bytes_per_sample();
-        let offset = plane_index as usize * plane_bytes;
-        let end = offset
-            .checked_add(plane_bytes)
-            .ok_or_else(|| BioFormatsError::Format("DF3 plane offset overflows".into()))?;
-        Ok(pixels[offset..end].to_vec())
+        let (w, h) = (meta.size_x, meta.size_y);
+        self.open_bytes_region(plane_index, 0, 0, w, h)
     }
 
     fn open_bytes_region(
@@ -15410,10 +15979,6 @@ impl FormatReader for PovrayReader {
             )));
         }
 
-        let pixels = self
-            .pixel_data
-            .as_ref()
-            .ok_or(BioFormatsError::NotInitialized)?;
         let bytes_per_pixel = meta.pixel_type.bytes_per_sample();
         let row_bytes = (meta.size_x as usize)
             .checked_mul(bytes_per_pixel)
@@ -15428,11 +15993,16 @@ impl FormatReader for PovrayReader {
             .checked_mul(h as usize)
             .and_then(|px| px.checked_mul(bytes_per_pixel))
             .ok_or_else(|| BioFormatsError::Format("DF3 output byte count overflows".into()))?;
-        let mut out = Vec::with_capacity(out_len);
-        for row in y..y + h {
-            let offset = plane_offset + row as usize * row_bytes + x as usize * bytes_per_pixel;
-            let width_bytes = w as usize * bytes_per_pixel;
-            out.extend_from_slice(&pixels[offset..offset + width_bytes]);
+        // in.seek(HEADER_SIZE + getPlaneSize() * no); readPlane(in, x, y, w, h, buf)
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let mut out = vec![0u8; out_len];
+        let width_bytes = w as usize * bytes_per_pixel;
+        for (i, row) in (y..y + h).enumerate() {
+            let offset = 6 + plane_offset + row as usize * row_bytes + x as usize * bytes_per_pixel;
+            file.seek(SeekFrom::Start(offset as u64))
+                .map_err(BioFormatsError::Io)?;
+            file.read_exact(&mut out[i * width_bytes..(i + 1) * width_bytes])
+                .map_err(BioFormatsError::Io)?;
         }
         Ok(out)
     }
@@ -15497,6 +16067,31 @@ mod povray_tests {
 
         std::fs::remove_file(good).ok();
         std::fs::remove_file(bad).ok();
+    }
+
+    /// Java reads each plane from the stream (`in.seek` + `readPlane`); the
+    /// old port copied the whole voxel payload into memory at `set_id`.
+    #[test]
+    fn planes_are_read_from_file_on_demand() {
+        let path =
+            std::env::temp_dir().join(format!("bioformats_df3_lazy_{}.df3", std::process::id()));
+        let mut df3 = Vec::new();
+        for v in [3u16, 2, 2] {
+            df3.extend_from_slice(&v.to_be_bytes());
+        }
+        df3.extend((0u8..12).collect::<Vec<_>>());
+        std::fs::write(&path, &df3).unwrap();
+
+        let mut reader = PovrayReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(1).unwrap(), vec![6, 7, 8, 9, 10, 11]);
+        assert_eq!(reader.open_bytes_region(1, 1, 1, 2, 1).unwrap(), vec![10, 11]);
+        // Overwrite the payload in place: an on-demand reader sees the change.
+        df3[6 + 6] = 99;
+        std::fs::write(&path, &df3).unwrap();
+        assert_eq!(reader.open_bytes(1).unwrap()[0], 99);
+
+        std::fs::remove_file(path).ok();
     }
 
     #[test]

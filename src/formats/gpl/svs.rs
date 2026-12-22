@@ -18,6 +18,8 @@ pub struct SvsReader {
     current_public_series: usize,
     current_public_metadata: Option<ImageMetadata>,
     flattened_resolutions: bool,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
 }
 
 impl SvsReader {
@@ -28,6 +30,7 @@ impl SvsReader {
             current_public_series: 0,
             current_public_metadata: None,
             flattened_resolutions: true,
+            metadata_options: Default::default(),
         }
     }
 
@@ -124,9 +127,14 @@ impl SvsReader {
         let mut dye_names = Vec::new();
         let mut comment = None;
         for line in desc.split('\n') {
-            for t in line.split('|') {
+            // String.split("[|]") drops trailing empty tokens.
+            let mut tokens: Vec<&str> = line.split('|').collect();
+            while tokens.last() == Some(&"") {
+                tokens.pop();
+            }
+            for t in tokens {
                 let Some(eq) = t.find('=') else {
-                    comment = Some(t.trim().to_string());
+                    comment = Some(t.to_string());
                     continue;
                 };
                 let key = t[..eq].trim().to_string();
@@ -245,6 +253,8 @@ pub struct PyramidTiffReader {
     flattened_resolutions: bool,
     current_public_series: usize,
     flattened_metadata: Option<ImageMetadata>,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
 }
 
 impl PyramidTiffReader {
@@ -255,6 +265,7 @@ impl PyramidTiffReader {
             flattened_resolutions: true,
             current_public_series: 0,
             flattened_metadata: None,
+            metadata_options: Default::default(),
         }
     }
 
@@ -363,6 +374,11 @@ impl FormatReader for PyramidTiffReader {
 
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
         Self::is_this_type_from_bytes(header)
+    }
+
+    fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
+        self.inner.set_metadata_options(options);
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
@@ -554,11 +570,18 @@ impl FormatReader for PyramidTiffReader {
         if series.is_empty() {
             return None;
         }
-        let base_calibration = self
+        let base_ome = self.inner.ome_metadata().unwrap_or_default();
+        let base_calibration = base_ome.images.first().cloned().unwrap_or_default();
+        // BaseTiffReader.initMetadataStore: image 0 takes the creation date
+        // and, unless MINIMUM, the first IFD comment.
+        let base_description = self
             .inner
-            .ome_metadata()
-            .and_then(|o| o.images.first().cloned())
-            .unwrap_or_default();
+            .ifd(0)
+            .filter(|_| {
+                self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal
+            })
+            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+            .map(str::to_string);
         let count = self.series_count();
         let images = (0..count)
             .map(|i| {
@@ -572,6 +595,11 @@ impl FormatReader for PyramidTiffReader {
                 OmeImage {
                     pixels: Some((&meta).into()),
                     name: Some(format!("Series {}", i + 1)),
+                    description: base_description.clone().filter(|_| i == 0),
+                    acquisition_date: base_calibration
+                        .acquisition_date
+                        .clone()
+                        .filter(|_| i == 0),
                     physical_size_x: base_calibration
                         .physical_size_x
                         .map(|v| v * series[0].metadata.size_x as f64 / meta.size_x as f64),
@@ -588,6 +616,7 @@ impl FormatReader for PyramidTiffReader {
             .collect();
         Some(OmeMetadata {
             images,
+            experimenters: base_ome.experimenters,
             ..Default::default()
         })
     }
@@ -607,6 +636,7 @@ impl FormatReader for SvsReader {
     }
 
     fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
 
@@ -760,13 +790,13 @@ impl FormatReader for SvsReader {
         Ok(())
     }
 
-    /// One OME image per series, named like Java `SVSReader.initMetadataStore`:
-    /// the main pyramid image is unnamed, label/macro extras are named
-    /// explicitly, and any remaining series fall back to "Series N". The
-    /// full-resolution image (series 0) carries the Aperio `MPP`
-    /// micrometre/pixel as PhysicalSizeX/Y; label/macro images have no
-    /// calibration. Each image has a single RGB channel (SamplesPerPixel =
-    /// channel count).
+    /// One OME image per series, mirroring Java `SVSReader.initMetadataStore`
+    /// over the values `initStandardMetadata` parses from every series'
+    /// first-IFD comment (`|`-separated `key=value` tokens): per-series
+    /// `comment` (Description) and `MPP` pixel size (scaled from the parent
+    /// level when absent), and the reader-wide `Date`/`Time`, `AppMag`,
+    /// wavelengths, `Dye` names, `Left`/`Top` stage offsets and the sorted
+    /// unique `OffsetZ` values.
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
         use crate::common::ome_metadata::{
             create_lsid, OmeChannel, OmeImage, OmeInstrument, OmeMetadata, OmeObjective, OmePlane,
@@ -774,17 +804,142 @@ impl FormatReader for SvsReader {
         if self.public_series.is_empty() {
             return None;
         }
-        // Aperio MPP (micrometres per pixel) lives on the first series.
-        let mpp = self.inner.series_list().first().and_then(|s| {
-            s.metadata
-                .series_metadata
-                .get("pixel.size.um")
-                .and_then(|v| match v {
-                    MetadataValue::Float(f) => Some(*f),
-                    MetadataValue::String(s) => s.parse::<f64>().ok(),
-                    _ => None,
-                })
-        });
+        let ifd_comment = |ifd_index: usize| {
+            self.inner
+                .ifd(ifd_index)
+                .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+        };
+        // DataTools.parseDouble
+        let parse_double = |value: &str| value.trim().parse::<f64>().ok();
+
+        // zPosition: unique OffsetZ (TotalDepth => 0) over the main IFDs, sorted.
+        let mut z_position: Vec<f64> = Vec::new();
+        for ifd_index in 0..self.inner.ifd_count() {
+            let Some(comment) = ifd_comment(ifd_index) else {
+                continue;
+            };
+            let mut z = None;
+            for line in comment.split('\n') {
+                for t in line.split('|') {
+                    let Some(eq) = t.find('=') else {
+                        continue;
+                    };
+                    let key = t[..eq].trim();
+                    let value = t[eq + 1..].trim();
+                    if key == "TotalDepth" {
+                        z = Some(0.0);
+                    } else if key == "OffsetZ" {
+                        z = parse_double(value);
+                    }
+                }
+            }
+            if let Some(z) = z {
+                if !z_position.contains(&z) {
+                    z_position.push(z);
+                }
+            }
+        }
+        z_position.sort_by(f64::total_cmp);
+
+        // initStandardMetadata: every (series, resolution) in core order.
+        struct SeriesComment {
+            comment: Option<String>,
+            pixel_size: Option<f64>,
+        }
+        let mut per_core: Vec<((usize, usize), SeriesComment)> = Vec::new();
+        let mut date: Option<String> = None;
+        let mut time: Option<String> = None;
+        let mut emission_wavelength: Option<f64> = None;
+        let mut excitation_wavelength: Option<f64> = None;
+        let mut magnification: Option<f64> = None;
+        let mut dye_names: Vec<String> = Vec::new();
+        let mut left: Option<f64> = None;
+        let mut top: Option<f64> = None;
+        let minimum =
+            self.metadata_options.level == crate::common::metadata::MetadataLevel::Minimal;
+        for (logical_series, series) in self.inner.series_list().iter().enumerate() {
+            let resolution_count = 1 + series.sub_resolutions.len();
+            for resolution in 0..resolution_count {
+                let first_ifd = if resolution == 0 {
+                    series.ifd_indices.first().copied()
+                } else {
+                    series.sub_resolutions[resolution - 1].first().copied()
+                };
+                let mut entry = SeriesComment {
+                    comment: None,
+                    pixel_size: None,
+                };
+                let comment = first_ifd.and_then(ifd_comment).filter(|_| !minimum);
+                if let Some(comment) = comment {
+                    // String.split drops trailing empty strings.
+                    let mut lines: Vec<&str> = comment.split('\n').collect();
+                    while lines.last() == Some(&"") {
+                        lines.pop();
+                    }
+                    for line in lines {
+                        let mut tokens: Vec<&str> = line.split('|').collect();
+                        while tokens.last() == Some(&"") {
+                            tokens.pop();
+                        }
+                        for t in tokens {
+                            let Some(eq) = t.find('=') else {
+                                entry.comment = Some(t.to_string());
+                                continue;
+                            };
+                            let key = t[..eq].trim();
+                            let value = t[eq + 1..].trim();
+                            match key {
+                                // FormatTools.getPhysicalSizeX: positive and finite
+                                "MPP" => {
+                                    entry.pixel_size = parse_double(value)
+                                        .filter(|v| *v > 0.0 && v.is_finite())
+                                }
+                                "Date" => date = Some(value.to_string()),
+                                "Time" => time = Some(value.to_string()),
+                                "Emission Wavelength" => emission_wavelength = parse_double(value),
+                                "Excitation Wavelength" => {
+                                    excitation_wavelength = parse_double(value)
+                                }
+                                "AppMag" => magnification = parse_double(value),
+                                "Dye" => dye_names.push(value.to_string()),
+                                "Left" => left = parse_double(value),
+                                "Top" => top = parse_double(value),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if entry.pixel_size.is_none() && resolution > 0 {
+                        // FormatTools.getScaledPhysicalSize(parent.pixelSize,
+                        // parent.sizeX, ms.sizeX)
+                        let parent = per_core
+                            .iter()
+                            .find(|((ls, r), _)| *ls == logical_series && *r == 0)
+                            .and_then(|(_, parent)| parent.pixel_size);
+                        let size_x = self
+                            .inner
+                            .metadata_at(logical_series, resolution)
+                            .map(|m| m.size_x)
+                            .unwrap_or(0);
+                        entry.pixel_size = parent
+                            .filter(|_| size_x > 0)
+                            .map(|v| v * series.metadata.size_x as f64 / size_x as f64);
+                    }
+                }
+                per_core.push(((logical_series, resolution), entry));
+            }
+        }
+        // getDatestamp(): DateTools.formatDate(date + " " + time, DATE_FORMAT)
+        let datestamp = match (&date, &time) {
+            (Some(date), Some(time)) => crate::common::date_tools::format_date(
+                &format!("{date} {time}"),
+                "MM/dd/yy HH:mm:ss",
+                None,
+            ),
+            _ => None,
+        };
+        let emission = emission_wavelength.filter(|v| *v > 0.0);
+        let excitation = excitation_wavelength.filter(|v| *v > 0.0);
+
         let images = self
             .public_series
             .iter()
@@ -796,57 +951,52 @@ impl FormatReader for SvsReader {
                     .unwrap_or_else(|_| self.inner.series_list()[logical_series].metadata.clone());
                 owned_meta.resolution_count = 1;
                 let m = &owned_meta;
-                // SVSReader scales the parent MPP for `pos[1] > 0`, but with
-                // Java's default flattened resolutions every level has
-                // pos[1] == 0, so Java leaves reduced levels without a size.
-                // Keep the intended scaled value.
-                let (px, py) = if i == 0 {
-                    (mpp, mpp)
-                } else if resolution > 0 {
-                    let base = &self.inner.series_list()[logical_series].metadata;
-                    let scaled = mpp.map(|v| v * base.size_x as f64 / m.size_x as f64);
-                    (scaled, scaled)
-                } else {
-                    (None, None)
-                };
+                let core = per_core
+                    .iter()
+                    .find(|(key, _)| *key == (logical_series, resolution))
+                    .map(|(_, core)| core);
+                let pixel_size = core
+                    .and_then(|core| core.pixel_size)
+                    // `pixelSize.value(MICROMETER) - Constants.EPSILON > 0`
+                    .filter(|v| *v - 1.0e-6 > 0.0);
                 let name = Some(format!("Series {}", i + 1));
-                let mut channel = OmeChannel {
-                    samples_per_pixel: m.size_c.max(1),
-                    ..Default::default()
-                };
-                let prefix = "channel.0";
-                if let Some(MetadataValue::String(name)) =
-                    m.series_metadata.get(&format!("{prefix}.name"))
-                {
-                    channel.name = Some(name.clone());
-                }
-                if let Some(MetadataValue::Float(wave)) = m
-                    .series_metadata
-                    .get(&format!("{prefix}.emission_wavelength"))
-                {
-                    if *wave > 0.0 {
-                        channel.emission_wavelength = Some(*wave);
-                    }
-                }
-                if let Some(MetadataValue::Float(wave)) = m
-                    .series_metadata
-                    .get(&format!("{prefix}.excitation_wavelength"))
-                {
-                    if *wave > 0.0 {
-                        channel.excitation_wavelength = Some(*wave);
-                    }
-                }
+                let effective_size_c = if m.is_rgb { 1 } else { m.size_c.max(1) };
+                let channels = (0..effective_size_c as usize)
+                    .map(|c| OmeChannel {
+                        samples_per_pixel: if m.is_rgb { m.size_c.max(1) } else { 1 },
+                        name: dye_names.get(c).cloned(),
+                        emission_wavelength: emission,
+                        excitation_wavelength: excitation,
+                        ..Default::default()
+                    })
+                    .collect();
+                let planes = (0..m.image_count.max(1))
+                    .map(|p| OmePlane {
+                        the_z: p,
+                        // i == 0: FormatTools.getStagePosition(.., MILLIMETER)
+                        position_x: left.filter(|_| i == 0),
+                        position_x_unit: left.filter(|_| i == 0).map(|_| "mm".to_string()),
+                        position_y: top.filter(|_| i == 0),
+                        position_y_unit: top.filter(|_| i == 0).map(|_| "mm".to_string()),
+                        position_z: z_position
+                            .get(p as usize)
+                            .copied()
+                            .filter(|_| m.image_count > 1),
+                        position_z_unit: z_position
+                            .get(p as usize)
+                            .filter(|_| m.image_count > 1)
+                            .map(|_| "reference frame".to_string()),
+                        ..Default::default()
+                    })
+                    .collect();
                 OmeImage {
                     name,
-                    physical_size_x: px,
-                    physical_size_y: py,
-                    channels: vec![channel],
-                    planes: vec![OmePlane {
-                        the_z: 0,
-                        the_c: 0,
-                        the_t: 0,
-                        ..Default::default()
-                    }],
+                    description: core.and_then(|core| core.comment.clone()),
+                    acquisition_date: datestamp.clone(),
+                    physical_size_x: pixel_size,
+                    physical_size_y: pixel_size,
+                    channels,
+                    planes,
                     instrument_ref: Some(0),
                     objective_ref: Some(0),
                     ..Default::default()
@@ -859,6 +1009,7 @@ impl FormatReader for SvsReader {
                 id: Some(create_lsid("Instrument", &[0])),
                 objectives: vec![OmeObjective {
                     id: Some(create_lsid("Objective", &[0, 0])),
+                    nominal_magnification: magnification,
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -1050,9 +1201,13 @@ mod pyramid_tiff_tests {
     }
 
     fn build_svs_pyramid_tiff() -> Vec<u8> {
+        build_svs_pyramid_tiff_with("Aperio Image|MPP=0.25", "Aperio Image")
+    }
+
+    fn build_svs_pyramid_tiff_with(desc0: &str, desc1: &str) -> Vec<u8> {
         let ifds = [
-            (4u32, 4u32, "Aperio Image|MPP=0.25", vec![0x11u8; 16]),
-            (2u32, 2u32, "Aperio Image", vec![0x22u8; 4]),
+            (4u32, 4u32, desc0, vec![0x11u8; 16]),
+            (2u32, 2u32, desc1, vec![0x22u8; 4]),
             (1u32, 1u32, "label image", vec![0x33u8]),
             (1u32, 1u32, "macro image", vec![0x44u8]),
         ];
@@ -1404,6 +1559,46 @@ mod pyramid_tiff_tests {
         assert_eq!(nested.resolution_count(), 2);
         nested.set_resolution(1).unwrap();
         assert_eq!((nested.metadata().size_x, nested.metadata().size_y), (4, 4));
+    }
+
+    // Expected values: Java SVSReader (9.x) on the same descriptions
+    // (.tmp/bt-tiffw/gensvs.py s.svs).
+    #[test]
+    fn svs_ome_description_date_magnification_and_position_match_java() {
+        let svs = build_svs_pyramid_tiff_with(
+            "Aperio Image Library v1\r\n4x4 [0,0 4x4] JPEG Q=30|AppMag = 20|MPP = 0.25|\
+             Date = 12/29/09|Time = 09:59:15|Left = 1.5|Top = 2.5",
+            "Aperio Image Library v1\r\n4x4 -> 2x2 - |",
+        );
+        let path = std::env::temp_dir().join(format!("aperio_ome_{}.svs", std::process::id()));
+        std::fs::write(&path, &svs).unwrap();
+        let mut reader = SvsReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].description.as_deref(), Some("Aperio Image Library v1"));
+        // String.split drops the trailing empty token after '|'.
+        assert_eq!(ome.images[1].description.as_deref(), Some("4x4 -> 2x2 - "));
+        for image in &ome.images[..2] {
+            assert_eq!(image.acquisition_date.as_deref(), Some("2009-12-29T09:59:15"));
+        }
+        assert_eq!(ome.images[0].physical_size_x, Some(0.25));
+        assert_eq!(ome.images[1].physical_size_x, Some(0.5));
+        assert_eq!(ome.instruments[0].objectives[0].nominal_magnification, Some(20.0));
+        assert_eq!(ome.images[0].planes[0].position_x, Some(1.5));
+        assert_eq!(ome.images[0].planes[0].position_y, Some(2.5));
+        assert_eq!(ome.images[0].planes[0].position_x_unit.as_deref(), Some("mm"));
+
+        // MINIMUM: none of the comment-derived values.
+        let mut reader = SvsReader::new();
+        reader.set_metadata_options(crate::common::metadata::MetadataOptions {
+            level: crate::common::metadata::MetadataLevel::Minimal,
+            ..Default::default()
+        });
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].description, None);
+        assert_eq!(ome.images[0].acquisition_date, None);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

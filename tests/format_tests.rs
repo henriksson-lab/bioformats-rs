@@ -1286,9 +1286,14 @@ fn aim_rejects_missing_magic_zero_dimensions_and_short_payload() {
     bytes[64..68].copy_from_slice(&1i32.to_le_bytes());
     bytes.extend_from_slice(&[1, 2]);
     std::fs::write(&random, bytes).unwrap();
+    // Java AIMReader is suffix-only: a header without "AIMDATA" is the AIM
+    // v1.1 layout (dimensions at 56), so it opens rather than failing.
     let mut reader = bioformats::formats::gpl::aim::AimReader::new();
-    let err = reader.set_id(&random).unwrap_err();
-    assert!(err.to_string().contains("AIMDATA"));
+    reader.set_id(&random).unwrap();
+    assert_eq!(
+        (reader.metadata().size_x, reader.metadata().size_y, reader.metadata().size_z),
+        (1, 1, 1)
+    );
     let _ = std::fs::remove_file(&random);
 
     let zero = tmp("zero.aim");
@@ -1375,22 +1380,14 @@ fn aim_processing_log_populates_java_derived_metadata() {
         meta.get("Original Creation-Date"),
         Some(MetadataValue::String(s)) if s == "13-Jun-2026 09:41:07"
     ));
-    assert!(matches!(
-        meta.get("Acquisition Date"),
-        Some(MetadataValue::String(s)) if s == "2026-06-13T09:41:07"
-    ));
-    assert!(matches!(
-        meta.get("PhysicalSizeX"),
-        Some(MetadataValue::Float(v)) if (*v - 10.0).abs() < 1.0e-12
-    ));
-    assert!(matches!(
-        meta.get("PhysicalSizeY"),
-        Some(MetadataValue::Float(v)) if (*v - 20.0).abs() < 1.0e-12
-    ));
-    assert!(matches!(
-        meta.get("PhysicalSizeZ"),
-        Some(MetadataValue::Float(v)) if (*v - 30.0).abs() < 1.0e-12
-    ));
+    // Java stores these in OME (setImageAcquisitionDate, setPixelsPhysicalSize*),
+    // not as original-metadata keys.
+    let ome = reader.ome_metadata().unwrap();
+    let image = &ome.images[0];
+    assert_eq!(image.acquisition_date.as_deref(), Some("2026-06-13T09:41:07"));
+    assert!((image.physical_size_x.unwrap() - 10.0).abs() < 1.0e-12);
+    assert!((image.physical_size_y.unwrap() - 20.0).abs() < 1.0e-12);
+    assert!((image.physical_size_z.unwrap() - 30.0).abs() < 1.0e-12);
     assert_eq!(
         reader.open_bytes(0).unwrap(),
         [1i16.to_le_bytes(), 2i16.to_le_bytes()].concat()
@@ -8427,6 +8424,48 @@ fn hcs2_binary_and_text_readers_clear_failed_reopen() {
 }
 
 #[test]
+fn hamamatsu_his_ome_metadata_mirrors_java_store_block() {
+    let path = tmp("java_store.his");
+    let mut data = Vec::new();
+    append_his_series(
+        &mut data,
+        2,
+        2,
+        1,
+        1,
+        b"vDate=2021/03/04;vTime=05:06:07;vOffset=1.5;vBinX=2;vBinY=2;vExpTim1=0.25;",
+        &[10, 20],
+    );
+    append_his_series(&mut data, 2, 2, 1, 1, b"vOffset=3;", &[30, 40]);
+    std::fs::write(&path, data).unwrap();
+
+    let mut reader = bioformats::formats::misc4::HisReader::new();
+    reader.set_id(&path).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    assert_eq!(ome.images.len(), 2);
+    assert_eq!(
+        ome.images[0].acquisition_date.as_deref(),
+        Some("2021-03-04T05:06:07")
+    );
+    assert_eq!(ome.images[1].acquisition_date, None);
+    // Java: Double.parseDouble(vExpTim1) * 100, in seconds.
+    assert_eq!(ome.images[0].planes[0].exposure_time, Some(25.0));
+    assert_eq!(ome.images[1].planes[0].exposure_time, Some(0.0));
+    let detectors = &ome.instruments[0].detectors;
+    assert_eq!(detectors.len(), 2);
+    assert_eq!(detectors[0].id.as_deref(), Some("Detector:0:0"));
+    assert_eq!(detectors[0].offset, Some(1.5));
+    assert_eq!(detectors[1].offset, Some(3.0));
+    assert_eq!(
+        ome.images[0].channels[0].detector_settings_binning.as_deref(),
+        Some("2x2")
+    );
+    reader.set_series(1).unwrap();
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![30, 40]);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn hamamatsu_his_reads_java_style_multiseries_and_rgb_regions() {
     let path = tmp("java_style_multi.his");
     let mut data = Vec::new();
@@ -8532,6 +8571,33 @@ fn hamamatsu_his_unpacks_packed_12_bit_rgb_regions() {
         expected_pixel
     );
 
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn arf_12_bit_planes_use_uint16_samples_like_java_get_plane_size() {
+    // Java ARFReader: pixelType UINT16 for 12 bits, plane size from the pixel
+    // type (2 bytes/sample), bitsPerPixel = 12.
+    let path = tmp("arf12.arf");
+    let mut data = vec![1u8, 0];
+    data.extend_from_slice(b"AR");
+    data.extend_from_slice(&2u16.to_le_bytes()); // version 2
+    data.extend_from_slice(&2u16.to_le_bytes()); // width
+    data.extend_from_slice(&2u16.to_le_bytes()); // height
+    data.extend_from_slice(&12u16.to_le_bytes()); // bits per pixel
+    data.extend_from_slice(&2u16.to_le_bytes()); // images
+    data.resize(524, 0);
+    let pixels: Vec<u8> = (0u16..8).flat_map(|v| (v * 100).to_le_bytes()).collect();
+    data.extend_from_slice(&pixels);
+    std::fs::write(&path, data).unwrap();
+
+    let mut arf = bioformats::formats::misc4::ArfReader::new();
+    arf.set_id(&path).unwrap();
+    assert_eq!(arf.metadata().pixel_type, PixelType::Uint16);
+    assert_eq!(arf.metadata().bits_per_pixel, 12);
+    assert_eq!(arf.open_bytes(0).unwrap(), pixels[..8]);
+    assert_eq!(arf.open_bytes(1).unwrap(), pixels[8..]);
+    assert_eq!(arf.open_bytes_region(1, 1, 1, 1, 1).unwrap(), pixels[14..16]);
     let _ = std::fs::remove_file(path);
 }
 

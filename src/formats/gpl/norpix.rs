@@ -798,6 +798,11 @@ pub struct IplabReader {
     meta: Option<ImageMetadata>,
     data_offset: u64,
     plane_samples: usize,
+    pixel_size: Option<f64>,
+    time_increment: Option<f64>,
+    timepoints: Vec<f64>,
+    description: Option<String>,
+    roi: Option<(f64, f64, f64, f64)>,
 }
 
 impl IplabReader {
@@ -807,6 +812,11 @@ impl IplabReader {
             meta: None,
             data_offset: 96,
             plane_samples: 1,
+            pixel_size: None,
+            time_increment: None,
+            timepoints: Vec::new(),
+            description: None,
+            roi: None,
         }
     }
 }
@@ -816,52 +826,102 @@ impl Default for IplabReader {
     }
 }
 
+/// Values IPLabReader.parseTags() puts into the MetadataStore.
+#[derive(Default)]
+struct IplabTags {
+    meta: HashMap<String, MetadataValue>,
+    /// `pixelSize` (from the first "unit" entry), micrometres.
+    pixel_size: Option<f64>,
+    /// `timeIncrement` (the second timepoint of the timestamp tag), seconds.
+    time_increment: Option<f64>,
+    /// Timestamp tag: one DeltaT (seconds) per timepoint.
+    timepoints: Vec<f64>,
+    /// "note" tag notes -> Image description.
+    description: Option<String>,
+    /// "roi " tag rectangle (x, y, width, height).
+    roi: Option<(f64, f64, f64, f64)>,
+}
+
+/// Port of IPLabReader.parseTags(): tag-specific reads follow Java, so each
+/// branch consumes what Java consumes, not necessarily the declared size.
 fn read_iplab_tags(
     path: &Path,
     offset: u64,
     little_endian: bool,
-) -> Result<HashMap<String, MetadataValue>> {
-    let mut meta_map = HashMap::new();
-    let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-    let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
-    if offset + 8 > file_len {
-        return Ok(meta_map);
+    size_c: u32,
+    size_t: u32,
+) -> Result<IplabTags> {
+    let mut out = IplabTags::default();
+    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let length = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut f = std::io::BufReader::new(f);
+    if offset + 4 > length {
+        return Ok(out);
     }
-
     f.seek(SeekFrom::Start(offset))
         .map_err(BioFormatsError::Io)?;
-    while f.stream_position().map_err(BioFormatsError::Io)? + 4 <= file_len {
-        let mut tag = [0u8; 4];
-        f.read_exact(&mut tag).map_err(BioFormatsError::Io)?;
-        if &tag == b"fini" {
-            break;
-        }
-        if f.stream_position().map_err(BioFormatsError::Io)? + 4 > file_len {
-            break;
-        }
+    let mut pos = offset;
+    macro_rules! read_n {
+        ($n:expr) => {{
+            let mut b = [0u8; $n];
+            f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
+            pos += $n;
+            b
+        }};
+    }
+    macro_rules! read_int {
+        () => {{
+            let b = read_n!(4);
+            if little_endian {
+                i32::from_le_bytes(b)
+            } else {
+                i32::from_be_bytes(b)
+            }
+        }};
+    }
+    macro_rules! read_float {
+        () => {
+            f32::from_bits(read_int!() as u32)
+        };
+    }
+    macro_rules! read_double {
+        () => {{
+            let b = read_n!(8);
+            if little_endian {
+                f64::from_le_bytes(b)
+            } else {
+                f64::from_be_bytes(b)
+            }
+        }};
+    }
+    macro_rules! skip {
+        ($n:expr) => {{
+            pos = pos.saturating_add($n as u64);
+            f.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+        }};
+    }
+    let mut list_counts: HashMap<&'static str, usize> = HashMap::new();
+    let mut add_list = |meta: &mut HashMap<String, MetadataValue>, key: &'static str, v: MetadataValue| {
+        // FormatReader.addGlobalMetaList: "key #n" numbering.
+        let n = list_counts.entry(key).or_insert(0);
+        *n += 1;
+        meta.insert(format!("{key} #{n}"), v);
+    };
 
-        let mut size_bytes = [0u8; 4];
-        f.read_exact(&mut size_bytes).map_err(BioFormatsError::Io)?;
-        let size = if little_endian {
-            u32::from_le_bytes(size_bytes)
-        } else {
-            u32::from_be_bytes(size_bytes)
-        } as usize;
-        if f.stream_position().map_err(BioFormatsError::Io)? + size as u64 > file_len {
-            break;
-        }
-
-        let mut payload = vec![0u8; size];
-        f.read_exact(&mut payload).map_err(BioFormatsError::Io)?;
-        let tag_name = printable_ascii(&tag);
-        meta_map.insert(
+    let mut tag_bytes = read_n!(4);
+    while &tag_bytes != b"fini" && pos < length - 4 {
+        let size = read_int!();
+        let tag_name = printable_ascii(&tag_bytes);
+        out.meta.insert(
             format!("iplab.tag.{tag_name}.size"),
             MetadataValue::Int(size as i64),
         );
-
-        match &tag {
-            b"clut" if size == 8 => {
-                let lut_types = [
+        let data_start = pos;
+        if &tag_bytes == b"clut" {
+            if size == 8 {
+                skip!(4);
+                let kind = read_int!();
+                let types = [
                     "monochrome",
                     "reverse monochrome",
                     "BGR",
@@ -875,46 +935,138 @@ fn read_iplab_tags(
                     "yellow",
                     "saturated pixels",
                 ];
-                let kind = if little_endian {
-                    r_i32_le(&payload, 4)
-                } else {
-                    r_i32_be(&payload, 4)
-                };
-                let label = lut_types
-                    .get(kind as usize)
+                let clut_type = usize::try_from(kind)
+                    .ok()
+                    .and_then(|k| types.get(k))
                     .copied()
-                    .unwrap_or("unknown")
-                    .to_string();
-                meta_map.insert("LUT type".into(), MetadataValue::String(label));
+                    .unwrap_or("unknown");
+                out.meta
+                    .insert("LUT type".into(), MetadataValue::String(clut_type.into()));
+            } else {
+                skip!(772);
             }
-            b"head" => {
-                for chunk in payload.as_chunks::<22>().0 {
-                    let num = if little_endian {
-                        i16::from_le_bytes([chunk[0], chunk[1]])
-                    } else {
-                        i16::from_be_bytes([chunk[0], chunk[1]])
-                    };
-                    meta_map.insert(
-                        format!("Header{num}"),
-                        MetadataValue::String(printable_ascii(&chunk[2..22])),
-                    );
+        } else if &tag_bytes == b"norm" {
+            if i64::from(size) != 44 * i64::from(size_c) {
+                return Err(BioFormatsError::Format("Bad normalization settings".into()));
+            }
+            let types = [
+                "user",
+                "plane",
+                "sequence",
+                "saturated plane",
+                "saturated sequence",
+                "ROI",
+            ];
+            for _ in 0..size_c {
+                let source = read_int!();
+                let source_type = usize::try_from(source)
+                    .ok()
+                    .and_then(|k| types.get(k))
+                    .copied()
+                    .unwrap_or("user");
+                add_list(&mut out.meta, "NormalizationSource", MetadataValue::String(source_type.into()));
+                let min = read_double!();
+                let max = read_double!();
+                let gamma = read_double!();
+                let black = read_double!();
+                let white = read_double!();
+                add_list(&mut out.meta, "NormalizationMin", MetadataValue::Float(min));
+                add_list(&mut out.meta, "NormalizationMax", MetadataValue::Float(max));
+                add_list(&mut out.meta, "NormalizationGamma", MetadataValue::Float(gamma));
+                add_list(&mut out.meta, "NormalizationBlack", MetadataValue::Float(black));
+                add_list(&mut out.meta, "NormalizationWhite", MetadataValue::Float(white));
+            }
+        } else if &tag_bytes == b"head" {
+            for _ in 0..(size / 22).max(0) {
+                let b = read_n!(2);
+                let num = if little_endian {
+                    i16::from_le_bytes(b)
+                } else {
+                    i16::from_be_bytes(b)
+                };
+                let text = read_n!(20);
+                out.meta.insert(
+                    format!("Header{num}"),
+                    MetadataValue::String(printable_ascii(&text)),
+                );
+            }
+        } else if &tag_bytes == b"roi " {
+            skip!(4);
+            let roi_left = read_int!();
+            let roi_top = read_int!();
+            let roi_right = read_int!();
+            let roi_bottom = read_int!();
+            let num_roi_pts = read_int!();
+            out.roi = Some((
+                f64::from(roi_left),
+                f64::from(roi_top),
+                f64::from(roi_right) - f64::from(roi_left),
+                f64::from(roi_bottom) - f64::from(roi_top),
+            ));
+            skip!(8 * i64::from(num_roi_pts).max(0));
+        } else if &tag_bytes == b"unit" {
+            for i in 0..4 {
+                let x_res_style = read_int!();
+                let mut units_per_pixel = read_float!();
+                let x_unit_name = read_int!();
+                add_list(&mut out.meta, "ResolutionStyle", MetadataValue::Int(x_res_style.into()));
+                add_list(&mut out.meta, "UnitsPerPixel", MetadataValue::Float(units_per_pixel.into()));
+                match x_unit_name {
+                    2 => units_per_pixel *= 1000.0,
+                    3 => units_per_pixel *= 10000.0,
+                    4 => units_per_pixel *= 1000000.0,
+                    5 => units_per_pixel *= 3937.0,
+                    6 => units_per_pixel *= 47244.0,
+                    _ => {}
+                }
+                if i == 0 {
+                    out.pixel_size = Some(f64::from(units_per_pixel));
+                }
+                add_list(&mut out.meta, "UnitName", MetadataValue::Int(x_unit_name.into()));
+            }
+        } else if &tag_bytes == b"note" {
+            let descriptor = read_n!(64);
+            let notes = read_n!(512);
+            out.meta.insert(
+                "Descriptor".into(),
+                MetadataValue::String(printable_ascii(&descriptor)),
+            );
+            let notes = printable_ascii(&notes);
+            out.meta
+                .insert("Notes".into(), MetadataValue::String(notes.clone()));
+            out.description = Some(notes);
+        } else if tag_bytes == [0x1a, 0xd9, 0x8b, 0xef] {
+            let units = read_int!();
+            for i in 0..size_t {
+                let mut timepoint = read_float!();
+                match units {
+                    0 => timepoint /= 1000.0,
+                    2 => timepoint *= 60.0,
+                    3 => timepoint *= 60.0 * 60.0,
+                    _ => {}
+                }
+                add_list(&mut out.meta, "Timestamp", MetadataValue::Float(timepoint.into()));
+                out.timepoints.push(f64::from(timepoint));
+                if i == 1 {
+                    out.time_increment = Some(f64::from(timepoint));
                 }
             }
-            b"note" if size >= 576 => {
-                meta_map.insert(
-                    "Descriptor".into(),
-                    MetadataValue::String(printable_ascii(&payload[..64])),
-                );
-                meta_map.insert(
-                    "Notes".into(),
-                    MetadataValue::String(printable_ascii(&payload[64..576])),
-                );
-            }
-            _ => {}
+        } else {
+            // clut/mmrc/mask/view/plot and unknown tags: in.skipBytes(size)
+            skip!(i64::from(size).max(0));
+        }
+        let _ = data_start;
+
+        if pos + 4 <= length {
+            tag_bytes = read_n!(4);
+        } else {
+            tag_bytes = *b"fini";
+        }
+        if pos >= length && &tag_bytes != b"fini" {
+            tag_bytes = *b"fini";
         }
     }
-
-    Ok(meta_map)
+    Ok(out)
 }
 
 impl FormatReader for IplabReader {
@@ -1149,8 +1301,14 @@ impl FormatReader for IplabReader {
             MetadataValue::Int(data_type as i64),
         );
         let post_pixel_tags = tag_offset.unwrap_or(data_offset + pixel_bytes);
-        meta_map
-            .extend(read_iplab_tags(path, post_pixel_tags, is_little_endian).unwrap_or_default());
+        let tags = read_iplab_tags(path, post_pixel_tags, is_little_endian, n_channels, n_frames)
+            .unwrap_or_default();
+        meta_map.extend(tags.meta);
+        self.pixel_size = tags.pixel_size;
+        self.time_increment = tags.time_increment;
+        self.timepoints = tags.timepoints;
+        self.description = tags.description;
+        self.roi = tags.roi;
 
         self.data_offset = data_offset;
         self.plane_samples = plane_samples;
@@ -1187,7 +1345,63 @@ impl FormatReader for IplabReader {
         self.meta = None;
         self.data_offset = 96;
         self.plane_samples = 1;
+        self.pixel_size = None;
+        self.time_increment = None;
+        self.timepoints.clear();
+        self.description = None;
+        self.roi = None;
         Ok(())
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        use crate::common::ome_metadata::{OmeMetadata, OmePlane, OmeROI, OmeShape};
+        let meta = self.meta.as_ref()?;
+        let mut ome = OmeMetadata::from_image_metadata(meta);
+        let img = ome.images.first_mut()?;
+        if let Some(notes) = &self.description {
+            img.description = Some(notes.clone());
+        }
+        // FormatTools.getPhysicalSizeX/Y(pixelSize): only finite positive values.
+        if let Some(size) = self.pixel_size.filter(|v| v.is_finite() && *v > 0.0) {
+            img.physical_size_x = Some(size);
+            img.physical_size_y = Some(size);
+        }
+        if self.time_increment.is_some() {
+            img.time_increment = self.time_increment;
+        }
+        if !self.timepoints.is_empty() {
+            // populatePixels(store, this, true) plus setPlaneDeltaT for every
+            // (z, c, t); the effective channel count is 1 (RGB when sizeC > 1),
+            // so both XYZTC and XYCZT index planes as z + sizeZ * t.
+            let size_z = meta.size_z.max(1);
+            img.planes = (0..meta.image_count)
+                .map(|i| OmePlane {
+                    the_z: i % size_z,
+                    the_c: 0,
+                    the_t: i / size_z,
+                    delta_t: self.timepoints.get((i / size_z) as usize).copied(),
+                    ..Default::default()
+                })
+                .collect();
+        }
+        if let Some((x, y, width, height)) = self.roi {
+            let roi_id = "ROI:0:0".to_string();
+            img.roi_refs = vec![roi_id.clone()];
+            ome.rois = vec![OmeROI {
+                id: Some(roi_id),
+                name: None,
+                shapes: vec![OmeShape::Rectangle {
+                    x,
+                    y,
+                    width,
+                    height,
+                    the_z: None,
+                    the_t: None,
+                    the_c: None,
+                }],
+            }];
+        }
+        Some(ome)
     }
     fn series_count(&self) -> usize {
         usize::from(self.meta.is_some())
@@ -1277,6 +1491,8 @@ const IMAGE_PRO_TAG_3: u16 = 40100;
 pub struct SeqReader {
     inner: crate::tiff::TiffReader,
     ips_files: Option<Vec<PathBuf>>,
+    /// IPS channel names (store.setChannelName for every position).
+    ips_channel_names: Vec<String>,
 }
 
 impl SeqReader {
@@ -1285,6 +1501,7 @@ impl SeqReader {
         SeqReader {
             inner: crate::tiff::TiffReader::new(),
             ips_files: None,
+            ips_channel_names: Vec::new(),
         }
     }
 
@@ -1612,6 +1829,7 @@ impl SeqReader {
         }
         self.inner.replace_series(series);
         self.ips_files = Some(pixel_files);
+        self.ips_channel_names = channel_names;
         Ok(())
     }
 }
@@ -1644,6 +1862,7 @@ impl FormatReader for SeqReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.inner.close()?;
         self.ips_files = None;
+        self.ips_channel_names.clear();
         if Self::is_ips_path(path) {
             self.init_ips_file(path)?;
         } else {
@@ -1657,7 +1876,22 @@ impl FormatReader for SeqReader {
 
     fn close(&mut self) -> Result<()> {
         self.ips_files = None;
+        self.ips_channel_names.clear();
         self.inner.close()
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        // SEQReader extends BaseTiffReader: keep its MetadataStore content
+        // (AcquisitionDate, physical sizes, Experimenter, ...).
+        let mut ome = self.inner.ome_metadata()?;
+        for image in &mut ome.images {
+            for (c, name) in self.ips_channel_names.iter().enumerate() {
+                if let Some(channel) = image.channels.get_mut(c) {
+                    channel.name = Some(name.clone());
+                }
+            }
+        }
+        Some(ome)
     }
     fn series_count(&self) -> usize {
         self.inner.series_count()
@@ -2072,6 +2306,9 @@ mod seq_tests {
         ));
         assert_eq!(reader.open_bytes(0).unwrap(), vec![0, 10, 20, 30]);
         assert_eq!(reader.open_bytes(1).unwrap(), vec![1, 11, 21, 31]);
+        // store.setChannelName(channelNames[c], i, c) reaches the OME model.
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI"));
 
         reader.set_series(1).unwrap();
         assert_eq!(reader.open_bytes(0).unwrap(), vec![2, 12, 22, 32]);
@@ -2119,5 +2356,80 @@ mod seq_tests {
             SeqReader::compute_dimension_order(2, 3, 9),
             DimensionOrder::XYTCZ
         );
+    }
+}
+
+#[cfg(test)]
+mod iplab_tests {
+    use super::*;
+    use crate::common::ome_metadata::OmeShape;
+
+    #[test]
+    fn iplab_unit_timestamp_note_and_roi_tags_reach_ome_like_java() {
+        let path = std::env::temp_dir().join(format!(
+            "bioformats_iplab_tags_{}.ipl",
+            std::process::id()
+        ));
+        let mut d = vec![0u8; 44];
+        d[..4].copy_from_slice(b"iiii");
+        let w = |d: &mut Vec<u8>, off: usize, v: i32| d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        w(&mut d, 4, 4);
+        w(&mut d, 8, 0x100e);
+        w(&mut d, 16, 28 + 4); // dataSize = 4 pixel bytes
+        w(&mut d, 20, 2);
+        w(&mut d, 24, 1);
+        w(&mut d, 28, 1);
+        w(&mut d, 32, 1);
+        w(&mut d, 36, 2);
+        w(&mut d, 40, 0);
+        d.extend_from_slice(&[1, 2, 3, 4]);
+        // unit: 4 x (style, unitsPerPixel, unitName); first is 0.5 mm.
+        d.extend_from_slice(b"unit");
+        d.extend_from_slice(&48i32.to_le_bytes());
+        for i in 0..4 {
+            d.extend_from_slice(&1i32.to_le_bytes());
+            d.extend_from_slice(&(if i == 0 { 0.0005f32 } else { 1.0 }).to_le_bytes());
+            d.extend_from_slice(&(if i == 0 { 2i32 } else { 0 }).to_le_bytes());
+        }
+        // timestamp tag: units = 0 (ms), two timepoints.
+        d.extend_from_slice(&[0x1a, 0xd9, 0x8b, 0xef]);
+        d.extend_from_slice(&12i32.to_le_bytes());
+        d.extend_from_slice(&0i32.to_le_bytes());
+        d.extend_from_slice(&0f32.to_le_bytes());
+        d.extend_from_slice(&1500f32.to_le_bytes());
+        // roi
+        d.extend_from_slice(b"roi ");
+        d.extend_from_slice(&24i32.to_le_bytes());
+        for v in [0i32, 1, 0, 2, 1, 0] {
+            d.extend_from_slice(&v.to_le_bytes());
+        }
+        // note
+        d.extend_from_slice(b"note");
+        d.extend_from_slice(&576i32.to_le_bytes());
+        let mut note = vec![0u8; 576];
+        note[64..69].copy_from_slice(b"hello");
+        d.extend_from_slice(&note);
+        d.extend_from_slice(b"fini");
+        std::fs::write(&path, &d).unwrap();
+
+        let mut r = IplabReader::new();
+        r.set_id(&path).unwrap();
+        assert_eq!(r.open_bytes(1).unwrap(), vec![3, 4]);
+        let ome = r.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert!((img.physical_size_x.unwrap() - 0.5).abs() < 1e-6);
+        assert!((img.physical_size_y.unwrap() - 0.5).abs() < 1e-6);
+        assert_eq!(img.time_increment, Some(1.5));
+        assert_eq!(img.planes.len(), 2);
+        assert_eq!(img.planes[1].the_t, 1);
+        assert_eq!(img.planes[1].delta_t, Some(1.5));
+        assert_eq!(img.description.as_deref(), Some("hello"));
+        assert_eq!(img.roi_refs, vec!["ROI:0:0".to_string()]);
+        assert!(matches!(
+            ome.rois[0].shapes[0],
+            OmeShape::Rectangle { x, y, width, height, .. }
+                if (x, y, width, height) == (1.0, 0.0, 1.0, 1.0)
+        ));
+        let _ = std::fs::remove_file(path);
     }
 }

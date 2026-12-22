@@ -236,6 +236,13 @@ pub struct NdpiReader {
     /// Per-flattened-series OME image metadata (name + physical sizes).
     ome_images: Vec<crate::common::ome_metadata::OmeImage>,
     flattened_resolutions: bool,
+    /// Java `magnification`: first IFD `SOURCE_LENS`, else the METADATA_TAG
+    /// `Objective.Lens.Magnificant` entry.
+    magnification: Option<f64>,
+    /// Java `serialNumber`: METADATA_TAG `NDP.S/N`.
+    serial_number: Option<String>,
+    /// Java `instrumentModel`: METADATA_TAG `Product`.
+    instrument_model: Option<String>,
 }
 
 // NDPI custom TIFF tags (mirrors the constants in NDPIReader.java:66-99).
@@ -306,6 +313,9 @@ impl NdpiReader {
             use_64bit: false,
             ome_images: Vec::new(),
             flattened_resolutions: true,
+            magnification: None,
+            serial_number: None,
+            instrument_model: None,
         }
     }
 
@@ -537,6 +547,34 @@ impl NdpiReader {
         if !new_series.is_empty() {
             self.inner.replace_series(new_series);
         }
+
+        // NDPIReader.initStandardMetadata: `IFD first = ifds.get(0)`.
+        if let Some(first) = self.inner.ifd(0) {
+            // `(float) source_lens_value`: Java casts the boxed value to float.
+            if let Some(lens) = first
+                .get(NDPI_SOURCE_LENS)
+                .and_then(|v| v.as_vec_f32().and_then(|s| s.first().copied()))
+            {
+                self.magnification = Some(lens as f64);
+            }
+            if let Some(metadata_tag) = first.get_str(NDPI_METADATA_TAG) {
+                for entry in metadata_tag.split('\n') {
+                    let Some(eq) = entry.find('=') else {
+                        continue;
+                    };
+                    let key = entry[..eq].trim();
+                    let value = entry[eq + 1..].trim();
+                    // key name not a typo
+                    if key == "Objective.Lens.Magnificant" && self.magnification.is_none() {
+                        self.magnification = value.parse::<f64>().ok();
+                    } else if key == "NDP.S/N" {
+                        self.serial_number = Some(value.to_string());
+                    } else if key == "Product" {
+                        self.instrument_model = Some(value.to_string());
+                    }
+                }
+            }
+        }
     }
 
     /// NDPI `MAX_SIZE` (NDPIReader.java:63): JPEG planes larger than this in
@@ -660,36 +698,45 @@ impl NdpiReader {
                 .unwrap_or((None, None));
             // NDPIReader.initMetadataStore: `if (i > 0) { date, physical
             // size } else { plane positions, channel name, wavelength }`.
-            let mut planes = self
-                .inner
-                .ifd(ifd_idx)
-                .filter(|_| i == 0)
-                .and_then(|ifd| {
-                    let position_x = ifd
-                        .get(NDPI_X_POSITION)
-                        .and_then(|v| v.as_vec_f32().and_then(|s| s.first().copied()))
-                        .map(|v| v as f64);
-                    let position_y = ifd
-                        .get(NDPI_Y_POSITION)
-                        .and_then(|v| v.as_vec_f32().and_then(|s| s.first().copied()))
-                        .map(|v| v as f64);
-                    let position_z = ifd.get(NDPI_Z_POSITION).and_then(|v| v.as_f64());
+            // `for (int p=0; p<getImageCount(); p++)` over the IFD of each
+            // plane; `(Number) ifd.getIFDValue(X_POSITION)` accepts any
+            // single-valued numeric tag (real files store SLONG nanometres).
+            let mut planes = Vec::new();
+            if i == 0 {
+                let plane_ifds = self
+                    .inner
+                    .series_list()
+                    .first()
+                    .map(|series| series.ifd_indices.clone())
+                    .unwrap_or_default();
+                let number = |ifd: &crate::tiff::ifd::Ifd, t: u16| {
+                    ifd.get(t)
+                        .map(|v| v.as_vec_f64())
+                        .filter(|v| v.len() == 1)
+                        .map(|v| v[0])
+                };
+                for (p, plane_ifd) in plane_ifds.into_iter().enumerate() {
+                    let Some(ifd) = self.inner.ifd(plane_ifd) else {
+                        continue;
+                    };
+                    let position_x = number(ifd, NDPI_X_POSITION);
+                    let position_y = number(ifd, NDPI_Y_POSITION);
+                    let position_z = number(ifd, NDPI_Z_POSITION);
                     if position_x.is_some() || position_y.is_some() || position_z.is_some() {
-                        Some(vec![OmePlane {
+                        planes.push(OmePlane {
+                            the_z: p as u32,
                             position_x,
                             position_y,
                             position_z,
-                            // NDPIReader: FormatTools.getStagePosition(.., UNITS.NANOMETRE)
+                            // FormatTools.getStagePosition(.., UNITS.NANOMETRE)
                             position_x_unit: position_x.map(|_| "nm".to_string()),
                             position_y_unit: position_y.map(|_| "nm".to_string()),
                             position_z_unit: position_z.map(|_| "nm".to_string()),
                             ..Default::default()
-                        }])
-                    } else {
-                        None
+                        });
                     }
-                })
-                .unwrap_or_default();
+                }
+            }
             if planes.is_empty() && i == 0 && metadata.image_count > 0 {
                 planes.push(OmePlane::default());
             }
@@ -730,11 +777,16 @@ impl NdpiReader {
                 });
             images.push(OmeImage {
                 name: Some(format!("Series {}", i + 1)),
+                // BaseTiffReader stores the first IFD comment; NDPIReader
+                // then replaces image 0's with `serialNumber` (null included).
+                description: if i == 0 { self.serial_number.clone() } else { None },
                 acquisition_date,
                 physical_size_x: px,
                 physical_size_y: py,
                 channels: vec![channel],
                 planes,
+                instrument_ref: Some(0),
+                objective_ref: Some(0),
                 ..Default::default()
             });
         }
@@ -844,19 +896,19 @@ impl NdpiReader {
             }
         }
         if let Some(v) = ifd.get(NDPI_X_POSITION) {
-            if let Some(x) = v.as_vec_f32().and_then(|s| s.first().copied()) {
+            if let Some(x) = v.as_vec_f64().first().copied() {
                 meta.series_metadata
-                    .insert("ndpi.offset.x".into(), MetadataValue::Float(x as f64));
+                    .insert("ndpi.offset.x".into(), MetadataValue::Float(x));
             }
         }
         if let Some(v) = ifd.get(NDPI_Y_POSITION) {
-            if let Some(y) = v.as_vec_f32().and_then(|s| s.first().copied()) {
+            if let Some(y) = v.as_vec_f64().first().copied() {
                 meta.series_metadata
-                    .insert("ndpi.offset.y".into(), MetadataValue::Float(y as f64));
+                    .insert("ndpi.offset.y".into(), MetadataValue::Float(y));
             }
         }
         if let Some(v) = ifd.get(NDPI_Z_POSITION) {
-            if let Some(z) = v.as_f64() {
+            if let Some(z) = v.as_vec_f64().first().copied() {
                 meta.series_metadata
                     .insert("ndpi.offset.z".into(), MetadataValue::Float(z));
             }
@@ -1062,6 +1114,9 @@ impl FormatReader for NdpiReader {
         self.public_series.clear();
         self.current_public_series = 0;
         self.current_public_metadata = None;
+        self.magnification = None;
+        self.serial_number = None;
+        self.instrument_model = None;
         if !ndpi_has_hamamatsu_tags(path) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "NDPI TIFF missing Hamamatsu marker/metadata tags".into(),
@@ -1104,6 +1159,9 @@ impl FormatReader for NdpiReader {
         self.size_z = 1;
         self.pyramid_height = 1;
         self.use_64bit = false;
+        self.magnification = None;
+        self.serial_number = None;
+        self.instrument_model = None;
         self.ome_images.clear();
         self.public_series.clear();
         self.current_public_series = 0;
@@ -1235,7 +1293,11 @@ impl FormatReader for NdpiReader {
         Some(crate::common::ome_metadata::OmeMetadata {
             images: self.ome_images.clone(),
             instruments: vec![crate::common::ome_metadata::OmeInstrument {
-                objectives: vec![crate::common::ome_metadata::OmeObjective::default()],
+                microscope_model: self.instrument_model.clone(),
+                objectives: vec![crate::common::ome_metadata::OmeObjective {
+                    nominal_magnification: self.magnification,
+                    ..Default::default()
+                }],
                 ..Default::default()
             }],
             ..Default::default()
@@ -1263,6 +1325,9 @@ pub struct LeicaScnReader {
     /// from the SCN XML before resolution flattening so each (image, resolution)
     /// gets its own name/calibration mirroring Java's LeicaSCNReader.
     ome_images: Vec<crate::common::ome_metadata::OmeImage>,
+    /// Instruments (one per device model) and their objectives, as
+    /// LeicaSCNReader.initMetadataStore creates them.
+    ome_instruments: Vec<crate::common::ome_metadata::OmeInstrument>,
     flattened_resolutions: bool,
 }
 
@@ -1289,6 +1354,8 @@ struct ScnImage {
     illum_source: Option<String>,
     v_size_x: i64,
     v_size_y: i64,
+    v_offset_x: i64,
+    v_offset_y: i64,
     v_spacing_z: i64,
     dims: Vec<ScnDimension>,
     size_z: u32,
@@ -1310,6 +1377,7 @@ impl LeicaScnReader {
             current_public_series: 0,
             current_public_metadata: None,
             ome_images: Vec::new(),
+            ome_instruments: Vec::new(),
             flattened_resolutions: true,
         }
     }
@@ -1365,11 +1433,13 @@ impl LeicaScnReader {
         None
     }
 
-    /// Parse the `<scn>` XML into a list of images (mirrors LeicaSCNHandler).
-    /// `<image>` elements become regular (possibly multi-resolution) series;
-    /// `<supplementalImage>` elements become single-IFD series.
-    fn parse_scn_xml(xml: &str) -> Vec<ScnImage> {
+    /// Parse the `<scn>` XML into the collection name and a list of images
+    /// (mirrors LeicaSCNHandler). `<image>` elements become regular (possibly
+    /// multi-resolution) series; `<supplementalImage>` elements become
+    /// single-IFD series.
+    fn parse_scn_xml(xml: &str) -> (Option<String>, Vec<ScnImage>) {
         let tags = xml_scan_tags(xml);
+        let mut collection_name: Option<String> = None;
         let mut images: Vec<ScnImage> = Vec::new();
         let mut current: Option<ScnImage> = None;
         let mut current_end: Option<usize> = None;
@@ -1383,6 +1453,10 @@ impl LeicaScnReader {
                 }
             }
             match tag.name.as_str() {
+                // ImageCollection(attributes): name = attrs.getValue("name")
+                "collection" => {
+                    collection_name = tag.attrs.get("name").cloned();
+                }
                 "image" => {
                     if let Some(img) = current.take() {
                         images.push(img);
@@ -1408,6 +1482,12 @@ impl LeicaScnReader {
                         }
                         if let Some(v) = tag.attrs.get("sizeY").and_then(|s| s.parse().ok()) {
                             img.v_size_y = v;
+                        }
+                        if let Some(v) = tag.attrs.get("offsetX").and_then(|s| s.parse().ok()) {
+                            img.v_offset_x = v;
+                        }
+                        if let Some(v) = tag.attrs.get("offsetY").and_then(|s| s.parse().ok()) {
+                            img.v_offset_y = v;
                         }
                         if let Some(v) = tag.attrs.get("spacingZ").and_then(|s| s.parse().ok()) {
                             img.v_spacing_z = v;
@@ -1491,11 +1571,11 @@ impl LeicaScnReader {
                 img.size_z = sz + 1;
             }
         }
-        images
+        (collection_name, images)
     }
 
     /// Build the TiffReader series list from the parsed SCN images.
-    fn build_scn_series(&mut self, images: &[ScnImage]) {
+    fn build_scn_series(&mut self, collection_name: Option<&str>, images: &[ScnImage]) {
         use crate::common::metadata::MetadataValue;
         let ifd_count = self.inner.ifd_count();
         let little_endian = self.inner.is_little_endian();
@@ -1664,15 +1744,27 @@ impl LeicaScnReader {
             s.metadata.is_interleaved = false;
         }
 
-        // Build one OME image per flattened SCN resolution. Java default
-        // `hasFlattenedResolutions()` names these `name (Rr)`.
-        use crate::common::ome_metadata::{OmeChannel, OmeImage};
+        // LeicaSCNReader.initMetadataStore: one OME image per flattened
+        // (image, resolution), or per image when resolutions are not
+        // flattened. Instruments are keyed by device model and objectives by
+        // `devModel + ":" + objMag`.
+        use crate::common::ome_metadata::{OmeChannel, OmeImage, OmeObjective, OmePlane};
         let mut ome_images: Vec<OmeImage> = Vec::new();
+        let mut instrument_ids: Vec<Option<String>> = Vec::new();
+        let mut objectives: Vec<(String, usize)> = Vec::new();
+        let mut objective_idno = 0usize;
+        let mut instruments: Vec<crate::common::ome_metadata::OmeInstrument> = Vec::new();
+        let mut pos = 0usize;
         for img in images {
             if img.dims.is_empty() {
                 continue;
             }
-            for r in 0..img.size_r.max(1) {
+            let resolution_count = img.size_r.max(1);
+            for r in 0..resolution_count {
+                let subresolution = if self.flattened_resolutions { r } else { 0 };
+                if !self.flattened_resolutions && r > 0 {
+                    continue;
+                }
                 let dim = img.lookup(0, 0, r).or_else(|| img.dims.first());
                 let channels = if dim
                     .map(|d| d.ifd)
@@ -1712,28 +1804,130 @@ impl LeicaScnReader {
                 } else {
                     None
                 };
-                let objective_ref = images
+
+                if !instrument_ids.contains(&img.dev_model) {
+                    instrument_ids.push(img.dev_model.clone());
+                    instruments.push(Default::default());
+                }
+                let inst = instrument_ids
                     .iter()
-                    .position(|candidate| candidate.name == img.name)
-                    .unwrap_or(0)
-                    .min(1);
+                    .position(|model| *model == img.dev_model)
+                    .unwrap_or(0);
+                let objective_name = format!(
+                    "{}:{}",
+                    img.dev_model.as_deref().unwrap_or("null"),
+                    img.obj_mag.as_deref().unwrap_or("null")
+                );
+                if let Some(obj_mag) = img.obj_mag.as_deref() {
+                    if !objectives.iter().any(|(name, _)| *name == objective_name) {
+                        objectives.push((objective_name.clone(), objective_idno));
+                        // Double.parseDouble(i.objMag)
+                        let mag = obj_mag.trim().parse::<f64>().ok();
+                        let list = &mut instruments[inst].objectives;
+                        if list.len() <= objective_idno {
+                            list.resize(objective_idno + 1, OmeObjective::default());
+                        }
+                        list[objective_idno] = OmeObjective {
+                            id: Some(crate::common::ome_metadata::create_lsid(
+                                "Objective",
+                                &[inst, objective_idno],
+                            )),
+                            nominal_magnification: mag,
+                            calibrated_magnification: mag,
+                            // DataTools.parseDouble(i.illumNA)
+                            lens_na: img
+                                .illum_na
+                                .as_deref()
+                                .and_then(|na| na.trim().parse::<f64>().ok()),
+                            ..Default::default()
+                        };
+                        objective_idno += 1;
+                    }
+                }
+                let objective_ref = objectives
+                    .iter()
+                    .find(|(name, _)| *name == objective_name)
+                    .map(|&(_, index)| index);
+
+                // TODO in Java: only "brightfield" has been seen.
+                let illumination_type = if img.illum_source.as_deref() == Some("brightfield") {
+                    "Transmitted"
+                } else {
+                    "Other"
+                };
+
+                let image_count = if channels > 1 {
+                    img.size_z.max(1)
+                } else {
+                    img.size_z.max(1) * img.size_c.max(1)
+                };
+                // `new Length(i.vOffsetX, UNITS.NANOMETER)` for every plane.
+                let planes = (0..image_count)
+                    .map(|q| {
+                        let size_z = img.size_z.max(1);
+                        OmePlane {
+                            the_z: q % size_z,
+                            the_c: if channels > 1 { 0 } else { q / size_z },
+                            position_x: Some(img.v_offset_x as f64),
+                            position_y: Some(img.v_offset_y as f64),
+                            position_x_unit: Some("nm".to_string()),
+                            position_y_unit: Some("nm".to_string()),
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+
+                let name = if self.flattened_resolutions {
+                    format!("{} (R{})", img.name, subresolution)
+                } else if pos == 0 {
+                    // assume first image (usually a pyramid) is the macro image
+                    "macro".to_string()
+                } else if resolution_count > 1 {
+                    String::new()
+                } else {
+                    img.name.clone()
+                };
+
+                // `new Timestamp(i.creationDate)`: ISO 8601, printed with
+                // milliseconds only when they are non-zero.
+                let acquisition_date = img.creation_date.as_deref().and_then(|date| {
+                    crate::common::date_tools::format_date_formats(
+                        date.trim(),
+                        &[
+                            "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+                            "yyyy-MM-dd'T'HH:mm:ssZ",
+                            "yyyy-MM-dd'T'HH:mm:ss.SSS",
+                            "yyyy-MM-dd'T'HH:mm:ss",
+                        ],
+                        None,
+                    )
+                });
+
                 ome_images.push(OmeImage {
-                    name: Some(format!("{} (R{})", img.name, r)),
+                    name: Some(name),
+                    description: Some(format!(
+                        "Collection {}",
+                        collection_name.unwrap_or("null")
+                    )),
+                    acquisition_date,
                     physical_size_x: px,
                     physical_size_y: py,
                     physical_size_z: (img.v_spacing_z > 0)
                         .then_some(img.v_spacing_z as f64 / 1000.0),
                     channels: vec![OmeChannel {
                         samples_per_pixel: channels,
+                        illumination_type: Some(illumination_type.to_string()),
                         ..Default::default()
                     }],
-                    planes: vec![crate::common::ome_metadata::OmePlane::default()],
-                    instrument_ref: Some(0),
-                    objective_ref: Some(objective_ref),
+                    planes,
+                    instrument_ref: Some(inst),
+                    objective_ref,
                     ..Default::default()
                 });
+                pos += 1;
             }
         }
+        self.ome_instruments = instruments;
         self.ome_images = ome_images;
 
         if !new_series.is_empty() {
@@ -1743,11 +1937,11 @@ impl LeicaScnReader {
 
     fn enrich_metadata(&mut self) {
         let Some(xml) = self.scn_xml() else { return };
-        let images = Self::parse_scn_xml(&xml);
+        let (collection_name, images) = Self::parse_scn_xml(&xml);
         if images.is_empty() {
             return;
         }
-        self.build_scn_series(&images);
+        self.build_scn_series(collection_name.as_deref(), &images);
         for s in self.inner.series_list_mut() {
             s.metadata.is_interleaved = false;
             // LeicaSCNReader.initCoreMetadata: ms.falseColor = false.
@@ -1786,6 +1980,7 @@ impl FormatReader for LeicaScnReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.ome_images.clear();
+        self.ome_instruments.clear();
         self.public_series.clear();
         self.current_public_series = 0;
         self.current_public_metadata = None;
@@ -1805,6 +2000,7 @@ impl FormatReader for LeicaScnReader {
 
     fn close(&mut self) -> Result<()> {
         self.ome_images.clear();
+        self.ome_instruments.clear();
         self.public_series.clear();
         self.current_public_series = 0;
         self.current_public_metadata = None;
@@ -1932,13 +2128,7 @@ impl FormatReader for LeicaScnReader {
         }
         Some(crate::common::ome_metadata::OmeMetadata {
             images: self.ome_images.clone(),
-            instruments: vec![crate::common::ome_metadata::OmeInstrument {
-                objectives: vec![
-                    crate::common::ome_metadata::OmeObjective::default(),
-                    crate::common::ome_metadata::OmeObjective::default(),
-                ],
-                ..Default::default()
-            }],
+            instruments: self.ome_instruments.clone(),
             ..Default::default()
         })
     }
@@ -1979,6 +2169,8 @@ pub struct VentanaReader {
     ome_images: Vec<crate::common::ome_metadata::OmeImage>,
     pyramid_start_ifd: usize,
     file_name: Option<String>,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2033,6 +2225,7 @@ impl VentanaReader {
             ome_images: Vec::new(),
             pyramid_start_ifd: 0,
             file_name: None,
+            metadata_options: Default::default(),
         }
     }
 
@@ -2109,16 +2302,12 @@ impl VentanaReader {
     fn parse_xml(&mut self, xml: &str) {
         let tags = xml_scan_tags(xml);
 
-        // iScan ScanRes -> physical pixel size; also magnification if present.
+        // iScan ScanRes -> physical pixel size. (Java takes the magnification
+        // from the IFD comments' `mag=` token, not from the XML.)
         for tag in &tags {
             if tag.name == "iScan" {
                 if let Some(sr) = tag.attrs.get("ScanRes").and_then(|s| s.parse::<f64>().ok()) {
                     self.physical_pixel_size = Some(sr);
-                }
-                if self.magnification.is_none() {
-                    if let Some(m) = tag.attrs.get("Magnification").and_then(|s| s.parse().ok()) {
-                        self.magnification = Some(m);
-                    }
                 }
             }
         }
@@ -2550,6 +2739,25 @@ impl VentanaReader {
     }
 
     fn enrich_metadata(&mut self) {
+        // VentanaReader.initStandardMetadata: the first IFD comment with a
+        // `mag=<value>` token (space-separated `key=value` pairs) sets the
+        // objective magnification.
+        for idx in 0..self.inner.ifd_count() {
+            let Some(comment) = self
+                .inner
+                .ifd(idx)
+                .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+            else {
+                continue;
+            };
+            for token in comment.split(' ') {
+                let v: Vec<&str> = token.split('=').collect();
+                if v.len() == 2 && self.magnification.is_none() && v[0] == "mag" {
+                    // DataTools.parseDouble
+                    self.magnification = v[1].trim().parse::<f64>().ok();
+                }
+            }
+        }
         let Some(desc) = self.first_description() else {
             return;
         };
@@ -2679,8 +2887,31 @@ impl VentanaReader {
                     .unwrap_or_else(|_| base.clone());
                 value * base.size_x as f64 / current.size_x as f64
             });
+            // BaseTiffReader.initMetadataStore: image 0 takes the creation
+            // date and (unless MINIMUM) the comment of `ifds.get(0)`.
+            let first_ifd = self.inner.ifd(0).filter(|_| i == 0);
+            let acquisition_date = first_ifd
+                .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::DATE_TIME))
+                .and_then(|date| date.split('\n').next())
+                .and_then(|date| {
+                    crate::common::date_tools::format_date_formats(
+                        date,
+                        &crate::tiff::DATE_FORMATS,
+                        Some("."),
+                    )
+                });
+            let description = first_ifd
+                .filter(|_| {
+                    self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal
+                })
+                .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+                .map(str::to_string);
             self.ome_images.push(OmeImage {
                 name: Some(format!("{file_name} #{}", i + 1)),
+                description,
+                acquisition_date,
+                instrument_ref: Some(0),
+                objective_ref: Some(0),
                 physical_size_x: physical,
                 physical_size_y: physical,
                 channels: vec![OmeChannel {
@@ -2913,6 +3144,7 @@ impl FormatReader for VentanaReader {
     }
 
     fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
 
@@ -2921,6 +3153,9 @@ impl FormatReader for VentanaReader {
         self.current_public_series = 0;
         self.metadata_override = None;
         self.ome_images.clear();
+        // VentanaReader.close(false): magnification = null, physicalPixelSize = null.
+        self.magnification = None;
+        self.physical_pixel_size = None;
         self.file_name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         self.inner.close()?;
         self.inner.set_flattened_resolutions(false)?;
@@ -3022,7 +3257,10 @@ impl FormatReader for VentanaReader {
         Some(crate::common::ome_metadata::OmeMetadata {
             images: self.ome_images.clone(),
             instruments: vec![crate::common::ome_metadata::OmeInstrument {
-                objectives: vec![crate::common::ome_metadata::OmeObjective::default()],
+                objectives: vec![crate::common::ome_metadata::OmeObjective {
+                    nominal_magnification: self.magnification,
+                    ..Default::default()
+                }],
                 ..Default::default()
             }],
             ..Default::default()
@@ -3102,7 +3340,7 @@ mod leica_scn_ventana_tests {
     }
 
     fn write_ventana_bif_two_resolution_tiff(path: &Path) {
-        let mut xmp = br#"<root><iScan ScanRes="0.25" Magnification="20"/><SlideStitchInfo><ImageInfo AOIScanned="1" AOIIndex="0" NumRows="1" NumCols="1"/></SlideStitchInfo><AoiOrigin><AOI0 OriginX="0" OriginY="0"/></AoiOrigin></root>"#.to_vec();
+        let mut xmp = br#"<root><iScan ScanRes="0.25" Magnification="40"/><SlideStitchInfo><ImageInfo AOIScanned="1" AOIIndex="0" NumRows="1" NumCols="1"/></SlideStitchInfo><AoiOrigin><AOI0 OriginX="0" OriginY="0"/></AoiOrigin></root>"#.to_vec();
         xmp.push(0);
         let mut level0 = b"level=0 mag=20".to_vec();
         level0.push(0);
@@ -3300,6 +3538,12 @@ mod leica_scn_ventana_tests {
                 format!("{file_name} #4")
             ]
         );
+        // VentanaReader takes the magnification from the "mag=" token of an
+        // IFD comment, never from the iScan Magnification attribute.
+        assert_eq!(
+            ome.instruments[0].objectives[0].nominal_magnification,
+            Some(20.0)
+        );
 
         let _ = std::fs::remove_file(path);
     }
@@ -3317,6 +3561,8 @@ pub struct NikonElementsTiffReader {
     nis_ome: NikonElementsOmeProjection,
     /// Faithful ND2Handler object graph parsed from the embedded Nikon XML.
     nd2_handler: Nd2Handler,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -3333,6 +3579,7 @@ impl NikonElementsTiffReader {
             inner: crate::tiff::TiffReader::new(),
             nis_ome: NikonElementsOmeProjection::default(),
             nd2_handler: Nd2Handler::default(),
+            metadata_options: Default::default(),
         }
     }
 
@@ -5197,6 +5444,7 @@ impl FormatReader for NikonElementsTiffReader {
     }
 
     fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
 
@@ -5251,6 +5499,17 @@ impl FormatReader for NikonElementsTiffReader {
         if !self.nis_ome.rois.is_empty() {
             ome.rois.extend(self.nis_ome.rois.clone());
         }
+        // BaseTiffReader.initMetadataStore: unless MINIMUM, image 0's
+        // Description is the first IFD comment.
+        if self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal {
+            if let Some(image) = ome.images.get_mut(0) {
+                image.description = self
+                    .inner
+                    .ifd(0)
+                    .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+                    .map(str::to_string);
+            }
+        }
         nikon_apply_stage_positions_to_ome(&mut ome, self.metadata(), &self.nis_ome);
         // Project the faithful ND2Handler object graph (channels, objective,
         // detector, exposures, positions) into the OME store.
@@ -5282,6 +5541,8 @@ pub struct FeiTiffReader {
     detectors: Vec<String>,
     magnification: Option<f64>,
     helios: bool,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
 }
 
 const FEI_SFEG_TAG: u16 = 34680;
@@ -5353,6 +5614,7 @@ impl FeiTiffReader {
             detectors: Vec::new(),
             magnification: None,
             helios: false,
+            metadata_options: Default::default(),
         }
     }
 
@@ -5696,7 +5958,7 @@ impl FeiTiffReader {
     fn build_ome(&self) -> crate::common::ome_metadata::OmeMetadata {
         use crate::common::ome_metadata::{
             create_lsid, OmeDetector, OmeExperimenter, OmeImage, OmeInstrument, OmeMetadata,
-            OmeObjective, OmePlane,
+            OmeObjective,
         };
 
         let physical_size_x = self
@@ -5706,30 +5968,60 @@ impl FeiTiffReader {
             .size_y
             .map(|v| if self.helios { v * 1_000_000.0 } else { v });
 
+        // super.initMetadataStore(): BaseTiffReader's image name (file name),
+        // creation date, physical sizes and, unless MINIMUM, the first IFD
+        // comment as Description; FEITiffReader overrides what it parsed.
+        let minimal =
+            self.metadata_options.level == crate::common::metadata::MetadataLevel::Minimal;
+        let base_ome = self.inner.ome_metadata();
+        let base = base_ome
+            .as_ref()
+            .and_then(|ome| ome.images.first())
+            .cloned()
+            .unwrap_or_default();
+        let base_comment = self
+            .inner
+            .ifd(0)
+            .filter(|_| !minimal)
+            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+            .map(str::to_string);
         let mut image = OmeImage {
-            name: self.image_name.clone(),
-            description: self.image_description.clone(),
+            // MetadataTools.populatePixels: the channel scaffold.
+            channels: base.channels.clone(),
+            name: self.image_name.clone().or(base.name),
+            description: self
+                .image_description
+                .clone()
+                .filter(|_| !minimal)
+                .or(base_comment),
             // Java FEITiffReader.DATE_FORMAT is "MM/dd/yyyy HH:mm:ss a" (HH with
             // an AM/PM marker, a bug: PM is ignored); corrected to hh.
-            acquisition_date: self.date.as_deref().and_then(|date| {
-                crate::common::date_tools::format_date(date, "MM/dd/yyyy hh:mm:ss a", None)
-            }),
-            physical_size_x,
-            physical_size_y,
+            acquisition_date: self
+                .date
+                .as_deref()
+                .and_then(|date| {
+                    crate::common::date_tools::format_date(date, "MM/dd/yyyy hh:mm:ss a", None)
+                })
+                .or(base.acquisition_date),
+            physical_size_x: physical_size_x.or(base.physical_size_x),
+            physical_size_y: physical_size_y.or(base.physical_size_y),
             time_increment: self.time_increment,
             ..Default::default()
         };
-        image.planes.push(OmePlane {
-            position_x: self.stage_x,
-            position_y: self.stage_y,
-            position_z: self.stage_z,
-            // FEITiffReader.java:203-249/408-416: new Length(number, UNITS.REFERENCEFRAME)
-            // (Java stores these as StageLabelX/Y/Z, :319-321)
-            position_x_unit: self.stage_x.map(|_| "reference frame".to_string()),
-            position_y_unit: self.stage_y.map(|_| "reference frame".to_string()),
-            position_z_unit: self.stage_z.map(|_| "reference frame".to_string()),
-            ..Default::default()
-        });
+        // FEITiffReader.initMetadataStore: setStageLabelX/Y/Z(stage*) and
+        // setStageLabelName("") unless MINIMUM; the values are
+        // new Length(number, UNITS.REFERENCEFRAME).
+        if !minimal {
+            image.stage_label = Some(crate::common::ome_metadata::OmeStageLabel {
+                name: Some(String::new()),
+                x: self.stage_x,
+                y: self.stage_y,
+                z: self.stage_z,
+                x_unit: self.stage_x.map(|_| "reference frame".to_string()),
+                y_unit: self.stage_y.map(|_| "reference frame".to_string()),
+                z_unit: self.stage_z.map(|_| "reference frame".to_string()),
+            });
+        }
 
         let mut instrument = OmeInstrument {
             id: Some(create_lsid("Instrument", &[0])),
@@ -5765,12 +6057,19 @@ impl FeiTiffReader {
             ome.images[0].instrument_ref = Some(0);
             ome.instruments.push(instrument);
         }
+        // BaseTiffReader may already have set Experimenter 0 from ARTIST;
+        // FEITiffReader.setExperimenterLastName(user, 0) updates the same one.
+        if let Some(base_ome) = base_ome {
+            ome.experimenters = base_ome.experimenters;
+        }
         if let Some(user) = &self.user_name {
-            ome.experimenters.push(OmeExperimenter {
-                id: Some(create_lsid("Experimenter", &[0])),
-                last_name: Some(user.clone()),
-                ..Default::default()
-            });
+            if ome.experimenters.is_empty() {
+                ome.experimenters.push(OmeExperimenter {
+                    id: Some(create_lsid("Experimenter", &[0])),
+                    ..Default::default()
+                });
+            }
+            ome.experimenters[0].last_name = Some(user.clone());
         }
         ome
     }
@@ -5793,6 +6092,7 @@ impl FormatReader for FeiTiffReader {
     }
 
     fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
 
@@ -5864,6 +6164,8 @@ pub struct SisReader {
     physical_size_x: Option<f64>,
     physical_size_y: Option<f64>,
     acquisition_date: Option<String>,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
 }
 
 const SIS_TAG: u16 = 33560;
@@ -5883,6 +6185,7 @@ impl SisReader {
             physical_size_x: None,
             physical_size_y: None,
             acquisition_date: None,
+            metadata_options: Default::default(),
         }
     }
 
@@ -6187,15 +6490,38 @@ impl SisReader {
             OmeObjective,
         };
 
-        let mut ome = OmeMetadata::from_image_metadata(self.metadata());
+        // super.initMetadataStore(): BaseTiffReader values (creation date,
+        // resolution-tag physical sizes, experimenter and, unless MINIMUM,
+        // the first IFD comment as Description).
+        let minimal =
+            self.metadata_options.level == crate::common::metadata::MetadataLevel::Minimal;
+        let mut ome = self
+            .inner
+            .ome_metadata()
+            .unwrap_or_else(|| OmeMetadata::from_image_metadata(self.metadata()));
         if ome.images.is_empty() {
             ome.images.push(OmeImage::default());
         }
         let image = &mut ome.images[0];
+        if !minimal {
+            image.description = self
+                .inner
+                .ifd(0)
+                .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+                .map(str::to_string);
+        }
         image.name = self.image_name.clone();
-        image.acquisition_date = self.acquisition_date.clone();
-        image.physical_size_x = self.physical_size_x;
-        image.physical_size_y = self.physical_size_y;
+        if self.acquisition_date.is_some() {
+            image.acquisition_date = self.acquisition_date.clone();
+        }
+        if self.physical_size_x.is_some() {
+            image.physical_size_x = self.physical_size_x;
+            image.physical_size_x_unit = None;
+        }
+        if self.physical_size_y.is_some() {
+            image.physical_size_y = self.physical_size_y;
+            image.physical_size_y_unit = None;
+        }
         image.instrument_ref = Some(0);
         image.objective_ref = Some(0);
         if image.channels.is_empty() {
@@ -6248,6 +6574,7 @@ impl FormatReader for SisReader {
     }
 
     fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
 
@@ -7576,8 +7903,11 @@ pub struct ImprovisionTiffReader {
     pixel_size_y: f64,
     /// Physical pixel size in Z (micrometres) from `ZCalibrationMicrons`.
     pixel_size_z: f64,
-    /// OME image metadata built from the parsed calibration / channel fields.
-    ome_images: Vec<crate::common::ome_metadata::OmeImage>,
+    /// OME metadata: BaseTiffReader.initMetadataStore values overridden by
+    /// the parsed calibration / channel fields.
+    ome: Option<crate::common::ome_metadata::OmeMetadata>,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
 }
 
 impl ImprovisionTiffReader {
@@ -7595,7 +7925,8 @@ impl ImprovisionTiffReader {
             pixel_size_x: 0.0,
             pixel_size_y: 0.0,
             pixel_size_z: 0.0,
-            ome_images: Vec::new(),
+            ome: None,
+            metadata_options: Default::default(),
         }
     }
 
@@ -7846,40 +8177,53 @@ impl ImprovisionTiffReader {
 
     /// Translate Java `initMetadataStore`: build OME image/channel metadata from
     /// the parsed calibration / channel fields.
+    /// ImprovisionTiffReader.initMetadataStore: `super.initMetadataStore()`
+    /// (BaseTiffReader) then, unless MINIMUM, the parsed calibrations, time
+    /// increment, channel names/colours and an empty description.
     fn build_ome(&mut self) {
-        use crate::common::ome_metadata::{OmeChannel, OmeImage};
-        let Some(series) = self.inner.series_list().first() else {
+        let Some(mut ome) = self.inner.ome_metadata() else {
             return;
         };
-        let size_c = series.metadata.size_c.max(1);
-        let is_rgb = series.metadata.is_rgb;
-        // Java getEffectiveSizeC(): C / samplesPerPixel for RGB.
-        let effective_c = if is_rgb { 1 } else { size_c };
-
-        let mut channels: Vec<OmeChannel> = Vec::with_capacity(effective_c as usize);
-        for i in 0..effective_c as usize {
-            let name = self.c_names.get(i).and_then(|n| n.clone());
-            // Java color index: getIndex(0, i, 0) into channelColors.
-            let color = self.channel_colors.get(i).and_then(|c| *c);
-            channels.push(OmeChannel {
-                name,
-                color,
-                samples_per_pixel: if is_rgb { size_c } else { 1 },
-                ..Default::default()
-            });
-        }
-
-        // FormatTools.getPhysicalSize returns null for non-positive values.
-        let pos = |v: f64| if v > 0.0 { Some(v) } else { None };
-        self.ome_images = vec![OmeImage {
-            physical_size_x: pos(self.pixel_size_x),
-            physical_size_y: pos(self.pixel_size_y),
-            physical_size_z: pos(self.pixel_size_z),
+        let minimal =
+            self.metadata_options.level == crate::common::metadata::MetadataLevel::Minimal;
+        if let (false, Some(series), Some(image)) = (
+            minimal,
+            self.inner.series_list().first(),
+            ome.images.get_mut(0),
+        ) {
+            // FormatTools.getPhysicalSize returns null for non-positive values.
+            let pos = |v: f64| if v > 0.0 { Some(v) } else { None };
+            if let Some(v) = pos(self.pixel_size_x) {
+                image.physical_size_x = Some(v);
+                image.physical_size_x_unit = None;
+            }
+            if let Some(v) = pos(self.pixel_size_y) {
+                image.physical_size_y = Some(v);
+                image.physical_size_y_unit = None;
+            }
+            if let Some(v) = pos(self.pixel_size_z) {
+                image.physical_size_z = Some(v);
+            }
             // pixelSizeT is microseconds; OME TimeIncrement is seconds.
-            time_increment: Some(self.pixel_size_t as f64 / 1_000_000.0),
-            channels,
-            ..Default::default()
-        }];
+            image.time_increment = Some(self.pixel_size_t as f64 / 1_000_000.0);
+            // Java getEffectiveSizeC(): C / samplesPerPixel for RGB.
+            let size_c = series.metadata.size_c.max(1);
+            let effective_c = if series.metadata.is_rgb { 1 } else { size_c };
+            for i in 0..effective_c as usize {
+                if i >= image.channels.len() {
+                    break;
+                }
+                if let Some(name) = self.c_names.get(i).and_then(|n| n.clone()) {
+                    image.channels[i].name = Some(name);
+                }
+                // Java color index: getIndex(0, i, 0) into channelColors.
+                if let Some(color) = self.channel_colors.get(i).and_then(|c| *c) {
+                    image.channels[i].color = Some(color);
+                }
+            }
+            image.description = Some(String::new());
+        }
+        self.ome = Some(ome);
     }
 
     fn surface_parsed_metadata(&mut self) {
@@ -8120,6 +8464,7 @@ impl FormatReader for ImprovisionTiffReader {
     }
 
     fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
 
@@ -8151,7 +8496,7 @@ impl FormatReader for ImprovisionTiffReader {
         self.pixel_size_x = 0.0;
         self.pixel_size_y = 0.0;
         self.pixel_size_z = 0.0;
-        self.ome_images.clear();
+        self.ome = None;
         self.inner.close()
     }
     fn series_count(&self) -> usize {
@@ -8197,13 +8542,7 @@ impl FormatReader for ImprovisionTiffReader {
         self.inner.resolution()
     }
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
-        if self.ome_images.is_empty() {
-            return None;
-        }
-        Some(crate::common::ome_metadata::OmeMetadata {
-            images: self.ome_images.clone(),
-            ..Default::default()
-        })
+        self.ome.clone()
     }
 }
 
@@ -8481,23 +8820,53 @@ impl FormatReader for ZeissApotomeTiffReader {
 }
 
 // ---------------------------------------------------------------------------
-// 9. Olympus Fluoview FV300 (`.tif`) — enriched reader
+// 9. Olympus Fluoview FV300 / Andor (`.tif`)
 // ---------------------------------------------------------------------------
-/// Olympus Fluoview FV300 TIFF (`.tif`).
+/// Olympus Fluoview / Andor TIFF (`.tif`).
 ///
-/// Enriches metadata from the ImageDescription tag which may contain
-/// Fluoview-specific key=value pairs like `[Acquisition Parameters]`.
+/// Port of Java `loci.formats.in.FluoviewReader` (`extends BaseTiffReader`).
+/// Files with the private `MMHEADER` tag carry ten named dimensions whose
+/// sizes give Z/C/T and any extra "series" axes; `MMSTAMP` holds per-IFD
+/// positions along dimensions 3-10 (timestamps, Z positions). Files without
+/// `MMHEADER` are Andor TIFFs with camera settings in private tags.
 pub struct FluoviewReader {
     inner: crate::tiff::TiffReader,
-}
-
-#[derive(Debug, Clone)]
-struct FluoviewMmHeader {
-    size_z: u32,
-    size_c: u32,
-    size_t: u32,
-    series_count: u32,
-    dimension_order: String,
+    /// Java `getMetadataOptions()`.
+    metadata_options: crate::common::metadata::MetadataOptions,
+    /// Java `core`: one entry per series (all identical but for the index).
+    core: Vec<ImageMetadata>,
+    current_series: usize,
+    /// Java `ifds`: MinimalTiffReader's main IFD list (thumbnails removed).
+    ifds: Vec<usize>,
+    /// Pixel dimensions for this file.
+    voxel_x: f64,
+    voxel_y: f64,
+    voxel_z: f64,
+    voxel_c: f64,
+    voxel_t: f64,
+    dimension_order: Option<String>,
+    date: Option<String>,
+    time_index: i32,
+    field_index: i32,
+    montage_index: i32,
+    /// Timestamps for each plane, in seconds.
+    stamps: Option<Vec<Vec<f64>>>,
+    z_positions: Option<Vec<f64>>,
+    gains: Option<Vec<Option<String>>>,
+    voltages: Option<Vec<Option<String>>>,
+    offsets: Option<Vec<Option<String>>>,
+    channel_names: Option<Vec<Option<String>>>,
+    lens_na: Option<Vec<Option<String>>>,
+    mag: Option<String>,
+    detector_manufacturer: Option<String>,
+    objective_manufacturer: Option<String>,
+    comment: Option<String>,
+    temperature: Option<f32>,
+    exposure_time: Option<f32>,
+    readout_time: Option<f32>,
+    model: Option<String>,
+    montage_offsets: Option<Vec<Vec<f64>>>,
+    field_offsets: Option<Vec<Vec<f64>>>,
 }
 
 impl FluoviewReader {
@@ -8527,65 +8896,1013 @@ impl FluoviewReader {
     const CHIP_SIZE_Y: u16 = 4916;
     const BASELINE_OFFSET: u16 = 4944;
 
+    /// Date format
+    const DATE_FORMAT: &'static str = "dd/MM/yyyy HH:mm:ss.SSS";
+
     pub fn new() -> Self {
         FluoviewReader {
             inner: crate::tiff::TiffReader::new(),
+            metadata_options: Default::default(),
+            core: Vec::new(),
+            current_series: 0,
+            ifds: Vec::new(),
+            voxel_x: 1.0,
+            voxel_y: 1.0,
+            voxel_z: 1.0,
+            voxel_c: 1.0,
+            voxel_t: 1.0,
+            dimension_order: None,
+            date: None,
+            time_index: -1,
+            field_index: -1,
+            montage_index: -1,
+            stamps: None,
+            z_positions: None,
+            gains: None,
+            voltages: None,
+            offsets: None,
+            channel_names: None,
+            lens_na: None,
+            mag: None,
+            detector_manufacturer: None,
+            objective_manufacturer: None,
+            comment: None,
+            temperature: None,
+            exposure_time: None,
+            readout_time: None,
+            model: None,
+            montage_offsets: None,
+            field_offsets: None,
         }
     }
 
-    fn enrich_metadata(&mut self) {
-        let desc = {
-            let series = self.inner.series_list();
-            if series.is_empty() {
-                return;
-            }
-            series[0]
-                .metadata
-                .series_metadata
-                .get("ImageDescription")
-                .and_then(|v| {
-                    if let crate::common::metadata::MetadataValue::String(s) = v {
-                        Some(s.clone())
-                    } else {
-                        None
-                    }
-                })
-        };
-        let Some(desc) = desc else { return };
-        let first_ifd = self.inner.ifd(0).cloned();
-        let has_mmheader = first_ifd
-            .as_ref()
-            .and_then(|ifd| ifd.get(Self::MMHEADER))
-            .is_some();
-        let has_mmstamp = first_ifd
-            .as_ref()
-            .and_then(|ifd| ifd.get(Self::MMSTAMP))
-            .is_some();
-        let is_andor = desc.starts_with("Andor");
-        if !desc.contains("[Acquisition Parameters]")
-            && !desc.contains("FluoView")
-            && !desc.contains("FLUOVIEW")
-            && !has_mmheader
-            && !has_mmstamp
-            && !is_andor
-        {
+    fn minimal(&self) -> bool {
+        self.metadata_options.level == crate::common::metadata::MetadataLevel::Minimal
+    }
+
+    /// Java `addGlobalMeta`/`put`: original metadata, dropped at MINIMUM.
+    /// String values are sanitized as FormatReader.addMeta does
+    /// (DataTools.sanitize drops ISO control characters but tab/newline;
+    /// blank values are skipped).
+    fn put(&mut self, key: &str, value: crate::common::metadata::MetadataValue) {
+        use crate::common::metadata::MetadataValue;
+        if self.minimal() {
             return;
         }
-
-        let mut vendor = std::collections::HashMap::new();
-        if has_mmheader {
-            if let Some(ifd) = first_ifd.as_ref() {
-                if let Some(mm) = Self::parse_mmheader(ifd, &mut vendor) {
-                    Self::apply_mmheader(&mut self.inner, &mm);
+        let value = match value {
+            MetadataValue::String(v) => {
+                let v: String = v
+                    .chars()
+                    .filter(|&c| c == '\t' || c == '\n' || !c.is_control())
+                    .collect();
+                if v.trim().is_empty() {
+                    return;
                 }
+                MetadataValue::String(v)
             }
-        } else if let Some(ifd) = first_ifd.as_ref() {
-            Self::parse_andor_tags(ifd, &mut vendor);
+            other => other,
+        };
+        if let Some(m) = self.core.first_mut() {
+            m.series_metadata.insert(key.to_string(), value);
+        }
+    }
+
+    /// BaseTiffReader.initStandardMetadata followed by
+    /// FluoviewReader.initStandardMetadata.
+    fn init_standard_metadata(&mut self) -> Result<()> {
+        use crate::common::metadata::MetadataValue;
+        // MinimalTiffReader: NEW_SUBFILE_TYPE == 1 IFDs are thumbnails unless
+        // they are the only IFD.
+        let count = self.inner.ifd_count();
+        self.ifds = (0..count)
+            .filter(|&i| {
+                count <= 1
+                    || self.inner.ifd(i).and_then(|ifd| {
+                        ifd.get_u32(crate::tiff::ifd::tag::NEW_SUBFILE_TYPE)
+                    }) != Some(1)
+            })
+            .collect();
+        if self.ifds.is_empty() {
+            return Err(BioFormatsError::Format("No IFDs found".into()));
+        }
+        self.core = vec![self.inner.metadata().clone()];
+
+        // First, we want to determine whether this file is a Fluoview TIFF.
+        let first = self.ifds[0];
+        let Some(s) = self
+            .inner
+            .ifd(first)
+            .and_then(|ifd| ifd.get(Self::MMHEADER))
+            .map(Self::short_array_to_bytes)
+        else {
+            self.init_alternate_metadata();
+            return Ok(());
+        };
+        let little = self.inner.is_little_endian();
+        let mmheader = s;
+        let read_i16 = |o: usize| -> i16 {
+            let b = [mmheader.get(o).copied().unwrap_or(0), mmheader.get(o + 1).copied().unwrap_or(0)];
+            if little {
+                i16::from_le_bytes(b)
+            } else {
+                i16::from_be_bytes(b)
+            }
+        };
+        let read_i32 = |o: usize| -> i32 {
+            let mut b = [0u8; 4];
+            for (k, v) in b.iter_mut().enumerate() {
+                *v = mmheader.get(o + k).copied().unwrap_or(0);
+            }
+            if little {
+                i32::from_le_bytes(b)
+            } else {
+                i32::from_be_bytes(b)
+            }
+        };
+        let read_f64 = |o: usize| -> f64 {
+            let mut b = [0u8; 8];
+            for (k, v) in b.iter_mut().enumerate() {
+                *v = mmheader.get(o + k).copied().unwrap_or(0);
+            }
+            if little {
+                f64::from_le_bytes(b)
+            } else {
+                f64::from_be_bytes(b)
+            }
+        };
+        // RandomAccessInputStream.readString(n): n bytes as text.
+        let read_string = |o: usize, n: usize| -> String {
+            let end = (o + n).min(mmheader.len());
+            let start = o.min(end);
+            String::from_utf8_lossy(&mmheader[start..end]).into_owned()
+        };
+
+        // read dimension information
+        let mut names: Vec<String> = Vec::with_capacity(10);
+        let mut sizes = [0i32; 10];
+        let mut resolutions = [0f64; 10];
+        if !self.minimal() {
+            self.put("Header Flag", MetadataValue::Int(read_i16(0) as i64));
+            self.put("Image Type", MetadataValue::Int(mmheader.get(2).copied().unwrap_or(0) as i64));
+            let name = read_string(3, 257);
+            let name = name.split('\0').next().unwrap_or("").to_string();
+            self.put("Image name", MetadataValue::String(name));
+            // skip pointer to data field
+            self.put("Number of colors", MetadataValue::Int(read_i32(264) as i64));
+            // skip pointers to palette fields
+            self.put("Comment size", MetadataValue::Int(read_i32(276) as i64));
+        }
+        let mut o = 284;
+        for i in 0..10 {
+            names.push(read_string(o, 16));
+            sizes[i] = read_i32(o + 16);
+            let origin = read_f64(o + 20);
+            resolutions[i] = read_f64(o + 28);
+            let units = read_string(o + 36, 64);
+            self.put(&format!("Dimension {} Name", i + 1), MetadataValue::String(names[i].clone()));
+            self.put(&format!("Dimension {} Size", i + 1), MetadataValue::Int(sizes[i] as i64));
+            self.put(&format!("Dimension {} Origin", i + 1), MetadataValue::Float(origin));
+            self.put(&format!("Dimension {} Resolution", i + 1), MetadataValue::Float(resolutions[i]));
+            self.put(&format!("Dimension {} Units", i + 1), MetadataValue::String(units));
+            o += 100;
+        }
+        if !self.minimal() {
+            o += 4; // skip pointer to spatial position data
+            self.put("Map type", MetadataValue::Int(read_i16(o) as i64));
+            self.put("Map min", MetadataValue::Float(read_f64(o + 2)));
+            self.put("Map max", MetadataValue::Float(read_f64(o + 10)));
+            self.put("Min value", MetadataValue::Float(read_f64(o + 18)));
+            self.put("Max value", MetadataValue::Float(read_f64(o + 26)));
+            o += 34 + 4; // skip pointer to map data
+            self.put("Gamma", MetadataValue::Float(read_f64(o)));
+            self.put("Offset", MetadataValue::Float(read_f64(o + 8)));
+            o += 16;
+            // read gray channel data
+            self.put("Gray Channel Name", MetadataValue::String(read_string(o, 16)));
+            self.put("Gray Channel Size", MetadataValue::Int(read_i32(o + 16) as i64));
+            self.put("Gray Channel Origin", MetadataValue::Float(read_f64(o + 20)));
+            self.put("Gray Channel Resolution", MetadataValue::Float(read_f64(o + 28)));
+            self.put("Gray Channel Units", MetadataValue::String(read_string(o + 36, 64)));
+            o += 100 + 4; // skip pointer to thumbnail data
+            self.put("Voice field", MetadataValue::Int(read_i32(o) as i64));
+
+            // now we need to read the MMSTAMP data to determine dimension order
+            self.read_stamps();
         }
 
-        // Parse INI-style key=value pairs
-        let mut date: Option<String> = None;
-        let mut time: Option<String> = None;
+        // calculate the dimension order and axis sizes
+        let mut dimension_order = String::from("XY");
+        let mut series_count: usize = 1;
+        let mut m = self.core[0].clone();
+        m.size_z = 1;
+        m.size_c = 1;
+        m.size_t = 1;
+
+        for i in 0..10 {
+            let size = sizes[i];
+            let voxel = resolutions[i];
+            if size == 0 {
+                continue;
+            }
+            // String.trim(): strips chars <= ' ' (including NUL padding).
+            let name = names[i]
+                .to_lowercase()
+                .trim_matches(|c: char| c <= ' ')
+                .to_string();
+            if name.is_empty() {
+                continue;
+            }
+            let size_u = size.max(0) as u32;
+
+            if name == "x" {
+                self.voxel_x = voxel;
+            } else if name == "y" {
+                self.voxel_y = voxel;
+            } else if name == "event" {
+                m.size_z *= size_u;
+                if !dimension_order.contains('Z') {
+                    dimension_order.push('Z');
+                }
+                if self.voxel_z == 1.0 {
+                    self.voxel_z = voxel;
+                }
+            } else if name == "z" {
+                m.size_z *= size_u;
+                if !dimension_order.contains('Z') {
+                    dimension_order.push('Z');
+                }
+
+                let mut unique_z: Vec<f64> = Vec::new();
+                if i > 1 {
+                    if let Some(stamps) = &self.stamps {
+                        self.z_positions = Some(stamps[i - 2].clone());
+                        for &z in &stamps[i - 2] {
+                            // new BigDecimal(z).setScale(10, RoundingMode.HALF_UP)
+                            let rounded = (z * 1e10).round() / 1e10;
+                            if !unique_z.contains(&rounded) {
+                                unique_z.push(rounded);
+                            }
+                        }
+                    }
+                }
+                if unique_z.len() > 1 && unique_z.len() == size_u as usize {
+                    let last_z = unique_z[unique_z.len() - 1];
+                    let first_z = unique_z[0];
+                    let z_range = (last_z - first_z).abs();
+                    let z_size = (m.size_z as f64) - 1.0;
+                    // divide(zSize, new MathContext(10, HALF_UP))
+                    let quotient: f64 = format!("{:.9e}", z_range / z_size).parse().unwrap_or(0.0);
+                    // Need to convert from millimetre to micrometre
+                    self.voxel_z = quotient * 1000.0;
+                } else {
+                    self.voxel_z = voxel;
+                }
+            } else if name == "ch" || name == "wavelength" {
+                m.size_c *= size_u;
+                if !dimension_order.contains('C') {
+                    dimension_order.push('C');
+                }
+                self.voxel_c = voxel;
+            } else if name == "time" || name == "t" || name == "animation" {
+                m.size_t *= size_u;
+                if !dimension_order.contains('T') {
+                    dimension_order.push('T');
+                }
+                self.voxel_t = voxel;
+                self.time_index = i as i32 - 2;
+            } else {
+                if !dimension_order.contains('S') {
+                    dimension_order.push('S');
+                }
+                series_count *= size_u as usize;
+
+                if name == "montage" {
+                    self.montage_index = i as i32 - 2;
+                } else if name == "xy" {
+                    self.field_index = i as i32 - 2;
+                }
+            }
+        }
+
+        for axis in ['Z', 'T', 'C', 'S'] {
+            if !dimension_order.contains(axis) {
+                dimension_order.push(axis);
+            }
+        }
+        let series_count = series_count.max(1);
+
+        m.image_count = (self.ifds.len() / series_count) as u32;
+        if m.size_z > m.image_count {
+            m.size_z = m.image_count;
+        }
+        if m.size_t > m.image_count {
+            m.size_t = m.image_count;
+        }
+        if m.size_z * m.size_c * m.size_t > m.image_count {
+            let diff = m.size_z * m.size_c * m.size_t - m.image_count;
+            if diff == m.size_c {
+                if m.size_z > 1 {
+                    m.size_z -= 1;
+                } else if m.size_t > 1 {
+                    m.size_t -= 1;
+                } else {
+                    m.size_c /= m.size_c;
+                }
+            }
+        }
+
+        if m.image_count == 1
+            && (m.size_t == m.size_y || m.size_z == m.size_y)
+            && (m.size_t > m.image_count || m.size_z > m.image_count)
+        {
+            m.size_y = 1;
+            m.image_count = m.size_z * m.size_c * m.size_t;
+        }
+        let order = dimension_order.replace('S', "");
+        m.dimension_order = match order.as_str() {
+            "XYZCT" => crate::common::metadata::DimensionOrder::XYZCT,
+            "XYZTC" => crate::common::metadata::DimensionOrder::XYZTC,
+            "XYCZT" => crate::common::metadata::DimensionOrder::XYCZT,
+            "XYCTZ" => crate::common::metadata::DimensionOrder::XYCTZ,
+            "XYTCZ" => crate::common::metadata::DimensionOrder::XYTCZ,
+            "XYTZC" => crate::common::metadata::DimensionOrder::XYTZC,
+            _ => m.dimension_order,
+        };
+        self.dimension_order = Some(dimension_order);
+
+        if m.pixel_type == crate::common::pixel_type::PixelType::Uint32 {
+            m.pixel_type = crate::common::pixel_type::PixelType::Float32;
+        }
+        m.resolution_count = 1;
+        self.core = vec![m; series_count];
+
+        if !self.minimal() {
+            // cut up the comment, if necessary
+            self.comment = self
+                .inner
+                .ifd(first)
+                .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+                .map(str::to_string);
+
+            let size_c = self.core[0].size_c as usize;
+            self.gains = Some(vec![None; size_c]);
+            self.offsets = Some(vec![None; size_c]);
+            self.voltages = Some(vec![None; size_c]);
+            self.channel_names = Some(vec![None; size_c]);
+            self.lens_na = Some(vec![None; size_c]);
+
+            self.parse_page_name();
+            self.parse_comment();
+            if let Some(comment) = self.comment.clone() {
+                for m in &mut self.core {
+                    m.series_metadata
+                        .insert("Comment".into(), MetadataValue::String(comment.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Java `initAlternateMetadata`: Andor TIFF camera settings.
+    fn init_alternate_metadata(&mut self) {
+        use crate::common::metadata::MetadataValue;
+        let Some(first_ifd) = self.ifds.first().and_then(|&i| self.inner.ifd(i)).cloned() else {
+            return;
+        };
+        // `(Float) firstIFD.getIFDValue(..)`
+        let float = |tag: u16| match first_ifd.get(tag) {
+            Some(crate::tiff::ifd::IfdValue::Float(v)) if v.len() == 1 => Some(v[0]),
+            _ => None,
+        };
+        // `(Double) firstIFD.getIFDValue(..)`
+        let double = |tag: u16| match first_ifd.get(tag) {
+            Some(crate::tiff::ifd::IfdValue::Double(v)) if v.len() == 1 => Some(v[0]),
+            _ => None,
+        };
+        self.temperature = float(Self::TEMPERATURE);
+        self.exposure_time = float(Self::EXPOSURE_TIME);
+        self.readout_time = float(Self::READOUT_TIME);
+        self.model = first_ifd.get_str(Self::MODEL).map(str::to_string);
+
+        let floats = [
+            ("Temperature", self.temperature),
+            ("Exposure time (in seconds)", self.exposure_time),
+            ("Kinetic cycle time", float(Self::KINETIC_CYCLE_TIME)),
+            ("Acquisition cycle time", float(Self::ACQUISITION_CYCLE_TIME)),
+            ("Readout time", self.readout_time),
+            ("Vertical shift speed", float(Self::VERTICAL_SHIFT_SPEED)),
+            ("Pre-amp", float(Self::PRE_AMP_SETTING)),
+            ("Actual temperature", float(Self::ACTUAL_TEMPERATURE)),
+        ];
+        for (key, value) in floats {
+            if let Some(value) = value {
+                self.put(key, MetadataValue::Float(value as f64));
+            }
+        }
+        let doubles = [
+            ("Number of accumulations", Self::N_ACCUMULATIONS),
+            ("EM DAC", Self::EM_DAC),
+            ("Number of frames", Self::N_FRAMES),
+            ("Horizontal flip", Self::HORIZONTAL_FLIP),
+            ("Vertical flip", Self::VERTICAL_FLIP),
+            ("Clockwise rotation", Self::CLOCKWISE),
+            ("Counter-clockwise rotation", Self::COUNTER_CLOCKWISE),
+            ("Vertical clock voltage", Self::VERTICAL_CLOCK_VOLTAGE),
+            ("Camera serial setting", Self::CAMERA_SERIAL_SETTING),
+            ("Baseline clamp", Self::BASELINE_CLAMP),
+            ("Prescans", Self::PRESCANS),
+            ("Chip size X", Self::CHIP_SIZE_X),
+            ("Chip size Y", Self::CHIP_SIZE_Y),
+            ("Baseline offset", Self::BASELINE_OFFSET),
+        ];
+        for (key, tag) in doubles {
+            if let Some(value) = double(tag) {
+                self.put(key, MetadataValue::Float(value));
+            }
+        }
+        if let Some(model) = self.model.clone() {
+            self.put("Camera model", MetadataValue::String(model));
+        }
+    }
+
+    /// Java `getImageIndex`: the 'series' axis can be in any position
+    /// relative to Z, C and T; convert the plane number within the series
+    /// into an IFD number.
+    fn get_image_index(&self, series: usize, no: u32) -> usize {
+        if self.core.len() == 1 {
+            return no as usize;
+        }
+        let Some(order) = &self.dimension_order else {
+            return no as usize;
+        };
+        let m = &self.core[series];
+        let pos = Self::get_zct_coords(m, no);
+        let effective_c = if m.is_rgb { 1 } else { m.size_c.max(1) };
+        let mut lengths = [0usize; 4];
+        let mut real_pos = [0usize; 4];
+        for (i, axis) in order.chars().enumerate().skip(2) {
+            match axis {
+                'Z' => {
+                    lengths[i - 2] = m.size_z as usize;
+                    real_pos[i - 2] = pos[0] as usize;
+                }
+                'C' => {
+                    lengths[i - 2] = effective_c as usize;
+                    real_pos[i - 2] = pos[1] as usize;
+                }
+                'T' => {
+                    lengths[i - 2] = m.size_t as usize;
+                    real_pos[i - 2] = pos[2] as usize;
+                }
+                'S' => {
+                    lengths[i - 2] = self.core.len();
+                    real_pos[i - 2] = series;
+                }
+                _ => {}
+            }
+        }
+        // FormatTools.positionToRaster
+        let mut offset = 1usize;
+        let mut raster = 0usize;
+        for i in 0..4 {
+            raster += offset * real_pos[i];
+            offset *= lengths[i];
+        }
+        raster
+    }
+
+    /// Adapter for `FormatReader.getZCTCoords` (FormatTools.getZCTCoords).
+    fn get_zct_coords(m: &ImageMetadata, no: u32) -> [u32; 3] {
+        let size_z = m.size_z.max(1);
+        let size_c = if m.is_rgb { 1 } else { m.size_c.max(1) };
+        let size_t = m.size_t.max(1);
+        let order = format!("{:?}", m.dimension_order);
+        let mut len = [0u32; 3];
+        for (i, axis) in order.chars().skip(2).enumerate().take(3) {
+            len[i] = match axis {
+                'Z' => size_z,
+                'C' => size_c,
+                _ => size_t,
+            };
+        }
+        let v0 = no % len[0];
+        let v1 = no / len[0] % len[1];
+        let v2 = no / len[0] / len[1];
+        let mut zct = [0u32; 3];
+        for (i, axis) in order.chars().skip(2).enumerate().take(3) {
+            let v = [v0, v1, v2][i];
+            match axis {
+                'Z' => zct[0] = v,
+                'C' => zct[1] = v,
+                _ => zct[2] = v,
+            }
+        }
+        zct
+    }
+
+    fn read_stamps(&mut self) {
+        let little = self.inner.is_little_endian();
+        let mut stamps = vec![vec![0f64; self.ifds.len()]; 8];
+        for (i, &ifd_index) in self.ifds.iter().enumerate() {
+            let stamp = self
+                .inner
+                .ifd(ifd_index)
+                .and_then(|ifd| ifd.get(Self::MMSTAMP))
+                .map(Self::short_array_to_bytes)
+                .unwrap_or_default();
+            // each stamp is 8 doubles, representing the position on dimensions 3-10
+            for (j, row) in stamps.iter_mut().enumerate() {
+                let mut b = [0u8; 8];
+                let Some(raw) = stamp.get(j * 8..j * 8 + 8) else {
+                    break;
+                };
+                b.copy_from_slice(raw);
+                let v = if little {
+                    f64::from_le_bytes(b)
+                } else {
+                    f64::from_be_bytes(b)
+                };
+                row[i] = v / 1000.0;
+            }
+        }
+        self.stamps = Some(stamps);
+    }
+
+    /// Java `shortArrayToBytes(ifd.getIFDShortArray(tag))`: each value
+    /// narrowed to a byte.
+    fn short_array_to_bytes(value: &crate::tiff::ifd::IfdValue) -> Vec<u8> {
+        match value {
+            crate::tiff::ifd::IfdValue::Short(v) => v.iter().map(|v| *v as u8).collect(),
+            crate::tiff::ifd::IfdValue::Byte(v) | crate::tiff::ifd::IfdValue::Undefined(v) => {
+                v.clone()
+            }
+            other => other.as_vec_f64().iter().map(|v| *v as i64 as u8).collect(),
+        }
+    }
+
+    fn parse_page_name(&mut self) {
+        let Some(page_name) = self
+            .ifds
+            .first()
+            .and_then(|&i| self.inner.ifd(i))
+            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::PAGE_NAME))
+            .map(str::to_string)
+        else {
+            return;
+        };
+        for line in page_name.split('\n') {
+            if line.starts_with("Resolution") {
+                let resolutions: Vec<&str> = line.split('\t').collect();
+                if resolutions.len() > 1 {
+                    if let Ok(v) = resolutions[1].trim().parse() {
+                        self.voxel_x = v;
+                    }
+                }
+                if resolutions.len() > 2 {
+                    if let Ok(v) = resolutions[2].trim().parse() {
+                        self.voxel_y = v;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    fn parse_comment(&mut self) {
+        use crate::common::metadata::MetadataValue;
+        let Some(comment) = self.comment.clone() else {
+            return;
+        };
+        // this is an INI-style comment, with one key/value pair per line
+        let index_of = |key: &str, prefix: usize| key.get(prefix..).and_then(|s| s.trim().parse::<i64>().ok());
+        for token in comment.split('\n') {
+            let token = token.trim();
+            if let Some(eq) = token.find('=') {
+                let key = &token[..eq];
+                let value = &token[eq + 1..];
+                self.put(key, MetadataValue::String(value.to_string()));
+                let set = |list: &mut Option<Vec<Option<String>>>, index: Option<i64>, value: String| {
+                    if let (Some(list), Some(index)) = (list.as_mut(), index) {
+                        if index > 0 && index as usize <= list.len() {
+                            list[index as usize - 1] = Some(value);
+                        }
+                    }
+                };
+                if key.starts_with("Gain Ch") {
+                    set(&mut self.gains, index_of(key, 7), value.to_string());
+                } else if key.starts_with("PMT Voltage Ch") {
+                    set(&mut self.voltages, index_of(key, 14), value.to_string());
+                } else if key.starts_with("Offset Ch") {
+                    set(&mut self.offsets, index_of(key, 9), value.to_string());
+                } else if key == "Magnification" {
+                    self.mag = Some(value.to_string());
+                } else if key == "System Configuration" {
+                    self.detector_manufacturer = Some(value.to_string());
+                } else if key == "Objective Lens" {
+                    self.objective_manufacturer = Some(value.to_string());
+                } else if key.starts_with("Channel ") && key.ends_with("Dye") {
+                    if let Some(names) = self.channel_names.as_mut() {
+                        if let Some(slot) = names.iter_mut().find(|n| n.is_none()) {
+                            *slot = Some(value.to_string());
+                        }
+                    }
+                } else if key.starts_with("Confocal Aperture-Ch") {
+                    // value.substring(0, value.length() - 2)
+                    let trimmed = value
+                        .char_indices()
+                        .rev()
+                        .nth(1)
+                        .map(|(i, _)| value[..i].to_string())
+                        .unwrap_or_default();
+                    set(&mut self.lens_na, index_of(key, 20), trimmed);
+                } else if key == "Date" {
+                    self.date = Some(value.to_string());
+                } else if key == "Time" {
+                    self.date = Some(format!("{} {}", self.date.as_deref().unwrap_or("null"), value));
+                } else if key == "MontageOffsets" || key == "XYFields" {
+                    let offsets: Vec<&str> = value.split('\t').collect();
+                    let mut table = vec![vec![0f64; 3]; offsets.len().saturating_sub(1)];
+                    for i in 1..offsets.len() {
+                        for (j, v) in offsets[i].trim().split(',').enumerate().take(3) {
+                            if let Ok(v) = v.trim().parse() {
+                                table[i - 1][j] = v;
+                            }
+                        }
+                    }
+                    if key == "MontageOffsets" {
+                        self.montage_offsets = Some(table);
+                    } else {
+                        self.field_offsets = Some(table);
+                    }
+                }
+            } else if token.starts_with('Z') && token.contains(" um ") {
+                // looking for "Z - x um in y planes"
+                let z = &token[token.find('-').map(|i| i + 1).unwrap_or(0)..];
+                let z: String = z.chars().filter(|c| !c.is_ascii_alphabetic()).collect();
+                let z = z.trim();
+                if let Some(first_space) = z.find(' ') {
+                    if let (Ok(size), Ok(n_planes)) =
+                        (z[..first_space].parse::<f64>(), z[first_space..].trim().parse::<f64>())
+                    {
+                        self.voxel_z = size / n_planes;
+                    }
+                }
+            }
+        }
+        if let Some(date) = self.date.clone() {
+            // Java's second pattern uses hh without an AM/PM marker (13-23
+            // fail, 12 reads as 00); corrected to HH.
+            self.date = crate::common::date_tools::format_date_formats(
+                date.trim(),
+                &["dd/MM/yyyy hh:mm:ss a", "MM-dd-yyyy HH:mm:ss", "dd/MM/yyyy H:mm:ss"],
+                None,
+            );
+            let ms = self
+                .date
+                .as_deref()
+                .map(|d| crate::common::date_tools::get_time(d, crate::common::date_tools::ISO8601_FORMAT, None))
+                .filter(|&ms| ms != -1);
+            if let (Some(ms), true, Some(stamps)) = (ms, self.time_index >= 0, self.stamps.clone()) {
+                let m = self.core[0].clone();
+                for i in 0..m.image_count {
+                    let zct = Self::get_zct_coords(&m, i);
+                    let key = format!(
+                        "Timestamp for Z={:>2}, C={:>2}, T={:>2}",
+                        zct[0], zct[1], zct[2]
+                    );
+                    let offset = stamps[self.time_index as usize]
+                        .get(i as usize)
+                        .copied()
+                        .unwrap_or(0.0);
+                    let stamp = ms + (offset * 1000.0) as i64;
+                    self.put(
+                        &key,
+                        MetadataValue::String(crate::common::date_tools::convert_date(
+                            stamp,
+                            crate::common::date_tools::UNIX,
+                            Self::DATE_FORMAT,
+                        )),
+                    );
+                }
+            }
+        }
+
+        let start = comment.find("[Version Info]");
+        let end = comment.find("[Version Info End]");
+        self.comment = Some(match (start, end) {
+            (Some(start), Some(end)) if end > start => {
+                let c = comment[start + 14..end].trim();
+                let start = c.find('=').map(|i| i + 1).unwrap_or(0);
+                match c.find('\n') {
+                    Some(end) if end > start => c[start..end].trim().to_string(),
+                    _ => c[start..].trim().to_string(),
+                }
+            }
+            _ => String::new(),
+        });
+    }
+
+    fn get_montage(&self, series_index: usize) -> usize {
+        if self.montage_offsets.is_none() && self.field_offsets.is_none() {
+            return 0;
+        }
+        let pos = self.get_pos(series_index);
+        if self.montage_index < self.field_index {
+            pos[0]
+        } else {
+            pos[1]
+        }
+    }
+
+    fn get_field(&self, series_index: usize) -> usize {
+        if self.montage_offsets.is_none() && self.field_offsets.is_none() {
+            return 0;
+        }
+        let pos = self.get_pos(series_index);
+        if self.montage_index < self.field_index {
+            pos[1]
+        } else {
+            pos[0]
+        }
+    }
+
+    fn get_pos(&self, series_index: usize) -> [usize; 2] {
+        let montage = self.montage_offsets.as_ref().map(|v| v.len()).unwrap_or(1);
+        let field = self.field_offsets.as_ref().map(|v| v.len()).unwrap_or(1);
+        let mut lengths = if self.montage_index < self.field_index {
+            [montage, field]
+        } else {
+            [field, montage]
+        };
+        for l in &mut lengths {
+            if *l == 0 {
+                *l = 1;
+            }
+        }
+        // FormatTools.rasterToPosition
+        [series_index % lengths[0], series_index / lengths[0] % lengths[1]]
+    }
+
+    /// FluoviewReader.initMetadataStore (and initAlternateMetadataStore).
+    fn build_ome(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        use crate::common::ome_metadata::{
+            create_lsid, OmeDetector, OmeInstrument, OmeObjective, OmePlane,
+        };
+        // super.initMetadataStore(): BaseTiffReader (image 0) and
+        // MetadataTools.populatePixels for every series.
+        let mut ome = self.inner.ome_metadata()?;
+        let base = ome.images.first().cloned().unwrap_or_default();
+        let file_name = base.name.clone().unwrap_or_default();
+        ome.images = self
+            .core
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let mut image = OmeMetadata::from_image_metadata(m)
+                    .images
+                    .into_iter()
+                    .next()
+                    .unwrap_or_default();
+                image.name = Some(if self.core.len() > 1 {
+                    format!("{file_name} #{}", i + 1)
+                } else {
+                    file_name.clone()
+                });
+                // BaseTiffReader: unless MINIMUM, image 0's Description is
+                // the raw first IFD comment.
+                image.description = self
+                    .ifds
+                    .first()
+                    .and_then(|&ifd| self.inner.ifd(ifd))
+                    .filter(|_| i == 0 && !self.minimal())
+                    .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+                    .map(str::to_string);
+                image.planes.clear();
+                if i == 0 {
+                    image.acquisition_date = base.acquisition_date.clone();
+                    image.physical_size_x = base.physical_size_x;
+                    image.physical_size_x_unit = base.physical_size_x_unit.clone();
+                    image.physical_size_y = base.physical_size_y;
+                    image.physical_size_y_unit = base.physical_size_y_unit.clone();
+                }
+                image
+            })
+            .collect();
+        use crate::common::ome_metadata::OmeMetadata;
+
+        if let Some(date) = &self.date {
+            ome.images[0].acquisition_date = Some(date.clone());
+        }
+        if self.minimal() {
+            return Some(ome);
+        }
+        let first = self.ifds[0];
+        if self.inner.ifd(first).and_then(|ifd| ifd.get(Self::MMHEADER)).is_none() {
+            // initAlternateMetadataStore
+            let image = &mut ome.images[0];
+            image.imaging_environment_temperature = self.temperature.map(|t| t as f64);
+            image.instrument_ref = Some(0);
+            let detector_id = create_lsid("Detector", &[0, 0]);
+            if let Some(exposure) = self.exposure_time {
+                image.planes = (0..self.core[0].image_count)
+                    .map(|i| {
+                        let zct = Self::get_zct_coords(&self.core[0], i);
+                        OmePlane {
+                            the_z: zct[0],
+                            the_c: zct[1],
+                            the_t: zct[2],
+                            exposure_time: Some(exposure as f64),
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+            }
+            for channel in &mut image.channels {
+                channel.detector_ref = Some(detector_id.clone());
+            }
+            ome.instruments = vec![OmeInstrument {
+                id: Some(create_lsid("Instrument", &[0])),
+                detectors: vec![OmeDetector {
+                    id: Some(detector_id),
+                    model: self.model.clone(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }];
+            return Some(ome);
+        }
+
+        ome.images[0].description = self.comment.clone();
+        // link Instrument and Image
+        ome.images[0].instrument_ref = Some(0);
+
+        for (i, m) in self.core.iter().enumerate() {
+            let image = &mut ome.images[i];
+            // FormatTools.getPhysicalSize*: positive values only
+            let positive = |v: f64| (v > 0.0 && v.is_finite()).then_some(v);
+            if let Some(v) = positive(self.voxel_x) {
+                image.physical_size_x = Some(v);
+                image.physical_size_x_unit = None;
+            }
+            if let Some(v) = positive(self.voxel_y) {
+                image.physical_size_y = Some(v);
+                image.physical_size_y_unit = None;
+            }
+            if let Some(v) = positive(self.voxel_z) {
+                image.physical_size_z = Some(v);
+            }
+            image.time_increment = Some(self.voxel_t);
+
+            let montage = self.get_montage(i);
+            let field = self.get_field(i);
+            let (mut pos_x, mut pos_y, mut pos_z) = (0f64, 0f64, 0f64);
+            for offsets in [
+                self.montage_offsets.as_ref().and_then(|o| o.get(montage)),
+                self.field_offsets.as_ref().and_then(|o| o.get(field)),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                pos_x += offsets.first().copied().unwrap_or(0.0);
+                pos_y += offsets.get(1).copied().unwrap_or(0.0);
+                pos_z += offsets.get(2).copied().unwrap_or(0.0);
+            }
+
+            image.planes = (0..m.image_count)
+                .map(|p| {
+                    let zct = Self::get_zct_coords(m, p);
+                    let (z, z_unit) = match self.z_positions.as_ref().and_then(|z| z.get(p as usize)) {
+                        Some(&z) => (z, "µm"),
+                        None => (pos_z, "reference frame"),
+                    };
+                    // populate timing data
+                    let delta_t = (self.time_index >= 0)
+                        .then(|| {
+                            self.stamps.as_ref().and_then(|stamps| {
+                                stamps[self.time_index as usize]
+                                    .get(self.get_image_index(i, p))
+                                    .copied()
+                            })
+                        })
+                        .flatten();
+                    OmePlane {
+                        the_z: zct[0],
+                        the_c: zct[1],
+                        the_t: zct[2],
+                        delta_t,
+                        position_x: Some(pos_x),
+                        position_y: Some(pos_y),
+                        position_z: Some(z),
+                        position_x_unit: Some("reference frame".into()),
+                        position_y_unit: Some("reference frame".into()),
+                        position_z_unit: Some(z_unit.into()),
+                        ..Default::default()
+                    }
+                })
+                .collect();
+        }
+
+        // populate LogicalChannel data
+        let size_c = self.core[0].size_c as usize;
+        if let Some(names) = &self.channel_names {
+            for i in 0..size_c {
+                if let (Some(Some(name)), Some(channel)) =
+                    (names.get(i), ome.images[0].channels.get_mut(i))
+                {
+                    channel.name = Some(name.trim().to_string());
+                }
+            }
+        }
+
+        // populate Detector data
+        let parse = |list: &Option<Vec<Option<String>>>, i: usize| {
+            list.as_ref()
+                .and_then(|l| l.get(i).cloned().flatten())
+                .and_then(|v| v.trim().parse::<f64>().ok())
+        };
+        let mut detectors = Vec::new();
+        for i in 0..size_c {
+            let detector_id = create_lsid("Detector", &[0, i]);
+            if let Some(channel) = ome.images[0].channels.get_mut(i) {
+                channel.detector_settings_voltage = parse(&self.voltages, i);
+                channel.detector_settings_gain = parse(&self.gains, i);
+                channel.detector_settings_offset = parse(&self.offsets, i);
+                channel.detector_ref = Some(detector_id.clone());
+            }
+            detectors.push(OmeDetector {
+                id: Some(detector_id),
+                detector_type: Some("Other".into()),
+                manufacturer: self.detector_manufacturer.clone(),
+                ..Default::default()
+            });
+        }
+
+        // populate Objective data
+        let mag = match &self.mag {
+            Some(mag) if mag.to_lowercase().ends_with('x') => mag[..mag.len() - 1].to_string(),
+            Some(mag) => mag.clone(),
+            None => "1".to_string(),
+        };
+        let mut objective = OmeObjective {
+            id: Some(create_lsid("Objective", &[0, 0])),
+            correction: Some("Other".into()),
+            immersion: Some("Other".into()),
+            calibrated_magnification: mag.trim().parse::<f64>().ok(),
+            ..Default::default()
+        };
+        if let Some(manufacturer) = &self.objective_manufacturer {
+            let objective_data: Vec<&str> = manufacturer.split(' ').collect();
+            objective.model = Some(objective_data[0].to_string());
+            if objective_data.len() > 2 {
+                // MetadataTools.getImmersion: unknown values become "Other"
+                let immersion = match objective_data[2] {
+                    "Oil" | "Water" | "WaterDipping" | "Air" | "Multi" | "Glycerol" => {
+                        objective_data[2]
+                    }
+                    _ => "Other",
+                };
+                objective.immersion = Some(immersion.into());
+            }
+        }
+        let mut objectives = vec![objective];
+        if let Some(lens_na) = &self.lens_na {
+            for i in 0..size_c {
+                if let Some(Some(na)) = lens_na.get(i) {
+                    // store.setObjectiveLensNA(na, 0, i)
+                    while objectives.len() <= i {
+                        objectives.push(OmeObjective::default());
+                    }
+                    objectives[i].lens_na = na.trim().parse::<f64>().ok();
+                }
+            }
+        }
+        // link Objective to Image using ObjectiveSettings
+        ome.images[0].objective_ref = Some(0);
+        ome.instruments = vec![OmeInstrument {
+            id: Some(create_lsid("Instrument", &[0])),
+            detectors,
+            objectives,
+            ..Default::default()
+        }];
+        Some(ome)
+    }
+
+    /// Rust-side `fluoview.*` aliases of the comment / Andor tag values,
+    /// kept for existing callers (not part of the Java metadata).
+    fn enrich_metadata(&mut self) {
+        let desc = self
+            .ifds
+            .first()
+            .and_then(|&i| self.inner.ifd(i))
+            .and_then(|ifd| ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION))
+            .map(str::to_string);
+        let Some(desc) = desc else { return };
+        let mut vendor = std::collections::HashMap::new();
+        if let Some(ifd) = self.ifds.first().and_then(|&i| self.inner.ifd(i)) {
+            if ifd.get(Self::MMHEADER).is_none() {
+                Self::parse_andor_tags(ifd, &mut vendor);
+            }
+        }
         for line in desc.lines() {
             let line = line.trim();
             if let Some((key, val)) = line.split_once('=') {
@@ -8593,105 +9910,12 @@ impl FluoviewReader {
                 let val = val.trim();
                 if !key.is_empty() && !key.starts_with('[') {
                     vendor.insert(format!("fluoview.{}", key), metadata_value_from_text(val));
-                    let normalized = key.to_ascii_lowercase().replace(' ', "_");
-                    vendor.insert(
-                        format!("fluoview.{}", normalized),
-                        metadata_value_from_text(val),
-                    );
-                    if key == "Date" {
-                        date = Some(val.to_string());
-                    } else if key == "Time" {
-                        time = Some(val.to_string());
-                    } else if key == "Magnification" {
-                        vendor.insert(
-                            "fluoview.objective_magnification".into(),
-                            metadata_value_from_text(val),
-                        );
-                    } else if key == "System Configuration" {
-                        vendor.insert(
-                            "fluoview.detector_manufacturer".into(),
-                            crate::common::metadata::MetadataValue::String(val.to_string()),
-                        );
-                    } else if key == "Objective Lens" {
-                        vendor.insert(
-                            "fluoview.objective_manufacturer".into(),
-                            crate::common::metadata::MetadataValue::String(val.to_string()),
-                        );
-                    } else if key.starts_with("Channel ") && key.ends_with("Dye") {
-                        vendor.insert(
-                            format!(
-                                "fluoview.channel_name.{}",
-                                key.trim_start_matches("Channel ")
-                                    .trim_end_matches("Dye")
-                                    .trim()
-                            ),
-                            crate::common::metadata::MetadataValue::String(val.to_string()),
-                        );
-                    } else if let Some(index) = key.strip_prefix("Gain Ch") {
-                        vendor.insert(
-                            format!("fluoview.detector_gain.{}", index.trim()),
-                            metadata_value_from_text(val),
-                        );
-                    } else if let Some(index) = key.strip_prefix("PMT Voltage Ch") {
-                        vendor.insert(
-                            format!("fluoview.detector_voltage.{}", index.trim()),
-                            metadata_value_from_text(val),
-                        );
-                    } else if let Some(index) = key.strip_prefix("Offset Ch") {
-                        vendor.insert(
-                            format!("fluoview.detector_offset.{}", index.trim()),
-                            metadata_value_from_text(val),
-                        );
-                    } else if let Some(index) = key.strip_prefix("Confocal Aperture-Ch") {
-                        let trimmed = val.trim_end_matches("um").trim();
-                        vendor.insert(
-                            format!("fluoview.lens_na.{}", index.trim()),
-                            metadata_value_from_text(trimmed),
-                        );
-                    }
-                }
-            } else if line.starts_with('Z') && line.contains(" um ") && line.contains('-') {
-                let z = line[line.find('-').unwrap_or(0) + 1..]
-                    .chars()
-                    .map(|c| if c.is_ascii_alphabetic() { ' ' } else { c })
-                    .collect::<String>();
-                let parts: Vec<&str> = z.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let (Ok(size), Ok(n_planes)) =
-                        (parts[0].parse::<f64>(), parts[1].parse::<f64>())
-                    {
-                        if n_planes != 0.0 {
-                            vendor.insert(
-                                "fluoview.voxel_z".into(),
-                                crate::common::metadata::MetadataValue::Float(size / n_planes),
-                            );
-                        }
-                    }
                 }
             }
         }
-        if let (Some(date), Some(time)) = (date, time) {
-            // Java: date = DateTools.formatDate(date.trim(), new String[]
-            // {"dd/MM/yyyy hh:mm:ss a", "MM-dd-yyyy hh:mm:ss", "dd/MM/yyyy H:mm:ss"}, true)
-            // (DateTools ignores the lenient flag). Java's second pattern uses
-            // hh without an AM/PM marker (a bug: 13-23 fail, 12 reads as 00);
-            // corrected to HH.
-            if let Some(date) = crate::common::date_tools::format_date_formats(
-                format!("{} {}", date, time).trim(),
-                &["dd/MM/yyyy hh:mm:ss a", "MM-dd-yyyy HH:mm:ss", "dd/MM/yyyy H:mm:ss"],
-                None,
-            ) {
-                vendor.insert(
-                    "fluoview.acquisition_date".into(),
-                    crate::common::metadata::MetadataValue::String(date),
-                );
-            }
-        }
-
-        let series = self.inner.series_list_mut();
-        if let Some(s) = series.first_mut() {
-            for (k, v) in vendor {
-                s.metadata.series_metadata.insert(k, v);
+        for m in &mut self.core {
+            for (k, v) in &vendor {
+                m.series_metadata.insert(k.clone(), v.clone());
             }
         }
     }
@@ -8766,166 +9990,6 @@ impl FluoviewReader {
             }
         }
     }
-
-    fn parse_mmheader(
-        ifd: &crate::tiff::ifd::Ifd,
-        vendor: &mut std::collections::HashMap<String, crate::common::metadata::MetadataValue>,
-    ) -> Option<FluoviewMmHeader> {
-        let value = ifd.get(Self::MMHEADER)?;
-        let bytes: Vec<u8> = match value {
-            crate::tiff::ifd::IfdValue::Short(v) => v.iter().map(|v| *v as u8).collect(),
-            crate::tiff::ifd::IfdValue::Byte(v) | crate::tiff::ifd::IfdValue::Undefined(v) => {
-                v.clone()
-            }
-            _ => return None,
-        };
-        if bytes.len() < 284 + 10 * 96 {
-            return None;
-        }
-        let little = true;
-        let read_i32 = |offset: usize| -> i32 {
-            let mut b = [0u8; 4];
-            b.copy_from_slice(&bytes[offset..offset + 4]);
-            if little {
-                i32::from_le_bytes(b)
-            } else {
-                i32::from_be_bytes(b)
-            }
-        };
-        let read_f64 = |offset: usize| -> f64 {
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&bytes[offset..offset + 8]);
-            if little {
-                f64::from_le_bytes(b)
-            } else {
-                f64::from_be_bytes(b)
-            }
-        };
-        let mut order = String::from("XY");
-        let mut size_z = 1u32;
-        let mut size_c = 1u32;
-        let mut size_t = 1u32;
-        let mut series_count = 1u32;
-        let mut voxel_x = None;
-        let mut voxel_y = None;
-        let mut voxel_z = None;
-        let mut voxel_t = None;
-        for i in 0..10usize {
-            let offset = 284 + i * 96;
-            let raw_name = &bytes[offset..offset + 16];
-            let nul = raw_name
-                .iter()
-                .position(|b| *b == 0)
-                .unwrap_or(raw_name.len());
-            let name = String::from_utf8_lossy(&raw_name[..nul])
-                .trim()
-                .to_ascii_lowercase();
-            let size = read_i32(offset + 16).max(0) as u32;
-            let resolution = read_f64(offset + 28);
-            if name.is_empty() || size == 0 {
-                continue;
-            }
-            vendor.insert(
-                format!("fluoview.dimension.{}.name", i + 1),
-                crate::common::metadata::MetadataValue::String(name.clone()),
-            );
-            vendor.insert(
-                format!("fluoview.dimension.{}.size", i + 1),
-                crate::common::metadata::MetadataValue::Int(size as i64),
-            );
-            vendor.insert(
-                format!("fluoview.dimension.{}.resolution", i + 1),
-                crate::common::metadata::MetadataValue::Float(resolution),
-            );
-            match name.as_str() {
-                "x" => voxel_x = Some(resolution),
-                "y" => voxel_y = Some(resolution),
-                "event" | "z" => {
-                    size_z = size_z.saturating_mul(size.max(1));
-                    if !order.contains('Z') {
-                        order.push('Z');
-                    }
-                    voxel_z = Some(resolution);
-                }
-                "ch" | "wavelength" => {
-                    size_c = size_c.saturating_mul(size.max(1));
-                    if !order.contains('C') {
-                        order.push('C');
-                    }
-                }
-                "time" | "t" | "animation" => {
-                    size_t = size_t.saturating_mul(size.max(1));
-                    if !order.contains('T') {
-                        order.push('T');
-                    }
-                    voxel_t = Some(resolution);
-                }
-                _ => {
-                    if !order.contains('S') {
-                        order.push('S');
-                    }
-                    series_count = series_count.saturating_mul(size.max(1));
-                }
-            }
-        }
-        for axis in ['Z', 'T', 'C'] {
-            if !order.contains(axis) {
-                order.push(axis);
-            }
-        }
-        let order_no_s = order.replace('S', "");
-        if let Some(v) = voxel_x {
-            vendor.insert(
-                "fluoview.voxel_x".into(),
-                crate::common::metadata::MetadataValue::Float(v),
-            );
-        }
-        if let Some(v) = voxel_y {
-            vendor.insert(
-                "fluoview.voxel_y".into(),
-                crate::common::metadata::MetadataValue::Float(v),
-            );
-        }
-        if let Some(v) = voxel_z {
-            vendor.insert(
-                "fluoview.voxel_z".into(),
-                crate::common::metadata::MetadataValue::Float(v),
-            );
-        }
-        if let Some(v) = voxel_t {
-            vendor.insert(
-                "fluoview.voxel_t".into(),
-                crate::common::metadata::MetadataValue::Float(v),
-            );
-        }
-        Some(FluoviewMmHeader {
-            size_z: size_z.max(1),
-            size_c: size_c.max(1),
-            size_t: size_t.max(1),
-            series_count: series_count.max(1),
-            dimension_order: order_no_s,
-        })
-    }
-
-    fn apply_mmheader(inner: &mut crate::tiff::TiffReader, mm: &FluoviewMmHeader) {
-        let Some(series) = inner.series_list_mut().first_mut() else {
-            return;
-        };
-        let meta = &mut series.metadata;
-        meta.size_z = mm.size_z;
-        meta.size_c = mm.size_c;
-        meta.size_t = mm.size_t;
-        meta.image_count = (meta.image_count / mm.series_count).max(1);
-        meta.dimension_order = match mm.dimension_order.as_str() {
-            "XYZCT" => crate::common::metadata::DimensionOrder::XYZCT,
-            "XYZTC" => crate::common::metadata::DimensionOrder::XYZTC,
-            "XYCZT" => crate::common::metadata::DimensionOrder::XYCZT,
-            "XYCTZ" => crate::common::metadata::DimensionOrder::XYCTZ,
-            "XYTCZ" => crate::common::metadata::DimensionOrder::XYTCZ,
-            "XYTZC" => crate::common::metadata::DimensionOrder::XYTZC,
-            _ => meta.dimension_order,
-        };
-    }
 }
 
 impl Default for FluoviewReader {
@@ -8948,49 +10012,82 @@ impl FormatReader for FluoviewReader {
     }
 
     fn set_metadata_options(&mut self, options: crate::common::metadata::MetadataOptions) {
+        self.metadata_options = options.clone();
         self.inner.set_metadata_options(options);
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        self.close()?;
         // Java: this reader extends BaseTiffReader.
         self.inner.set_base_tiff_metadata(true);
         self.inner.set_id(path)?;
+        self.init_standard_metadata()?;
         self.enrich_metadata();
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
-        self.inner.close()
+        let metadata_options = self.metadata_options.clone();
+        let mut inner = std::mem::take(&mut self.inner);
+        *self = Self::new();
+        self.metadata_options = metadata_options;
+        inner.close()?;
+        self.inner = inner;
+        Ok(())
     }
     fn series_count(&self) -> usize {
-        self.inner.series_count()
+        self.core.len()
     }
     fn set_series(&mut self, s: usize) -> Result<()> {
-        self.inner.set_series(s)
+        if s >= self.core.len() {
+            return Err(BioFormatsError::SeriesOutOfRange(s));
+        }
+        self.current_series = s;
+        Ok(())
     }
     fn series(&self) -> usize {
-        self.inner.series()
+        self.current_series
     }
     fn metadata(&self) -> &ImageMetadata {
-        self.inner.metadata()
+        self.core
+            .get(self.current_series)
+            .unwrap_or_else(|| self.inner.metadata())
     }
     fn open_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
-        self.inner.open_bytes(p)
+        let (w, h) = {
+            let m = self.metadata();
+            (m.size_x, m.size_y)
+        };
+        self.open_bytes_region(p, 0, 0, w, h)
     }
     fn open_bytes_region(&mut self, p: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-        self.inner.open_bytes_region(p, x, y, w, h)
+        let m = self.metadata().clone();
+        if p >= m.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(p));
+        }
+        crate::common::region::validate_region("Fluoview", m.size_x, m.size_y, x, y, w, h)?;
+        let image = self.get_image_index(self.current_series, p);
+        let first = self.ifds[0];
+        let first_height = self.inner.ifd(first).and_then(|ifd| ifd.image_length()).unwrap_or(0);
+        if m.size_y == first_height {
+            let ifd = *self
+                .ifds
+                .get(image)
+                .ok_or(BioFormatsError::PlaneOutOfRange(p))?;
+            self.inner.read_physical_ifd_region(ifd, x, y, w, h)
+        } else {
+            // line scan: plane `image` is row `image` of the first IFD
+            self.inner.read_physical_ifd_region(first, x, image as u32, w, 1)
+        }
     }
     fn open_thumb_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
-        self.inner.open_thumb_bytes(p)
+        crate::common::thumbnail::open_thumb_bytes(self, p, None)
     }
-    fn resolution_count(&self) -> usize {
-        self.inner.resolution_count()
-    }
-    fn set_resolution(&mut self, level: usize) -> Result<()> {
-        self.inner.set_resolution(level)
-    }
-    fn resolution(&self) -> usize {
-        self.inner.resolution()
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        if self.core.is_empty() {
+            return None;
+        }
+        self.build_ome()
     }
 }
 
@@ -11184,14 +12281,18 @@ mod nikon_elements_tiff_tests {
             ome.images[0].acquisition_date.as_deref(),
             Some("2020-01-02T15:04:05")
         );
-        assert_eq!(ome.images[0].planes[0].position_x, Some(1.5));
-        assert_eq!(ome.images[0].planes[0].position_y, Some(2.5));
-        assert_eq!(ome.images[0].planes[0].position_z, Some(3.5));
+        // Java FEITiffReader stores the stage as StageLabelX/Y/Z.
+        let stage = ome.images[0].stage_label.as_ref().unwrap();
+        assert_eq!((stage.x, stage.y, stage.z), (Some(1.5), Some(2.5), Some(3.5)));
+        assert_eq!(stage.name.as_deref(), Some(""));
+        assert_eq!(stage.x_unit.as_deref(), Some("reference frame"));
         assert_eq!(
             ome.instruments[0].microscope_model.as_deref(),
             Some("Helios G4")
         );
         assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Operator"));
+        // super.initMetadataStore() populated the channel scaffold.
+        assert_eq!(ome.images[0].channels.len(), 1);
     }
 
     #[test]
@@ -11222,8 +12323,8 @@ mod nikon_elements_tiff_tests {
             ome.images[0].physical_size_y,
             Some(1000.0 * FEI_MAG_MULTIPLIER)
         );
-        assert_eq!(ome.images[0].planes[0].position_x, Some(4.5));
-        assert_eq!(ome.images[0].planes[0].position_y, Some(5.5));
+        let stage = ome.images[0].stage_label.as_ref().unwrap();
+        assert_eq!((stage.x, stage.y, stage.z), (Some(4.5), Some(5.5), None));
         assert_eq!(
             ome.instruments[0].detectors[0].model.as_deref(),
             Some("ETD")
@@ -13000,7 +14101,12 @@ mod ndpi_offset64_tests {
             push_ifd_long(&mut data, NDPI_MARKER_TAG, 1);
             if let Some(metadata) = metadata {
                 push_ifd_float(&mut data, NDPI_X_POSITION, 12.5);
-                push_ifd_float(&mut data, NDPI_Y_POSITION, 25.0);
+                // Real NDPI scanners store the offsets as SLONG nanometres;
+                // NDPIReader reads them with getIFDValue + Number.
+                push_u16_le(&mut data, NDPI_Y_POSITION);
+                push_u16_le(&mut data, 9);
+                push_u32_le(&mut data, 1);
+                push_u32_le(&mut data, 25);
                 push_ifd_short(&mut data, NDPI_CAPTURE_MODE, capture_mode);
                 push_ifd_ascii(
                     &mut data,
@@ -13118,6 +14224,13 @@ mod ndpi_offset64_tests {
         );
         assert_eq!(ome.images[0].planes[0].position_x, Some(12.5));
         assert_eq!(ome.images[0].planes[0].position_y, Some(25.0));
+        // NDPIReader.initMetadataStore: image 0 Description is NDP.S/N and
+        // the microscope model is Product.
+        assert_eq!(ome.images[0].description.as_deref(), Some("12345"));
+        assert_eq!(
+            ome.instruments[0].microscope_model.as_deref(),
+            Some("synthetic")
+        );
         assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI"));
         assert_eq!(ome.images[0].channels[0].emission_wavelength, Some(461.0));
         // NDPIReader sets channel names only for series 0, although every
@@ -13240,8 +14353,9 @@ mod leica_scn_tests {
   </collection>
 </scn>"#;
 
-        let images = LeicaScnReader::parse_scn_xml(xml);
+        let (collection_name, images) = LeicaScnReader::parse_scn_xml(xml);
 
+        assert_eq!(collection_name.as_deref(), Some("c"));
         assert_eq!(images.len(), 2);
         assert_eq!(images[0].name, "main");
         assert_eq!(images[0].size_r, 2);
@@ -13371,6 +14485,9 @@ mod leica_scn_tests {
         assert_eq!(ome.images.len(), 2);
         assert_eq!(ome.images[0].name.as_deref(), Some("main (R0)"));
         assert_eq!(ome.images[1].name.as_deref(), Some("main (R1)"));
+        // LeicaSCNReader.initMetadataStore overrides BaseTiffReader's
+        // first-IFD comment (the SCN XML) with the collection name.
+        assert_eq!(ome.images[0].description.as_deref(), Some("Collection c"));
 
         let _ = std::fs::remove_file(path);
     }
@@ -13474,7 +14591,7 @@ mod improvision_tests {
         // Empty inner -> no series -> build_ome returns without images.
         // So directly assert the helper is a no-op without a series, matching
         // Java guarding on core.get(0,0).
-        assert!(r.ome_images.is_empty());
+        assert!(r.ome.is_none());
     }
 
     #[test]
@@ -13692,45 +14809,170 @@ mod targeted_tiff_wrapper_parity_tests {
         ));
     }
 
-    fn write_fluoview_dim(header: &mut [u8], index: usize, name: &str, size: i32, resolution: f64) {
-        let offset = 284 + index * 96;
-        for (i, b) in name.as_bytes().iter().take(15).enumerate() {
-            header[offset + i] = *b;
+    /// Little-endian Fluoview TIFF: `planes` 4x4 uint16 IFDs, an MMHEADER
+    /// with the given (name, size, resolution) dimensions (100-byte records
+    /// from offset 284, as Java reads them) and one MMSTAMP per IFD.
+    fn write_fluoview_tiff(
+        path: &std::path::Path,
+        planes: usize,
+        dims: &[(&str, i32, f64)],
+        stamps: &[Vec<f64>],
+        comment: &str,
+    ) {
+        let mut header = vec![0u8; 1600];
+        header[3..6].copy_from_slice(b"img");
+        for (i, (name, size, resolution)) in dims.iter().enumerate() {
+            let o = 284 + i * 100;
+            header[o..o + name.len()].copy_from_slice(name.as_bytes());
+            header[o + 16..o + 20].copy_from_slice(&size.to_le_bytes());
+            header[o + 28..o + 36].copy_from_slice(&resolution.to_le_bytes());
         }
-        header[offset + 16..offset + 20].copy_from_slice(&size.to_le_bytes());
-        header[offset + 28..offset + 36].copy_from_slice(&resolution.to_le_bytes());
+        let mut comment = comment.as_bytes().to_vec();
+        comment.push(0);
+        let mut out = b"II\x2a\x00\0\0\0\0".to_vec();
+        let mut pixel_offsets = Vec::new();
+        for p in 0..planes {
+            pixel_offsets.push(out.len() as u32);
+            out.extend((0..32u32).map(|i| (p as u32 * 16 + i) as u8));
+        }
+        let mut ifd_offsets = Vec::new();
+        for p in 0..planes {
+            let mut stamp = vec![0u8; 64];
+            for (j, v) in stamps[p].iter().enumerate() {
+                stamp[j * 8..j * 8 + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            // (tag, type, count, inline value or out-of-line bytes)
+            let mut entries: Vec<(u16, u16, u32, Vec<u8>)> = vec![
+                (256, 4, 1, 4u32.to_le_bytes().to_vec()),
+                (257, 4, 1, 4u32.to_le_bytes().to_vec()),
+                (258, 3, 1, vec![16, 0, 0, 0]),
+                (259, 3, 1, vec![1, 0, 0, 0]),
+                (262, 3, 1, vec![1, 0, 0, 0]),
+                (273, 4, 1, pixel_offsets[p].to_le_bytes().to_vec()),
+                (277, 3, 1, vec![1, 0, 0, 0]),
+                (278, 4, 1, 4u32.to_le_bytes().to_vec()),
+                (279, 4, 1, 32u32.to_le_bytes().to_vec()),
+                (FluoviewReader::MMSTAMP, 1, 64, stamp),
+            ];
+            if p == 0 {
+                entries.insert(5, (270, 2, comment.len() as u32, comment.clone()));
+                entries.push((FluoviewReader::MMHEADER, 1, header.len() as u32, header.clone()));
+                entries.sort_by_key(|e| e.0);
+            }
+            let start = out.len();
+            ifd_offsets.push(start as u32);
+            let mut data_at = start + 2 + entries.len() * 12 + 4;
+            let mut dir = (entries.len() as u16).to_le_bytes().to_vec();
+            let mut data: Vec<u8> = Vec::new();
+            for (tag, typ, count, bytes) in &entries {
+                dir.extend(tag.to_le_bytes());
+                dir.extend(typ.to_le_bytes());
+                dir.extend(count.to_le_bytes());
+                if bytes.len() <= 4 {
+                    let mut v = bytes.clone();
+                    v.resize(4, 0);
+                    dir.extend(v);
+                } else {
+                    dir.extend((data_at as u32).to_le_bytes());
+                    data.extend(bytes);
+                    data_at += bytes.len();
+                }
+            }
+            dir.extend(0u32.to_le_bytes());
+            out.extend(dir);
+            out.extend(data);
+        }
+        out[4..8].copy_from_slice(&ifd_offsets[0].to_le_bytes());
+        for i in 0..planes - 1 {
+            let o = ifd_offsets[i] as usize;
+            let n = u16::from_le_bytes([out[o], out[o + 1]]) as usize;
+            out[o + 2 + n * 12..o + 6 + n * 12].copy_from_slice(&ifd_offsets[i + 1].to_le_bytes());
+        }
+        std::fs::write(path, out).unwrap();
     }
 
+    // Expected values: Java FluoviewReader (9.x sources over the 8.5.0 jar)
+    // on the same layout (.tmp/bt-tiffw/genfv.py fv1/fv2).
     #[test]
-    fn fluoview_mmheader_derives_java_axis_sizes_and_voxels() {
-        let mut header = vec![0u8; 284 + 10 * 96];
-        write_fluoview_dim(&mut header, 0, "X", 64, 0.2);
-        write_fluoview_dim(&mut header, 1, "Y", 32, 0.3);
-        write_fluoview_dim(&mut header, 2, "Z", 3, 1.25);
-        write_fluoview_dim(&mut header, 3, "Ch", 2, 1.0);
-        write_fluoview_dim(&mut header, 4, "Time", 4, 0.5);
+    fn fluoview_mmheader_axes_series_and_ome_match_java() {
+        let dir = tempfile::tempdir().unwrap();
+        let comment = "[Acquisition Parameters]\nMagnification=20x\nObjective Lens=UPLAPO 60x Oil\n\
+            Gain Ch1=1.5\nPMT Voltage Ch1=500\nOffset Ch1=3\nChannel 1 Dye=GFP\n\
+            Confocal Aperture-Ch1=100um\nDate=03/04/2019\nTime=05:06:07 PM\n\
+            [Version Info]\nFlow=FLUOVIEW 1.0\n[Version Info End]\n";
 
-        let mut entries = HashMap::new();
-        entries.insert(
-            FluoviewReader::MMHEADER,
-            IfdValue::Short(header.iter().map(|b| *b as u16).collect()),
+        // Z(2) x Time(2): MMSTAMP dimension 3 holds Z (mm), dimension 4 time (ms).
+        let zt = dir.path().join("zt.tif");
+        let stamps: Vec<Vec<f64>> =
+            (0..4).map(|p| vec![(p % 2) as f64 * 2.0, (p / 2) as f64 * 500.0]).collect();
+        write_fluoview_tiff(
+            &zt,
+            4,
+            &[("X", 4, 0.5), ("Y", 4, 0.25), ("Z", 2, 1.5), ("Time", 2, 3.0)],
+            &stamps,
+            comment,
         );
-        let ifd = Ifd { entries };
-        let mut vendor = HashMap::new();
-        let mm = FluoviewReader::parse_mmheader(&ifd, &mut vendor).unwrap();
+        let mut reader = FluoviewReader::new();
+        reader.set_id(&zt).unwrap();
+        let m = reader.metadata();
+        assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (2, 1, 2, 4));
+        assert_eq!(m.dimension_order, crate::common::metadata::DimensionOrder::XYZTC);
+        let ome = reader.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.description.as_deref(), Some("FLUOVIEW 1.0"));
+        assert_eq!(image.acquisition_date.as_deref(), Some("2019-04-03T17:06:07"));
+        assert_eq!(image.physical_size_x, Some(0.5));
+        assert_eq!(image.physical_size_y, Some(0.25));
+        // |0.002 - 0| mm / (sizeZ - 1) in micrometres
+        assert!((image.physical_size_z.unwrap() - 2.0).abs() < 1e-9);
+        assert_eq!(image.time_increment, Some(3.0));
+        let delta_t: Vec<_> = image.planes.iter().map(|p| p.delta_t).collect();
+        assert_eq!(delta_t, vec![Some(0.0), Some(0.0), Some(0.5), Some(0.5)]);
+        assert_eq!(image.planes[1].position_z, Some(0.002));
+        assert_eq!(image.channels[0].name.as_deref(), Some("GFP"));
+        assert_eq!(image.channels[0].detector_settings_gain, Some(1.5));
+        assert_eq!(image.channels[0].detector_settings_voltage, Some(500.0));
+        let objective = &ome.instruments[0].objectives[0];
+        assert_eq!(objective.calibrated_magnification, Some(20.0));
+        assert_eq!(objective.model.as_deref(), Some("UPLAPO"));
+        assert_eq!(objective.immersion.as_deref(), Some("Oil"));
+        assert_eq!(objective.lens_na, Some(100.0));
+        assert!(matches!(
+            reader.metadata().series_metadata.get("Timestamp for Z= 0, C= 0, T= 1"),
+            Some(MetadataValue::String(v)) if v == "03/04/2019 17:06:07.500"
+        ));
+        assert!(matches!(
+            reader.metadata().series_metadata.get("Dimension 3 Name"),
+            Some(MetadataValue::String(v)) if v == "Z"
+        ));
+        // Plane p is IFD p.
+        assert_eq!(reader.open_bytes(3).unwrap()[0], 48);
 
-        assert_eq!(mm.size_z, 3);
-        assert_eq!(mm.size_c, 2);
-        assert_eq!(mm.size_t, 4);
-        assert_eq!(mm.dimension_order, "XYZCT");
-        assert!(matches!(
-            vendor.get("fluoview.voxel_x"),
-            Some(MetadataValue::Float(value)) if (*value - 0.2).abs() < 1e-9
-        ));
-        assert!(matches!(
-            vendor.get("fluoview.voxel_z"),
-            Some(MetadataValue::Float(value)) if (*value - 1.25).abs() < 1e-9
-        ));
+        // Ch(2) x XY(2) x Time(2): the extra "XY" axis becomes two series and
+        // the IFD index interleaves it between C and T.
+        let multi = dir.path().join("multi.tif");
+        let stamps: Vec<Vec<f64>> = (0..8).map(|p| vec![0.0, 0.0, (p / 4) as f64 * 250.0]).collect();
+        write_fluoview_tiff(
+            &multi,
+            8,
+            &[("X", 4, 0.5), ("Y", 4, 0.5), ("Ch", 2, 1.0), ("XY", 2, 0.0), ("Time", 2, 1.0)],
+            &stamps,
+            &format!("{comment}XYFields=x\t1,2\t3,4\n"),
+        );
+        let mut reader = FluoviewReader::new();
+        reader.set_id(&multi).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        let m = reader.metadata();
+        assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (1, 2, 2, 4));
+        assert_eq!(m.dimension_order, crate::common::metadata::DimensionOrder::XYCTZ);
+        // XYCSTZ: series 1, C=1, T=1 -> IFD 1 + 2*1 + 4*1 = 7
+        reader.set_series(1).unwrap();
+        assert_eq!(reader.open_bytes(3).unwrap()[0], 7 * 16);
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 2);
+        assert_eq!(ome.images[1].planes[0].position_x, Some(3.0));
+        assert_eq!(ome.images[1].planes[0].position_y, Some(4.0));
+        assert_eq!(ome.images[1].planes[3].delta_t, Some(0.25));
     }
 }
 

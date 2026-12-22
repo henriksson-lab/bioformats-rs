@@ -1694,3 +1694,39 @@ fn quicktime_mjpb_uses_explicit_motion_jpeg_b_path_not_plain_jpeg() {
     assert!(!message.contains("QuickTime JPEG sample 0 failed to decode"));
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn quicktime_delta_samples_match_across_cached_and_random_access_reads() {
+    // Java QTReader keeps prevPlane/prevPixels; the Rust reader caches the last
+    // decoded delta sample and must give identical planes in any read order.
+    let path = tmp("delta_cache_order.mov");
+    let mut v4 = Vec::new();
+    for i in 0..4u8 {
+        let y = (i + 1) * 30;
+        v4.extend_from_slice(&[y, y, y, y, 0, 0]);
+    }
+    let mut key_vectors = Vec::new();
+    key_vectors.extend_from_slice(&[0x80, 0x00, 0x00, 0x00]);
+    key_vectors.extend_from_slice(&[0, 1, 2, 3]);
+    let keyframe = cinepak_frame(4, 4, 0, &[(0x2000, v4), (0x3000, key_vectors)]);
+    let mut delta_vectors = Vec::new();
+    delta_vectors.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    let delta = cinepak_frame(4, 4, 1, &[(0x3100, delta_vectors)]);
+    let mov = quicktime_movie_samples(b"cvid", 4, 4, 24, &[&keyframe, &delta, &delta]);
+    std::fs::write(&path, mov).unwrap();
+
+    let mut sequential = ImageReader::open(&path).unwrap();
+    assert_eq!(
+        sequential.metadata().dimension_order,
+        bioformats::DimensionOrder::XYCZT
+    );
+    let planes: Vec<_> = (0..3).map(|p| sequential.open_bytes(p).unwrap()).collect();
+
+    let mut random = ImageReader::open(&path).unwrap();
+    assert_eq!(random.open_bytes(2).unwrap(), planes[2]);
+    assert_eq!(random.open_bytes(2).unwrap(), planes[2]);
+    assert_eq!(random.open_bytes(0).unwrap(), planes[0]);
+    assert_eq!(random.open_bytes(1).unwrap(), planes[1]);
+    assert_eq!(random.open_bytes(2).unwrap(), planes[2]);
+    let _ = std::fs::remove_file(path);
+}

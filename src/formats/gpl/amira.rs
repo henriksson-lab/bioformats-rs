@@ -25,6 +25,15 @@ enum AmiraCompression {
     HxByteRLE,
 }
 
+/// HxByteRLE decoder position at a plane boundary (Java `HxRLE.offsets`
+/// plus the remainder of a run that continues into the next plane).
+#[derive(Clone, Copy)]
+struct HxRleState {
+    offset: u64,
+    literal: usize,
+    fill: Option<(u8, usize)>,
+}
+
 /// Parsed Amira Mesh header.
 struct AmiraHeader {
     nx: u32,
@@ -282,9 +291,12 @@ pub struct AmiraReader {
     /// Bounding box (x0 x1 y0 y1 z0 z1) for deriving physical pixel sizes.
     bounding_box: Option<[f64; 6]>,
     unit: Option<String>,
-    /// Lazily decoded full stack for compressed streams (HxZip/HxByteRLE).
-    /// The whole stack is one compressed stream, so we decode once and slice.
-    decoded_stack: Option<Vec<u8>>,
+    /// Java `HxZip.decompressor` / `currentNo`: the open inflater and the next
+    /// plane it will produce (re-initialised when seeking backwards).
+    hx_zip: Option<(u32, flate2::read::ZlibDecoder<BufReader<File>>)>,
+    /// Java `HxRLE.offsets`: decoder state at the start of each decoded plane
+    /// (file offset of the next code plus any run spanning the boundary).
+    hx_rle_offsets: Vec<HxRleState>,
     stream_offsets: Vec<u64>,
     ascii_offsets: Vec<u64>,
 }
@@ -301,84 +313,97 @@ impl AmiraReader {
             unit: None,
             stream_offsets: Vec::new(),
             ascii_offsets: Vec::new(),
-            decoded_stack: None,
+            hx_zip: None,
+            hx_rle_offsets: Vec::new(),
         }
     }
 
-    /// Decode an HxByteRLE stream. Port of `AmiraReader.HxRLE.read`.
-    ///
-    /// A control byte `insn` is read: when its high bit is set (negative as a
-    /// signed byte), `insn & 0x7f` literal bytes follow and are copied verbatim;
-    /// otherwise `insn` is a run length and the single following byte is
-    /// repeated that many times. Decoding stops once `expected` bytes have been
-    /// produced (the whole stack is one stream).
-    fn decode_byte_rle(data: &[u8], expected: usize) -> Result<Vec<u8>> {
-        let mut out = Vec::with_capacity(expected);
-        let mut i = 0;
-        while out.len() < expected && i < data.len() {
-            let insn = data[i] as i8;
-            i += 1;
-            if insn < 0 {
-                // Literal run of (insn & 0x7f) bytes.
-                let count = (insn as u8 & 0x7f) as usize;
-                if i + count > data.len() {
-                    return Err(BioFormatsError::InvalidData(
-                        "Amira HxByteRLE: literal run overruns input".into(),
-                    ));
+    /// Port of `AmiraReader.HxZip.read`: the stack is one zlib stream, read
+    /// sequentially; going backwards re-initialises the decompressor.
+    fn read_hx_zip_plane(&mut self, no: u32, buf: &mut [u8]) -> Result<()> {
+        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if self.hx_zip.as_ref().is_none_or(|(current_no, _)| no < *current_no) {
+            let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+            f.seek(SeekFrom::Start(self.data_offset))
+                .map_err(BioFormatsError::Io)?;
+            self.hx_zip = Some((0, flate2::read::ZlibDecoder::new(BufReader::new(f))));
+        }
+        let (current_no, decompressor) = self.hx_zip.as_mut().expect("HxZip initialised");
+        while *current_no <= no {
+            if let Err(e) = decompressor.read_exact(buf) {
+                self.hx_zip = None;
+                return Err(BioFormatsError::InvalidData(format!(
+                    "Amira HxZip: stream ends before plane {no}: {e}"
+                )));
+            }
+            *current_no += 1;
+        }
+        Ok(())
+    }
+
+    /// Port of `AmiraReader.HxRLE.read`. A control byte `insn` with the high
+    /// bit set is followed by `insn & 0x7f` literal bytes; otherwise the next
+    /// byte is repeated `insn` times. Runs may span plane boundaries; the
+    /// state at each plane start is remembered so planes can be revisited
+    /// without decoding the stack from the beginning.
+    fn read_hx_rle_plane(&mut self, no: u32, buf: &mut [u8]) -> Result<()> {
+        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if self.hx_rle_offsets.is_empty() {
+            self.hx_rle_offsets.push(HxRleState {
+                offset: self.data_offset,
+                literal: 0,
+                fill: None,
+            });
+        }
+        let first = (no as usize).min(self.hx_rle_offsets.len() - 1);
+        let mut state = self.hx_rle_offsets[first];
+        let mut input = BufReader::new(File::open(path).map_err(BioFormatsError::Io)?);
+        input
+            .seek(SeekFrom::Start(state.offset))
+            .map_err(BioFormatsError::Io)?;
+        for plane in first..=no as usize {
+            let mut off = 0;
+            while off < buf.len() {
+                if state.literal > 0 {
+                    let n = state.literal.min(buf.len() - off);
+                    input.read_exact(&mut buf[off..off + n]).map_err(|_| {
+                        BioFormatsError::InvalidData("Amira HxByteRLE: End of file!".into())
+                    })?;
+                    state.literal -= n;
+                    state.offset += n as u64;
+                    off += n;
+                } else if let Some((byte, count)) = state.fill {
+                    let n = count.min(buf.len() - off);
+                    buf[off..off + n].fill(byte);
+                    state.fill = (count > n).then_some((byte, count - n));
+                    off += n;
+                } else {
+                    let mut code = [0u8; 2];
+                    input.read_exact(&mut code[..1]).map_err(|_| {
+                        BioFormatsError::InvalidData(format!(
+                            "Amira HxByteRLE: stream ends before plane {plane}"
+                        ))
+                    })?;
+                    state.offset += 1;
+                    let insn = code[0] as i8;
+                    if insn < 0 {
+                        state.literal = (code[0] & 0x7f) as usize;
+                    } else {
+                        input.read_exact(&mut code[1..]).map_err(|_| {
+                            BioFormatsError::InvalidData(
+                                "Amira HxByteRLE: fill run missing byte".into(),
+                            )
+                        })?;
+                        state.offset += 1;
+                        state.fill = (insn > 0).then_some((code[1], insn as usize));
+                    }
                 }
-                out.extend_from_slice(&data[i..i + count]);
-                i += count;
-            } else {
-                // Fill run of `insn` copies of the next byte.
-                let count = insn as usize;
-                if i >= data.len() {
-                    return Err(BioFormatsError::InvalidData(
-                        "Amira HxByteRLE: fill run missing byte".into(),
-                    ));
-                }
-                let byte = data[i];
-                i += 1;
-                out.resize(out.len() + count, byte);
+            }
+            if self.hx_rle_offsets.len() == plane + 1 {
+                self.hx_rle_offsets.push(state);
             }
         }
-        if out.len() < expected {
-            return Err(BioFormatsError::InvalidData(format!(
-                "Amira HxByteRLE: decoded {} bytes, expected {expected}",
-                out.len()
-            )));
-        }
-        out.truncate(expected);
-        Ok(out)
-    }
-
-    /// Decode the whole compressed stack into raw little/big-endian bytes.
-    fn decode_stack(&self) -> Result<Vec<u8>> {
-        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let expected = (checked_plane_bytes("Amira Mesh", meta)?
-            .checked_mul(meta.image_count as u64)
-            .ok_or_else(|| BioFormatsError::Format("Amira Mesh: payload size overflows".into()))?)
-            as usize;
-
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(self.data_offset))
-            .map_err(BioFormatsError::Io)?;
-        let mut compressed = Vec::new();
-        f.read_to_end(&mut compressed)
-            .map_err(BioFormatsError::Io)?;
-
-        let decoded = match self.compression {
-            AmiraCompression::HxZip => crate::common::codec::decompress_deflate(&compressed)?,
-            AmiraCompression::HxByteRLE => Self::decode_byte_rle(&compressed, expected)?,
-            AmiraCompression::None => compressed,
-        };
-        if decoded.len() < expected {
-            return Err(BioFormatsError::InvalidData(format!(
-                "Amira Mesh: decompressed stack is shorter than declared ({} < {expected})",
-                decoded.len()
-            )));
-        }
-        Ok(decoded)
+        Ok(())
     }
 
     /// Read one plane's worth of ASCII-encoded numbers and pack into bytes
@@ -520,7 +545,8 @@ impl FormatReader for AmiraReader {
         self.unit = None;
         self.stream_offsets.clear();
         self.ascii_offsets.clear();
-        self.decoded_stack = None;
+        self.hx_zip = None;
+        self.hx_rle_offsets.clear();
         let hdr = parse_amira_header(path)?;
         let image_count = hdr
             .nz
@@ -628,7 +654,8 @@ impl FormatReader for AmiraReader {
     fn close(&mut self) -> Result<()> {
         self.path = None;
         self.meta = None;
-        self.decoded_stack = None;
+        self.hx_zip = None;
+        self.hx_rle_offsets.clear();
         self.ascii_offsets.clear();
         self.stream_offsets.clear();
         Ok(())
@@ -663,18 +690,13 @@ impl FormatReader for AmiraReader {
         let plane_bytes = checked_plane_bytes("Amira Mesh", meta)? as usize;
 
         if self.compression != AmiraCompression::None {
-            // The whole stack is one compressed stream: decode once, then slice
-            // out the requested plane.
-            if self.decoded_stack.is_none() {
-                self.decoded_stack = Some(self.decode_stack()?);
+            // Java planeReader.read(no, planeBuf)
+            let mut buf = vec![0u8; plane_bytes];
+            match self.compression {
+                AmiraCompression::HxZip => self.read_hx_zip_plane(plane_index, &mut buf)?,
+                _ => self.read_hx_rle_plane(plane_index, &mut buf)?,
             }
-            let stack = self.decoded_stack.as_ref().unwrap();
-            let start = plane_index as usize * plane_bytes;
-            let end = start + plane_bytes;
-            if end > stack.len() {
-                return Err(BioFormatsError::PlaneOutOfRange(plane_index));
-            }
-            return Ok(stack[start..end].to_vec());
+            return Ok(buf);
         }
 
         let offset = self.stream_offsets[(plane_index / meta.size_z) as usize]
@@ -744,12 +766,11 @@ impl FormatReader for AmiraReader {
         // Physical pixel size from the bounding box (voxel-centre extents):
         //   pixelSize = (high - low) / (count - 1)   (Java AmiraReader).
         if let Some(bb) = self.bounding_box {
+            // FormatTools.getPhysicalSize*(value, unit): null unless finite and > 0
+            // (a single slice divides by zero -> infinity -> null).
             let span = |hi: f64, lo: f64, n: u32| {
-                if n > 1 {
-                    Some((hi - lo) / (n as f64 - 1.0))
-                } else {
-                    None
-                }
+                let size = (hi - lo) / (n as f64 - 1.0);
+                (size.is_finite() && size > 0.0).then_some(size)
             };
             img.physical_size_x = span(bb[1], bb[0], meta.size_x);
             img.physical_size_y = span(bb[3], bb[2], meta.size_y);
@@ -1123,6 +1144,36 @@ impl FormatReader for SpiderReader {
         let (tx, ty) = ((meta.size_x - tw) / 2, (meta.size_y - th) / 2);
         self.open_bytes_region(plane_index, tx, ty, tw, th)
     }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let image = ome.images.get_mut(0)?;
+        let text = |key: &str| match meta.series_metadata.get(key) {
+            Some(MetadataValue::String(v)) => Some(v.clone()),
+            _ => None,
+        };
+        // store.setImageName(title, 0)
+        image.name = text("CTIT");
+        // DateTools.formatDate(creationDate + " " + creationTime, DATE_FORMAT)
+        if let (Some(date), Some(time)) = (text("CDAT"), text("CTIM")) {
+            image.acquisition_date = crate::common::date_tools::format_date(
+                &format!("{date} {time}"),
+                "dd-MMM-yyyy HH:mm:ss",
+                None,
+            );
+        }
+        // FormatTools.getPhysicalSizeX/Y(pixelSize, UNITS.ANGSTROM)
+        if let Some(MetadataValue::Float(size)) = meta.series_metadata.get("PIXSIZ") {
+            if let Some((size, unit)) = crate::common::ome_metadata::get_physical_size(*size, Some("Å")) {
+                image.physical_size_x = Some(size);
+                image.physical_size_y = Some(size);
+                image.physical_size_x_unit = unit.clone();
+                image.physical_size_y_unit = unit;
+            }
+        }
+        Some(ome)
+    }
 }
 
 #[cfg(test)]
@@ -1163,6 +1214,38 @@ mod amira_tests {
         }
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn amira_hx_compressed_planes_stream_without_decoding_whole_stack() {
+        use std::io::Write;
+        let path = temp_amira_path("hx_compressed");
+        let planes: [[u8; 4]; 3] = [[1, 1, 1, 9], [9, 9, 9, 9], [9, 2, 3, 4]];
+        let raw: Vec<u8> = planes.concat();
+        // HxByteRLE: fill runs span the plane-0/1 and plane-1/2 boundaries.
+        let rle: Vec<u8> = vec![3, 1, 6, 9, 0x83, 2, 3, 4];
+        let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zlib.write_all(&raw).unwrap();
+        let zipped = zlib.finish().unwrap();
+        for (comp, payload) in [
+            (format!("HxByteRLE,{}", rle.len()), rle.clone()),
+            (format!("HxZip,{}", zipped.len()), zipped.clone()),
+        ] {
+            let mut bytes = format!(
+                "# AmiraMesh BINARY-LITTLE-ENDIAN 2.1\ndefine Lattice 2 2 3\nLattice {{ byte Data }} @1({comp})\n@1\n"
+            )
+            .into_bytes();
+            bytes.extend_from_slice(&payload);
+            std::fs::write(&path, bytes).unwrap();
+            let mut reader = AmiraReader::new();
+            reader.set_id(&path).unwrap();
+            // Out of order, including backwards seeks.
+            for no in [2u32, 0, 1, 2, 1, 0] {
+                assert_eq!(reader.open_bytes(no).unwrap(), planes[no as usize], "{comp} plane {no}");
+            }
+            assert_eq!(reader.open_bytes_region(2, 1, 1, 1, 1).unwrap(), [4]);
+        }
+        std::fs::remove_file(path).ok();
+    }
+
     #[test]
     fn amira_raw_streams_are_reported_as_non_rgb_channels_like_java() {
         let path = temp_amira_path("two_stream_channels");
@@ -1207,6 +1290,40 @@ mod spider_tests {
     fn put_f32_be(buf: &mut [u8], word: usize, v: f32) {
         let off = word * 4;
         buf[off..off + 4].copy_from_slice(&v.to_be_bytes());
+    }
+
+    #[test]
+    fn spider_title_date_and_angstrom_pixel_size_reach_ome_like_java() {
+        let mut hdr = vec![0u8; 1024];
+        put_f32(&mut hdr, 0, 1.0);
+        put_f32(&mut hdr, 1, 2.0);
+        put_f32(&mut hdr, 2, 2.0);
+        put_f32(&mut hdr, 4, 1.0);
+        put_f32(&mut hdr, 11, 2.0);
+        put_f32(&mut hdr, 12, 128.0);
+        put_f32(&mut hdr, 37, 2.5); // PIXSIZ (angstroms), byte offset 148
+        hdr[844..856].copy_from_slice(b"05-MAR-2007 ");
+        hdr[856..864].copy_from_slice(b"10:11:12");
+        hdr[864..874].copy_from_slice(b"Spider run");
+        let path = std::env::temp_dir().join(format!(
+            "spider_ome_{}_{}.spi",
+            std::process::id(),
+            line!()
+        ));
+        {
+            let mut f = File::create(&path).unwrap();
+            f.write_all(&hdr).unwrap();
+            f.write_all(&[0u8; 2 * 2 * 4]).unwrap();
+        }
+        let mut r = SpiderReader::new();
+        r.set_id(&path).unwrap();
+        let ome = r.ome_metadata().unwrap();
+        let image = &ome.images[0];
+        assert_eq!(image.name.as_deref(), Some("Spider run"));
+        assert_eq!(image.acquisition_date.as_deref(), Some("2007-03-05T10:11:12"));
+        assert!((image.physical_size_x.unwrap() - 2.5e-4).abs() < 1e-12);
+        assert!((image.physical_size_y.unwrap() - 2.5e-4).abs() < 1e-12);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
-use crate::common::metadata::{DimensionOrder, ImageMetadata};
+use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataLevel, MetadataOptions};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
 use crate::common::region::{crop_full_plane, validate_region};
@@ -19,6 +19,9 @@ pub struct AimReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     data_offset: u64,
+    acquisition_date: Option<String>,
+    physical_sizes: [Option<f64>; 3],
+    metadata_options: MetadataOptions,
 }
 
 impl AimReader {
@@ -27,6 +30,9 @@ impl AimReader {
             path: None,
             meta: None,
             data_offset: 512,
+            acquisition_date: None,
+            physical_sizes: [None; 3],
+            metadata_options: MetadataOptions::default(),
         }
     }
 }
@@ -68,7 +74,14 @@ fn read_i64_le(f: &mut std::fs::File) -> Result<i64> {
     Ok(i64::from_le_bytes(b))
 }
 
-fn load_aim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
+struct AimHeader {
+    meta: ImageMetadata,
+    pixel_offset: u64,
+    date: Option<String>,
+    physical_sizes: [Option<f64>; 3],
+}
+
+fn load_aim_header(path: &Path) -> Result<AimHeader> {
     let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
     let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
 
@@ -89,13 +102,16 @@ fn load_aim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
         let d = positive_dim(read_i32_le(&mut f)?, "ISQ depth")?;
         let meta = aim_metadata(w, h, d);
         validate_payload_len(file_len, 512, &meta)?;
-        return Ok((meta, 512));
+        return Ok(AimHeader {
+            meta,
+            pixel_offset: 512,
+            date: None,
+            physical_sizes: [None; 3],
+        });
     }
-    if !version_str.starts_with("AIMDATA") {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "AIM file is missing AIMDATA header".into(),
-        ));
-    }
+    // Java AIMReader is suffix-only: files without an "AIMDATA_V030" marker
+    // (including AIM v1.1 files, which carry no version string at all) use
+    // the 32-bit layout below.
 
     // AIM path (port of AIMReader.java). littleEndian = true.
     // "AIMDATA_V030..." uses wider (64-bit) dimension fields.
@@ -154,33 +170,35 @@ fn load_aim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
         }
     }
 
-    if let Some(date) = date {
-        meta.series_metadata.insert(
-            "Acquisition Date".to_string(),
-            crate::common::metadata::MetadataValue::String(date),
-        );
-    }
-    for (idx, key) in ["PhysicalSizeX", "PhysicalSizeY", "PhysicalSizeZ"]
-        .iter()
-        .enumerate()
-    {
+    // Java: physical size = length / count, kept only when
+    // FormatTools.getPhysicalSize* accepts it (finite and > 0).
+    let mut physical_sizes = [None; 3];
+    for (idx, slot) in physical_sizes.iter_mut().enumerate() {
         if let (Some(count), Some(length)) = (voxel_counts[idx], voxel_lengths[idx]) {
-            if count > 0.0 {
-                meta.series_metadata.insert(
-                    (*key).to_string(),
-                    crate::common::metadata::MetadataValue::Float(length / count),
-                );
+            let size = length / count;
+            if size.is_finite() && size > 0.0 {
+                *slot = Some(size);
             }
         }
     }
 
-    Ok((meta, pixel_offset))
+    Ok(AimHeader {
+        meta,
+        pixel_offset,
+        date,
+        physical_sizes,
+    })
 }
 
 fn parse_first_three_f64(value: &str) -> [Option<f64>; 3] {
+    // Java: each non-empty token fills the first still-null slot with
+    // DataTools.parseDouble(token) (null when unparsable, so the slot stays
+    // open for the next token).
     let mut out = [None, None, None];
-    for (slot, token) in out.iter_mut().zip(value.split_whitespace()) {
-        *slot = token.parse::<f64>().ok();
+    for token in value.split(' ').map(str::trim).filter(|t| !t.is_empty()) {
+        if let Some(slot) = out.iter_mut().find(|slot| slot.is_none()) {
+            *slot = token.parse::<f64>().ok();
+        }
     }
     out
 }
@@ -269,10 +287,14 @@ impl FormatReader for AimReader {
         self.path = None;
         self.meta = None;
         self.data_offset = 512;
-        let (meta, data_offset) = load_aim_header(path)?;
+        self.acquisition_date = None;
+        self.physical_sizes = [None; 3];
+        let header = load_aim_header(path)?;
         self.path = Some(path.to_path_buf());
-        self.meta = Some(meta);
-        self.data_offset = data_offset;
+        self.meta = Some(header.meta);
+        self.data_offset = header.pixel_offset;
+        self.acquisition_date = header.date;
+        self.physical_sizes = header.physical_sizes;
         Ok(())
     }
 
@@ -280,7 +302,30 @@ impl FormatReader for AimReader {
         self.path = None;
         self.meta = None;
         self.data_offset = 512;
+        self.acquisition_date = None;
+        self.physical_sizes = [None; 3];
         Ok(())
+    }
+
+    fn set_metadata_options(&mut self, options: MetadataOptions) {
+        self.metadata_options = options;
+    }
+
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        let meta = self.meta.as_ref()?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        if let Some(img) = ome.images.first_mut() {
+            // store.setImageAcquisitionDate(new Timestamp(date), 0)
+            if self.acquisition_date.is_some() {
+                img.acquisition_date = self.acquisition_date.clone();
+            }
+            if self.metadata_options.level != MetadataLevel::Minimal {
+                img.physical_size_x = self.physical_sizes[0];
+                img.physical_size_y = self.physical_sizes[1];
+                img.physical_size_z = self.physical_sizes[2];
+            }
+        }
+        Some(ome)
     }
 
     fn series_count(&self) -> usize {
@@ -390,6 +435,43 @@ mod tests {
             vec![2, 0, 4, 0]
         );
 
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn aim_v11_without_version_string_opens_like_java() {
+        // AIM v1.1 has no "AIMDATA" marker: Java AIMReader is suffix-only and
+        // reads the dims at 56 and the processing log at 160.
+        let path = temp_aim_path("v11_noversion");
+        let mut bytes = vec![0u8; 160];
+        bytes[0..4].copy_from_slice(&20i32.to_le_bytes());
+        bytes[56..60].copy_from_slice(&2i32.to_le_bytes());
+        bytes[60..64].copy_from_slice(&1i32.to_le_bytes());
+        bytes[64..68].copy_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(
+            b"Original Creation-Date  12-MAR-2004 10:11:12.130\n\
+              Orig-ISQ-Dim-p     1024 1024 200\n\
+              Orig-ISQ-Dim-um    20480 10240 x 4000\n\0",
+        );
+        for sample in [5i16, 6] {
+            bytes.extend_from_slice(&sample.to_le_bytes());
+        }
+        std::fs::write(&path, bytes).expect("write synthetic AIM v1.1");
+
+        let mut reader = AimReader::new();
+        reader.set_id(&path).expect("open AIM v1.1");
+        assert_eq!(
+            (reader.metadata().size_x, reader.metadata().size_y),
+            (2, 1)
+        );
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![5, 0, 6, 0]);
+        let ome = reader.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.physical_size_x, Some(20.0));
+        assert_eq!(img.physical_size_y, Some(10.0));
+        // "x" is unparsable: the slot stays open for the next token (4000).
+        assert_eq!(img.physical_size_z, Some(20.0));
+        assert_eq!(img.acquisition_date.as_deref(), Some("2004-03-12T10:11:12.130"));
         let _ = std::fs::remove_file(path);
     }
 }

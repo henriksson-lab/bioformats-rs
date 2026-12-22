@@ -123,6 +123,10 @@ fn hrdgdf_synthetic_roundtrip() {
         m.series_metadata.get("DX (kilometers)"),
         Some(MetadataValue::String(value)) if value == "5.0"
     ));
+    // Java: physicalSize = DX (km) * 1e9 micrometres.
+    let ome = r.ome_metadata().unwrap();
+    assert_eq!(ome.images[0].physical_size_x, Some(5.0e9));
+    assert_eq!(ome.images[0].physical_size_y, Some(5.0e9));
     assert!(matches!(
         m.series_metadata.get("DY (kilometers)"),
         Some(MetadataValue::String(value)) if value == "5.0"
@@ -188,4 +192,29 @@ fn apl_detection_and_missing_sidecar() {
         "APL must require its .mtb sidecar database"
     );
     let _ = std::fs::remove_file(&apl);
+}
+
+#[test]
+fn molecular_imaging_ome_projects_java_date_and_physical_sizes() {
+    use bioformats::formats::misc4::MolecularImagingReader;
+    let path = unique_path("molecular", "stp");
+    let mut data = b"xxUK SOFT header\n".to_vec();
+    data.extend_from_slice(
+        b"samples_x 2\nsamples_y 2\nbuffer_id 1\nDate 04.03.2021\ntime 05:06:07\nlength_x 4.0\nlength_y 1.0\nData_section  \r\n",
+    );
+    for v in [1u16, 2, 3, 4] {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    std::fs::write(&path, &data).unwrap();
+    let mut r = MolecularImagingReader::new();
+    r.set_id(&path).unwrap();
+    assert_eq!(r.open_bytes(0).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
+    let ome = r.ome_metadata().unwrap();
+    assert_eq!(
+        ome.images[0].acquisition_date.as_deref(),
+        Some("2021-03-04T05:06:07")
+    );
+    assert_eq!(ome.images[0].physical_size_x, Some(2.0));
+    assert_eq!(ome.images[0].physical_size_y, Some(0.5));
+    let _ = std::fs::remove_file(&path);
 }

@@ -7856,6 +7856,12 @@ pub struct AfiReader {
     readers: Vec<crate::formats::gpl::svs::SvsReader>,
     channel_names: Vec<Option<String>>,
     metas: Vec<ImageMetadata>,
+    /// First-series metadata of each channel's SVS reader: the source of the
+    /// `SVSReader` getters Java's initFile calls (emission, excitation,
+    /// exposure, date, display colour, physical sizes, magnification).
+    channel_metas: Vec<ImageMetadata>,
+    /// Java `currentId` file name for the OME image names.
+    file_id: String,
     current_series: usize,
 }
 
@@ -7866,6 +7872,8 @@ impl AfiReader {
             readers: Vec::new(),
             channel_names: Vec::new(),
             metas: Vec::new(),
+            channel_metas: Vec::new(),
+            file_id: String::new(),
             current_series: 0,
         }
     }
@@ -8042,8 +8050,15 @@ impl FormatReader for AfiReader {
             let full = parent.join(rel);
             let mut r = crate::formats::gpl::svs::SvsReader::new();
             r.set_id(&full)?;
+            // dyeNames.get(0) replaces the file-name channel name.
+            if let Some(MetadataValue::String(dye)) =
+                r.metadata().series_metadata.get("channel.0.name")
+            {
+                *channel_names.last_mut().unwrap() = Some(dye.clone());
+            }
             readers.push(r);
         }
+        let channel_metas = readers.iter().map(|r| r.metadata().clone()).collect();
 
         // Build metadata: clone the first reader's per-series metadata and set
         // sizeC to the number of channels for the non-extra (pyramid) series.
@@ -8077,6 +8092,11 @@ impl FormatReader for AfiReader {
         self.readers = readers;
         self.channel_names = channel_names;
         self.metas = metas;
+        self.channel_metas = channel_metas;
+        self.file_id = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         self.current_series = 0;
         Ok(())
     }
@@ -8087,6 +8107,8 @@ impl FormatReader for AfiReader {
         self.readers.clear();
         self.channel_names.clear();
         self.metas.clear();
+        self.channel_metas.clear();
+        self.file_id.clear();
         self.current_series = 0;
         Ok(())
     }
@@ -8149,6 +8171,118 @@ impl FormatReader for AfiReader {
             r.set_resolution(level)?;
         }
         Ok(())
+    }
+
+    /// AFIReader.initFile metadata-store block (AFIReader.java:300-375).
+    fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
+        use crate::common::ome_metadata::{
+            create_lsid, OmeInstrument, OmeMetadata, OmeObjective, OmePlane,
+        };
+        if self.metas.is_empty() {
+            return None;
+        }
+        let string = |m: &ImageMetadata, key: &str| match m.series_metadata.get(key) {
+            Some(MetadataValue::String(v)) => Some(v.clone()),
+            _ => None,
+        };
+        // DataTools.parseDouble: null for unparsable values.
+        let double = |m: &ImageMetadata, key: &str| {
+            string(m, key).and_then(|v| v.trim().parse::<f64>().ok())
+        };
+        let mut store = OmeMetadata::default();
+        for (i, meta) in self.metas.iter().enumerate() {
+            let _ = store.populate_pixels(meta, i);
+            // hasFlattenedResolutions(): fileID + " - image #" + (i + 1).
+            store.images[i].name = Some(format!("{} - image #{}", self.file_id, i + 1));
+        }
+
+        let n = self.channel_metas.len();
+        let mut emission = vec![None; n];
+        let mut excitation = vec![None; n];
+        let mut exposure = vec![None; n];
+        let mut datestamp = vec![None; n];
+        let mut display_color = vec![None; n];
+        for (c, m) in self.channel_metas.iter().enumerate() {
+            emission[c] = double(m, "Emission Wavelength").filter(|v| *v > 0.0);
+            excitation[c] = double(m, "Excitation Wavelength").filter(|v| *v > 0.0);
+            // SVSReader.getExposureTime: exposureTime * exposureScale * 1000.
+            exposure[c] = double(m, "Exposure Time")
+                .zip(double(m, "Exposure Scale"))
+                .map(|(t, scale)| t * scale * 1000.0);
+            // SVSReader.getDatestamp: DATE_FORMAT "MM/dd/yy HH:mm:ss".
+            datestamp[c] = string(m, "Date").zip(string(m, "Time")).and_then(|(d, t)| {
+                crate::common::date_tools::format_date(
+                    &format!("{d} {t}"),
+                    "MM/dd/yy HH:mm:ss",
+                    None,
+                )
+            });
+            // "stored color is RGB, Color expects RGBA".
+            display_color[c] = string(m, "DisplayColor")
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .map(|rgb| (rgb << 8) | 0xff);
+        }
+        let magnification = self
+            .channel_metas
+            .first()
+            .and_then(|m| double(m, "AppMag"))
+            .filter(|v| !v.is_nan());
+        // physicalSizes comes from the last channel's SVSReader.
+        let physical_sizes = self
+            .readers
+            .last()
+            .and_then(|r| r.ome_metadata())
+            .map(|o| o.images)
+            .unwrap_or_default();
+
+        store.instruments.push(OmeInstrument {
+            id: Some(create_lsid("Instrument", &[0])),
+            objectives: vec![OmeObjective {
+                id: Some(create_lsid("Objective", &[0, 0])),
+                nominal_magnification: magnification,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let extra = 2usize.min(self.metas.len());
+        for i in 0..self.metas.len() - extra {
+            let meta = &self.metas[i];
+            let image = &mut store.images[i];
+            if let Some(date) = &datestamp[0] {
+                image.acquisition_date = Some(date.clone());
+            }
+            image.instrument_ref = Some(0);
+            image.objective_ref = Some(0);
+            if let Some(size) = physical_sizes
+                .get(i)
+                .and_then(|img| img.physical_size_x)
+                .filter(|v| *v - f64::EPSILON > 0.0)
+            {
+                image.physical_size_x = Some(size);
+                image.physical_size_y = Some(size);
+            }
+            for c in 0..self.channel_names.len().min(image.channels.len()) {
+                let channel = &mut image.channels[c];
+                channel.name = self.channel_names[c].clone();
+                channel.emission_wavelength = emission[c];
+                channel.excitation_wavelength = excitation[c];
+                channel.color = display_color[c];
+            }
+            if exposure.iter().any(Option::is_some) {
+                let size_c = meta.size_c.max(1);
+                image.planes = (0..meta.image_count)
+                    .map(|p| OmePlane {
+                        the_z: (p / size_c) % meta.size_z.max(1),
+                        the_c: p % size_c,
+                        the_t: p / (size_c * meta.size_z.max(1)),
+                        exposure_time: exposure.get(p as usize).copied().flatten(),
+                        ..Default::default()
+                    })
+                    .collect();
+            }
+        }
+        Some(store)
     }
 }
 
@@ -9832,12 +9966,28 @@ impl XlefReader {
                 .get(source_index)
                 .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?
         };
+        // XLEFReader.openBytes routes every JPEG series through openBytesJpeg,
+        // including multi-frame MultipleImagesReader series.
+        let logical_meta = self
+            .delegates
+            .get(delegate)
+            .filter(|d| xlef_is_jpeg_path(&d.path))
+            .map(|_| self.metadata().clone());
         let delegate = self
             .delegates
             .get_mut(delegate)
             .ok_or(BioFormatsError::NotInitialized)?;
         delegate.reader.set_series(0)?;
-        delegate.reader.open_bytes(0)
+        let pixels = delegate.reader.open_bytes(0)?;
+        match logical_meta {
+            Some(logical_meta) => xlef_maybe_convert_jpeg_mono(
+                &delegate.path,
+                pixels,
+                &logical_meta,
+                delegate.reader.metadata(),
+            ),
+            None => Ok(pixels),
+        }
     }
 
     fn open_multi_image_region(
@@ -9874,12 +10024,28 @@ impl XlefReader {
                 .get(source_index)
                 .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?
         };
+        // XLEFReader.openBytes routes every JPEG series through openBytesJpeg,
+        // including multi-frame MultipleImagesReader series.
+        let logical_meta = self
+            .delegates
+            .get(delegate)
+            .filter(|d| xlef_is_jpeg_path(&d.path))
+            .map(|_| self.metadata().clone());
         let delegate = self
             .delegates
             .get_mut(delegate)
             .ok_or(BioFormatsError::NotInitialized)?;
         delegate.reader.set_series(0)?;
-        delegate.reader.open_bytes_region(0, x, y, w, h)
+        let pixels = delegate.reader.open_bytes_region(0, x, y, w, h)?;
+        match logical_meta {
+            Some(logical_meta) => xlef_maybe_convert_jpeg_mono(
+                &delegate.path,
+                pixels,
+                &logical_meta,
+                delegate.reader.metadata(),
+            ),
+            None => Ok(pixels),
+        }
     }
 
     fn open_multi_image_thumb(
@@ -9912,12 +10078,28 @@ impl XlefReader {
                 .get(source_index)
                 .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?
         };
+        // XLEFReader.openBytes routes every JPEG series through openBytesJpeg,
+        // including multi-frame MultipleImagesReader series.
+        let logical_meta = self
+            .delegates
+            .get(delegate)
+            .filter(|d| xlef_is_jpeg_path(&d.path))
+            .map(|_| self.metadata().clone());
         let delegate = self
             .delegates
             .get_mut(delegate)
             .ok_or(BioFormatsError::NotInitialized)?;
         delegate.reader.set_series(0)?;
-        delegate.reader.open_thumb_bytes(0)
+        let pixels = delegate.reader.open_thumb_bytes(0)?;
+        match logical_meta {
+            Some(logical_meta) => xlef_maybe_convert_jpeg_mono(
+                &delegate.path,
+                pixels,
+                &logical_meta,
+                delegate.reader.metadata(),
+            ),
+            None => Ok(pixels),
+        }
     }
 
     fn open_lms_pixel_bytes(&self, plane_index: u32) -> Result<Vec<u8>> {
@@ -10203,7 +10385,18 @@ fn xlef_collect_referenced_images(
             .filter(|reference| xlef_is_supported_image_reference(reference))
             .cloned()
             .collect();
-        if !paths.is_empty() {
+        if paths
+            .first()
+            .is_some_and(|first| xlef_supported_reference_format(first) == Some("lof"))
+        {
+            // XLEFReader.initFile: a LOF xlif is `new LOFReader(xlif)` opened
+            // on `xlif.getImagePaths().get(0)` only.
+            images.push(XlefReference::Image {
+                path: paths[0].clone(),
+                tile_count: doc_tile_count,
+                tile_index_base: 0,
+            });
+        } else if !paths.is_empty() {
             images.push(XlefReference::ImageSet {
                 paths,
                 tile_count: doc_tile_count,
@@ -11724,6 +11917,9 @@ fn xlef_lms_ome_metadata(meta: &ImageMetadata) -> crate::common::ome_metadata::O
         image.name = xlef_lms_metadata_string(meta, "xlef.lms.image.name")
             .or_else(|| xlef_lms_metadata_string(meta, "xlef.lms.element.name"));
         image.description = xlef_lms_metadata_string(meta, "xlef.lms.description");
+        // MetadataStoreInitializer.initImageDetails: acquiredDate (first
+        // TimeStamp, COBOL epoch) when positive.
+        image.acquisition_date = xlef_lms_metadata_string(meta, "xlef.lms.acquisition_date");
         image.physical_size_x = xlef_lms_metadata_float(meta, "xlef.lms.physical_size_x");
         image.physical_size_y = xlef_lms_metadata_float(meta, "xlef.lms.physical_size_y");
         image.physical_size_z = xlef_lms_metadata_float(meta, "xlef.lms.physical_size_z");
@@ -11797,6 +11993,18 @@ fn xlef_lms_ome_metadata(meta: &ImageMetadata) -> crate::common::ome_metadata::O
         // initImageDetails): baseline plane records exist for every image plane,
         // even if the optional position/time/exposure fields are absent.
         if meta.image_count > 0 {
+            // Java uses fieldPosX.get(series) / fieldPosY.get(series): each tile
+            // series of a shared XLIF takes its own field position.
+            let tile_prefix = format!(
+                "xlef.lms.tile.{}",
+                xlef_lms_metadata_int(meta, "xlef.project.tile_index").unwrap_or(0)
+            );
+            let tile_x = xlef_lms_metadata_float(meta, &format!("{tile_prefix}.position_x"));
+            let tile_y = xlef_lms_metadata_float(meta, &format!("{tile_prefix}.position_y"));
+            let tile_x_unit =
+                xlef_lms_metadata_string(meta, &format!("{tile_prefix}.position_x_unit"));
+            let tile_y_unit =
+                xlef_lms_metadata_string(meta, &format!("{tile_prefix}.position_y_unit"));
             let mut planes = Vec::with_capacity(meta.image_count as usize);
             for index in 0..meta.image_count as usize {
                 let prefix = format!("xlef.lms.plane.{index}");
@@ -11809,18 +12017,22 @@ fn xlef_lms_ome_metadata(meta: &ImageMetadata) -> crate::common::ome_metadata::O
                         meta,
                         &format!("{prefix}.exposure_time"),
                     ),
-                    position_x: xlef_lms_metadata_float(meta, &format!("{prefix}.position_x")),
-                    position_y: xlef_lms_metadata_float(meta, &format!("{prefix}.position_y")),
+                    position_x: tile_x
+                        .or_else(|| xlef_lms_metadata_float(meta, &format!("{prefix}.position_x"))),
+                    position_y: tile_y
+                        .or_else(|| xlef_lms_metadata_float(meta, &format!("{prefix}.position_y"))),
                     position_z: xlef_lms_metadata_float(meta, &format!("{prefix}.position_z")),
                     // the Length unit emit_lms_planes recorded with each value
-                    position_x_unit: xlef_lms_metadata_string(
-                        meta,
-                        &format!("{prefix}.position_x_unit"),
-                    ),
-                    position_y_unit: xlef_lms_metadata_string(
-                        meta,
-                        &format!("{prefix}.position_y_unit"),
-                    ),
+                    position_x_unit: if tile_x.is_some() {
+                        tile_x_unit.clone()
+                    } else {
+                        xlef_lms_metadata_string(meta, &format!("{prefix}.position_x_unit"))
+                    },
+                    position_y_unit: if tile_y.is_some() {
+                        tile_y_unit.clone()
+                    } else {
+                        xlef_lms_metadata_string(meta, &format!("{prefix}.position_y_unit"))
+                    },
                     position_z_unit: xlef_lms_metadata_string(
                         meta,
                         &format!("{prefix}.position_z_unit"),
@@ -12509,18 +12721,29 @@ impl Default for OirReader {
 /// uses. All reads are bounds-checked and return `None` past EOF (the Java code
 /// relies on `EOFException` to terminate some scan loops).
 #[cfg(feature = "gpl")]
-struct OirCursor<'a> {
-    data: &'a [u8],
+struct OirCursor {
+    /// Adapter for Java's `RandomAccessInputStream`: buffered positioned
+    /// reads, so scanning a multi-GB OIR file never holds it in memory.
+    file: BufReader<File>,
+    /// Position of the underlying buffered reader.
+    file_pos: usize,
+    len: usize,
     pos: usize,
 }
 
 #[cfg(feature = "gpl")]
-impl<'a> OirCursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        OirCursor { data, pos: 0 }
+impl OirCursor {
+    fn new(file: File) -> std::io::Result<Self> {
+        let len = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        Ok(OirCursor {
+            file: BufReader::with_capacity(1 << 16, file),
+            file_pos: 0,
+            len,
+            pos: 0,
+        })
     }
     fn len(&self) -> usize {
-        self.data.len()
+        self.len
     }
     fn tell(&self) -> usize {
         self.pos
@@ -12531,39 +12754,61 @@ impl<'a> OirCursor<'a> {
     fn skip(&mut self, n: usize) {
         self.pos = self.pos.saturating_add(n);
     }
+    /// Read `n` bytes at the current position (caller clamps to EOF).
+    fn read_at_pos(&mut self, n: usize) -> Option<Vec<u8>> {
+        if self.file_pos != self.pos {
+            let delta = self.pos as i64 - self.file_pos as i64;
+            self.file.seek_relative(delta).ok()?;
+            self.file_pos = self.pos;
+        }
+        let mut buf = vec![0u8; n];
+        self.file.read_exact(&mut buf).ok()?;
+        self.file_pos += n;
+        self.pos += n;
+        Some(buf)
+    }
     fn read_u32(&mut self) -> Option<u32> {
-        if self.pos + 4 > self.data.len() {
-            self.pos = self.data.len();
+        if self.pos.saturating_add(4) > self.len {
+            self.pos = self.len;
             return None;
         }
-        let v = u32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
-        self.pos += 4;
-        Some(v)
+        let b = self.read_at_pos(4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
     /// Read `n` bytes as a UTF-8 (lossy) string, clamped to EOF.
     fn read_string(&mut self, n: usize) -> String {
-        let end = (self.pos + n).min(self.data.len());
-        let s = String::from_utf8_lossy(&self.data[self.pos..end]).into_owned();
+        let end = self.pos.saturating_add(n).min(self.len);
+        let n = end.saturating_sub(self.pos);
+        let s = self
+            .read_at_pos(n)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default();
         self.pos = end;
         s
     }
     /// Seek forward to the next `<?xml` marker (ASCII), positioning just after
     /// the matched bytes (mirrors `findString("<?xml")`).
     fn find_xml(&mut self) -> bool {
-        let needle = b"<?xml";
-        if self.pos >= self.data.len() {
-            return false;
+        const NEEDLE: &[u8] = b"<?xml";
+        const CHUNK: usize = 1 << 16;
+        while self.pos < self.len {
+            let start = self.pos;
+            let n = CHUNK.min(self.len - start);
+            let Some(chunk) = self.read_at_pos(n) else {
+                break;
+            };
+            if let Some(rel) = chunk.windows(NEEDLE.len()).position(|w| w == NEEDLE) {
+                self.pos = start + rel + NEEDLE.len();
+                return true;
+            }
+            if start + n >= self.len {
+                break;
+            }
+            // Overlap so a marker spanning two chunks is still found.
+            self.pos = start + n - (NEEDLE.len() - 1);
         }
-        if let Some(rel) = self.data[self.pos..]
-            .windows(needle.len())
-            .position(|w| w == needle)
-        {
-            self.pos += rel + needle.len();
-            true
-        } else {
-            self.pos = self.data.len();
-            false
-        }
+        self.pos = self.len;
+        false
     }
 }
 
@@ -12572,14 +12817,13 @@ impl<'a> OirCursor<'a> {
 #[cfg(feature = "gpl")]
 fn oir_scan_file(
     file: &Path,
-    data: &[u8],
+    s: &mut OirCursor,
     is_current: bool,
     pixel_blocks: &mut Vec<(String, OirPixelBlock)>,
     xml_blocks: &mut Vec<String>,
     blocks_per_plane: &mut i32,
 ) {
-    let mut s = OirCursor::new(data);
-    if data.len() < 20 {
+    if s.len() < 20 {
         return;
     }
     // Seek past the leading 16-byte identifier and the framing that follows,
@@ -12596,7 +12840,7 @@ fn oir_scan_file(
 
     let pixel_start = s.tell();
     // Skip reference image blocks (not stored).
-    while oir_skip_pixel_block(file, &mut s, false, pixel_blocks, blocks_per_plane) {}
+    while oir_skip_pixel_block(file, s, false, pixel_blocks, blocks_per_plane) {}
 
     if s.tell() == pixel_start && !is_current {
         loop {
@@ -12609,11 +12853,11 @@ fn oir_scan_file(
         s.skip(4);
     }
 
-    oir_read_xml_block(&mut s, is_current, xml_blocks);
+    oir_read_xml_block(s, is_current, xml_blocks);
 
-    while oir_skip_pixel_block(file, &mut s, true, pixel_blocks, blocks_per_plane) {}
+    while oir_skip_pixel_block(file, s, true, pixel_blocks, blocks_per_plane) {}
 
-    oir_read_xml_block(&mut s, is_current, xml_blocks);
+    oir_read_xml_block(s, is_current, xml_blocks);
 
     while s.tell() + 16 < s.len() {
         if !s.find_xml() {
@@ -12645,7 +12889,7 @@ fn oir_scan_file(
             xml_blocks.push(xml);
         }
         if expect_pixel_block {
-            while oir_skip_pixel_block(file, &mut s, true, pixel_blocks, blocks_per_plane) {}
+            while oir_skip_pixel_block(file, s, true, pixel_blocks, blocks_per_plane) {}
         }
     }
 }
@@ -12918,15 +13162,16 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
     let mut channel_ids: Vec<String> = Vec::new();
 
     for (i, file) in files.iter().enumerate() {
-        let data = std::fs::read(file).map_err(BioFormatsError::Io)?;
-        if i == 0 && !data.starts_with(OIR_IDENTIFIER) {
+        let mut cursor = OirCursor::new(File::open(file).map_err(BioFormatsError::Io)?)
+            .map_err(BioFormatsError::Io)?;
+        if i == 0 && cursor.read_string(OIR_IDENTIFIER.len()).as_bytes() != OIR_IDENTIFIER {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Not an OLYMPUSRAWFORMAT Olympus OIR file".into(),
             ));
         }
         oir_scan_file(
             file,
-            &data,
+            &mut cursor,
             i == 0,
             &mut pixel_blocks,
             &mut xml_blocks,
@@ -13021,7 +13266,17 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
     }
     meta.image_count = meta.size_c * meta.size_z * meta.size_t;
 
-    meta.dimension_order = oir_dimension_order(&stem, meta.size_z, meta.size_t);
+    // OIRReader.parseFrameProperties: baseName = commonframe:general/base:name
+    // (the last frameProperties block wins). The file stem stands in when the
+    // XML omits it, where Java would throw.
+    let base_name = xml_blocks
+        .iter()
+        .filter(|xml| xml.contains("frameProperties"))
+        .filter_map(|xml| oir_xml_text_fragment(xml, "commonframe:general"))
+        .filter_map(|general| oir_xml_text_fragment(&general, "base:name"))
+        .next_back()
+        .unwrap_or_else(|| stem.clone());
+    meta.dimension_order = oir_dimension_order(&base_name, meta.size_z, meta.size_t);
 
     // Group blocks by (c,z,t) into per-plane block arrays.
     let max_blocks = pixel_blocks
@@ -13547,6 +13802,10 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
     let mut cur_axis_name: Option<String> = None;
     let mut cur_max_size: Option<u32> = None;
     let mut in_axis_wrapper = 0i32;
+    // OIRReader.parseImageProperties: only a `commonparam:axis` element with
+    // enable="true" and (no paramEnable or paramEnable="true") is parsed.
+    // parseImageInfo parses every `commonimage:axis` unconditionally.
+    let mut wrapper_enabled: Option<bool> = None;
     let mut active_text_for: Option<&'static str> = None;
     let mut active_text = String::new();
     loop {
@@ -13556,6 +13815,19 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
                 let local = local_of(name.as_ref());
                 if local == "axis" {
                     // could be the wrapper (dimensionAxis) or the inner name node
+                    if name.as_ref() == b"commonimage:axis" {
+                        // parseImageInfo: every commonimage:axis is parsed.
+                        wrapper_enabled = Some(true);
+                        cur_axis_name = None;
+                        cur_max_size = None;
+                    } else if let Some(enable) = oir_xml_attr_value(&e, b"enable") {
+                        let param_enable = oir_xml_attr_value(&e, b"paramEnable");
+                        wrapper_enabled = Some(
+                            enable == "true" && param_enable.is_none_or(|v| v == "true"),
+                        );
+                        cur_axis_name = None;
+                        cur_max_size = None;
+                    }
                     in_axis_wrapper += 1;
                     active_text_for = Some("axisname");
                     active_text.clear();
@@ -13608,12 +13880,15 @@ fn oir_apply_axes(xml: &str, meta: &mut ImageMetadata) {
                 if cur_axis_name.is_some() && cur_max_size.is_some() {
                     let name = cur_axis_name.take().unwrap();
                     let size = cur_max_size.take().unwrap();
-                    oir_apply_one_axis(&name, size, meta);
+                    if wrapper_enabled == Some(true) {
+                        oir_apply_one_axis(&name, size, meta);
+                    }
                 }
                 if local == "axis" {
                     in_axis_wrapper -= 1;
-                    if in_axis_wrapper < 0 {
+                    if in_axis_wrapper <= 0 {
                         in_axis_wrapper = 0;
+                        wrapper_enabled = None;
                     }
                 }
             }
@@ -13653,9 +13928,10 @@ fn oir_dimension_order(
     if size_z <= 1 || size_t <= 1 {
         return crate::common::metadata::DimensionOrder::XYCZT;
     }
-    let lower = base_name.to_ascii_lowercase();
-    let z_index = lower.find('z').unwrap_or(usize::MAX);
-    let t_index = lower.find('t').unwrap_or(usize::MAX);
+    // String.indexOf: -1 when absent.
+    let lower = base_name.to_lowercase();
+    let z_index = lower.find('z').map_or(-1, |i| i as i64);
+    let t_index = lower.find('t').map_or(-1, |i| i as i64);
     if z_index < t_index {
         crate::common::metadata::DimensionOrder::XYCTZ
     } else {
@@ -13823,7 +14099,8 @@ fn oir_pixel_type_from_bytes(bytes: u32) -> (PixelType, u8) {
     match bytes {
         1 => (PixelType::Uint8, 8),
         2 => (PixelType::Uint16, 16),
-        4 => (PixelType::Float32, 32),
+        // FormatTools.pixelTypeFromBytes(4, false, false) == UINT32.
+        4 => (PixelType::Uint32, 32),
         _ => (PixelType::Uint16, 16),
     }
 }
@@ -13864,7 +14141,9 @@ fn oir_get_c(uid: &str, channel_ids: &[String]) -> i32 {
             }
         }
     }
-    0
+    // OIRReader.getC: "Unrecognized signature" -> -1, so the block lands
+    // under a key no plane reads instead of replacing channel 0.
+    -1
 }
 
 #[cfg(feature = "gpl")]
@@ -16556,19 +16835,6 @@ impl CellSensReader {
         }
     }
 
-    /// Parse the proprietary VSI tag-tree (from byte offset 8) and return the
-    /// ordered `Pyramid` blocks. Mirrors `initFile`'s `readTags(vsi, false, "")`
-    /// call (CellSensReader.java:684-685).
-    fn parse_vsi_pyramids(vsi_path: &Path) -> Vec<VsiPyramid> {
-        let Ok(bytes) = std::fs::read(vsi_path) else {
-            return Vec::new();
-        };
-        let mut parser = VsiTagParser::new(&bytes);
-        // initFile calls readTags(vsi, false, "") (CellSensReader.java:684-685).
-        parser.read_tags(8, false, "");
-        parser.pyramids
-    }
-
     /// Locate `frame_*.ets` files in the `_<name>_/<stack>/` pixel directories
     /// next to the `.vsi`. Mirrors the directory walk in `initFile`.
     fn find_ets_files(vsi_path: &Path) -> Vec<PathBuf> {
@@ -16874,7 +17140,11 @@ impl CellSensReader {
         // ETS count) and matches each ETS volume to an as-yet-unclaimed pyramid by
         // width/height range, dropping any ETS that finds no match
         // (CellSensReader.java:782, 1329-1364).
-        let pyramids = Self::parse_vsi_pyramids(vsi_path);
+        // initFile: readTags(vsi, false, "") once (CellSensReader.java:851-855).
+        let vsi_bytes = std::fs::read(vsi_path).unwrap_or_default();
+        let mut parser = VsiTagParser::new(&vsi_bytes);
+        parser.read_tags(8, false, "");
+        let pyramids = std::mem::take(&mut parser.pyramids);
         // If the VSI tag-tree yielded no `Pyramid` blocks at all, there is nothing
         // to match against and nothing to crop to: keep every ETS volume and
         // derive geometry purely from the tile grid (compute_levels falls back to
@@ -16889,9 +17159,6 @@ impl CellSensReader {
             // were found or parsed.
             // Replay CellSens initFile's embedded-IFD grouping, including the
             // optional second preview and trailing 1x1 placeholder.
-            let bytes = std::fs::read(vsi_path).unwrap_or_default();
-            let mut parser = VsiTagParser::new(&bytes);
-            parser.read_tags(8, false, "");
             let mut channel_count = parser.channel_count;
             let mut z_count = parser.z_count;
             if self.inner.split_ifds_into_single_ifd_series_xyczt().is_ok() {
@@ -16936,13 +17203,23 @@ impl CellSensReader {
                             }
                         }
                     }
+                } else if pages.len() > 1 {
+                    // CellSensReader.java:756-761: RGB previews drop IFD 2 and
+                    // expose at most three series.
+                    if pages.len() > 2 {
+                        pages.remove(2);
+                    }
+                    series_count = pages.len().min(3);
                 }
                 let count = pages.len();
                 let mut grouped = Vec::new();
                 for i in 0..series_count {
                     let mut page = pages[i].clone();
                     if channel_count > 0 && channel_count < count && i >= extra_images {
-                        page.ifd_indices = (extra_images..count).collect();
+                        page.ifd_indices = pages[extra_images..count]
+                            .iter()
+                            .flat_map(|p| p.ifd_indices.iter().copied())
+                            .collect();
                         page.metadata.size_c *= channel_count as u32;
                         page.metadata.size_z = ((count - extra_images) / channel_count) as u32;
                         page.metadata.image_count = (count - extra_images) as u32;
@@ -17026,6 +17303,33 @@ impl CellSensReader {
                 vol.physical_size_x = p.physical_size_x;
                 vol.physical_size_y = p.physical_size_y;
                 vol.compute_levels();
+            }
+        }
+        // CellSensReader.java:803-813: the first ETS series takes the EXIF
+        // PixelX/YDimension of the VSI when either is smaller than the pyramid
+        // size. `parser.getExifIFDs().get(0)`: the EXIF directory of the first
+        // main IFD that has one. Java would set -1 for a missing tag; only
+        // positive values are applied here.
+        if let Some(vol) = volumes.first_mut() {
+            let exif_offset = (0..self.inner.ifd_count())
+                .filter_map(|i| self.inner.ifd(i))
+                .map(|ifd| ifd.get_u64(crate::tiff::ifd::tag::EXIF).unwrap_or(0))
+                .find(|&offset| offset != 0);
+            let exif = exif_offset.and_then(|offset| {
+                let file = BufReader::new(File::open(vsi_path).ok()?);
+                let mut parser = TiffParser::new(file).ok()?;
+                parser.read_ifd(offset).ok().map(|(ifd, _)| ifd)
+            });
+            if let (Some(exif), Some(level)) = (exif, vol.levels.first_mut()) {
+                let new_x = exif.get_u32(40962).unwrap_or(0);
+                let new_y = exif.get_u32(40963).unwrap_or(0);
+                if new_x > 0
+                    && new_y > 0
+                    && (level.size_x > new_x || level.size_y > new_y)
+                {
+                    level.size_x = new_x;
+                    level.size_y = new_y;
+                }
             }
         }
         // Record ETS summary in the first series' metadata.
@@ -20427,10 +20731,10 @@ mod tests {
     #[test]
     fn oir_axis_text_accumulates_entity_split_chunks_like_dom() {
         let xml = r#"<imageProperties>
-  <commonimage:dimensionAxis>
+  <commonimage:axis>
     <commonparam:axis>LAM&#66;DA</commonparam:axis>
     <commonparam:maxSize>3</commonparam:maxSize>
-  </commonimage:dimensionAxis>
+  </commonimage:axis>
 </imageProperties>"#;
         let mut meta = ImageMetadata::default();
         meta.size_c = 1;
@@ -20438,6 +20742,46 @@ mod tests {
         oir_apply_axes(xml, &mut meta);
 
         assert_eq!(meta.size_c, 3);
+    }
+
+    /// OIRReader.parseImageProperties skips imagingParam axes that are not
+    /// enable="true" with paramEnable absent or "true".
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn oir_disabled_imaging_param_axes_are_ignored_like_java() {
+        let xml = r#"<lsmimage:imageProperties><commonimage:acquisition><lsmimage:imagingParam>
+  <commonparam:axis enable="false" paramEnable="true">
+    <commonparam:axis>LAMBDA</commonparam:axis>
+    <commonparam:maxSize>32</commonparam:maxSize>
+  </commonparam:axis>
+  <commonparam:axis enable="true" paramEnable="false">
+    <commonparam:axis>TIMELAPSE</commonparam:axis>
+    <commonparam:maxSize>7</commonparam:maxSize>
+  </commonparam:axis>
+  <commonparam:axis enable="true">
+    <commonparam:axis>ZSTACK</commonparam:axis>
+    <commonparam:maxSize>5</commonparam:maxSize>
+  </commonparam:axis>
+</lsmimage:imagingParam></commonimage:acquisition></lsmimage:imageProperties>"#;
+        let mut meta = ImageMetadata::default();
+        meta.size_c = 1;
+        meta.size_z = 1;
+        meta.size_t = 1;
+
+        oir_apply_axes(xml, &mut meta);
+
+        assert_eq!((meta.size_c, meta.size_z, meta.size_t), (1, 5, 1));
+    }
+
+    /// FormatTools.pixelTypeFromBytes(4, false, false) is UINT32, and an
+    /// unknown channel signature maps to -1 rather than channel 0.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn oir_four_byte_depth_and_unknown_channel_follow_java() {
+        assert_eq!(oir_pixel_type_from_bytes(4).0, PixelType::Uint32);
+        let ids = vec!["ch1".to_string()];
+        assert_eq!(oir_get_c("t001_0_1_ch1_0", &ids), 0);
+        assert_eq!(oir_get_c("t001_0_1_other_0", &ids), -1);
     }
 
     #[cfg(feature = "gpl")]
@@ -20476,6 +20820,15 @@ mod tests {
         );
         assert_eq!(
             oir_dimension_order("run_z001_t001", 2, 1),
+            crate::common::metadata::DimensionOrder::XYCZT
+        );
+        // indexOf("z") == -1 sorts before any 't' index in Java.
+        assert_eq!(
+            oir_dimension_order("timelapse", 2, 3),
+            crate::common::metadata::DimensionOrder::XYCTZ
+        );
+        assert_eq!(
+            oir_dimension_order("zoom", 2, 3),
             crate::common::metadata::DimensionOrder::XYCZT
         );
     }
@@ -21227,8 +21580,27 @@ EndClass: 0
         label_pixel: &[u8],
         macro_pixel: &[u8],
     ) {
+        write_afi_svs_with_description(
+            path,
+            bits_per_sample,
+            "Aperio Image|MPP=0.25",
+            main_pixels,
+            label_pixel,
+            macro_pixel,
+        );
+    }
+
+    #[cfg(feature = "gpl")]
+    fn write_afi_svs_with_description(
+        path: &Path,
+        bits_per_sample: u16,
+        description: &str,
+        main_pixels: &[u8],
+        label_pixel: &[u8],
+        macro_pixel: &[u8],
+    ) {
         let ifds = [
-            (2u32, 1u32, "Aperio Image|MPP=0.25", main_pixels),
+            (2u32, 1u32, description, main_pixels),
             (1u32, 1u32, "label image", label_pixel),
             (1u32, 1u32, "macro image", macro_pixel),
         ];
@@ -23329,6 +23701,66 @@ theUnknownAnnotation70ListSize: 0
         let _ = std::fs::remove_dir(dir);
     }
 
+    /// AFIReader.initFile store block; expected values from the 8.5.0 jar
+    /// (`ImageInfo -omexml`) on the same descriptions.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn afi_ome_metadata_projects_channels_and_svs_calibration_like_java() {
+        let dir = temp_flim2_path("afi-ome-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let afi = dir.join("case.afi");
+        write_afi_svs_with_description(
+            &dir.join("slide_DAPI.svs"),
+            8,
+            "Aperio Image|MPP=0.25|AppMag=20|Exposure Time=100|Exposure Scale=0.000001|Emission Wavelength=460|DisplayColor=255|Date=12/01/20|Time=10:11:12",
+            &[1, 2],
+            &[0],
+            &[0],
+        );
+        write_afi_svs_with_description(
+            &dir.join("slide_FITC.svs"),
+            8,
+            "Aperio Image|MPP=0.25|Dye=Alexa488|Exposure Time=200|Exposure Scale=0.000001",
+            &[3, 4],
+            &[0],
+            &[0],
+        );
+        std::fs::write(
+            &afi,
+            "<ImageList><Image><Path>slide_DAPI.svs</Path></Image><Image><Path>slide_FITC.svs</Path></Image></ImageList>",
+        )
+        .unwrap();
+
+        let mut reader = AfiReader::new();
+        reader.set_id(&afi).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 3);
+        let names: Vec<_> = ome.images.iter().map(|i| i.name.clone().unwrap()).collect();
+        assert_eq!(
+            names,
+            vec!["case.afi - image #1", "case.afi - image #2", "case.afi - image #3"]
+        );
+        let image = &ome.images[0];
+        assert_eq!(image.acquisition_date.as_deref(), Some("2020-12-01T10:11:12"));
+        assert_eq!(image.physical_size_x, Some(0.25));
+        assert_eq!(image.physical_size_y, Some(0.25));
+        assert_eq!(image.channels.len(), 2);
+        assert_eq!(image.channels[0].name.as_deref(), Some("DAPI"));
+        assert_eq!(image.channels[0].emission_wavelength, Some(460.0));
+        assert_eq!(image.channels[0].color, Some(65535));
+        assert_eq!(image.channels[1].name.as_deref(), Some("Alexa488"));
+        let exposures: Vec<_> = image.planes.iter().map(|p| p.exposure_time).collect();
+        assert!((exposures[0].unwrap() - 0.1).abs() < 1e-9);
+        assert!((exposures[1].unwrap() - 0.2).abs() < 1e-9);
+        assert_eq!(
+            ome.instruments[0].objectives[0].nominal_magnification,
+            Some(20.0)
+        );
+        assert!(ome.images[1].channels[0].name.is_none());
+        reader.close().unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(feature = "gpl")]
     #[test]
     fn afi_rejects_wider_later_channel_downsampling_like_java() {
@@ -24682,6 +25114,56 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         let _ = std::fs::remove_file(jpeg);
     }
 
+    /// XLEFReader.openBytes sends every JPEG series, multi-frame ones
+    /// included, through openBytesJpeg (red channel for mono images).
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn xlef_multi_frame_jpeg_series_is_converted_to_declared_mono() {
+        let xlef = temp_flim2_path("jpeg-multi.xlef");
+        let xlif = xlef.with_file_name("jpeg-multi.xlif");
+        let jpegs: Vec<_> = (0..2)
+            .map(|i| xlef.with_file_name(format!("jpeg-multi-{i}.jpg")))
+            .collect();
+        write_one_pixel_jpeg(&jpegs[0], 96, 12, 4);
+        write_one_pixel_jpeg(&jpegs[1], 40, 200, 10);
+        std::fs::write(
+            &xlif,
+            r#"<XLIF><Frame File="jpeg-multi-0.jpg"/><Frame File="jpeg-multi-1.jpg"/><Element><Data><Image>
+<ImageDescription>
+<Channels><ChannelDescription Resolution="8" BytesInc="0" LUTName="Gray"/></Channels>
+<Dimensions>
+<DimensionDescription DimID="1" NumberOfElements="1" BytesInc="1"/>
+<DimensionDescription DimID="2" NumberOfElements="1" BytesInc="1"/>
+<DimensionDescription DimID="3" NumberOfElements="2" BytesInc="1"/>
+</Dimensions>
+</ImageDescription>
+</Image></Data></Element></XLIF>"#,
+        )
+        .unwrap();
+        std::fs::write(&xlef, r#"<XLEF><Reference File="jpeg-multi.xlif"/></XLEF>"#).unwrap();
+
+        let mut expected = Vec::new();
+        for jpeg in &jpegs {
+            let mut jpeg_reader = crate::formats::bsd::jpeg::JpegReader::new();
+            jpeg_reader.set_id(jpeg).unwrap();
+            expected.push(vec![jpeg_reader.open_bytes(0).unwrap()[0]]);
+        }
+
+        let mut reader = XlefReader::new();
+        reader.set_id(&xlef).unwrap();
+        assert!(!reader.metadata().is_rgb);
+        assert_eq!(reader.metadata().image_count, 2);
+        assert_eq!(reader.open_bytes(0).unwrap(), expected[0]);
+        assert_eq!(reader.open_bytes(1).unwrap(), expected[1]);
+        assert_eq!(reader.open_bytes_region(1, 0, 0, 1, 1).unwrap(), expected[1]);
+
+        let _ = std::fs::remove_file(xlef);
+        let _ = std::fs::remove_file(xlif);
+        for jpeg in jpegs {
+            let _ = std::fs::remove_file(jpeg);
+        }
+    }
+
     #[cfg(feature = "gpl")]
     #[test]
     fn xlef_xlif_rgb_delegate_records_java_rgb_sample_count_and_lms_endianness() {
@@ -24816,6 +25298,63 @@ RecordingDate=2024-01-02 03:04:05.678\n",
         let _ = std::fs::remove_file(xlif);
         let _ = std::fs::remove_file(tiff);
         let _ = std::fs::remove_file(lof);
+    }
+
+    /// Each tile series of a shared XLIF takes its own field position
+    /// (Java fieldPosX.get(series)), and the LMS acquisition date reaches OME.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn xlef_lms_ome_uses_tile_field_position_and_acquisition_date() {
+        use crate::common::metadata::MetadataValue;
+        let mut meta = ImageMetadata { image_count: 2, ..Default::default() };
+        let m = &mut meta.series_metadata;
+        m.insert("xlef.project.tile_index".into(), MetadataValue::Int(2));
+        m.insert("xlef.lms.acquisition_date".into(), MetadataValue::String("2020-01-01T00:00:00".into()));
+        for (tile, x) in [(0, 1.0), (2, 3.0)] {
+            m.insert(format!("xlef.lms.tile.{tile}.position_x"), MetadataValue::Float(x));
+            m.insert(format!("xlef.lms.tile.{tile}.position_x_unit"), MetadataValue::String("m".into()));
+        }
+        for plane in 0..2 {
+            m.insert(format!("xlef.lms.plane.{plane}.position_x"), MetadataValue::Float(1.0));
+            m.insert(format!("xlef.lms.plane.{plane}.position_y"), MetadataValue::Float(7.0));
+        }
+        let ome = xlef_lms_ome_metadata(&meta);
+        let image = &ome.images[0];
+        assert_eq!(image.acquisition_date.as_deref(), Some("2020-01-01T00:00:00"));
+        for plane in &image.planes {
+            assert_eq!(plane.position_x, Some(3.0));
+            assert_eq!(plane.position_x_unit.as_deref(), Some("m"));
+            assert_eq!(plane.position_y, Some(7.0));
+        }
+    }
+
+    /// XLEFReader.initFile: a LOF xlif opens only `getImagePaths().get(0)`
+    /// through one LOFReader, even when it lists several LOF blocks.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn xlef_xlif_with_several_lof_frames_opens_first_lof_like_java() {
+        let xlef = temp_flim2_path("multi-lof.xlef");
+        let xlif = xlef.with_file_name("multi-lof.xlif");
+        let lof_a = xlef.with_file_name("multi-lof-a.lof");
+        let lof_b = xlef.with_file_name("multi-lof-b.lof");
+        std::fs::write(&lof_a, build_xlef_test_lof(4, 1, &[1, 2, 3, 4])).unwrap();
+        std::fs::write(&lof_b, build_xlef_test_lof(4, 1, &[5, 6, 7, 8])).unwrap();
+        std::fs::write(
+            &xlif,
+            r#"<XLIF><Frame File="multi-lof-a.lof"/><Frame File="multi-lof-b.lof"/></XLIF>"#,
+        )
+        .unwrap();
+        std::fs::write(&xlef, r#"<XLEF><Reference File="multi-lof.xlif"/></XLEF>"#).unwrap();
+
+        let mut reader = XlefReader::new();
+        reader.set_id(&xlef).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.metadata().size_x, 4);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
+
+        for path in [xlef, xlif, lof_a, lof_b] {
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[cfg(feature = "gpl")]
@@ -26741,6 +27280,107 @@ RecordingDate=2024-01-02 03:04:05.678\n",
             reader.close().unwrap();
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    /// CellSensReader.java:756-761: a single-file VSI whose second IFD is RGB
+    /// drops IFD 2 and exposes at most three series (verified against the
+    /// 8.5.0 jar: 8x8, 4x4, 2x2 for this four-IFD layout).
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn cellsens_embedded_rgb_previews_drop_third_ifd_like_java() {
+        let path = temp_flim2_path("rgb-previews.vsi");
+        let dimensions = [(8u32, 8u32), (4, 4), (4, 4), (2, 2)];
+        let mut bytes = Vec::from(&b"II\x2a\x00\x08\x00\x00\x00"[..]);
+        let mut ifd_start = 8usize;
+        for (i, &(width, height)) in dimensions.iter().enumerate() {
+            let pixel_offset = ifd_start + 2 + 9 * 12 + 4;
+            let len = (width * height * 3) as usize;
+            let next = pixel_offset + len;
+            let entries = vec![
+                long_entry(tag::IMAGE_WIDTH, width),
+                long_entry(tag::IMAGE_LENGTH, height),
+                short_entry(tag::BITS_PER_SAMPLE, 8),
+                short_entry(tag::COMPRESSION, 1),
+                short_entry(tag::PHOTOMETRIC_INTERPRETATION, 2),
+                short_entry(tag::SAMPLES_PER_PIXEL, 3),
+                long_entry(tag::ROWS_PER_STRIP, height),
+                long_entry(tag::STRIP_BYTE_COUNTS, len as u32),
+                long_entry(tag::STRIP_OFFSETS, pixel_offset as u32),
+            ];
+            let next_ifd = if i + 1 < dimensions.len() { next as u32 } else { 0 };
+            write_test_ifd(&mut bytes, &entries, ifd_start, next_ifd);
+            bytes.resize(next, (i + 1) as u8);
+            ifd_start = next;
+        }
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut reader = CellSensReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 3);
+        let mut sizes = Vec::new();
+        for s in 0..3 {
+            reader.set_series(s).unwrap();
+            sizes.push((reader.metadata().size_x, reader.metadata().size_y));
+        }
+        assert_eq!(sizes, vec![(8, 8), (4, 4), (2, 2)]);
+        // Series 2 is backed by the fourth IFD, not the dropped third one.
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![4; 12]);
+        reader.close().unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// CellSensReader.java:803-813: EXIF PixelX/YDimension smaller than the
+    /// first ETS series' size replaces that series' width and height.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn cellsens_first_ets_series_uses_smaller_exif_dimensions() {
+        let dir = temp_flim2_path("exif-vsi");
+        let stack = dir.join("_slide_").join("stack1");
+        std::fs::create_dir_all(&stack).unwrap();
+        std::fs::write(
+            stack.join("frame_t.ets"),
+            build_synthetic_ets(2, ETS_PT_UCHAR, 1, 8, 8, 64, 64),
+        )
+        .unwrap();
+
+        let main_entries = 9;
+        let exif_offset = 8 + ifd_table_len(main_entries);
+        let pixel_offset = exif_offset + ifd_table_len(2);
+        let entries = vec![
+            long_entry(tag::IMAGE_WIDTH, 1),
+            long_entry(tag::IMAGE_LENGTH, 1),
+            short_entry(tag::BITS_PER_SAMPLE, 8),
+            short_entry(tag::COMPRESSION, 1),
+            short_entry(tag::PHOTOMETRIC_INTERPRETATION, 1),
+            long_entry(tag::ROWS_PER_STRIP, 1),
+            long_entry(tag::STRIP_BYTE_COUNTS, 1),
+            long_entry(tag::STRIP_OFFSETS, pixel_offset as u32),
+            long_entry(tag::EXIF, exif_offset as u32),
+        ];
+        assert_eq!(entries.len(), main_entries);
+        let mut bytes = Vec::from(&b"II\x2a\x00\x08\x00\x00\x00"[..]);
+        write_test_ifd(&mut bytes, &entries, 8, 0);
+        assert_eq!(bytes.len(), exif_offset);
+        write_test_ifd(
+            &mut bytes,
+            &[short_entry(40962, 6), short_entry(40963, 5)],
+            exif_offset,
+            0,
+        );
+        bytes.push(0);
+        let vsi = dir.join("slide.vsi");
+        std::fs::write(&vsi, bytes).unwrap();
+
+        let mut reader = CellSensReader::new();
+        reader.set_id(&vsi).unwrap();
+        reader.set_series(0).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (6, 5));
+        let plane = reader.open_bytes(0).unwrap();
+        assert_eq!(plane.len(), 30);
+        // Row 1 of the stored 8x8 tile starts at byte 8.
+        assert_eq!(&plane[6..12], &[8, 9, 10, 11, 12, 13]);
+        reader.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(feature = "gpl")]

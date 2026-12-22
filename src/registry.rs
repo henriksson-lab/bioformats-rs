@@ -2842,7 +2842,7 @@ mod tests {
         };
 
         assert!(
-            matches!(err, BioFormatsError::UnsupportedFormat(ref message) if message.contains("missing MeasurementData.mlf")),
+            matches!(err, BioFormatsError::UnsupportedFormat(ref message) if message.contains("Missing MeasurementData.mlf")),
             "unexpected error: {err:?}"
         );
         let _ = std::fs::remove_file(path);
