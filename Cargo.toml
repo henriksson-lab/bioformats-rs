@@ -53,10 +53,10 @@ encoding_rs  = "0.8"
 cfb          = "0.14"
 byteorder    = "1"
 image        = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "tga", "webp", "pnm", "hdr", "exr", "dds", "ff"] }
-openjp2      = { package = "openjpeg2-pure-rs", version = "0.2.0" }
+openjp2      = { package = "openjpeg2-pure-rs", git = "https://github.com/henriksson-lab/openjpeg2-pure-rs", rev = "c936b5292f9bb59c35241cb0572a88ea8cdf3742" }
 serde         = { version = "1", features = ["derive"] }
 bincode       = "1"
-jpegxr = { package = "jpegxr-pure-rs", version = "0.1", optional = true }
+jpegxr = { package = "jpegxr-pure-rs", git = "https://github.com/henriksson-lab/jpegxr-pure-rs", rev = "713dd9a5c57537a826268283affa02710b7b2802", optional = true }
 openslide-pure-rs = { git = "https://github.com/henriksson-lab/openslide-pure-rs", optional = true }
 mdbtools      = { package = "mdbtools-pure-rs", version = "0.1" }
 bzip2 = "0.6"
