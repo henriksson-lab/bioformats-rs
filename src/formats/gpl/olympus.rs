@@ -1154,33 +1154,65 @@ fn find_companion_dir(oif_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn find_oif_for_entry(path: &Path) -> Option<PathBuf> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|e| e.to_ascii_lowercase());
-    if matches!(ext.as_deref(), Some("oif")) {
-        return path.exists().then(|| path.to_path_buf());
-    }
-    if matches!(ext.as_deref(), Some("oib") | Some("bmp")) {
-        return None;
-    }
+/// Java `FV1000Reader.findOIFFile`. Java's `FormatException`,
+/// `NullPointerException` and `IndexOutOfBoundsException` (all caught by
+/// `isThisType`) become `None`.
+pub(crate) fn find_oif_file(base_file: &Path) -> Option<PathBuf> {
+    let current = std::path::absolute(base_file).ok()?;
+    let parent = current.parent()?.to_string_lossy().into_owned();
+    let tmp = Path::new(&parent).parent()?.to_path_buf();
+    let parent = tmp.to_string_lossy().into_owned();
 
-    let dir = path.parent().unwrap_or_else(|| Path::new("."));
-    let mut prefix = path.file_stem()?.to_string_lossy().to_string();
-    loop {
-        for name in [format!("{prefix}.oif"), format!("{prefix}.OIF")] {
-            let candidate = dir.join(name);
-            if candidate.exists() && !candidate.is_dir() {
-                return Some(candidate);
+    let name = current.file_name()?.to_string_lossy().into_owned();
+    let mut base = name[..name.rfind('_')?].to_string();
+    if check_suffix(&name, "roi") || check_suffix(&name, "lut") {
+        if !tmp.join(format!("{base}.oif")).exists()
+            && !tmp.join(format!("{base}.OIF")).exists()
+            && base.contains('_')
+        {
+            // some metadata files have an extra underscore
+            base.truncate(base.rfind('_')?);
+        }
+    }
+    base.push_str(".oif");
+    let mut tmp_file = tmp.join(&base);
+    let mut oif_file = tmp_file.to_string_lossy().into_owned();
+
+    if !tmp_file.exists() {
+        oif_file = format!("{}.OIF", &oif_file[..oif_file.rfind('.')?]);
+        tmp_file = PathBuf::from(&oif_file);
+        if !tmp_file.exists() {
+            let mut base = current.parent()?.to_string_lossy().into_owned();
+            base.truncate(base.rfind('.')?);
+            base.truncate(base.rfind('.')?);
+            tmp_file = std::path::absolute(format!("{base}.oif")).ok()?;
+            oif_file = tmp_file.to_string_lossy().into_owned();
+
+            if !tmp_file.exists() {
+                tmp_file = tmp_file
+                    .parent()?
+                    .join(tmp_file.file_name()?.to_string_lossy().to_uppercase());
+                oif_file = tmp_file.to_string_lossy().into_owned();
+
+                if !tmp_file.exists() {
+                    // check in parent directory
+                    let parent = parent.strip_suffix(std::path::MAIN_SEPARATOR).unwrap_or(&parent);
+                    let dir = &parent[parent.rfind(std::path::MAIN_SEPARATOR)?..];
+                    let dir = &dir[..dir.rfind('.')?];
+                    // new Location(tmp, dir): File(parent, "/name") resolves
+                    // under parent, unlike Path::join with a rooted child.
+                    oif_file = Path::new(parent)
+                        .join(dir.trim_start_matches(std::path::MAIN_SEPARATOR))
+                        .to_string_lossy()
+                        .into_owned();
+                    if !Path::new(&oif_file).exists() {
+                        return None;
+                    }
+                }
             }
         }
-        match prefix.rfind('_') {
-            Some(i) => prefix.truncate(i),
-            None => break,
-        }
     }
-    None
+    Some(PathBuf::from(oif_file))
 }
 
 /// Probe a TIFF held in memory: returns (pixel_type, little_endian, rgb, bits).
@@ -1288,8 +1320,12 @@ impl FormatReader for Fv1000Reader {
             .map(|e| e.to_ascii_lowercase());
         match ext.as_deref() {
             Some("oif") | Some("oib") => true,
-            Some("bmp") => false,
-            _ => find_oif_for_entry(path).is_some(),
+            _ => find_oif_file(path).is_some_and(|oif| {
+                oif.exists()
+                    && !oif.is_dir()
+                    && check_suffix(&oif.to_string_lossy(), "oif")
+                    && !check_suffix(&path.to_string_lossy(), "bmp")
+            }),
         }
     }
 
@@ -1317,7 +1353,7 @@ impl FormatReader for Fv1000Reader {
             Some("oib") => self.init_oib(path),
             Some("oif") => self.init_oif(path),
             _ => {
-                let oif = find_oif_for_entry(path).ok_or_else(|| {
+                let oif = find_oif_file(path).ok_or_else(|| {
                     BioFormatsError::Format(format!(
                         "OIF/OIB: could not find .oif file for {}",
                         path.display()
@@ -2472,12 +2508,18 @@ mod tests {
 
     #[test]
     fn fv1000_detection_accepts_related_entries_like_java() {
+        // FV1000Reader.findOIFFile looks for "<name up to last '_'>.oif" in
+        // the parent of the entry's directory.
         let root = temp_path("detectentry.oif");
-        let dir = root.parent().unwrap();
         let stem = root.file_stem().unwrap().to_string_lossy();
+        let dir = root.with_file_name(format!("{stem}_sub"));
+        std::fs::create_dir_all(&dir).unwrap();
         let tif = dir.join(format!("{stem}_C001.tif"));
         let pty = dir.join(format!("{stem}_C001.pty"));
         let bmp = dir.join(format!("{stem}_C001.bmp"));
+        // Java rejects an entry beside the .oif (grandparent lookup fails).
+        let beside = root.with_file_name(format!("{stem}_C001.tif"));
+        std::fs::write(&beside, []).unwrap();
         std::fs::write(&root, b"[FileInformation]\n").unwrap();
         std::fs::write(&tif, []).unwrap();
         std::fs::write(&pty, []).unwrap();
@@ -2488,21 +2530,45 @@ mod tests {
         assert!(reader.is_this_type_by_name(&tif));
         assert!(reader.is_this_type_by_name(&pty));
         assert!(!reader.is_this_type_by_name(&bmp));
+        assert!(!reader.is_this_type_by_name(&beside));
 
         let _ = std::fs::remove_file(root);
-        let _ = std::fs::remove_file(tif);
-        let _ = std::fs::remove_file(pty);
-        let _ = std::fs::remove_file(bmp);
+        let _ = std::fs::remove_file(beside);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fv1000_find_oif_file_strips_oif_files_directory_like_java() {
+        // "X.oif.files/s_C001Z001.tif": "s.oif" is absent, so Java strips two
+        // extensions from the directory name (testdata/oif layout).
+        let root = temp_path("Fig S5c-d CTRL.oif");
+        let companion = root.with_file_name(format!(
+            "{}.files",
+            root.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::create_dir_all(&companion).unwrap();
+        std::fs::write(&root, b"[FileInformation]\n").unwrap();
+        let tif = companion.join("s_C001Z001.tif");
+        std::fs::write(&tif, []).unwrap();
+        let no_underscore = companion.join("plane.tif");
+        std::fs::write(&no_underscore, []).unwrap();
+
+        assert_eq!(find_oif_file(&tif), Some(std::path::absolute(&root).unwrap()));
+        let reader = Fv1000Reader::new();
+        assert!(reader.is_this_type_by_name(&tif));
+        assert!(!reader.is_this_type_by_name(&no_underscore));
+
+        let _ = std::fs::remove_file(root);
+        let _ = std::fs::remove_dir_all(companion);
     }
 
     #[test]
     fn fv1000_set_id_accepts_related_entries_like_java() {
         let root = temp_path("relatedentry.oif");
-        let dir = root.parent().unwrap();
         let stem = root.file_stem().unwrap().to_string_lossy();
-        let related_tif = dir.join(format!("{stem}_C001.tif"));
         let companion = root.with_file_name(format!("{stem}.files"));
         std::fs::create_dir_all(&companion).unwrap();
+        let related_tif = companion.join(format!("{stem}_C001.tif"));
 
         let tiff = companion.join("plane0.tif");
         let mut tiff_meta = ImageMetadata::default();

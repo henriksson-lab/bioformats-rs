@@ -6090,6 +6090,9 @@ impl FeiTiffReader {
         // FEITiffReader.setExperimenterLastName(user, 0) updates the same one.
         if let Some(base_ome) = base_ome {
             ome.experimenters = base_ome.experimenters;
+            // MetadataTools.populatePixels: the remaining series keep their
+            // BaseTiffReader images.
+            ome.images.extend(base_ome.images.into_iter().skip(1));
         }
         if let Some(user) = &self.user_name {
             if ome.experimenters.is_empty() {
@@ -9534,7 +9537,15 @@ impl FluoviewReader {
         // MetadataTools.populatePixels for every series.
         let mut ome = self.inner.ome_metadata()?;
         let base = ome.images.first().cloned().unwrap_or_default();
-        let file_name = base.name.clone().unwrap_or_default();
+        // new Location(getCurrentFile()).getName()
+        let file_name = self
+            .inner
+            .current_file()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+            .or(base.name.clone())
+            .unwrap_or_default();
         ome.images = self
             .core
             .iter()

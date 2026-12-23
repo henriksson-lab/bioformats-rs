@@ -4668,6 +4668,8 @@ impl PqBinReader {
         let modulo_t = crate::common::metadata::ModuloAnnotation {
             parent_dimension: "T".to_string(),
             modulo_type: "lifetime".to_string(),
+            // PQBinReader: m.moduloT.typeDescription = "TCSPC".
+            type_description: Some("TCSPC".to_string()),
             start: 0.0,
             step,
             end: step * (size_t as f64 - 1.0),

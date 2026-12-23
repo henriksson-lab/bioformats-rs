@@ -3799,6 +3799,45 @@ fn olympus_prairie_leica_readers_require_initialization_for_series() {
 }
 
 #[test]
+fn olympus_oif_entry_tiff_inside_oif_files_opens_dataset_like_java() {
+    // Java ImageReader opens "X.oif.files/s_C001Z001.tif" with FV1000Reader:
+    // findOIFFile strips ".oif.files" from the directory to find "X.oif"
+    // (testdata/oif: Bio-Formats 9.0.0 reports 18 Z x 16 C, not one TIFF plane).
+    let root = tmp("oif_entry_dataset.oif");
+    let companion = root.with_file_name(format!(
+        "{}.files",
+        root.file_name().unwrap().to_string_lossy()
+    ));
+    std::fs::create_dir_all(&companion).unwrap();
+    let tiff = companion.join("s_C001Z001.tif");
+    let mut tiff_meta = ImageMetadata::default();
+    tiff_meta.size_x = 2;
+    tiff_meta.size_y = 2;
+    tiff_meta.pixel_type = PixelType::Uint8;
+    tiff_meta.bits_per_pixel = 8;
+    tiff_meta.image_count = 1;
+    ImageWriter::save(&tiff, &tiff_meta, &[vec![1, 2, 3, 4]]).unwrap();
+    std::fs::write(
+        companion.join("s_C001Z001.pty"),
+        "[File Info]\nDataName=s_C001Z001.tif\n[Axis 0 Parameters]\nNumber=1\n[Axis 1 Parameters]\nNumber=1\n[Axis 2 Parameters]\nNumber=2\n[Axis 3 Parameters]\nNumber=2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &root,
+        "[ProfileSaveInfo]\nIniFileName0=s_C001Z001.pty\n[Axis 0 Parameters Common]\nAxisCode=X\nMaxSize=2\n[Axis 1 Parameters Common]\nAxisCode=Y\nMaxSize=2\n[Axis 2 Parameters Common]\nAxisCode=C\nMaxSize=2\n[Axis 3 Parameters Common]\nAxisCode=Z\nMaxSize=2\n[Reference Image Parameter]\nImageDepth=1\nValidBitCounts=8\n",
+    )
+    .unwrap();
+
+    let mut reader = ImageReader::open(&tiff).unwrap();
+    assert_eq!(reader.metadata().image_count, 4);
+    assert_eq!((reader.metadata().size_c, reader.metadata().size_z), (2, 2));
+    assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);
+
+    let _ = std::fs::remove_file(&root);
+    let _ = std::fs::remove_dir_all(&companion);
+}
+
+#[test]
 fn olympus_oif_rejects_missing_planes_and_bad_pixel_depth() {
     let empty = tmp("empty_planes.oif");
     std::fs::write(&empty, "[FileInformation]\n").unwrap();
@@ -4409,6 +4448,9 @@ fn cellomics_dib_records_safe_header_and_filename_metadata() {
     // For well A03 (row 0, col 2) getWellName -> "A03" and field 0 -> "00",
     // so the faithful name is "Well A03, Field #00" (not the plate+well string).
     assert_eq!(ome.images[0].name.as_deref(), Some("Well A03, Field #00"));
+    // CellomicsReader: setPlateRow/ColumnNamingConvention(LETTER / NUMBER).
+    assert_eq!(ome.plates[0].row_naming_convention.as_deref(), Some("letter"));
+    assert_eq!(ome.plates[0].column_naming_convention.as_deref(), Some("number"));
     // Original metadata stays out of the OME store by default, as in Java.
     assert!(!ome.annotations.iter().any(|annotation| matches!(
         annotation,

@@ -6124,8 +6124,9 @@ mod operetta {
         plate.external_identifier = plate_info.plate_identifier.clone();
         plate.plate_acquisitions.push(plate_acq);
         store.plates.push(plate);
+        let experimenter_id = create_lsid("Experimenter", &[0]);
         store.experimenters.push(OmeExperimenter {
-            id: Some(create_lsid("Experimenter", &[0])),
+            id: Some(experimenter_id.clone()),
             last_name: plate_info.display_name.clone(),
             ..Default::default()
         });
@@ -6134,6 +6135,7 @@ mod operetta {
             let size_c = series[i].size_c as usize;
             let size_z = series[i].size_z;
             let image = &mut store.images[i];
+            image.experimenter_ref = Some(experimenter_id.clone());
             let mut first: Option<&Plane> = sp.first().and_then(|p| p.as_ref());
             for c in 0..size_c {
                 // try to get a non-null plane for this channel
@@ -8274,6 +8276,13 @@ mod scanr {
                 refs.sort_by_key(|(index, _)| *index);
                 plate_acq.well_sample_refs = refs.into_iter().map(|(_, id)| id).collect();
                 plate.plate_acquisitions.push(plate_acq);
+
+                // ScanrReader.java:733-737
+                let row = if well_rows > 26 { "Number" } else { "Letter" };
+                let col = if well_rows > 26 { "Letter" } else { "Number" };
+                // MetadataTools.getNamingConvention: the enum's lowercase value
+                plate.row_naming_convention = Some(row.to_lowercase());
+                plate.column_naming_convention = Some(col.to_lowercase());
             }
             asm.ome = Some(store);
         }
@@ -8928,6 +8937,9 @@ mod bd {
             id: Some(create_lsid("Plate", &[0])),
             rows: well_rows.max(0) as u32,
             columns: well_cols.max(0) as u32,
+            // MetadataTools.getNamingConvention("Letter") / ("Number")
+            row_naming_convention: Some("letter".to_string()),
+            column_naming_convention: Some("number".to_string()),
             name: plate_name,
             description: Some(plate_description),
             ..Default::default()
@@ -10543,6 +10555,11 @@ mod tests {
         assert_eq!(ome.images[1].planes[0].delta_t, None);
         assert_eq!(ome.images[1].planes[1].delta_t, Some(3.5));
         assert_eq!(ome.images[1].name.as_deref(), Some("Well B01, Field 1"));
+        // OperettaReader: setImageExperimenterRef(experimenterID, i) per series.
+        assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
+        for image in &ome.images {
+            assert_eq!(image.experimenter_ref.as_deref(), Some("Experimenter:0"));
+        }
 
         let plate = &ome.plates[0];
         assert_eq!(plate.external_identifier.as_deref(), Some("42"));
@@ -10698,6 +10715,9 @@ mod tests {
         assert_eq!(objective.manufacturer.as_deref(), Some("Olympus"));
         let plate = &ome.plates[0];
         assert_eq!((plate.rows, plate.columns), (8, 12));
+        // BDReader: getNamingConvention("Letter") / ("Number").
+        assert_eq!(plate.row_naming_convention.as_deref(), Some("letter"));
+        assert_eq!(plate.column_naming_convention.as_deref(), Some("number"));
         assert_eq!(plate.name.as_deref(), Some("Falcon"));
         assert_eq!(plate.description.as_deref(), Some("Falcon 96 well"));
         assert_eq!(
@@ -11081,6 +11101,9 @@ mod tests {
         assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
         assert_eq!(acquisition.maximum_field_count, Some(1));
         assert_eq!(acquisition.well_sample_refs, ["WellSample:0:0:0"]);
+        // ScanrReader.java:733-737: at most 26 rows -> letter rows, number columns.
+        assert_eq!(ome.plates[0].row_naming_convention.as_deref(), Some("letter"));
+        assert_eq!(ome.plates[0].column_naming_convention.as_deref(), Some("number"));
         assert!(
             matches!(md.get("Channel 0 ExposureTime"), Some(MetadataValue::Float(v)) if (*v - 1.5).abs() < 1e-9),
             "exposure time (s) not captured: {md:?}"

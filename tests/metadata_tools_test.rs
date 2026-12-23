@@ -28,6 +28,7 @@ fn populated_meta() -> ImageMetadata {
         modulo_z: Some(ModuloAnnotation {
             parent_dimension: "Z".into(),
             modulo_type: "phase".into(),
+            type_description: None,
             start: 0.0,
             step: 0.5,
             end: 1.0,

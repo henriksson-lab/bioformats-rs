@@ -2161,12 +2161,16 @@ impl FormatReader for ImaconReader {
             }
         }
         let first = &self.meta[0];
+        let experimenter = crate::common::ome_metadata::create_lsid("Experimenter", &[0]);
         ome.experimenters = vec![crate::common::ome_metadata::OmeExperimenter {
-            id: Some(crate::common::ome_metadata::create_lsid("Experimenter", &[0])),
+            id: Some(experimenter.clone()),
             first_name: Some(text(first, "ExperimenterFirstName").unwrap_or_default()),
             last_name: Some(text(first, "ExperimenterLastName").unwrap_or_default()),
             ..Default::default()
         }];
+        for i in 0..self.meta.len() {
+            ome.images[i].experimenter_ref = Some(experimenter.clone());
+        }
         Some(ome)
     }
 
@@ -3258,6 +3262,9 @@ impl FormatReader for PhotoshopTiffReader {
     /// Java `initFile`: image 0 is named "Merged", layer series by layer name.
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
         let mut ome = self.inner.ome_metadata()?;
+        // Java's store only has this reader's own series (merged + layers);
+        // the inner TIFF now describes every one of its IFD series.
+        ome.images.truncate(self.metas.len());
         for (i, meta) in self.metas.iter().enumerate().skip(1) {
             ome.populate_pixels(meta, i).ok()?;
         }
@@ -4976,6 +4983,12 @@ mod tests {
         );
         assert_eq!(ome.experimenters[0].first_name.as_deref(), Some("Ada"));
         assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Lovelace"));
+        // ImaconReader: store.setImageExperimenterRef(experimenter, i) for every series.
+        for image in &ome.images {
+            assert_eq!(image.experimenter_ref.as_deref(), Some("Experimenter:0"));
+        }
+        let xml = ome.to_ome_xml(reader.metadata());
+        assert_eq!(xml.matches(r#"<ExperimenterRef ID="Experimenter:0"/>"#).count(), 2);
         fs::remove_dir_all(root).unwrap();
     }
 

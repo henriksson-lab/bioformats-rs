@@ -2502,10 +2502,9 @@ mod overwrite_tests {
         });
         crate::ImageWriter::save_ome_tiff(&path, &meta, &ome, &[vec![1], vec![2]]).unwrap();
         let reader = crate::ImageReader::open(&path).unwrap();
-        assert_eq!(
-            reader.metadata().modulo_z.as_ref().unwrap().labels,
-            ["single"]
-        );
+        // OMEXMLServiceImpl.addModuloAlong skips a core modulo whose
+        // length() is 1, so the single-label moduloZ is not written.
+        assert!(reader.metadata().modulo_z.is_none());
         assert_eq!(
             reader.metadata().modulo_t.as_ref().unwrap().labels,
             [" a & b ", "c"]

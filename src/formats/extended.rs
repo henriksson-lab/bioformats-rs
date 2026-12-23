@@ -1005,6 +1005,9 @@ impl VectraReader {
             meta.false_color = false;
             meta.is_little_endian = true;
             meta.dimension_order = DimensionOrder::XYCZT;
+            // VectraReader.initFile: ms.thumbnail = s != 0 || r > 0, i.e. every
+            // core index but the full-resolution image 0.
+            meta.thumbnail = core_index != 0;
             meta.resolution_count = if core_index == 0 {
                 pyramid_depth as u32
             } else {
@@ -1057,20 +1060,20 @@ impl VectraReader {
                     break;
                 }
                 let channel_metadata = self.inner.ifd(channel).and_then(qptiff_channel_metadata);
-                if let Some((Some(name), _, _, _)) = &channel_metadata {
+                if let Some((Some(name), _, _, _, _)) = &channel_metadata {
                     meta.series_metadata.insert(
                         format!("channel.{channel}.name"),
                         MetadataValue::String(name.clone()),
                     );
                 }
-                if let Some((_, _, Some(color), _)) = &channel_metadata {
+                if let Some((_, _, Some(color), _, _)) = &channel_metadata {
                     meta.series_metadata.insert(
                         format!("channel.{channel}.color"),
                         MetadataValue::Int(i64::from(*color)),
                     );
                 }
                 // store.setPlaneExposureTime(exposure, 0, c): image 0 only.
-                if let Some((_, Some(exposure), _, _)) = channel_metadata.filter(|_| core_index == 0)
+                if let Some((_, Some(exposure), _, _, _)) = channel_metadata.filter(|_| core_index == 0)
                 {
                     meta.series_metadata.insert(
                         format!("channel.{channel}.exposure_time"),
@@ -1125,6 +1128,11 @@ impl VectraReader {
     fn refresh_metadata(&mut self) {
         let mut meta = self.inner.metadata().clone();
         qptiff_enrich_metadata(&self.inner, &mut meta, &self.current_ifd_indices());
+        // VectraReader.initFile: ms.thumbnail = s != 0 || r > 0 (unflattened
+        // sub-resolutions of series 0 are thumbnails too).
+        if self.inner.resolution() > 0 {
+            meta.thumbnail = true;
+        }
         self.meta = Some(meta);
     }
 }
@@ -1173,7 +1181,13 @@ fn qptiff_xml_text(xml: &str, tag: &str) -> Option<String> {
 #[allow(clippy::type_complexity)]
 fn qptiff_channel_metadata(
     ifd: &crate::tiff::ifd::Ifd,
-) -> Option<(Option<String>, Option<f64>, Option<i32>, Option<String>)> {
+) -> Option<(
+    Option<String>,
+    Option<f64>,
+    Option<i32>,
+    Option<String>,
+    Option<String>,
+)> {
     use quick_xml::events::Event;
     // VectraReader.initMetadataStore walks only the direct children of the
     // description root (root.getChildNodes()); a <Name> nested inside
@@ -1182,7 +1196,8 @@ fn qptiff_channel_metadata(
     // <ExposureTime> child is the plane exposure in microseconds
     // (new Time(DataTools.parseDouble(value), UNITS.MICROSECOND)), <Color>
     // "r,g,b" the channel colour (new Color(r, g, b, 255)) and <Objective>
-    // the objective model (used for channel 0 only).
+    // the objective model (used for channel 0 only). <OperatorName> is the
+    // Experimenter UserName (last one wins).
     let xml = ifd
         .get(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
         .and_then(|value| value.as_str())?
@@ -1196,6 +1211,7 @@ fn qptiff_channel_metadata(
     let mut exposure: Option<f64> = None;
     let mut color: Option<i32> = None;
     let mut objective: Option<String> = None;
+    let mut operator: Option<String> = None;
     loop {
         match reader.read_event().ok()? {
             Event::Start(e) => {
@@ -1207,6 +1223,7 @@ fn qptiff_channel_metadata(
                         b"ExposureTime" => Some((2, String::new())),
                         b"Color" => Some((3, String::new())),
                         b"Objective" => Some((4, String::new())),
+                        b"OperatorName" => Some((5, String::new())),
                         _ => None,
                     };
                 }
@@ -1214,6 +1231,7 @@ fn qptiff_channel_metadata(
             Event::Empty(e) if depth == 1 => match e.local_name().as_ref() {
                 b"Name" => stored_channel_name = Some(String::new()),
                 b"Biomarker" => biomarker = Some(String::new()),
+                b"OperatorName" => operator = Some(String::new()),
                 _ => {}
             },
             Event::End(_) => {
@@ -1233,6 +1251,7 @@ fn qptiff_channel_metadata(
                                 color = Some(i32::from_be_bytes([r, g, b, 255]));
                             }
                         }
+                        Some((5, value)) => operator = Some(value),
                         Some((_, value)) => objective = Some(value),
                         None => {}
                     }
@@ -1261,7 +1280,7 @@ fn qptiff_channel_metadata(
     let name = biomarker
         .filter(|value| !value.is_empty())
         .or(stored_channel_name.filter(|value| !value.is_empty()));
-    Some((name, exposure, color, objective))
+    Some((name, exposure, color, objective, operator))
 }
 
 #[cfg(feature = "gpl")]
@@ -1306,7 +1325,8 @@ mod qptiff_tests {
         let descriptions: Vec<Vec<u8>> = [
             "<Root><Biomarker>C0</Biomarker><ExposureTime>1592</ExposureTime>\
              <Color>0,0,255</Color><Objective>20x</Objective></Root>",
-            "<Root><Biomarker>C1</Biomarker><ExposureTime>0</ExposureTime></Root>",
+            "<Root><Biomarker>C1</Biomarker><ExposureTime>0</ExposureTime>\
+             <OperatorName>operator1</OperatorName></Root>",
         ]
             .into_iter()
             .map(|s| {
@@ -1543,6 +1563,42 @@ mod qptiff_tests {
         assert_eq!(reader.open_bytes(1).unwrap(), vec![50]);
         reader.set_series(2).unwrap();
         assert_eq!(reader.open_bytes(0).unwrap(), vec![30]);
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// VectraReader.initFile: ms.thumbnail = s != 0 || r > 0;
+    /// initMetadataStore: <OperatorName> -> Experimenter:0 UserName and
+    /// image 0's ExperimenterRef.
+    #[test]
+    fn qptiff_thumbnail_flags_and_operator_experimenter_like_java() {
+        let path = temp_path("thumbnail", "qptiff");
+        write_qptiff_two_channel_pyramid(&path);
+
+        let mut reader = VectraReader::new();
+        reader.set_id(&path).unwrap();
+        let flags: Vec<bool> = (0..reader.series_count())
+            .map(|s| {
+                reader.set_series(s).unwrap();
+                reader.is_thumbnail_series()
+            })
+            .collect();
+        assert_eq!(flags, [false, true, true]);
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.experimenters.len(), 1);
+        assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
+        assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("operator1"));
+        let refs: Vec<_> = ome.images.iter().map(|i| i.experimenter_ref.clone()).collect();
+        assert_eq!(refs, [Some("Experimenter:0".to_string()), None, None]);
+
+        let mut nested = VectraReader::new();
+        nested.set_flattened_resolutions(false).unwrap();
+        nested.set_id(&path).unwrap();
+        assert!(!nested.is_thumbnail_series());
+        nested.set_resolution(1).unwrap();
+        assert!(nested.is_thumbnail_series());
+        nested.set_series(1).unwrap();
+        assert!(nested.is_thumbnail_series());
 
         let _ = std::fs::remove_file(path);
     }
@@ -2307,7 +2363,7 @@ impl FormatReader for VectraReader {
             .inner
             .ifd(0)
             .and_then(qptiff_channel_metadata)
-            .and_then(|(_, _, _, objective)| objective);
+            .and_then(|(_, _, _, objective, _)| objective);
         let nominal_magnification = objective_model
             .as_deref()
             .and_then(|v| v.to_lowercase().replace('x', "").trim().parse::<f64>().ok());
@@ -2325,6 +2381,31 @@ impl FormatReader for VectraReader {
             }],
             ..Default::default()
         });
+
+        // VectraReader.initMetadataStore: an <OperatorName> in any channel's
+        // description becomes Experimenter:0's UserName and image 0's
+        // ExperimenterRef (Java writes setImageExperimenterRef(experimenter, 0)).
+        let effective_size_c = self.inner.series_list().first().map_or(1, |s| {
+            if s.metadata.is_rgb {
+                1
+            } else {
+                s.metadata.size_c.max(1) as usize
+            }
+        });
+        let operator_name = (0..effective_size_c)
+            .filter_map(|c| self.inner.ifd(c).and_then(qptiff_channel_metadata))
+            .filter_map(|(_, _, _, _, operator)| operator)
+            .last();
+        if let Some(user_name) = operator_name {
+            ome.experimenters.push(crate::common::ome_metadata::OmeExperimenter {
+                id: Some(create_lsid("Experimenter", &[0])),
+                user_name: Some(user_name),
+                first_name: None,
+                last_name: None,
+                email: None,
+                institution: None,
+            });
+        }
 
         for (image_index, series) in self.inner.series_list().iter().enumerate() {
             let meta = &series.metadata;
@@ -2344,6 +2425,9 @@ impl FormatReader for VectraReader {
                 }
                 image.instrument_ref = Some(0);
                 image.objective_ref = Some(0);
+                if image_index == 0 && !ome.experimenters.is_empty() {
+                    image.experimenter_ref = Some(create_lsid("Experimenter", &[0]));
+                }
                 // BaseTiffReader.initMetadataStore (super): getImageCreationDate()
                 // formatted with DATE_FORMATS becomes image 0's AcquisitionDate.
                 if image_index == 0 {
@@ -3146,6 +3230,8 @@ impl ImspectorReader {
             m.modulo_t = Some(crate::common::metadata::ModuloAnnotation {
                 parent_dimension: "T".into(),
                 modulo_type: "lifetime".into(),
+                // ImspectorReader: m.moduloT.typeDescription = "TCSPC".
+                type_description: Some("TCSPC".into()),
                 start: 0.0,
                 step,
                 end: step * (original_t - 1) as f64,
@@ -9142,6 +9228,9 @@ impl FormatReader for CellomicsReader {
                             &meta.series_metadata,
                             "cellomics.plate.name",
                         ),
+                        // NamingConvention.LETTER / NamingConvention.NUMBER
+                        row_naming_convention: Some("letter".to_string()),
+                        column_naming_convention: Some("number".to_string()),
                         rows,
                         columns: cols,
                         wells,

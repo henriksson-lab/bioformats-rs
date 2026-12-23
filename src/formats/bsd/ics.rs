@@ -1165,6 +1165,8 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
                 modulo_c = Some(crate::common::metadata::ModuloAnnotation {
                     parent_dimension: "C".into(),
                     modulo_type: "lifetime".into(),
+                    // ICSReader: m.moduloC.typeDescription = "TCSPC" (with every moduloC).
+                    type_description: Some("TCSPC".into()),
                     start: 0.0,
                     step: 1.0,
                     end: bin_count.saturating_sub(1) as f64,
@@ -1179,6 +1181,8 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
                 modulo_c = Some(crate::common::metadata::ModuloAnnotation {
                     parent_dimension: "C".into(),
                     modulo_type: "lifetime".into(),
+                    // ICSReader: m.moduloC.typeDescription = "TCSPC".
+                    type_description: Some("TCSPC".into()),
                     start: 0.0,
                     step: 1.0,
                     end: bin_count.saturating_sub(1) as f64,

@@ -1566,6 +1566,7 @@ fn im3_insert_interpreted_metadata(
                     meta.modulo_c = Some(ModuloAnnotation {
                         parent_dimension: "C".into(),
                         modulo_type: "lambda".into(),
+                        type_description: None,
                         start,
                         step,
                         end,
@@ -6372,13 +6373,24 @@ fn ndpis_channel_info(path: &Path) -> NdpisChannelInfo {
         }
 
         if let Some(extra) = ifd.get_str(NDPI_TAG_METADATA) {
-            for line in extra.split("\r\n") {
+            // Java reads getIFDStringValue (raw "\r\n" lines, with the shading
+            // block's ";key=value" entries separated by lone '\r'); the Rust IFD
+            // stores the getIFDTextValue view where both became '\n'. Rejoin
+            // the following ';' entries to the shading line, as split("\r\n")
+            // sees it in Java.
+            let lines: Vec<&str> = extra.split('\n').collect();
+            for (i, line) in lines.iter().enumerate() {
                 if !line.trim().starts_with(";NDP Shading Data") {
                     continue;
                 }
+                let end = lines[i + 1..]
+                    .iter()
+                    .position(|l| !l.starts_with(';'))
+                    .map_or(lines.len(), |n| i + 1 + n);
+                let line = lines[i..end].join("\r");
                 for pair in line.split(';') {
                     let Some(eq) = pair.find('=') else { continue };
-                    let key = pair[..eq].trim();
+                    let key = &pair[..eq];
                     let value = pair[eq + 1..].trim();
                     if wavelength.is_none() && key.starts_with("Transmittance") && value != "-" {
                         if let Some(ch) = key.chars().last() {
@@ -6809,9 +6821,13 @@ impl FormatReader for NdpisReader {
         let mut ome = first.ome_metadata().unwrap_or_default();
         for (series, meta) in self.metas.iter().enumerate() {
             let _ = ome.populate_pixels(meta, series);
-            if self.pyramid_series.get(series).copied().unwrap_or(false) {
-                for channel in &mut ome.images[series].channels {
-                    channel.samples_per_pixel = 1;
+            // MetadataTools.populatePixels sets SamplesPerPixel from the merged
+            // core for every series (pyramid cores and the ChannelSeparator
+            // extras alike), overriding readers[0]'s RGB value.
+            let spp = if meta.is_rgb { meta.size_c.max(1) } else { 1 };
+            if let Some(image) = ome.images.get_mut(series) {
+                for channel in &mut image.channels {
+                    channel.samples_per_pixel = spp;
                 }
             }
         }
@@ -18778,6 +18794,9 @@ impl FormatReader for CellSensReader {
                 om.is_interleaved = false;
                 // CellSensReader.initFile: ms.falseColor = false (TIFF-backed series).
                 om.false_color = false;
+                // CellSensReader.java:1056: ms.thumbnail = s != 0 (core index;
+                // core 0 is always public series 0).
+                om.thumbnail = s != 0;
                 self.ets_meta = Some(om);
                 self.current = s;
                 Ok(())
@@ -21032,6 +21051,8 @@ impl SpcReader {
         m.modulo_t = Some(ModuloAnnotation {
             parent_dimension: "T".to_owned(),
             modulo_type: "lifetime".to_owned(),
+            // SPCReader: m.moduloT.typeDescription = "TCSPC".
+            type_description: Some("TCSPC".to_owned()),
             start: 0.0,
             step,
             end: step * (self.n_timebins - 1) as f64,
@@ -25687,7 +25708,13 @@ theUnknownAnnotation70ListSize: 0
     }
 
     #[cfg(feature = "gpl")]
-    fn write_rgb_ndpi_for_ndpis(path: &Path, channel_name: &str, wavelength: f64, pixels: &[u8]) {
+    fn write_rgb_ndpi_for_ndpis(
+        path: &Path,
+        channel_name: &str,
+        wavelength: f64,
+        pixels: &[u8],
+        metadata: Option<&str>,
+    ) {
         const NDPI_MARKER_TAG: u16 = 65426;
         let mut entries = vec![
             long_entry(tag::IMAGE_WIDTH, 2),
@@ -25703,6 +25730,9 @@ theUnknownAnnotation70ListSize: 0
             ascii_entry(NDPI_TAG_CHANNEL, channel_name),
             double_entry(NDPI_TAG_EMISSION_WAVELENGTH, wavelength),
         ];
+        if let Some(metadata) = metadata {
+            entries.push(ascii_entry(NDPI_TAG_METADATA, metadata));
+        }
         let strip_offset = 8 + ifd_table_len(entries.len() + 1) + ifd_extra_len(&entries);
         entries.push(long_entry(tag::STRIP_OFFSETS, strip_offset as u32));
 
@@ -25727,8 +25757,8 @@ theUnknownAnnotation70ListSize: 0
         let blue = dir.join("blue.ndpi");
         let green = dir.join("green.ndpi");
 
-        write_rgb_ndpi_for_ndpis(&blue, "blue channel", 450.0, &[10, 11, 20, 40, 50, 60]);
-        write_rgb_ndpi_for_ndpis(&green, "green channel", 520.0, &[11, 41, 21, 51, 31, 61]);
+        write_rgb_ndpi_for_ndpis(&blue, "blue channel", 450.0, &[10, 11, 20, 40, 50, 60], None);
+        write_rgb_ndpi_for_ndpis(&green, "green channel", 520.0, &[11, 41, 21, 51, 31, 61], None);
         std::fs::write(
             &index,
             "NoImages=2\r\nImage0=blue.ndpi\r\nImage1=green.ndpi\r\n",
@@ -25755,6 +25785,34 @@ theUnknownAnnotation70ListSize: 0
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// Java NDPISReader splits METADATA_TAG on "\r\n"; the ";NDP Shading
+    /// Data" line holds '\r'-separated ";key=value" pairs whose trimmed Name
+    /// overrides the TAG_CHANNEL name (test3.ndpis: "DAPI 2 (387)").
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn ndpis_shading_data_name_overrides_channel_tag_like_java() {
+        let dir = temp_flim2_path("ndpis-shading-dir");
+        std::fs::create_dir_all(&dir).unwrap();
+        let index = dir.join("case.ndpis");
+        let blue = dir.join("blue.ndpi");
+        write_rgb_ndpi_for_ndpis(
+            &blue,
+            "DAPI 2 (387) ",
+            455.0,
+            &[10, 11, 20, 40, 50, 60],
+            Some("calibration.version=249\r\n;NDP Shading Data\r;Version=0004\r;Name=DAPI 2 (387) \r;TransmittanceB=30%\r"),
+        );
+        std::fs::write(&index, "NoImages=1\r\nImage0=blue.ndpi\r\n").unwrap();
+
+        let mut reader = NdpisReader::new();
+        reader.set_id(&index).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI 2 (387)"));
+        assert_eq!(ome.images[0].channels[0].samples_per_pixel, 1);
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[cfg(feature = "gpl")]
     #[test]
     fn ndpis_failed_second_set_id_clears_previous_state() {
@@ -25764,7 +25822,7 @@ theUnknownAnnotation70ListSize: 0
         let bad_index = dir.join("bad.ndpis");
         let ndpi = dir.join("channel.ndpi");
 
-        write_rgb_ndpi_for_ndpis(&ndpi, "blue channel", 450.0, &[10, 11, 20, 40, 50, 60]);
+        write_rgb_ndpi_for_ndpis(&ndpi, "blue channel", 450.0, &[10, 11, 20, 40, 50, 60], None);
         std::fs::write(&good_index, "NoImages=1\r\nImage0=channel.ndpi\r\n").unwrap();
         std::fs::write(&bad_index, "NoImages=1\r\nImage0=missing.ndpi\r\n").unwrap();
 

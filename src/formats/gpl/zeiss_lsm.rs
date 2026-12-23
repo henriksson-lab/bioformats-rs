@@ -1504,6 +1504,7 @@ fn lsm_modulo(
     (count > 1).then(|| ModuloAnnotation {
         parent_dimension: parent_dimension.to_string(),
         modulo_type: modulo_type.to_string(),
+        type_description: None,
         start: 0.0,
         step: step as f64,
         end: (step.saturating_mul(count.saturating_sub(1))) as f64,

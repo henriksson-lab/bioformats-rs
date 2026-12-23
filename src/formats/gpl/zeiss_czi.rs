@@ -925,6 +925,7 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
         modulo_z = Some(ModuloAnnotation {
             parent_dimension: "Z".into(),
             modulo_type: "rotation".into(),
+            type_description: None,
             start: 0.0,
             step: z_count as f64,
             end,
@@ -941,6 +942,7 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
         modulo_c = Some(ModuloAnnotation {
             parent_dimension: "C".into(),
             modulo_type: "illumination".into(),
+            type_description: None,
             start: 0.0,
             step: c_count as f64,
             end,
@@ -957,6 +959,7 @@ fn build_dimensions(meta_xml: String, entries: Vec<DirEntry>) -> std::io::Result
         modulo_t = Some(ModuloAnnotation {
             parent_dimension: "T".into(),
             modulo_type: "phase".into(),
+            type_description: None,
             start: 0.0,
             step: t_count as f64,
             end,

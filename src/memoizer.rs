@@ -22,7 +22,7 @@ use crate::common::reader::FormatReader;
 
 // Bump the final byte when the cache schema or reader interpretation
 // changes. An unversioned memo may contain dimensions from older readers.
-const MEMO_HEADER: &[u8; 8] = b"BFMEMO\0\x04";
+const MEMO_HEADER: &[u8; 8] = b"BFMEMO\0\x05";
 
 fn encode_memo(cache: &impl Serialize) -> bincode::Result<Vec<u8>> {
     let mut bytes = MEMO_HEADER.to_vec();

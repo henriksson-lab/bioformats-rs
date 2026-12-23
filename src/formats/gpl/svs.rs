@@ -60,6 +60,9 @@ impl SvsReader {
         if self.flattened_resolutions {
             meta.resolution_count = 1;
         }
+        // SVSReader.initStandardMetadata: ms.thumbnail = s != 0 for every core
+        // index, so every resolution and extra image after the first is one.
+        meta.thumbnail = (logical_series, resolution) != (0, 0);
         self.current_public_series = series;
         self.current_public_metadata = Some(meta);
         Ok(())
@@ -1550,6 +1553,15 @@ mod pyramid_tiff_tests {
             })
             .collect();
         assert_eq!(sizes, vec![(8, 8), (4, 4), (1, 1)]);
+        // Java SVSReader: ms.thumbnail = s != 0 (CMU-1-Small-Region.svs: series
+        // 1 and 2 report isThumbnailSeries() == true in Bio-Formats 9.0.0).
+        let thumbs: Vec<bool> = (0..reader.series_count())
+            .map(|s| {
+                reader.set_series(s).unwrap();
+                reader.metadata().thumbnail
+            })
+            .collect();
+        assert_eq!(thumbs, vec![false, true, true]);
         reader.set_series(1).unwrap();
         assert_eq!(reader.open_bytes(0).unwrap(), vec![0x33; 16]);
 

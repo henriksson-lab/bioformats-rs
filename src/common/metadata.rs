@@ -41,6 +41,10 @@ pub struct ModuloAnnotation {
     pub parent_dimension: String,
     /// Type of sub-dimension: "lifetime", "lambda", "angle", "phase", "tile", or custom.
     pub modulo_type: String,
+    /// Java `Modulo.typeDescription` (null by default; readers such as SDT
+    /// set "TCSPC"). Written as the OME `TypeDescription` attribute.
+    #[serde(default)]
+    pub type_description: Option<String>,
     /// Start value of the sub-dimension range.
     pub start: f64,
     /// Step size between consecutive sub-dimension values.
@@ -51,6 +55,22 @@ pub struct ModuloAnnotation {
     pub unit: String,
     /// Optional labels for each sub-dimension position.
     pub labels: Vec<String>,
+}
+
+impl ModuloAnnotation {
+    /// Java `Modulo.length()`: the label count, else the start/step/end span
+    /// (never less than 1). An empty `labels` stands for Java's null array.
+    pub fn length(&self) -> usize {
+        if !self.labels.is_empty() {
+            return self.labels.len();
+        }
+        let len = (((self.end - self.start) / self.step).round_ties_even() as i32).wrapping_add(1);
+        if len < 1 {
+            1
+        } else {
+            len as usize
+        }
+    }
 }
 
 /// Dimension ordering of the image planes.

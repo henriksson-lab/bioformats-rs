@@ -463,6 +463,7 @@ fn parse_xrm(path: &Path, ole: &mut OleFile) -> Result<(ImageMetadata, BTreeMap<
         modulo_z: Some(crate::common::metadata::ModuloAnnotation {
             parent_dimension: "Z".into(),
             modulo_type: "rotation".into(),
+            type_description: None,
             start: 0.0,
             step: 1.0,
             end: image_count.saturating_sub(1) as f64,

@@ -508,6 +508,9 @@ fn external_nd2_zenodo_vpa002_opens_and_reads_first_plane() {
     assert_eq!(meta.size_c, 12, "wrong channel count for {}", path.display());
     assert_eq!(meta.size_z, 1, "wrong Z count for {}", path.display());
     assert_eq!(meta.size_t, 1, "wrong T count for {}", path.display());
+    // Java 9.0.0: Indexed = false. The only uiColor is white; the camera's
+    // plain "Color: 255" LV entry is not a channel colour.
+    assert!(!meta.is_indexed, "wrong indexed flag for {}", path.display());
     assert_eq!(
         meta.bits_per_pixel,
         8,
@@ -1953,4 +1956,75 @@ fn external_imaris_flattens_resolutions_like_java() {
     assert_eq!(ome.images.len(), 4);
     assert_eq!(ome.images[0].physical_size_x, Some(0.143));
     assert_eq!(ome.images[0].physical_size_z, Some(0.364));
+}
+
+// ── BY: plain multi-series TIFF OME (Bio-Formats 9.0.0 ImageInfo -omexml).
+
+#[test]
+fn external_plain_tiff_multi_series_ome_matches_java() {
+    let Some(path) = ome_images_file("TIFF/libtiff/dscf0013.tif") else {
+        return;
+    };
+    let reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.series_count(), 2);
+    let ome = reader.ome_metadata().unwrap();
+    let names: Vec<_> = ome.images.iter().map(|i| i.name.as_deref()).collect();
+    assert_eq!(names, [Some("dscf0013.tif #1"), Some("dscf0013.tif #2")]);
+    let first = &ome.images[0];
+    assert_eq!(first.acquisition_date.as_deref(), Some("2004-11-10T00:00:31"));
+    assert_eq!(first.physical_size_x, Some(352.77777777777777));
+    let second = &ome.images[1];
+    let pixels = second.pixels.as_ref().unwrap();
+    assert_eq!((pixels.size_x, pixels.size_y, pixels.size_c), (160, 120, 3));
+    assert!(second.acquisition_date.is_none() && second.physical_size_x.is_none());
+    // populatePixels(store, this, exif != null): a Plane for every series.
+    assert_eq!((first.planes.len(), second.planes.len()), (1, 1));
+}
+
+#[test]
+fn external_plain_tiff_4bit_and_1bit_pages_are_one_series_like_java() {
+    let Some(path) = ome_images_file("TIFF/libtiff/text.tif") else {
+        return;
+    };
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.series_count(), 1);
+    assert_eq!((reader.metadata().size_t, reader.metadata().image_count), (2, 2));
+    let ome = reader.ome_metadata().unwrap();
+    assert_eq!(ome.images.len(), 1);
+    assert_eq!(ome.images[0].name.as_deref(), Some("text.tif"));
+    // The uncompressed 1-bit page; Java 9.0.0 reads 542808 bytes.
+    assert_eq!(reader.open_bytes(1).unwrap().len(), 1512 * 359);
+}
+
+#[test]
+fn external_nd2_truncated_raw_chunk_reads_past_chunk_like_java() {
+    let Some(path) = ome_images_file("ND2/jonas/divisionByZero/290110.tranMgc005cr.nd2") else {
+        return;
+    };
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.metadata().image_count, 195);
+    // Each ImageDataSeq chunk holds 158504 bytes for a 162864-byte plane; Java
+    // 9.0.0 readPlane()s on past the chunk end. CRC32 of Java's planes:
+    assert_eq!(crc32_ieee(&reader.open_bytes(0).unwrap()), 0x4f46f089);
+    assert_eq!(crc32_ieee(&reader.open_bytes(194).unwrap()), 0x0f4ca1c4);
+}
+
+#[test]
+fn external_nd2_xml_channel_color_is_not_a_channel_color_like_java() {
+    for relative in [
+        "ND2/zenodo-10277961/MRAP1 KO DN_10X03.nd2",
+        "ND2/zenodo-12734440/HE_002.nd2",
+    ] {
+        let Some(path) = ome_images_file(relative) else {
+            continue;
+        };
+        let reader = ImageReader::open(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let channels = &ome.images[0].channels;
+        let names: Vec<_> = channels.iter().map(|c| c.name.as_deref()).collect();
+        assert_eq!(names, [Some("Blue"), Some("Green"), Some("Red")]);
+        // Java 9.0.0 sets no Channel Color: the camera "Color" entries are
+        // neither LV uiColor nor XML *ChannelColor.
+        assert!(channels.iter().all(|c| c.color.is_none()), "{relative}");
+    }
 }

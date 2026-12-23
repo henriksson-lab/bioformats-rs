@@ -2083,6 +2083,8 @@ impl FormatReader for SdtReader {
                 .then(|| ModuloAnnotation {
                     parent_dimension: "T".into(),
                     modulo_type: "lifetime".into(),
+                    // SDTReader: m.moduloT.typeDescription = "TCSPC".
+                    type_description: Some("TCSPC".into()),
                     start: 0.0,
                     step: modulo_step,
                     end: modulo_step * f64::from(series_t - 1),
@@ -4016,6 +4018,7 @@ fn liflim_metadata_for_layout(
         modulo_z: Some(ModuloAnnotation {
             parent_dimension: "Z".into(),
             modulo_type: "frequency".into(),
+            type_description: None,
             start: 0.0,
             step: layout.size_z as f64 / layout.frequencies.max(1) as f64,
             end: layout.size_z.saturating_sub(1) as f64,
@@ -4026,6 +4029,7 @@ fn liflim_metadata_for_layout(
         modulo_t: Some(ModuloAnnotation {
             parent_dimension: "T".into(),
             modulo_type: "phase".into(),
+            type_description: None,
             start: 0.0,
             step: layout.size_t as f64 / layout.phases.max(1) as f64,
             end: layout.size_t.saturating_sub(1) as f64,

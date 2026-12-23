@@ -942,54 +942,300 @@ fn joda_print(pattern: &str, millis: i64) -> Option<String> {
     Some(out)
 }
 
-/// Adapter for Java `new ome.xml.model.primitives.Timestamp(String)` (Joda
-/// `ISODateTimeFormat.dateTimeParser`, printed in UTC with milliseconds only
-/// when non-zero). Joda keeps millisecond precision, so longer fractions
-/// (Harmony writes 7 digits) are truncated before parsing. Java throws on an
-/// unparseable value; `None` here.
+/// Adapter for Java `new ome.xml.model.primitives.Timestamp(String)`:
+/// `Instant.parse(value, ISODateTimeFormat.dateTimeParser().withZone(UTC))`,
+/// printed by `toString` in UTC as `yyyy-MM-dd'T'HH:mm:ss`, with `.SSS` only
+/// when the milliseconds are non-zero. Java throws on an unparseable value
+/// (`Timestamp.valueOf` returns null); `None` here.
 pub fn java_timestamp(value: &str) -> Option<String> {
     let ms = java_timestamp_millis(value)?;
-    let format = if ms % 1000 != 0 {
-        ISO8601_FORMAT_MS
+    // Joda DateTimeFormat "yyyy-MM-dd'T'HH:mm:ss[.SSS]" in UTC (proleptic
+    // ISO chronology; "yyyy" pads to four digits after a minus sign).
+    let days = ms.div_euclid(86_400_000);
+    let millis_of_day = ms.rem_euclid(86_400_000);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let year = if year < 0 {
+        format!("-{:04}", -year)
     } else {
-        ISO8601_FORMAT
+        format!("{year:04}")
     };
-    Some(convert_date(ms, UNIX, format))
+    let mut out = format!(
+        "{year}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        millis_of_day / 3_600_000,
+        millis_of_day / 60_000 % 60,
+        millis_of_day / 1000 % 60
+    );
+    if ms % 1000 != 0 {
+        out.push_str(&format!(".{:03}", millis_of_day % 1000));
+    }
+    Some(out)
 }
 
-/// Java `new Timestamp(value).asInstant().getMillis()`; see `java_timestamp`.
+/// Java `new Timestamp(value).asInstant().getMillis()`: Joda
+/// `ISODateTimeFormat.dateTimeParser()` in UTC, which accepts
+///
+/// ```text
+/// datetime          = time | date-opt-time
+/// time              = 'T' time-element [offset]
+/// date-opt-time     = date-element ['T' [time-element] [offset]]
+/// date-element      = std-date-element | ord-date-element | week-date-element
+/// std-date-element  = yyyy ['-' MM ['-' dd]]
+/// ord-date-element  = yyyy ['-' DDD]
+/// week-date-element = xxxx '-W' ww ['-' e]
+/// time-element      = HH [minute-element] | [fraction]
+/// minute-element    = ':' mm [second-element] | [fraction]
+/// second-element    = ':' ss [fraction]
+/// fraction          = ('.' | ',') digit+            (at most 9 digits)
+/// offset            = 'Z' | (('+' | '-') HH [':' mm [':' ss [('.' | ',') SSS]]])
+/// ```
+///
+/// Literals match case-insensitively, years are signed with up to 9 digits,
+/// the other numeric fields take up to their width in digits, the longest
+/// date-element alternative wins (the first on a tie), and every field is
+/// range-checked against the proleptic ISO calendar.
 pub fn java_timestamp_millis(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let mut normalized = String::with_capacity(value.len());
-    let mut chars = value.char_indices().peekable();
-    while let Some((i, ch)) = chars.next() {
-        normalized.push(ch);
-        if ch == '.' && i > 10 {
-            let mut digits = 0;
-            while let Some(&(_, d)) = chars.peek() {
-                if !d.is_ascii_digit() {
-                    break;
+    let b = value.as_bytes();
+    // DateTimeFormatterBuilder number parsers: 1..=max digits, unsigned.
+    let number = |pos: usize, max: usize| -> Option<(i64, usize)> {
+        let n = b[pos.min(b.len())..]
+            .iter()
+            .take(max)
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        if n == 0 {
+            return None;
+        }
+        let v = value[pos..pos + n].parse().ok()?;
+        Some((v, pos + n))
+    };
+    let literal = |pos: usize, c: u8| b.get(pos).is_some_and(|x| x.eq_ignore_ascii_case(&c));
+    let is_leap = |y: i64| (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let days_from_civil = |y: i64, m: i64, d: i64| -> i64 {
+        let y = if m <= 2 { y - 1 } else { y };
+        let era = y.div_euclid(400);
+        let yoe = y.rem_euclid(400);
+        let mp = (m + 9) % 12;
+        let doy = (153 * mp + 2) / 5 + d - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    };
+    let days_in_month = |y: i64, m: i64| match m {
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap(y) => 29,
+        2 => 28,
+        _ => 31,
+    };
+    // appendYear(4, 9) / appendWeekyear(4, 9): signed.
+    let year = |pos: usize| -> Option<(i64, usize)> {
+        let (sign, start) = match b.get(pos) {
+            Some(b'-') => (-1, pos + 1),
+            Some(b'+') => (1, pos + 1),
+            _ => (1, pos),
+        };
+        number(start, 9).map(|(v, p)| (sign * v, p))
+    };
+    // fraction: up to 9 digits, worth `unit` milliseconds, truncated.
+    let fraction = |pos: usize, unit: i64| -> Option<(i64, usize)> {
+        if !(literal(pos, b'.') || literal(pos, b',')) {
+            return None;
+        }
+        let (digits, end) = number(pos + 1, 9)?;
+        let scale = 10i64.pow((end - pos - 1) as u32);
+        Some((digits * unit / scale, end))
+    };
+
+    let mut pos;
+    let mut days = 0i64;
+    let mut has_t = false;
+    if literal(0, b'T') {
+        has_t = true;
+        pos = 1;
+    } else {
+        let (y, after_year) = year(0)?;
+        // std-date-element
+        let mut std = (after_year, (1, 1));
+        if literal(after_year, b'-') {
+            if let Some((m, p)) = number(after_year + 1, 2) {
+                std = (p, (m, 1));
+                if literal(p, b'-') {
+                    if let Some((d, p)) = number(p + 1, 2) {
+                        std = (p, (m, d));
+                    }
                 }
-                if digits < 3 {
-                    normalized.push(d);
-                }
-                digits += 1;
-                chars.next();
-            }
-            for _ in digits..3 {
-                normalized.push('0');
             }
         }
+        let mut best_end = std.0;
+        let mut chosen = 0;
+        // ord-date-element
+        let ord = if literal(after_year, b'-') {
+            number(after_year + 1, 3)
+        } else {
+            None
+        };
+        if let Some((_, p)) = ord {
+            if p > best_end {
+                best_end = p;
+                chosen = 1;
+            }
+        }
+        // week-date-element
+        let mut week = None;
+        if literal(after_year, b'-') && literal(after_year + 1, b'W') {
+            if let Some((w, p)) = number(after_year + 2, 2) {
+                week = Some((w, 1, p));
+                if literal(p, b'-') {
+                    if let Some((e, p)) = number(p + 1, 1) {
+                        week = Some((w, e, p));
+                    }
+                }
+            }
+        }
+        if let Some((_, _, p)) = week {
+            if p > best_end {
+                best_end = p;
+                chosen = 2;
+            }
+        }
+        days = match chosen {
+            0 => {
+                let (m, d) = std.1;
+                if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
+                    return None;
+                }
+                days_from_civil(y, m, d)
+            }
+            1 => {
+                let (doy, _) = ord?;
+                if doy < 1 || doy > if is_leap(y) { 366 } else { 365 } {
+                    return None;
+                }
+                days_from_civil(y, 1, 1) + doy - 1
+            }
+            _ => {
+                let (w, e, _) = week?;
+                // ISO week 1 holds January 4th; weeks start on Monday.
+                let jan4 = days_from_civil(y, 1, 4);
+                let week1_monday = jan4 - (jan4 + 3).rem_euclid(7);
+                let jan1_dow = (days_from_civil(y, 1, 1) + 3).rem_euclid(7) + 1;
+                let weeks = if jan1_dow == 4 || (jan1_dow == 3 && is_leap(y)) {
+                    53
+                } else {
+                    52
+                };
+                if w < 1 || w > weeks || !(1..=7).contains(&e) {
+                    return None;
+                }
+                week1_monday + (w - 1) * 7 + (e - 1)
+            }
+        };
+        pos = best_end;
+        if literal(pos, b'T') {
+            has_t = true;
+            pos += 1;
+        }
     }
-    [
-        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-        "yyyy-MM-dd'T'HH:mm:ssZ",
-        "yyyy-MM-dd'T'HH:mm:ss.SSS",
-        "yyyy-MM-dd'T'HH:mm:ss",
-    ]
-    .iter()
-    .map(|format| get_time(&normalized, format, None))
-    .find(|&ms| ms != -1)
+
+    let mut millis_of_day = 0i64;
+    let mut offset = 0i64;
+    if has_t {
+        // time-element (optional after a date)
+        if let Some((h, p)) = number(pos, 2) {
+            if h > 23 {
+                return None;
+            }
+            millis_of_day = h * 3_600_000;
+            pos = p;
+            if literal(pos, b':') {
+                let (m, p) = number(pos + 1, 2)?;
+                if m > 59 {
+                    return None;
+                }
+                millis_of_day += m * 60_000;
+                pos = p;
+                if literal(pos, b':') {
+                    let (sec, p) = number(pos + 1, 2)?;
+                    if sec > 59 {
+                        return None;
+                    }
+                    millis_of_day += sec * 1000;
+                    pos = p;
+                    if let Some((f, p)) = fraction(pos, 1000) {
+                        millis_of_day += f;
+                        pos = p;
+                    }
+                } else if let Some((f, p)) = fraction(pos, 60_000) {
+                    millis_of_day += f;
+                    pos = p;
+                }
+            } else if let Some((f, p)) = fraction(pos, 3_600_000) {
+                millis_of_day += f;
+                pos = p;
+            }
+        }
+        // offset: appendTimeZoneOffset("Z", true, 2, 4)
+        if literal(pos, b'Z') {
+            pos += 1;
+        } else if let Some(sign) = match b.get(pos) {
+            Some(b'+') => Some(1),
+            Some(b'-') => Some(-1),
+            _ => None,
+        } {
+            let two = |p: usize| -> Option<i64> {
+                let s = value.get(p..p + 2)?;
+                s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse().ok())?
+            };
+            let h = two(pos + 1)?;
+            if h > 23 {
+                return None;
+            }
+            let mut off = h * 3_600_000;
+            pos += 3;
+            let separators = literal(pos, b':');
+            let sep = usize::from(separators);
+            let next = |p: usize| {
+                if separators {
+                    literal(p, b':') && two(p + 1).is_some()
+                } else {
+                    two(p).is_some()
+                }
+            };
+            if next(pos) {
+                let m = two(pos + sep)?;
+                if m > 59 {
+                    return None;
+                }
+                off += m * 60_000;
+                pos += sep + 2;
+                if next(pos) {
+                    let sec = two(pos + sep)?;
+                    if sec > 59 {
+                        return None;
+                    }
+                    off += sec * 1000;
+                    pos += sep + 2;
+                    if literal(pos, b'.') || literal(pos, b',') {
+                        if let Some((f, p)) = number(pos + 1, 3) {
+                            off += f * 10i64.pow((3 - (p - pos - 1)) as u32);
+                            pos = p;
+                        }
+                    }
+                }
+            }
+            offset = sign * off;
+        }
+    }
+    if pos != b.len() {
+        return None;
+    }
+    Some(days * 86_400_000 + millis_of_day - offset)
 }
 
 #[cfg(test)]
@@ -1281,5 +1527,67 @@ mod tests {
         // Java throws IllegalArgumentException.
         assert_eq!(java_timestamp("garbage"), None);
         assert_eq!(java_timestamp_millis("garbage"), None);
+
+        // Joda ISODateTimeFormat.dateTimeParser grammar, expected values from
+        // `Timestamp.valueOf(s)` / `asInstant().getMillis()` on bf9.jar.
+        #[rustfmt::skip]
+        let grammar: &[(&str, Option<(&str, i64)>)] = &[
+            ("2010", Some(("2010-01-01T00:00:00", 1262304000000))),
+            ("2010-01", Some(("2010-01-01T00:00:00", 1262304000000))),
+            ("2010-01-01", Some(("2010-01-01T00:00:00", 1262304000000))),
+            ("2010-1-1", Some(("2010-01-01T00:00:00", 1262304000000))),
+            ("2010-01-01T10", Some(("2010-01-01T10:00:00", 1262340000000))),
+            ("2010-01-01T10:00", Some(("2010-01-01T10:00:00", 1262340000000))),
+            ("2010-01-01T10:00:00.5", Some(("2010-01-01T10:00:00.500", 1262340000500))),
+            ("2010-01-01T10:00:00,25", Some(("2010-01-01T10:00:00.250", 1262340000250))),
+            ("2010-01-01T10:00:00.123456789", Some(("2010-01-01T10:00:00.123", 1262340000123))),
+            ("2010-01-01T10:00:00.1234567891234", None),
+            ("2010-01-01T10.5", Some(("2010-01-01T10:30:00", 1262341800000))),
+            ("2010-01-01T10:30.5", Some(("2010-01-01T10:30:30", 1262341830000))),
+            ("2010-01-01T", Some(("2010-01-01T00:00:00", 1262304000000))),
+            ("2010-01-01TZ", Some(("2010-01-01T00:00:00", 1262304000000))),
+            ("2010-01-01T+01:00", Some(("2009-12-31T23:00:00", 1262300400000))),
+            ("2010-01-01Z", None),
+            ("2010-01-01+01:00", None),
+            ("2010-01-01T10:00:00+0130", Some(("2010-01-01T08:30:00", 1262334600000))),
+            ("2010-01-01T10:00:00+01", Some(("2010-01-01T09:00:00", 1262336400000))),
+            ("2010-01-01T10:00:00-01:30:15", Some(("2010-01-01T11:30:15", 1262345415000))),
+            ("2010-01-01T10:00:00+01:30:15.5", Some(("2010-01-01T08:29:44.500", 1262334584500))),
+            ("2010-01-01T10:00:00z", Some(("2010-01-01T10:00:00", 1262340000000))),
+            ("2010-01-01t10:00:00", Some(("2010-01-01T10:00:00", 1262340000000))),
+            ("T10:00:00", Some(("1970-01-01T10:00:00", 36000000))),
+            ("T10:00Z", Some(("1970-01-01T10:00:00", 36000000))),
+            ("2010-032", Some(("2010-02-01T00:00:00", 1264982400000))),
+            ("2010-12", Some(("2010-12-01T00:00:00", 1291161600000))),
+            ("2010-123", Some(("2010-05-03T00:00:00", 1272844800000))),
+            ("2012-W53", None),
+            ("2015-W53-7", Some(("2016-01-03T00:00:00", 1451779200000))),
+            ("2010-366", None),
+            ("2012-366", Some(("2012-12-31T00:00:00", 1356912000000))),
+            ("2010-01-01T10:00:00+24:00", None),
+            ("2010-W05", Some(("2010-02-01T00:00:00", 1264982400000))),
+            ("2010-W05-3", Some(("2010-02-03T00:00:00", 1265155200000))),
+            ("2010-W05-3T10:00", Some(("2010-02-03T10:00:00", 1265191200000))),
+            ("12010-01-01T00:00:00", Some(("12010-01-01T00:00:00", 316831824000000))),
+            ("-0001-01-01T00:00:00", Some(("-0001-01-01T00:00:00", -62198755200000))),
+            ("+2010-01-01", Some(("2010-01-01T00:00:00", 1262304000000))),
+            ("2010-02-30", None),
+            ("2010-13-01", None),
+            ("2010-01-01T24:00:00", None),
+            ("2010-01-01T10:60", None),
+            ("10", Some(("0010-01-01T00:00:00", -61851600000000))),
+            ("201", Some(("0201-01-01T00:00:00", -55824249600000))),
+            ("20100101", Some(("20100101-01-01T00:00:00", 634235755276800000))),
+            ("2010-01-01T1:2:3", Some(("2010-01-01T01:02:03", 1262307723000))),
+            ("2010-01-01T10:00:00.5Z", Some(("2010-01-01T10:00:00.500", 1262340000500))),
+            ("2010-01-01 10:00", None),
+            (" 2010-01-01T10:00:00 ", None),
+            ("2010-01-01T10:00:00Zjunk", None),
+            ("", None),
+        ];
+        for &(input, expected) in grammar {
+            assert_eq!(java_timestamp(input).as_deref(), expected.map(|e| e.0), "{input:?}");
+            assert_eq!(java_timestamp_millis(input), expected.map(|e| e.1), "{input:?}");
+        }
     }
 }

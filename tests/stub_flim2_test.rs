@@ -468,3 +468,113 @@ fn oir_lambda_axis_modulo_and_laser_wavelengths_match_java() {
     assert_eq!(modulo.modulo_type, "spectra");
     assert_eq!((modulo.start, modulo.step, modulo.end), (420.0, 50.0, 620.0));
 }
+
+/// Oracle (Bio-Formats 9.0.0): CellSensReader.initFile sets
+/// `ms.thumbnail = s != 0` for the extra images stored as TIFF IFDs in the
+/// .vsi (Image_V4.1_BF.vsi series 27, metadataTest_01.vsi series 1); the ETS
+/// pyramid series stay non-thumbnail.
+#[cfg(feature = "gpl")]
+#[test]
+fn cellsens_embedded_tiff_series_are_thumbnails_like_java() {
+    use bioformats::formats::flim2::CellSensReader;
+    for (path, count) in [
+        ("/big/henriksson/ome_images/CellSens/evident/Image_V4.1_BF.vsi", 28usize),
+        ("/big/henriksson/ome_images/CellSens/zenodo-17590655/metadataTest_01.vsi", 2),
+    ] {
+        let path = Path::new(path);
+        if !path.exists() {
+            eprintln!("skipping: {} not present", path.display());
+            continue;
+        }
+        let mut reader = CellSensReader::new();
+        reader.set_id(path).unwrap();
+        assert_eq!(reader.series_count(), count);
+        for s in 0..count {
+            reader.set_series(s).unwrap();
+            assert_eq!(reader.is_thumbnail_series(), s == count - 1, "series {s}");
+        }
+    }
+}
+
+/// Oracle (Bio-Formats 9.0.0): VectraReader.initFile sets
+/// `ms.thumbnail = s != 0 || r > 0`; LuCa-7color_Scan1.qptiff series 1-8 and
+/// the HandEcompressed component TIFF series 1-2 are thumbnails.
+#[cfg(feature = "gpl")]
+#[test]
+fn vectra_non_primary_series_are_thumbnails_like_java() {
+    use bioformats::formats::extended::VectraReader;
+    for (path, count) in [
+        ("/big/henriksson/ome_images/Vectra-QPTIFF/perkinelmer/PKI_scans/LuCa-7color_Scan1.qptiff", 9usize),
+        ("/big/henriksson/ome_images/Vectra-QPTIFF/perkinelmer/PKI_fields/HandEcompressed_[11004,54205]_2x2component_data.tif", 3),
+    ] {
+        let path = Path::new(path);
+        if !path.exists() {
+            eprintln!("skipping: {} not present", path.display());
+            continue;
+        }
+        let mut reader = VectraReader::new();
+        reader.set_id(path).unwrap();
+        assert_eq!(reader.series_count(), count);
+        for s in 0..count {
+            reader.set_series(s).unwrap();
+            assert_eq!(reader.is_thumbnail_series(), s != 0, "series {s}");
+        }
+    }
+}
+
+/// Oracle (Bio-Formats 9.0.0) on manuel/test3.ndpis: channel 0 is named
+/// "DAPI 2 (387)" (trimmed) and every channel of every series reports
+/// SamplesPerPixel 1 (the extras come through ChannelSeparator).
+#[cfg(feature = "gpl")]
+#[test]
+fn ndpis_channel_names_and_samples_per_pixel_match_java() {
+    use bioformats::formats::flim2::NdpisReader;
+    let path = Path::new("/big/henriksson/ome_images/Hamamatsu-NDPI/manuel/test3.ndpis");
+    if !path.exists() {
+        eprintln!("skipping: {} not present", path.display());
+        return;
+    }
+    let mut reader = NdpisReader::new();
+    reader.set_id(path).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    assert_eq!(ome.images.len(), 6);
+    let names: Vec<Option<&str>> =
+        ome.images[0].channels.iter().map(|c| c.name.as_deref()).collect();
+    assert_eq!(
+        names,
+        vec![Some("DAPI 2 (387)"), Some("FITC 2 (485)"), Some("TRITC 2 (560)")]
+    );
+    let channel_counts: Vec<usize> = ome.images.iter().map(|i| i.channels.len()).collect();
+    assert_eq!(channel_counts, vec![3, 3, 3, 3, 3, 1]);
+    for (i, image) in ome.images.iter().enumerate() {
+        for (c, channel) in image.channels.iter().enumerate() {
+            assert_eq!(channel.samples_per_pixel, 1, "image {i} channel {c}");
+        }
+    }
+}
+
+/// Oracle (Bio-Formats 9.0.0): OIR channel colours from the LUT.
+/// etienne/venus stack.oir: Channel:0:0 Color -65281;
+/// 1202-interval_30sec_sequence_frame_z stack.oir: 16711935, -16776961.
+#[cfg(feature = "gpl")]
+#[test]
+fn oir_lut_channel_colors_match_java() {
+    for (path, colors) in [
+        ("/big/henriksson/ome_images/Olympus-OIR/etienne/venus stack.oir", vec![Some(-65281)]),
+        (
+            "/big/henriksson/ome_images/Olympus-OIR/imagesc-105684/1202-interval_30sec_sequence_frame_z stack.oir",
+            vec![Some(16711935), Some(-16776961)],
+        ),
+    ] {
+        let path = Path::new(path);
+        if !path.exists() {
+            eprintln!("skipping: {} not present", path.display());
+            continue;
+        }
+        let mut reader = OirReader::new();
+        reader.set_id(path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let got: Vec<Option<i32>> = ome.images[0].channels.iter().map(|c| c.color).collect();
+        assert_eq!(got, colors, "{}", path.display());
+    }
+}

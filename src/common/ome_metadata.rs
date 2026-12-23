@@ -1313,15 +1313,25 @@ impl OmeMetadata {
                 let _ = write!(xml, r#"<ROIRef ID="{}"/>"#, xml_escape(roi_id));
             }
 
-            if img.modulo_z.is_some() || img.modulo_c.is_some() || img.modulo_t.is_some() {
-                let _ = write!(xml, r#"<AnnotationRef ID="Annotation:Modulo:{i}"/>"#);
+            // OMEXMLServiceImpl.addModuloAlong/createModulo: one linked
+            // XMLAnnotation per ModuloAlong with length() > 1, in Z, C, T order.
+            for (dim, modulo) in [
+                ("Z", &img.modulo_z),
+                ("C", &img.modulo_c),
+                ("T", &img.modulo_t),
+            ] {
+                if modulo.as_ref().is_some_and(|m| m.length() > 1) {
+                    let _ = write!(xml, r#"<AnnotationRef ID="Annotation:Modulo:{i}:{dim}"/>"#);
+                }
             }
             xml.push_str("</Image>");
         }
 
         if !self.annotations.is_empty()
             || self.images.iter().any(|img| {
-                img.modulo_z.is_some() || img.modulo_c.is_some() || img.modulo_t.is_some()
+                [&img.modulo_z, &img.modulo_c, &img.modulo_t]
+                    .iter()
+                    .any(|m| m.as_ref().is_some_and(|m| m.length() > 1))
             })
         {
             xml.push_str("<StructuredAnnotations>");
@@ -1383,35 +1393,66 @@ impl OmeMetadata {
                 }
             }
             for (i, img) in self.images.iter().enumerate() {
-                if img.modulo_z.is_none() && img.modulo_c.is_none() && img.modulo_t.is_none() {
-                    continue;
-                }
-                let _ = write!(
-                    xml,
-                    r#"<XMLAnnotation ID="Annotation:Modulo:{i}" Namespace="openmicroscopy.org/omero/dimension/modulo"><Value><Modulo xmlns="http://www.openmicroscopy.org/Schemas/Additions/2011-09">"#
-                );
                 for (dim, modulo) in [
                     ("Z", &img.modulo_z),
                     ("C", &img.modulo_c),
                     ("T", &img.modulo_t),
                 ] {
-                    if let Some(m) = modulo {
+                    let Some(m) = modulo.as_ref().filter(|m| m.length() > 1) else {
+                        continue;
+                    };
+                    // ModuloAnnotation.makeModuloElement, serialised by
+                    // XMLTools.dumpXML: the DOM keeps attributes sorted by name.
+                    let mut modulo_type = m.modulo_type.to_lowercase();
+                    // Handle CZI files for the moment.
+                    if modulo_type == "rotation" {
+                        modulo_type = "angle".to_string();
+                    }
+                    let mut type_description = m.type_description.clone();
+                    if !matches!(
+                        modulo_type.as_str(),
+                        "angle" | "phase" | "tile" | "lifetime" | "lambda"
+                    ) {
+                        if type_description.is_none() {
+                            type_description = Some(modulo_type);
+                        }
+                        modulo_type = "other".to_string();
+                    }
+                    // setAttribute("TypeDescription", null) serialises as "".
+                    let type_description = type_description.unwrap_or_default();
+                    let _ = write!(
+                        xml,
+                        r#"<XMLAnnotation ID="Annotation:Modulo:{i}:{dim}" Namespace="openmicroscopy.org/omero/dimension/modulo"><Value><Modulo namespace="http://www.openmicroscopy.org/Schemas/Additions/2011-09"><ModuloAlong{dim}"#
+                    );
+                    if m.end > m.start {
                         let _ = write!(
                             xml,
-                            r#"<ModuloAlong{dim} Type="{}" Start="{}" Step="{}" End="{}" Unit="{}">"#,
-                            xml_escape(&m.modulo_type),
-                            m.start,
-                            m.step,
-                            m.end,
-                            xml_escape(&m.unit)
+                            r#" End="{}" Start="{}" Step="{}""#,
+                            java_double_to_string(m.end),
+                            java_double_to_string(m.start),
+                            java_double_to_string(m.step)
                         );
+                    }
+                    let _ = write!(
+                        xml,
+                        r#" Type="{}" TypeDescription="{}""#,
+                        xml_escape(&modulo_type),
+                        xml_escape(&type_description)
+                    );
+                    if !m.unit.is_empty() {
+                        let _ = write!(xml, r#" Unit="{}""#, xml_escape(&m.unit));
+                    }
+                    if m.labels.is_empty() {
+                        xml.push_str("/>");
+                    } else {
+                        xml.push('>');
                         for label in &m.labels {
                             let _ = write!(xml, "<Label>{}</Label>", xml_escape(label));
                         }
                         let _ = write!(xml, "</ModuloAlong{dim}>");
                     }
+                    xml.push_str("</Modulo></Value></XMLAnnotation>");
                 }
-                xml.push_str("</Modulo></Value></XMLAnnotation>");
             }
             xml.push_str("</StructuredAnnotations>");
         }
@@ -1449,6 +1490,34 @@ fn write_description_xml(xml: &mut String, description: &str) {
         xml.push_str("<Description>");
         xml.push_str(&xml_escape(description));
         xml.push_str("</Description>");
+    }
+}
+
+/// Adapter for Java `String.valueOf(double)` (`Double.toString`): plain
+/// notation with at least one fraction digit for 1e-3 <= |v| < 1e7,
+/// otherwise computerized scientific notation (`1.0E7`).
+fn java_double_to_string(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".into();
+    }
+    if value.is_infinite() {
+        return if value < 0.0 { "-Infinity" } else { "Infinity" }.into();
+    }
+    if value == 0.0 || (1e-3..1e7).contains(&value.abs()) {
+        let plain = value.to_string();
+        if plain.contains('.') {
+            plain
+        } else {
+            format!("{plain}.0")
+        }
+    } else {
+        let sci = format!("{value:e}");
+        let (mantissa, exponent) = sci.split_once('e').unwrap_or((&sci, "0"));
+        if mantissa.contains('.') {
+            format!("{mantissa}E{exponent}")
+        } else {
+            format!("{mantissa}.0E{exponent}")
+        }
     }
 }
 
@@ -1788,9 +1857,18 @@ impl OmeMetadata {
     /// Populate the OME image/channel/modulo fields supported by this crate.
     pub fn populate_pixels(&mut self, meta: &ImageMetadata, image_index: usize) -> Result<()> {
         let image = self.populate_pixel_layout(meta, image_index);
-        image.modulo_z = meta.modulo_z.clone();
-        image.modulo_c = meta.modulo_c.clone();
-        image.modulo_t = meta.modulo_t.clone();
+        // MetadataTools.populatePixels -> OMEXMLServiceImpl.addModuloAlong:
+        // a ModuloAlong already linked to the image (e.g. from an embedded
+        // OME-XML) is kept; a core modulo is added only when length() > 1.
+        for (target, source) in [
+            (&mut image.modulo_z, &meta.modulo_z),
+            (&mut image.modulo_c, &meta.modulo_c),
+            (&mut image.modulo_t, &meta.modulo_t),
+        ] {
+            if target.is_none() && source.as_ref().is_some_and(|m| m.length() > 1) {
+                *target = source.clone();
+            }
+        }
         Ok(())
     }
 
@@ -2053,9 +2131,13 @@ impl OmeMetadata {
             // Java upgrades older schemas through the ome-xml XSLT chain before
             // parsing: 2013-06 renamed AcquiredDate to AcquisitionDate, and the
             // 2003-FC..2008-09 CreationDate became AcquiredDate.
+            // Image.update: setAcquisitionDate(Timestamp.valueOf(text)); the
+            // Timestamp holds a UTC instant (offsets folded in) and valueOf
+            // returns null on an unparseable value.
             let acquisition_date = xml_inner_text(img_xml, "AcquisitionDate")
                 .or_else(|| xml_inner_text(img_xml, "AcquiredDate"))
-                .or_else(|| xml_inner_text(img_xml, "CreationDate"));
+                .or_else(|| xml_inner_text(img_xml, "CreationDate"))
+                .and_then(|v| crate::common::date_tools::java_timestamp(&v));
             let stage_label = all_tag_positions(img_xml, "StageLabel")
                 .into_iter()
                 .next()
@@ -2371,8 +2453,13 @@ impl OmeMetadata {
                                 id: xml_attr(tag, "ID"),
                                 name: xml_attr(tag, "Name"),
                                 description: xml_text_content(acq, "Description"),
-                                start_time: xml_attr(tag, "StartTime"),
-                                end_time: xml_attr(tag, "EndTime"),
+                                // PlateAcquisition.update: Timestamp.valueOf
+                                start_time: xml_attr(tag, "StartTime").and_then(|v| {
+                                    crate::common::date_tools::java_timestamp(&v)
+                                }),
+                                end_time: xml_attr(tag, "EndTime").and_then(|v| {
+                                    crate::common::date_tools::java_timestamp(&v)
+                                }),
                                 maximum_field_count: xml_attr(tag, "MaximumFieldCount")
                                     .and_then(|v| v.parse().ok()),
                                 well_sample_refs: all_tag_positions(acq, "WellSampleRef")
@@ -2610,8 +2697,7 @@ fn pad_channels_to_declared_size_c(channels: &mut Vec<OmeChannel>, pixels_tag: &
 /// directly contains it. Reads the Type/Start/Step/End/Unit attributes and any
 /// nested `<Label>` children, mirroring `OMEXMLServiceImpl.getModuloAlong`.
 ///
-/// Note: the upstream `TypeDescription` attribute is parsed by Java but the
-/// crate's `ModuloAnnotation` struct has no matching field, so it is ignored.
+/// `Type` and `TypeDescription` are kept apart (`m.type`, `m.typeDescription`).
 fn parse_modulo_element(scope_xml: &str, dim: &str) -> Option<crate::metadata::ModuloAnnotation> {
     if !scope_xml.contains("ModuloAlong") {
         return None;
@@ -2682,6 +2768,7 @@ fn parse_modulo_element(scope_xml: &str, dim: &str) -> Option<crate::metadata::M
     Some(crate::metadata::ModuloAnnotation {
         parent_dimension: dim.to_string(),
         modulo_type: attr("Type").unwrap_or_default(),
+        type_description: attr("TypeDescription"),
         start: attr("Start").and_then(|s| s.parse().ok()).unwrap_or(0.0),
         step: attr("Step").and_then(|s| s.parse().ok()).unwrap_or(1.0),
         end: attr("End").and_then(|s| s.parse().ok()).unwrap_or(0.0),
@@ -5248,6 +5335,7 @@ mod tests {
         ome.images[1].modulo_z = Some(crate::metadata::ModuloAnnotation {
             parent_dimension: "Z".into(),
             modulo_type: "angle".into(),
+            type_description: None,
             start: 0.0,
             step: 90.0,
             end: 90.0,
@@ -5414,6 +5502,101 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
             );
             eprintln!("{}", String::from_utf8_lossy(&validate.stdout));
         }
+    }
+
+    /// ome-xml `Image.update` / `PlateAcquisition.update` parse these with
+    /// `Timestamp.valueOf`, which keeps a UTC instant: bf9 ImageInfo prints
+    /// test-v4.obf's "2020-03-11T09:07:52+01:00" as "2020-03-11T08:07:52",
+    /// and an unparseable value is dropped (valueOf returns null).
+    #[test]
+    fn from_ome_xml_timestamps_are_utc_like_java_timestamp() {
+        let xml = r#"<OME><Plate ID="Plate:0"><PlateAcquisition ID="PlateAcquisition:0:0" StartTime="2017-08-08T01:51:39.113+02:00" EndTime="2017-08-08 02:00:00"/></Plate><Image ID="Image:0"><AcquisitionDate>2020-03-11T09:07:52+01:00</AcquisitionDate><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"/></Image><Image ID="Image:1"><AcquisitionDate>garbage</AcquisitionDate><Pixels ID="Pixels:1" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"/></Image></OME>"#;
+        let ome = OmeMetadata::from_ome_xml(xml);
+        assert_eq!(ome.images[0].acquisition_date.as_deref(), Some("2020-03-11T08:07:52"));
+        assert_eq!(ome.images[1].acquisition_date, None);
+        let acquisition = &ome.plates[0].plate_acquisitions[0];
+        assert_eq!(acquisition.start_time.as_deref(), Some("2017-08-07T23:51:39.113"));
+        assert_eq!(acquisition.end_time, None);
+        let out = ome.to_ome_xml(&ImageMetadata::default());
+        assert!(out.contains("<AcquisitionDate>2020-03-11T08:07:52</AcquisitionDate>"), "{out}");
+    }
+
+    /// `ModuloAnnotation.makeModuloElement` (dumped by `XMLTools.dumpXML`,
+    /// attributes sorted by name), as printed by bf9 for SDT
+    /// (`End="12505.339625152115" Start="0.0" Step="3.05…" Type="lifetime"
+    /// TypeDescription="TCSPC" Unit="ps"`) and a harness calling
+    /// `ModuloAnnotation.setModulo` on bf9.jar: only angle/phase/tile/
+    /// lifetime/lambda go into Type, anything else becomes Type="other" with
+    /// the lowercased type as TypeDescription ("Spectra" -> "spectra"),
+    /// "rotation" maps to angle, and TypeDescription is "" when null.
+    #[test]
+    fn modulo_xml_matches_java_modulo_annotation() {
+        let modulo = |dim: &str, modulo_type: &str, end: f64, unit: &str, labels: &[&str]| {
+            Some(crate::metadata::ModuloAnnotation {
+                parent_dimension: dim.into(),
+                modulo_type: modulo_type.into(),
+                type_description: None,
+                start: 0.0,
+                step: 1.0,
+                end,
+                unit: unit.into(),
+                labels: labels.iter().map(|s| s.to_string()).collect(),
+            })
+        };
+        let mut ome = OmeMetadata::default();
+        for i in 0..2 {
+            let meta = ImageMetadata {
+                size_x: 1,
+                size_y: 1,
+                size_z: 3,
+                size_c: 3,
+                size_t: 3,
+                image_count: 27,
+                ..Default::default()
+            };
+            ome.populate_pixels(&meta, i).unwrap();
+        }
+        ome.images[0].modulo_z = modulo("Z", "Rotation", 2.0, "", &[]);
+        ome.images[0].modulo_c = modulo("C", "Spectra", 2.0, "nm", &[]);
+        ome.images[0].modulo_t = modulo("T", "lambda", 0.0, "", &["a&b", "c"]);
+        // Modulo.length() == 1: addModuloAlong writes nothing.
+        ome.images[1].modulo_z = modulo("Z", "lifetime", 0.0, "ps", &[]);
+        ome.images[1].modulo_t = modulo("T", "Lifetime", 10000000.0, "ps", &[]);
+        // SDTReader: moduloT.typeDescription = "TCSPC" (kept verbatim, not
+        // lowercased); an explicit description also survives Type="other".
+        ome.images[1].modulo_t.as_mut().unwrap().type_description = Some("TCSPC".into());
+        ome.images[1].modulo_c = modulo("C", "Spectra", 2.0, "", &[]);
+        ome.images[1].modulo_c.as_mut().unwrap().type_description = Some("X".into());
+        let xml = ome.to_ome_xml(&ImageMetadata::default());
+        let ns = r#"<Modulo namespace="http://www.openmicroscopy.org/Schemas/Additions/2011-09">"#;
+        for expected in [
+            format!(r#"<AnnotationRef ID="Annotation:Modulo:0:Z"/><AnnotationRef ID="Annotation:Modulo:0:C"/><AnnotationRef ID="Annotation:Modulo:0:T"/></Image>"#),
+            format!(r#"<XMLAnnotation ID="Annotation:Modulo:0:Z" Namespace="openmicroscopy.org/omero/dimension/modulo"><Value>{ns}<ModuloAlongZ End="2.0" Start="0.0" Step="1.0" Type="angle" TypeDescription=""/></Modulo></Value></XMLAnnotation>"#),
+            format!(r#"{ns}<ModuloAlongC End="2.0" Start="0.0" Step="1.0" Type="other" TypeDescription="spectra" Unit="nm"/></Modulo>"#),
+            format!(r#"{ns}<ModuloAlongT Type="lambda" TypeDescription=""><Label>a&amp;b</Label><Label>c</Label></ModuloAlongT></Modulo>"#),
+            format!(r#"{ns}<ModuloAlongT End="1.0E7" Start="0.0" Step="1.0" Type="lifetime" TypeDescription="TCSPC" Unit="ps"/></Modulo>"#),
+            format!(r#"{ns}<ModuloAlongC End="2.0" Start="0.0" Step="1.0" Type="other" TypeDescription="X"/></Modulo>"#),
+        ] {
+            assert!(xml.contains(&expected), "missing {expected} in {xml}");
+        }
+        assert!(!xml.contains("Annotation:Modulo:1:Z"), "{xml}");
+        assert!(!xml.contains(r#"Type="spectra""#), "{xml}");
+
+        // OMEXMLServiceImpl.getModuloAlong reads Type and TypeDescription
+        // separately (bf9 harness: type=other desc=spectra; angle desc="").
+        let parsed = OmeMetadata::from_ome_xml(&xml);
+        let c = parsed.images[0].modulo_c.as_ref().unwrap();
+        assert_eq!((c.modulo_type.as_str(), c.start, c.step, c.end), ("other", 0.0, 1.0, 2.0));
+        assert_eq!(c.type_description.as_deref(), Some("spectra"));
+        assert_eq!(c.unit, "nm");
+        let z = parsed.images[0].modulo_z.as_ref().unwrap();
+        assert_eq!((z.modulo_type.as_str(), z.type_description.as_deref()), ("angle", Some("")));
+        let t = parsed.images[1].modulo_t.as_ref().unwrap();
+        assert_eq!(t.type_description.as_deref(), Some("TCSPC"));
+        assert_eq!(parsed.images[0].modulo_t.as_ref().unwrap().labels, ["a&b", "c"]);
+        assert!(parsed.images[1].modulo_z.is_none());
+        let rewritten = parsed.to_ome_xml(&ImageMetadata::default());
+        assert!(rewritten.contains(r#"Type="other" TypeDescription="spectra" Unit="nm""#), "{rewritten}");
     }
 
     #[test]

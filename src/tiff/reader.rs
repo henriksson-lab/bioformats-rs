@@ -390,6 +390,9 @@ pub struct TiffReader {
     /// its own keys (Java subclasses call `super.initStandardMetadata()`
     /// first).
     base_tiff_metadata: bool,
+    /// Java `BaseTiffReader.initMetadataStore` local `exif`: the first
+    /// `tiffParser.getExifIFDs()` entry when the first IFD has an EXIF tag.
+    exif: Option<Ifd>,
 }
 
 impl Default for TiffReader {
@@ -423,6 +426,7 @@ impl TiffReader {
             metadata_options: Default::default(),
             global_metadata: HashMap::new(),
             base_tiff_metadata: false,
+            exif: None,
         }
     }
 
@@ -499,6 +503,11 @@ impl TiffReader {
     /// `set_id`.
     pub fn set_thumbnail_ifds_hidden(&mut self, on: bool) {
         self.thumbnail_ifds_hidden = on;
+    }
+
+    /// Java `FormatReader.getCurrentFile()`: the file passed to `set_id`.
+    pub fn current_file(&self) -> Option<&Path> {
+        self.path.as_deref()
     }
 
     /// Access the series list for vendor-specific wrappers.
@@ -1933,7 +1942,30 @@ impl TiffReader {
         // images (NewSubfileType bit 0) are thumbnails/sub-resolutions, so they
         // must not be folded into a normal full-resolution series.
         let mut groups: Vec<Vec<(usize, &IfdInfo)>> = Vec::new();
-        for (idx, info) in &infos {
+        if thumbnail_ifds_hidden {
+            // Java MinimalTiffReader.initFile (canSeparateSeries): one series
+            // of all main IFDs, unless any IFD's width, length or pixel type
+            // differs from the first; then every IFD is its own series.
+            // Java IFD.getPixelType rounds 1-bit samples up to UINT8.
+            let java_pixel_type = |info: &IfdInfo| match info.pixel_type {
+                crate::common::pixel_type::PixelType::Bit => {
+                    crate::common::pixel_type::PixelType::Uint8
+                }
+                pixel_type => pixel_type,
+            };
+            let first = &infos[0].1;
+            let separate_series = infos.iter().any(|(_, info)| {
+                info.width != first.width
+                    || info.height != first.height
+                    || java_pixel_type(info) != java_pixel_type(first)
+            });
+            if separate_series {
+                groups = infos.iter().map(|(idx, info)| vec![(*idx, info)]).collect();
+            } else {
+                groups.push(infos.iter().map(|(idx, info)| (*idx, info)).collect());
+            }
+        }
+        for (idx, info) in infos.iter().filter(|_| !thumbnail_ifds_hidden) {
             if ifds
                 .get(*idx)
                 .and_then(|ifd| ifd.get_u32(tag::NEW_SUBFILE_TYPE))
@@ -6876,6 +6908,19 @@ impl crate::common::reader::FormatReader for TiffReader {
                 &mut global,
             );
             self.global_metadata = global;
+            // BaseTiffReader.initMetadataStore: `if (ifds.get(0)
+            // .containsKey(IFD.EXIF))`, exif = getExifIFDs().get(0).
+            self.exif = None;
+            if ifds.first().is_some_and(|ifd| ifd.entries.contains_key(&tag::EXIF)) {
+                let exif_offset = tf
+                    .ifds
+                    .iter()
+                    .map(|ifd| ifd.get_u64(tag::EXIF).unwrap_or(0))
+                    .find(|&offset| offset != 0);
+                if let Some(Ok((exif, _))) = exif_offset.map(|offset| tf.parser.read_ifd(offset)) {
+                    self.exif = Some(exif);
+                }
+            }
         }
         // Java TiffReader.initStandardMetadata: ImageJ saves stacks larger
         // than 4 GB as one IFD followed by all pixel data. Since we know
@@ -7058,6 +7103,7 @@ impl crate::common::reader::FormatReader for TiffReader {
         self.external_sub_ifds.clear();
         self.synthetic_jpeg2000_ifds.clear();
         self.global_metadata.clear();
+        self.exif = None;
         Ok(())
     }
 
@@ -7354,11 +7400,59 @@ impl crate::common::reader::FormatReader for TiffReader {
             self.project_ome_levels(&mut ome);
             return Some(ome);
         }
-        let meta = self.metadata();
-        if std::ptr::eq(meta, crate::common::reader::uninitialized_metadata()) {
-            return None;
-        }
+        // BaseTiffReader.initMetadataStore describes image 0 from `ifds.get(0)`
+        // whatever the current series is.
+        let meta = &self.series.first()?.metadata;
         let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        // MetadataTools.populatePixels(store, this, exif != null): every
+        // series, named after the current file plus " #n" when there are
+        // several, with Plane Z/C/T when the first IFD has EXIF data.
+        let series_count = self.public_series_count();
+        let file_name = self
+            .current_file()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .map(str::to_string)
+            .or_else(|| ome.images.first().and_then(|image| image.name.clone()));
+        for i in 0..series_count {
+            let (series, resolution) = self.public_series_to_core(i)?;
+            let level;
+            let meta = if resolution == 0 {
+                &self.series[series].metadata
+            } else {
+                level = self.metadata_at(series, resolution).ok()?;
+                &level
+            };
+            if i > 0 {
+                ome.populate_pixels(meta, i).ok()?;
+            }
+            if series_count > 1 {
+                if let Some(name) = &file_name {
+                    ome.images[i].name = Some(format!("{name} #{}", i + 1));
+                }
+            }
+            if self.exif.is_some() && ome.images[i].planes.is_empty() {
+                // FormatReader.getEffectiveSizeC()
+                let size_c = (meta.image_count / (meta.size_z * meta.size_t).max(1)).max(1);
+                ome.images[i].planes = (0..meta.image_count)
+                    .map(|q| {
+                        let (z, c, t) = crate::common::ome_metadata::zct_coords_from_order(
+                            meta.dimension_order,
+                            meta.size_z.max(1),
+                            size_c,
+                            meta.size_t.max(1),
+                            q,
+                        );
+                        crate::common::ome_metadata::OmePlane {
+                            the_z: z,
+                            the_c: c,
+                            the_t: t,
+                            ..Default::default()
+                        }
+                    })
+                    .collect();
+            }
+        }
         // BaseTiffReader.initMetadataStore: format the creation date to
         // ISO 8601 and store it as image 0's AcquisitionDate.
         let creation_date = self
@@ -7423,6 +7517,28 @@ impl crate::common::reader::FormatReader for TiffReader {
                 // FormatTools.getPhysicalSizeZ(zDepth): micrometres, null for 0
                 image.physical_size_z =
                     crate::common::ome_metadata::get_physical_size(*value, None).map(|(v, _)| v);
+            }
+        }
+        // BaseTiffReader.initMetadataStore: unless MINIMUM, an EXIF
+        // ExposureTime rational is every image 0 plane's exposure (seconds).
+        const EXPOSURE_TIME: u16 = 33434;
+        if let (Some(IfdValue::Rational(exposure)), Some(image)) = (
+            self.exif
+                .as_ref()
+                .filter(|_| self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal)
+                .and_then(|exif| exif.entries.get(&EXPOSURE_TIME)),
+            ome.images.get_mut(0),
+        ) {
+            if let Some(&(numerator, denominator)) = exposure.first() {
+                // TiffRational.doubleValue()
+                let exposure = if denominator == 0 {
+                    f64::MAX
+                } else {
+                    numerator as f64 / denominator as f64
+                };
+                for plane in image.planes.iter_mut().take(meta.image_count as usize) {
+                    plane.exposure_time = Some(exposure);
+                }
             }
         }
         Some(ome)
@@ -7636,18 +7752,41 @@ mod tests {
             } else {
                 reader.set_resolution(1).unwrap();
             }
-            let size = |r: &TiffReader| {
-                let ome = r.ome_metadata().unwrap();
-                (ome.images[0].physical_size_x, ome.images[0].physical_size_y)
+            // The current level's own calibration is scaled per axis.
+            let level = |r: &TiffReader| {
+                let meta = r.metadata();
+                let size = |key: &str| match meta.series_metadata.get(key) {
+                    Some(MetadataValue::Float(v)) => Some(*v),
+                    _ => None,
+                };
+                (size("PhysicalSizeX"), size("PhysicalSizeY"))
             };
-            assert_eq!(size(&reader), (Some(0.5), Some(0.75)));
+            assert_eq!(level(&reader), (Some(0.5), Some(0.75)));
+            // BaseTiffReader.initMetadataStore calibrates image 0 from the
+            // first IFD only, whichever series or resolution is current;
+            // populatePixels adds a bare Image for every other series.
+            let sizes = |r: &TiffReader| {
+                let ome = r.ome_metadata().unwrap();
+                ome.images
+                    .iter()
+                    .map(|i| (i.physical_size_x, i.physical_size_y))
+                    .collect::<Vec<_>>()
+            };
+            let expected = if flat {
+                vec![(Some(0.25), Some(0.5)), (None, None)]
+            } else {
+                vec![(Some(0.25), Some(0.5))]
+            };
+            assert_eq!(sizes(&reader), expected);
             reader.set_series(0).unwrap();
-            assert_eq!(size(&reader), (Some(0.25), Some(0.5)));
+            assert_eq!(level(&reader), (Some(0.25), Some(0.5)));
+            assert_eq!(sizes(&reader), expected);
             reader.flatten_resolutions_into_series().unwrap();
             assert!(reader.series[1].external_planes.is_empty());
             reader.set_series(1).unwrap();
             assert_eq!(reader.open_bytes(0).unwrap(), [2; 4]);
-            assert_eq!(size(&reader), (Some(0.5), Some(0.75)));
+            assert_eq!(level(&reader), (Some(0.5), Some(0.75)));
+            assert_eq!(sizes(&reader), [(Some(0.25), Some(0.5)), (None, None)]);
         }
     }
 
@@ -9105,6 +9244,100 @@ mod tests {
         data.extend_from_slice(&values);
         data.push(9);
         data
+    }
+
+    /// MinimalTiffReader.initFile: when any main IFD differs from the first
+    /// in width, length or pixel type, every IFD is its own series (not
+    /// runs of equal neighbours). MetadataTools.populatePixels then writes
+    /// one Image per series named "file #n"; BaseTiffReader.initMetadataStore
+    /// describes image 0 only. Java 9.0.0 on libtiff dscf0013.tif: Image:0
+    /// "dscf0013.tif #1" with date and physical sizes, Image:1 "#2" bare.
+    #[test]
+    fn plain_tiff_multi_series_ome_has_one_named_image_per_series() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.tif");
+        let page = |width: u32, description| TinyIfdSpec {
+            width,
+            height: 2,
+            bits_per_sample: 8,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description,
+            color_map: None,
+            pixels: vec![1; width as usize * 2],
+        };
+        fs::write(
+            &path,
+            synthetic_tiff_chain(&[
+                page(4, Some("first")),
+                page(4, Some("second")),
+                page(2, Some("third")),
+            ]),
+        )
+        .unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_thumbnail_ifds_hidden(true);
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 3);
+        // Image 0 is described from the first IFD whatever the series.
+        reader.set_series(2).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let names: Vec<_> = ome.images.iter().map(|i| i.name.as_deref()).collect();
+        assert_eq!(
+            names,
+            [Some("multi.tif #1"), Some("multi.tif #2"), Some("multi.tif #3")]
+        );
+        let sizes: Vec<_> = ome
+            .images
+            .iter()
+            .map(|i| i.pixels.as_ref().map(|p| (p.size_x, p.size_t)))
+            .collect();
+        assert_eq!(sizes, [Some((4, 1)), Some((4, 1)), Some((2, 1))]);
+        assert_eq!(ome.images[0].description.as_deref(), Some("first"));
+        assert!(ome.images[1..].iter().all(|i| i.description.is_none()
+            && i.acquisition_date.is_none()
+            && i.physical_size_x.is_none()
+            && i.channels.len() == 1
+            && i.planes.is_empty()));
+    }
+
+    /// Java IFD.getPixelType rounds 1-bit samples up to UINT8, so an 8-bit
+    /// and a 1-bit page of the same size stay one series (libtiff text.tif:
+    /// Java "Series count = 1", SizeT=2).
+    #[test]
+    fn plain_tiff_bilevel_page_joins_uint8_series_like_java() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.tif");
+        let page = |bits_per_sample, pixels| TinyIfdSpec {
+            width: 8,
+            height: 1,
+            bits_per_sample,
+            samples_per_pixel: 1,
+            photometric: 1,
+            new_subfile_type: None,
+            description: None,
+            color_map: None,
+            pixels,
+        };
+        fs::write(
+            &path,
+            synthetic_tiff_chain(&[page(8, vec![3; 8]), page(1, vec![0b1010_0000])]),
+        )
+        .unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_thumbnail_ifds_hidden(true);
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.metadata().size_t, 2);
+        assert_eq!(
+            reader.metadata().pixel_type,
+            crate::common::pixel_type::PixelType::Uint8
+        );
+        assert_eq!(reader.open_bytes(1).unwrap().len(), 8);
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 1);
+        assert_eq!(ome.images[0].name.as_deref(), Some("mixed.tif"));
     }
 
     /// BaseTiffReader.initMetadataStore: DateTime -> Image AcquisitionDate via

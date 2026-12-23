@@ -500,12 +500,11 @@ fn parse_leica_lut(in_: &mut RandomAccessInputStream, offset: usize) -> Result<V
     for _ in 0..n_channels as usize {
         in_.skip_bytes(4);
         in_.skip_bytes(1);
-        let description_len = in_.read_int()?.max(0) as usize * 2;
-        in_.skip_bytes(description_len as i64);
-        let filename_len = in_.read_int()?.max(0) as usize * 2;
-        in_.skip_bytes(filename_len as i64);
-        let lut_len = in_.read_int()?.max(0) as usize * 2;
-        let lut = get_string(in_, lut_len as i64)?;
+        // description, filename and LUT name: getString(false), i.e. the
+        // stored int is the byte length (no doubling).
+        read_leica_length_string(in_, false)?;
+        read_leica_length_string(in_, false)?;
+        let lut = read_leica_length_string(in_, false)?;
         colors.push(leica_lut_color(&lut));
         in_.skip_bytes(8);
     }
@@ -1216,8 +1215,7 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
                     MetadataValue::String(format!("{physical_str} {unit}")),
                 );
                 // physical origin (getString(true)): length-prefixed UTF-16.
-                let origin_len = in_.read_int()?.max(0) as usize * 2;
-                let origin = get_string(in_, origin_len as i64)?;
+                let origin = read_leica_length_string(in_, true)?;
                 meta_map.insert(
                     format!("{dim_prefix} physical origin"),
                     MetadataValue::String(origin),
@@ -1225,15 +1223,13 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
             }
 
             // Series name and description (getString(false)).
-            let name_len = in_.read_int()?.max(0) as usize * 2;
-            let series_name = get_string(in_, name_len as i64)?;
+            let series_name = read_leica_length_string(in_, false)?;
             meta_map.insert(
                 "Series name".into(),
                 MetadataValue::String(series_name.clone()),
             );
             insert_string_metadata(&mut meta_map, "image.name".into(), &series_name);
-            let descr_len = in_.read_int()?.max(0) as usize * 2;
-            let series_descr = get_string(in_, descr_len as i64)?;
+            let series_descr = read_leica_length_string(in_, false)?;
             meta_map.insert(
                 "Series description".into(),
                 MetadataValue::String(series_descr.clone()),
@@ -1923,6 +1919,12 @@ mod tests {
         push_utf16le_fixed_ascii(buf, text, text.len());
     }
 
+    /// Java `getString(false)` layout: int byte length, then that many bytes.
+    fn push_leica_byte_len_string(buf: &mut Vec<u8>, text: &str) {
+        push_i32(buf, text.len() as i32);
+        buf.extend_from_slice(text.as_bytes());
+    }
+
     fn push_leica_fixed_utf16_string(buf: &mut Vec<u8>, text: &str, chars: usize) {
         push_utf16le_fixed_ascii(buf, text, chars);
     }
@@ -2237,9 +2239,9 @@ mod tests {
         push_i32(&mut lut, 6815843);
         push_i32(&mut lut, 1);
         lut.push(0);
-        push_leica_len_string(&mut lut, "");
-        push_leica_len_string(&mut lut, "");
-        push_leica_len_string(&mut lut, "green");
+        push_leica_byte_len_string(&mut lut, "");
+        push_leica_byte_len_string(&mut lut, "");
+        push_leica_byte_len_string(&mut lut, "green");
         lut.extend_from_slice(&[0; 8]);
 
         let mut ifd = HeaderIfd::new();
@@ -2324,6 +2326,86 @@ mod tests {
         assert_eq!(reader.metadata().size_x, 2);
         assert_eq!(reader.metadata().size_y, 3);
         assert_eq!(reader.open_bytes(0).unwrap(), plane);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lei_lut_strings_use_java_byte_lengths() {
+        // LeicaReader.parseLUT reads description/filename/LUT name with
+        // getString(false): the stored int is a byte count, not doubled.
+        let mut lut = Vec::new();
+        push_i32(&mut lut, 2);
+        push_i32(&mut lut, 6815843);
+        for name in ["red", "green"] {
+            push_i32(&mut lut, 1);
+            lut.push(0);
+            push_leica_byte_len_string(&mut lut, "desc");
+            push_leica_byte_len_string(&mut lut, "file.lut");
+            push_leica_byte_len_string(&mut lut, name);
+            lut.extend_from_slice(&[0; 8]);
+        }
+        let colors = parse_leica_lut(&mut le_stream(&lut), 0).unwrap();
+        assert_eq!(colors, vec![Some(0xff0000ffu32 as i32), Some(0x00ff00ff)]);
+    }
+
+    #[test]
+    fn lei_series_name_and_description_use_java_byte_lengths() {
+        let dir = temp_dir("series_name");
+        let tiff = dir.join("plane0.tif");
+        let lei = dir.join("sample.lei");
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            pixel_type: PixelType::Uint8,
+            bits_per_pixel: 8,
+            image_count: 1,
+            ..Default::default()
+        };
+        ImageWriter::save(&tiff, &meta, &[vec![3, 4]]).unwrap();
+        let mut data = minimal_lei("plane0.tif", 2, 1);
+        let read = |d: &[u8], at: usize| i32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let (series_offset, images_offset) = (read(&data, 40), read(&data, 48));
+        let mut dim = Vec::new();
+        push_i32(&mut dim, 0); // version
+        push_i32(&mut dim, 1); // voxel type
+        push_i32(&mut dim, 1); // bytes per pixel
+        push_i32(&mut dim, 8); // resolution
+        push_i32(&mut dim, 0); // maximum voxel intensity (getString(true))
+        push_i32(&mut dim, 0); // minimum voxel intensity (getString(true))
+        push_i32(&mut dim, 0); // skipped string
+        push_i32(&mut dim, 0); // version number
+        push_i32(&mut dim, 2); // dimension count
+        for (id, size) in [(120, 2), (121, 1)] {
+            push_i32(&mut dim, id);
+            push_i32(&mut dim, size);
+            push_i32(&mut dim, 1); // distance
+            push_leica_len_string(&mut dim, "1 m"); // physical size (doubled)
+            push_leica_len_string(&mut dim, "0"); // physical origin (doubled)
+        }
+        push_leica_byte_len_string(&mut dim, "Series A");
+        push_leica_byte_len_string(&mut dim, "Leica description");
+        let header = data.len();
+        put_i32(&mut data, 12, header as i32);
+        data.resize(header + 4, 0);
+        for v in [SERIES, series_offset, IMAGES, images_offset, DIMDESCR] {
+            push_i32(&mut data, v);
+        }
+        let dim_slot = data.len();
+        push_i32(&mut data, 0);
+        push_i32(&mut data, 0);
+        push_i32(&mut data, 0);
+        let dim_offset = append_leica_block(&mut data, &dim);
+        put_i32(&mut data, dim_slot, dim_offset);
+        std::fs::write(&lei, data).unwrap();
+
+        let mut reader = LeicaReader::new();
+        reader.set_id(&lei).unwrap();
+        let series_meta = &reader.metadata().series_metadata;
+        assert_metadata_string(series_meta, "Series name", "Series A");
+        assert_metadata_string(series_meta, "Series description", "Leica description");
         let _ = std::fs::remove_dir_all(dir);
     }
 

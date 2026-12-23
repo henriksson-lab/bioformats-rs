@@ -1115,6 +1115,16 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
             let software = tiff_software_tag(path);
 
             let mut readers = Vec::new();
+            // Java readers.txt probes FV1000Reader before OMETiffReader and the
+            // other TIFF wrappers; its isThisType accepts any file whose
+            // findOIFFile resolves, e.g. a TIFF inside "<name>.oif.files/".
+            #[cfg(feature = "gpl")]
+            {
+                let fv1000 = crate::formats::gpl::olympus::Fv1000Reader::new();
+                if fv1000.is_this_type_by_name(path) {
+                    readers.push(boxed_reader(fv1000));
+                }
+            }
             let micromanager = crate::formats::bsd::micromanager::MicromanagerReader::new();
             if micromanager.is_this_type_by_name(path) {
                 readers.push(boxed_reader(micromanager));

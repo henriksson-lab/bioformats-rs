@@ -2443,15 +2443,23 @@ impl FormatReader for GatanDm2Reader {
         }
         ome.instruments = vec![instrument];
         if let Some(operator) = text("Operator") {
-            let mut names = operator.split_whitespace();
-            let first_name = names.next().map(str::to_owned);
-            let remaining = names.collect::<Vec<_>>().join(" ");
-            ome.experimenters = vec![OmeExperimenter {
-                id: Some(create_lsid("Experimenter", &[0])),
-                first_name,
-                last_name: (!remaining.is_empty()).then_some(remaining),
+            // String[] experimenterName = value.toString().split(" ");
+            // (String.split drops trailing empty strings.)
+            let mut experimenter_name: Vec<&str> = operator.split(' ').collect();
+            while experimenter_name.last() == Some(&"") {
+                experimenter_name.pop();
+            }
+            let mut experimenter = OmeExperimenter {
+                first_name: experimenter_name.first().map(|s| s.to_string()),
                 ..Default::default()
-            }];
+            };
+            if experimenter_name.len() > 1 {
+                experimenter.last_name = Some(experimenter_name[1].to_string());
+            }
+            let exp_id = create_lsid("Experimenter", &[0]);
+            experimenter.id = Some(exp_id.clone());
+            ome.experimenters = vec![experimenter];
+            ome.images[0].experimenter_ref = Some(exp_id);
         }
 
         Some(ome)
@@ -3370,6 +3378,11 @@ mod tests {
             ome.instruments[0].detectors[0].id
         );
         assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Doe"));
+        // GatanDM2Reader: store.setImageExperimenterRef(expID, 0)
+        assert_eq!(ome.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
+        let xml = ome.to_ome_xml(reader.metadata());
+        assert!(xml.contains(r#"<Experimenter ID="Experimenter:0""#), "{xml}");
+        assert!(xml.contains(r#"<ExperimenterRef ID="Experimenter:0"/>"#), "{xml}");
         reader.set_metadata_options(MetadataOptions {
             level: MetadataLevel::Minimal,
             ..Default::default()

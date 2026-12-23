@@ -566,7 +566,6 @@ struct Nd2XmlChannelMetadata {
     name: String,
     emission_wavelength: Option<f64>,
     excitation_wavelength: Option<f64>,
-    color: Option<i32>,
 }
 
 /// Parse the Nikon LV binary metadata tree starting at the root of a chunk.
@@ -687,7 +686,7 @@ fn parse_nd2_lv(data: &[u8], out: &mut Nd2LvValues) {
                 2 | 3 => {
                     // int32 / uint32. uiColor sets the pending channel color
                     // (Java: currentColor = (Integer) value).
-                    if name == "uiColor" || name == "Color" {
+                    if name == "uiColor" {
                         current_color = read_i32(data, p);
                     } else if let Some(value) = read_i32(data, p).filter(|&v| v > 0) {
                         match name.as_str() {
@@ -888,7 +887,7 @@ fn parse_nd2_lv(data: &[u8], out: &mut Nd2LvValues) {
         let name = String::from_utf16_lossy(&name_units)
             .trim_end_matches('\0')
             .to_string();
-        if (ty == 2 || ty == 3) && (name == "uiColor" || name == "Color") {
+        if (ty == 2 || ty == 3) && name == "uiColor" {
             current_color = read_i32(data, name_end).filter(|&value| value != 0);
         } else if ty == 8 && name == "sDescription" {
             if let Some(color) = current_color {
@@ -1543,9 +1542,6 @@ fn nd2_xml_metadata_channels(xml: &str) -> Vec<Nd2XmlChannelMetadata> {
                     .and_then(|value| value.parse::<f64>().ok())
                     .filter(|value| value.is_finite() && *value > 0.0),
                 excitation_wavelength: None,
-                color: xml_value(block, "Color")
-                    .and_then(|value| value.parse::<i32>().ok())
-                    .filter(|&value| value != 0),
             });
         }
         cursor = end;
@@ -1712,10 +1708,10 @@ fn nd2_apply_metadata_channels(xml: &str, out: &mut Nd2LvValues) {
             .map(|channel| channel.name.clone())
             .collect();
     }
+    // No channel colour here: Java pairs colours only with the LV "uiColor"
+    // (ND2Reader.iterateIn) and XML "*ChannelColor" (ND2Handler) entries; the
+    // per-channel XML "Color" element is never read.
     for channel in channels {
-        if let Some(color) = channel.color {
-            out.channel_colors.entry(channel.name).or_insert(color);
-        }
         if let Some(value) = channel.emission_wavelength {
             out.emission_wavelengths.push(value);
         }
@@ -1940,6 +1936,13 @@ struct Nd2Handler {
 
     camera_model: Option<String>,
 
+    /// Java `colors`: `*ChannelColor` element prefix → packed BGR colour.
+    colors: HashMap<String, i32>,
+    /// Java `dyes`: `*DyeName` element prefix → dye name.
+    dyes: HashMap<String, String>,
+    /// Java `realColors` (`getChannelColors()`), filled in `endDocument`.
+    real_colors: HashMap<String, i32>,
+
     populate_xy: bool,
     image_metadata_lv_exists: bool,
 }
@@ -2031,8 +2034,18 @@ impl Nd2Handler {
             // ROIs.
         } else if q_name == "dPinholeRadius" {
             self.pinhole_size = value.and_then(parse_double);
-        } else if q_name.ends_with("ChannelColor") || q_name.ends_with("DyeName") {
-            // channel colors and dye names: read from the binary LV tree.
+        } else if q_name.ends_with("ChannelColor") {
+            let name = &q_name[..q_name.find("Channel").unwrap_or(0)];
+            // Integer.parseInt; a NumberFormatException is caught and logged.
+            if let Some(color) = value.and_then(|v| v.parse::<i32>().ok()) {
+                self.colors.insert(name.to_string(), color);
+            }
+        } else if q_name.ends_with("DyeName") {
+            let channel_index = q_name.find("Channel").unwrap_or(0);
+            if let Some(value) = value {
+                self.dyes
+                    .insert(q_name[..channel_index].to_string(), value.to_string());
+            }
         } else if q_name == "uiSequenceCount" {
             // imageCount.
         } else {
@@ -2044,6 +2057,15 @@ impl Nd2Handler {
         }
 
         self.prev_runtype = runtype.map(str::to_string);
+    }
+
+    /// `ND2Handler.endDocument`: pair each `*ChannelColor` with its dye name.
+    /// The nXFields/nYFields size multiplication is applied in `set_id`.
+    fn end_document(&mut self) {
+        for (name, &color) in &self.colors {
+            let ch_name = self.dyes.get(name).unwrap_or(name);
+            self.real_colors.insert(ch_name.clone(), color);
+        }
     }
 
     /// `ND2Handler.parseKeyAndValue`. A Java `NumberFormatException` or
@@ -2305,7 +2327,13 @@ fn parse_xml(xml: &str, handler: &mut Nd2Handler) -> bool {
                 }
                 seen_decl = true;
             }
-            Event::Eof => return seen_root && depth == 0,
+            Event::Eof => {
+                let ok = seen_root && depth == 0;
+                if ok {
+                    handler.end_document();
+                }
+                return ok;
+            }
             _ => {}
         }
     }
@@ -4058,13 +4086,6 @@ impl Nd2Reader {
                     }
                 }
             }
-            for channel in best_channels {
-                if let Some(color) = channel.color {
-                    lv.channel_colors
-                        .entry(channel.name.clone())
-                        .or_insert(color);
-                }
-            }
         }
         let mut usable_plane_count = planes.len();
         if !is_rgb && size_c > 1 && usable_plane_count % size_c as usize == 1 {
@@ -4399,10 +4420,16 @@ impl Nd2Reader {
                 matches!(prefix, 0 | 7 | 8 | 4096).then_some((prefix, stride))
             })
         });
-        let layout = exact.or_else(|| encoding.starts_with("raw").then_some((offset, preferred)));
-        // A small region must respect exactly the same payload boundaries as a
-        // full plane. In particular a short chunk must never borrow bytes from
-        // the next ImageDataSeq block.
+        // Java seeks to `offsets[series][plane]` (chunk data + 8,
+        // ND2Reader.initFile `offset + p[0] + 8`) and readPlane()s a full plane
+        // from the stream without bounding it to the ImageDataSeq length
+        // (ND2Reader.openBytes). A truncated uncompressed chunk therefore reads
+        // on into the padding/next block header, e.g. 290110.tranMgc005cr.nd2.
+        // Only a chunk shorter than one plane takes this path; an oversized
+        // payload with an unrecognised prefix is still rejected below.
+        let layout = exact
+            .or_else(|| encoding.starts_with("raw").then_some((offset, preferred)))
+            .or_else(|| (total < expected).then_some((8, preferred)));
         if let Some((prefix, stride)) =
             layout.filter(|_| compressed.is_none() && !encoding.contains("chunk_table"))
         {
@@ -5074,6 +5101,16 @@ impl FormatReader for Nd2Reader {
         self.excitation_wavelengths = lv.excitation_wavelengths;
         self.exposure_time = lv.exposure_time;
         self.channel_colors = lv.channel_colors;
+        // ND2Reader.initFile:1172-1174: XML *ChannelColor entries replace the
+        // iterateIn uiColor map when the handler found any.
+        if let Some(real_colors) = self
+            .handler
+            .as_ref()
+            .map(|handler| &handler.real_colors)
+            .filter(|colors| !colors.is_empty())
+        {
+            self.channel_colors = real_colors.clone();
+        }
         self.text_channel_names = lv.text_channel_names;
         self.pos_x = lv.pos_x;
         self.pos_y = lv.pos_y;
@@ -7665,7 +7702,7 @@ mod tests {
     }
 
     #[test]
-    fn nd2_xml_metadata_channels_supply_color_camera_names() {
+    fn nd2_xml_metadata_channels_supply_names_but_not_xml_colors() {
         let xml = r#"<Metadata>
           <Channels>
             <Channel_0><Color value="16711680"/><Name value="Blue"/></Channel_0>
@@ -7677,9 +7714,10 @@ mod tests {
         parse_nd2_xml_metadata(xml, &mut lv);
 
         assert_eq!(lv.channel_names, vec!["Blue", "Green", "Red"]);
-        assert_eq!(lv.channel_colors.get("Blue"), Some(&16711680));
-        assert_eq!(lv.channel_colors.get("Green"), Some(&65280));
-        assert_eq!(lv.channel_colors.get("Red"), Some(&255));
+        // Java reads channel colours only from LV "uiColor" and XML
+        // "*ChannelColor"; the per-channel "Color" element is ignored
+        // (MRAP1 KO DN_10X03.nd2, HE_002.nd2 have no Channel Color in Java).
+        assert!(lv.channel_colors.is_empty());
     }
 
     #[test]
@@ -7763,6 +7801,42 @@ mod tests {
         assert_eq!(lv.channel_colors.get("DAPI"), Some(&0x0000FF));
         assert_eq!(lv.exposure_time, vec![0.025]);
         assert_eq!(lv.position_count, 1);
+    }
+
+    #[test]
+    fn nd2_handler_channel_color_pairs_with_dye_name_at_end_document() {
+        // ND2Handler.startElement stores *ChannelColor / *DyeName by element
+        // prefix; endDocument maps each colour to its dye name (or prefix).
+        let xml = r#"<ND2><Ch1ChannelColor value="255"/><Ch1ChannelDyeName value="DAPI"/><Ch2ChannelColor value="65280"/><Ch3ChannelColor value="bad"/></ND2>"#;
+        let mut handler = Nd2Handler::new(true);
+        assert!(parse_xml(xml, &mut handler));
+        assert_eq!(handler.real_colors.len(), 2);
+        assert_eq!(handler.real_colors.get("DAPI"), Some(&255));
+        assert_eq!(handler.real_colors.get("Ch2"), Some(&65280));
+    }
+
+    #[test]
+    fn nd2_binary_lv_plain_color_is_not_ui_color() {
+        // ND2Reader.iterateIn only pairs "uiColor" with the next sDescription;
+        // a plain "Color" entry (Nikon DS-Fi3 camera settings) is not a colour.
+        fn entry(ty: u8, name: &str, value: &[u8]) -> Vec<u8> {
+            let mut e = vec![ty, name.chars().count() as u8];
+            for u in name.encode_utf16() {
+                e.extend_from_slice(&u.to_le_bytes());
+            }
+            e.extend_from_slice(value);
+            e
+        }
+        let mut data = entry(3, "Color", &255u32.to_le_bytes());
+        let mut desc = Vec::new();
+        for u in "Red".encode_utf16().chain([0]) {
+            desc.extend_from_slice(&u.to_le_bytes());
+        }
+        data.extend_from_slice(&entry(8, "sDescription", &desc));
+        let mut lv = Nd2LvValues::default();
+        parse_nd2_lv(&data, &mut lv);
+        assert!(lv.channel_colors.is_empty());
+        assert!(lv.text_channel_names.is_empty());
     }
 
     #[test]
@@ -7914,12 +7988,14 @@ mod tests {
     }
 
     #[test]
-    fn nd2_short_raw_frame_never_reads_neighboring_chunk() {
+    fn nd2_short_raw_frame_reads_past_chunk_like_java() {
+        // Java seeks to chunk data + 8 and readPlane()s a full plane without
+        // bounding it to the chunk length (290110.tranMgc005cr.nd2).
         let path = temp_nd2_path("short.nd2");
         let mut reader = frame_reader(&path, b"ABCnext chunk", 4, 1, 1);
         reader.chunks[0].data_length = 3;
-        assert!(reader.open_bytes(0).is_err());
-        assert!(reader.open_bytes_region(0, 3, 0, 1, 1).is_err());
+        assert_eq!(reader.open_bytes(0).unwrap(), b"chun");
+        assert_eq!(reader.open_bytes_region(0, 3, 0, 1, 1).unwrap(), b"n");
         assert!(reader.set_id(&path.with_extension("missing")).is_err());
         assert!(reader.open_bytes(0).is_err());
         std::fs::remove_file(path).unwrap();
@@ -8387,4 +8463,5 @@ mod tests {
         reader.meta[0].is_indexed = false;
         assert!(reader.lookup_table(0).unwrap().is_none());
     }
+
 }

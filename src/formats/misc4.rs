@@ -7296,16 +7296,15 @@ impl ObfReader {
                     size_z = sizes[dimension].max(0) as u32;
                     is_flim = true;
                     modulo_z = Some(ModuloAnnotation {
-                        // Java sets moduloZ.typeDescription = label; our
-                        // ModuloAnnotation has no typeDescription, so the
-                        // label is preserved in `labels` instead.
                         parent_dimension: "Z".to_string(),
                         modulo_type: "lifetime".to_string(),
+                        // meta_data.moduloZ.typeDescription = label;
+                        type_description: Some(label.clone()),
                         start: 0.0,
                         step: 1.0,
                         end: (size_z as f64) - 1.0,
                         unit: String::new(),
-                        labels: vec![label.clone()],
+                        labels: Vec::new(),
                     });
                     image_count = size_z * logical_channels * size_t;
                 }
