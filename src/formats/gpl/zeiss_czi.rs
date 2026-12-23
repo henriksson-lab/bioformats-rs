@@ -3840,6 +3840,11 @@ impl FormatReader for ZeissCziReader {
                         name: Some(name.clone()),
                         instrument_ref: (!ome.instruments.is_empty()).then_some(0),
                         acquisition_date: acquired_date.clone(),
+                        // ZeissCZIReader.java:1385-1387
+                        experimenter_ref: Some(crate::common::ome_metadata::create_lsid(
+                            "Experimenter",
+                            &[0],
+                        )),
                         // translateScaling: an extra image (label/macro) is its
                         // own base resolution, so the unscaled size is stored.
                         physical_size_x: czi_physical_size(&self.meta_xml, "X"),
@@ -3864,6 +3869,9 @@ impl FormatReader for ZeissCziReader {
                         )
                     })
                 });
+                // ZeissCZIReader.java:1385-1387: setImageExperimenterRef(experimenterID, i)
+                image.experimenter_ref =
+                    Some(crate::common::ome_metadata::create_lsid("Experimenter", &[0]));
                 if let Some(settings) = objective_settings {
                     image.objective_settings_refractive_index =
                         child_value(settings, "RefractiveIndex").and_then(|v| v.parse().ok());
@@ -6355,6 +6363,7 @@ mod tests {
         czi_close(plane(1, 0).position_z, -3386.196);
         assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("Zeiss"));
         assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
+        assert_eq!(image.experimenter_ref.as_deref(), Some("Experimenter:0"));
         assert_eq!(image.acquisition_date.as_deref(), Some("2013-12-10T17:25:08.901"));
         assert_eq!(image.pixels.as_ref().unwrap().bits_per_pixel, 12);
     }

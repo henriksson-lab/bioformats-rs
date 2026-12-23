@@ -12,6 +12,7 @@ use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::common::region::crop_full_plane;
 
@@ -2757,84 +2758,6 @@ impl FormatReader for ZeissLmsReader {
 /// <http://bio3d.colorado.edu/imod/doc/binspec.html>.
 const IMOD_MAGIC_STRING: &[u8] = b"IMODV1.2";
 
-/// Minimal big-endian cursor over an in-memory IMOD model file.
-///
-/// Mirrors the subset of `loci.common.RandomAccessInputStream` used by the
-/// Java `IMODReader`: big-endian integers/floats, single-byte reads, and
-/// length-bounded string reads.
-struct ImodCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> ImodCursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        ImodCursor { data, pos: 0 }
-    }
-
-    fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    fn pos(&self) -> usize {
-        self.pos
-    }
-
-    fn seek(&mut self, p: usize) {
-        self.pos = p;
-    }
-
-    fn eof() -> BioFormatsError {
-        BioFormatsError::Format("IMOD model file is truncated".into())
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
-        let end = self.pos.checked_add(n).ok_or_else(Self::eof)?;
-        let s = self.data.get(self.pos..end).ok_or_else(Self::eof)?;
-        self.pos = end;
-        Ok(s)
-    }
-
-    /// Reads `n` bytes as a string, returning fewer bytes at EOF (matching the
-    /// behaviour of `RandomAccessInputStream.readString(int)`).
-    fn read_string(&mut self, n: usize) -> String {
-        let end = self.pos.saturating_add(n).min(self.data.len());
-        let s = &self.data[self.pos..end];
-        self.pos = end;
-        String::from_utf8_lossy(s).into_owned()
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        let b = *self.data.get(self.pos).ok_or_else(Self::eof)?;
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn read_i16(&mut self) -> Result<i16> {
-        let b = self.take(2)?;
-        Ok(i16::from_be_bytes([b[0], b[1]]))
-    }
-
-    fn read_i32(&mut self) -> Result<i32> {
-        let b = self.take(4)?;
-        Ok(i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_f32(&mut self) -> Result<f32> {
-        let b = self.take(4)?;
-        Ok(f32::from_be_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn skip(&mut self, n: usize) -> Result<()> {
-        let end = self.pos.checked_add(n).ok_or_else(Self::eof)?;
-        if end > self.data.len() {
-            return Err(Self::eof());
-        }
-        self.pos = end;
-        Ok(())
-    }
-}
-
 /// Reader for IMOD binary model files (`.mod`).
 ///
 /// Faithful port of Java Bio-Formats' `IMODReader`. It parses the IMOD binary
@@ -2861,57 +2784,58 @@ impl Default for ImodReader {
 
 /// Parses the IMOD model header and walks objects/contours/meshes, mirroring
 /// `IMODReader.initFile`. Returns the populated [`ImageMetadata`].
-fn parse_imod(data: &[u8]) -> Result<ImageMetadata> {
-    let mut c = ImodCursor::new(data);
+fn parse_imod(path: &Path) -> Result<ImageMetadata> {
+    // Java: in = new RandomAccessInputStream(id) (big-endian).
+    let mut c = RandomAccessInputStream::new(path)?;
 
-    let check = c.read_string(8);
+    let check = c.read_string(8)?;
     if check.as_bytes() != IMOD_MAGIC_STRING {
         return Err(BioFormatsError::Format(format!(
             "Invalid IMOD file ID: {check}"
         )));
     }
 
-    let filename = c.read_string(128);
-    let size_x = c.read_i32()?;
-    let size_y = c.read_i32()?;
-    let size_z = c.read_i32()?;
+    let filename = c.read_string(128)?;
+    let size_x = c.read_int()?;
+    let size_y = c.read_int()?;
+    let size_z = c.read_int()?;
 
-    let n_objects = c.read_i32()?;
+    let n_objects = c.read_int()?;
     if n_objects < 0 {
         return Err(BioFormatsError::Format(
             "IMOD model declares a negative object count".into(),
         ));
     }
 
-    let flags = c.read_i32()?;
-    let draw_mode = c.read_i32()?;
-    let mouse_mode = c.read_i32()?;
-    let black_level = c.read_i32()?;
-    let white_level = c.read_i32()?;
+    let flags = c.read_int()?;
+    let draw_mode = c.read_int()?;
+    let mouse_mode = c.read_int()?;
+    let black_level = c.read_int()?;
+    let white_level = c.read_int()?;
 
-    let x_offset = c.read_f32()?;
-    let y_offset = c.read_f32()?;
-    let z_offset = c.read_f32()?;
+    let x_offset = c.read_float()?;
+    let y_offset = c.read_float()?;
+    let z_offset = c.read_float()?;
 
-    let x_scale = c.read_f32()?;
-    let y_scale = c.read_f32()?;
-    let z_scale = c.read_f32()?;
+    let x_scale = c.read_float()?;
+    let y_scale = c.read_float()?;
+    let z_scale = c.read_float()?;
 
-    let _current_object = c.read_i32()?;
-    let _current_contour = c.read_i32()?;
-    let _current_point = c.read_i32()?;
+    let _current_object = c.read_int()?;
+    let _current_contour = c.read_int()?;
+    let _current_point = c.read_int()?;
 
-    let _res = c.read_i32()?;
-    let _thresh = c.read_i32()?;
+    let _res = c.read_int()?;
+    let _thresh = c.read_int()?;
 
-    let _pix_size = c.read_f32()?;
-    let pix_size_units = c.read_i32()?;
+    let _pix_size = c.read_float()?;
+    let pix_size_units = c.read_int()?;
 
-    let _checksum = c.read_i32()?;
+    let _checksum = c.read_int()?;
 
-    let alpha = c.read_f32()?;
-    let beta = c.read_f32()?;
-    let gamma = c.read_f32()?;
+    let alpha = c.read_float()?;
+    let beta = c.read_float()?;
+    let gamma = c.read_float()?;
 
     let mut series_metadata: HashMap<String, MetadataValue> = HashMap::new();
     let mut put_s = |k: &str, v: String| {
@@ -2944,54 +2868,54 @@ fn parse_imod(data: &[u8]) -> Result<ImageMetadata> {
 
     'objects: for _obj in 0..n_objects {
         // Skip any inter-object chunks (e.g. IMAT) until the next OBJT.
-        let mut objt = c.read_string(4);
-        while objt != "OBJT" && c.pos() < c.len() {
+        let mut objt = c.read_string(4)?;
+        while objt != "OBJT" && c.get_file_pointer() < c.length() {
             if objt == "IMAT" {
                 // ambient, diffuse, specular, shininess, fill r/g/b, sphere quality
                 for _ in 0..8 {
-                    c.read_u8()?;
+                    c.read()?;
                 }
-                c.skip(4)?;
-                c.read_u8()?; // black level
-                c.read_u8()?; // white level
-                c.skip(2)?;
+                c.skip_bytes(4);
+                c.read()?; // black level
+                c.read()?; // white level
+                c.skip_bytes(2);
             }
-            objt = c.read_string(4);
+            objt = c.read_string(4)?;
         }
 
         if objt != "OBJT" {
             break 'objects;
         }
 
-        let _obj_name = c.read_string(64);
-        c.skip(64)?; // unused
+        let _obj_name = c.read_string(64)?;
+        c.skip_bytes(64); // unused
 
-        let n_contours = c.read_i32()?;
-        let _obj_flags = c.read_i32()?;
-        let _axis = c.read_i32()?;
-        let _obj_draw_mode = c.read_i32()?;
+        let n_contours = c.read_int()?;
+        let _obj_flags = c.read_int()?;
+        let _axis = c.read_int()?;
+        let _obj_draw_mode = c.read_int()?;
 
-        let red = c.read_f32()?;
-        let green = c.read_f32()?;
-        let blue = c.read_f32()?;
+        let red = c.read_float()?;
+        let green = c.read_float()?;
+        let blue = c.read_float()?;
         colors.push([
             (red * 255.0) as i32 as u8,
             (green * 255.0) as i32 as u8,
             (blue * 255.0) as i32 as u8,
         ]);
 
-        let _pixel_radius = c.read_i32()?;
-        let _pixel_symbol = c.read_u8()?;
-        let _symbol_size = c.read_u8()?;
-        let _line_width_2d = c.read_u8()?;
-        let _line_width_3d = c.read_u8()?;
-        let _line_style = c.read_u8()?;
-        let _symbol_flags = c.read_u8()?;
-        let _symbol_padding = c.read_u8()?;
-        let _transparency = c.read_u8()?;
+        let _pixel_radius = c.read_int()?;
+        let _pixel_symbol = c.read()?;
+        let _symbol_size = c.read()?;
+        let _line_width_2d = c.read()?;
+        let _line_width_3d = c.read()?;
+        let _line_style = c.read()?;
+        let _symbol_flags = c.read()?;
+        let _symbol_padding = c.read()?;
+        let _transparency = c.read()?;
 
-        let n_meshes = c.read_i32()?;
-        let _n_surfaces = c.read_i32()?;
+        let n_meshes = c.read_int()?;
+        let _n_surfaces = c.read_int()?;
 
         if n_contours < 0 {
             return Err(BioFormatsError::Format(
@@ -3000,38 +2924,24 @@ fn parse_imod(data: &[u8]) -> Result<ImageMetadata> {
         }
 
         for _contour in 0..n_contours {
-            c.skip(4)?; // CONT
+            c.skip_bytes(4); // CONT
 
-            let mut n_points = c.read_i32()?;
-            let _contour_flags = c.read_i32()?;
-            let _time_index = c.read_i32()?;
-            let _surface = c.read_i32()?;
+            let mut n_points = c.read_int()?;
+            let _contour_flags = c.read_int()?;
+            let _time_index = c.read_int()?;
+            let _surface = c.read_int()?;
 
-            if (n_points as i64) > (c.len() as i64) || n_points < 0 {
-                // Resync: scan backwards for the next CONT marker, as Java does.
-                let mut guard = 0u32;
-                loop {
-                    let tag = c.read_string(4);
-                    if tag == "CONT" {
-                        break;
-                    }
-                    if c.pos() < 8 {
-                        return Err(BioFormatsError::Format(
-                            "IMOD contour resync ran past the start of the file".into(),
-                        ));
-                    }
-                    c.seek(c.pos() - 8);
-                    guard += 1;
-                    if guard > 1_000_000 {
-                        return Err(BioFormatsError::Format(
-                            "IMOD contour resync did not converge".into(),
-                        ));
-                    }
+            if n_points as i64 > c.length() || n_points < 0 {
+                // Java: while (!"CONT".equals(in.readString(4)))
+                //   in.seek(in.getFilePointer() - 8);
+                // (a seek before the start of the file fails).
+                while c.read_string(4)? != "CONT" {
+                    c.seek(c.get_file_pointer() - 8)?;
                 }
-                n_points = c.read_i32()?;
-                let _contour_flags = c.read_i32()?;
-                let _time_index = c.read_i32()?;
-                let _surface = c.read_i32()?;
+                n_points = c.read_int()?;
+                let _contour_flags = c.read_int()?;
+                let _time_index = c.read_int()?;
+                let _surface = c.read_int()?;
             }
 
             if n_points < 0 {
@@ -3039,35 +2949,22 @@ fn parse_imod(data: &[u8]) -> Result<ImageMetadata> {
                     "IMOD contour declares a negative point count".into(),
                 ));
             }
-            // Three big-endian floats (x, y, z) per point.
-            let bytes = (n_points as usize)
-                .checked_mul(12)
-                .ok_or_else(|| BioFormatsError::Format("IMOD contour size overflows".into()))?;
-            c.skip(bytes)?;
+            // points[obj][contour][p][i] = in.readFloat() (x, y, z per point).
+            for _p in 0..n_points {
+                for _i in 0..3 {
+                    c.read_float()?;
+                }
+            }
         }
 
-        if n_meshes < 0 {
-            return Err(BioFormatsError::Format(
-                "IMOD object declares a negative mesh count".into(),
-            ));
-        }
         for _mesh in 0..n_meshes {
-            c.skip(4)?; // MESH
-            let vsize = c.read_i32()?;
-            let lsize = c.read_i32()?;
-            let _mesh_flags = c.read_i32()?;
-            let _time_index = c.read_i16()?;
-            let _surface = c.read_i16()?;
-            if vsize < 0 || lsize < 0 {
-                return Err(BioFormatsError::Format(
-                    "IMOD mesh declares a negative size".into(),
-                ));
-            }
-            let skip = (vsize as usize)
-                .checked_mul(12)
-                .and_then(|v| v.checked_add((lsize as usize).checked_mul(4)?))
-                .ok_or_else(|| BioFormatsError::Format("IMOD mesh size overflows".into()))?;
-            c.skip(skip)?;
+            c.skip_bytes(4); // MESH
+            let vsize = c.read_int()?;
+            let lsize = c.read_int()?;
+            let _mesh_flags = c.read_int()?;
+            let _time_index = c.read_short()?;
+            let _surface = c.read_short()?;
+            c.skip_bytes(12 * vsize as i64 + 4 * lsize as i64);
         }
     }
 
@@ -3075,28 +2972,25 @@ fn parse_imod(data: &[u8]) -> Result<ImageMetadata> {
     let mut physical_x = 0.0f64;
     let mut physical_y = 0.0f64;
     let mut physical_z = 0.0f64;
-    while c.pos() + 4 < c.len() {
-        let chunk = c.read_string(4);
+    while c.get_file_pointer() + 4 < c.length() {
+        let chunk = c.read_string(4)?;
         match chunk.as_str() {
-            "IMAT" => c.skip(20)?,
+            "IMAT" => {
+                c.skip_bytes(20);
+            }
             "VIEW" => {
-                c.skip(4)?;
-                if c.read_i32()? != 1 {
-                    c.skip(176)?;
-                    let bytes_per_view = c.read_i32()?;
-                    if bytes_per_view < 0 {
-                        return Err(BioFormatsError::Format(
-                            "IMOD VIEW chunk declares a negative size".into(),
-                        ));
-                    }
-                    c.skip(bytes_per_view as usize)?;
+                c.skip_bytes(4);
+                if c.read_int()? != 1 {
+                    c.skip_bytes(176);
+                    let bytes_per_view = c.read_int()?;
+                    c.skip_bytes(bytes_per_view as i64);
                 }
             }
             "MINX" => {
-                c.skip(40)?; // old transformation values
-                physical_x = c.read_f32()? as f64;
-                physical_y = c.read_f32()? as f64;
-                physical_z = c.read_f32()? as f64;
+                c.skip_bytes(40); // old transformation values
+                physical_x = c.read_float()? as f64;
+                physical_y = c.read_float()? as f64;
+                physical_z = c.read_float()? as f64;
             }
             _ => {}
         }
@@ -3176,8 +3070,7 @@ impl FormatReader for ImodReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let meta = parse_imod(&data)?;
+        let meta = parse_imod(path)?;
         self.meta = Some(meta);
         Ok(())
     }

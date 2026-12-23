@@ -228,6 +228,14 @@ fn build_lof(width: u32, height: u32, channel_bytes_inc: u32, pixels: &[u8]) -> 
 }
 
 fn build_lof_with_xml(xml: &str, pixels: &[u8]) -> Vec<u8> {
+    // Java LofXmlDocument.getImageNode looks for an Image child of the
+    // document element (LMSDataContainerHeader in real files).
+    let xml = if xml.starts_with("<LMSDataContainerHeader") {
+        xml.to_string()
+    } else {
+        format!("<LMSDataContainerHeader Version=\"2\">{xml}</LMSDataContainerHeader>")
+    };
+    let xml = xml.as_str();
     let xml_units = xml.encode_utf16().count() as i32;
 
     let mut b = Vec::new();
@@ -345,54 +353,64 @@ fn lof_reads_single_image() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Regression for Java 9.0.0 parity: LOFReader feeds its XML through
+/// `LofXmlDocument` + `LMSFileReader.translateMetadata`, like XLEF. Expected
+/// values are the bf9.jar `ImageInfo -omexml` output for this exact file.
 #[test]
-fn lof_projects_channel_names_lut_and_wavelength_metadata() {
-    let pixels = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
-    let xml = "\
-<Image><ImageDescription>\
-<Channels>\
-<ChannelDescription Name=\"DAPI\" Resolution=\"8\" BytesInc=\"1\" ExcitationWavelength=\"405\" EmissionWavelength=\"460\" LUTName=\"Blue\"/>\
-<ChannelDescription DyeName=\"FITC\" Resolution=\"8\" BytesInc=\"1\" ExcitationWavelength=\"488\" EmissionWavelength=\"525\" LUTName=\"Green\"/>\
-</Channels>\
-<Dimensions>\
-<DimensionDescription DimID=\"1\" NumberOfElements=\"4\" BytesInc=\"1\"/>\
-<DimensionDescription DimID=\"2\" NumberOfElements=\"1\" BytesInc=\"4\"/>\
-</Dimensions>\
-</ImageDescription></Image>";
-    let bytes = build_lof_with_xml(xml, &pixels);
-    let path = temp_path("channel_metadata.lof");
-    std::fs::write(&path, &bytes).unwrap();
+fn lof_translates_metadata_through_lms_path_like_java() {
+    let xml = concat!(
+        r#"<LMSDataContainerHeader Version="2"><Element Name="XYT" Visibility="1"><Data><Image TextDescription="">"#,
+        r#"<ImageDescription><Channels><ChannelDescription DataType="0" ChannelTag="0" Resolution="8" LUTName="Gray" BytesInc="0" BitInc="0"/></Channels>"#,
+        r#"<Dimensions><DimensionDescription DimID="1" NumberOfElements="4" Origin="0" Length="3.0e-06" Unit="m" BitInc="0" BytesInc="1"/>"#,
+        r#"<DimensionDescription DimID="2" NumberOfElements="2" Origin="0" Length="1.0e-06" Unit="m" BitInc="0" BytesInc="4"/>"#,
+        r#"<DimensionDescription DimID="4" NumberOfElements="3" Origin="0" Length="0.7" Unit="s" BitInc="0" BytesInc="8"/></Dimensions></ImageDescription>"#,
+        r#"<TimeStampList NumberOfTimeStamps="3">1d7edccc1ae0ec0 1d7edccc1e439f0 1d7edccc2186950 </TimeStampList>"#,
+        r#"</Image></Data></Element></LMSDataContainerHeader>"#
+    );
+    let pixels: Vec<u8> = (1..=24).collect();
+    let dir = temp_path("lms_lof");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("synthetic_xyt.lof");
+    std::fs::write(&path, build_lof_with_xml(xml, &pixels)).unwrap();
 
     let mut reader = LOFReader::new();
     reader.set_id(&path).unwrap();
-    let meta = reader.metadata();
-    assert_eq!(meta.size_c, 2);
-    assert_eq!(meta.image_count, 2);
-    assert!(matches!(
-        meta.series_metadata.get("lof.channel.0.name"),
-        Some(MetadataValue::String(value)) if value == "DAPI"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.channel.1.dye_name"),
-        Some(MetadataValue::String(value)) if value == "FITC"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.channel.1.lut_name"),
-        Some(MetadataValue::String(value)) if value == "Green"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.channel.0.excitation_wavelength"),
-        Some(MetadataValue::Float(value)) if (*value - 405.0).abs() < f64::EPSILON
-    ));
+    let meta = reader.metadata().clone();
+    assert_eq!((meta.size_x, meta.size_y, meta.size_z), (4, 2, 1));
+    assert_eq!((meta.size_c, meta.size_t, meta.image_count), (1, 3, 3));
+    assert_eq!(meta.dimension_order, bioformats::DimensionOrder::XYTCZ);
+    assert_eq!(reader.open_bytes(1).unwrap(), pixels[8..16]);
 
     let ome = reader.ome_metadata().unwrap();
-    assert_eq!(ome.images[0].channels.len(), 2);
-    assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI"));
-    assert_eq!(ome.images[0].channels[1].name.as_deref(), Some("FITC"));
-    assert_eq!(ome.images[0].channels[0].excitation_wavelength, Some(405.0));
-    assert_eq!(ome.images[0].channels[1].emission_wavelength, Some(525.0));
+    let image = &ome.images[0];
+    // String name = id.replaceAll("^.*[\\/\\\\]", "").replace(".lof", "")
+    assert_eq!(image.name.as_deref(), Some("synthetic_xyt"));
+    assert_eq!(image.acquisition_date.as_deref(), Some("2021-12-10T13:49:30"));
+    assert_eq!(image.instrument_ref, Some(0));
+    assert_eq!(ome.instruments.len(), 1);
+    assert_eq!(ome.instruments[0].microscope_type.as_deref(), Some("Other"));
+    assert_eq!(ome.instruments[0].objectives.len(), 1);
+    assert_eq!(
+        ome.instruments[0].objectives[0].id.as_deref(),
+        Some("Objective:0:0")
+    );
+    assert_eq!(image.channels.len(), 1);
+    assert_eq!(image.channels[0].color, Some(-1));
+    let delta_t: Vec<(u32, Option<f64>)> = image
+        .planes
+        .iter()
+        .map(|plane| (plane.the_t, plane.delta_t))
+        .collect();
+    assert_eq!(
+        delta_t,
+        vec![
+            (0, Some(0.0)),
+            (1, Some(0.3549995422363281)),
+            (2, Some(0.6970005035400391)),
+        ]
+    );
 
-    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -419,90 +437,7 @@ fn lof_converts_bgr_channel_order_from_channel_offsets_like_java() {
     let meta = reader.metadata();
     assert!(meta.is_rgb);
     assert_eq!(meta.size_c, 3);
-    assert!(matches!(
-        meta.series_metadata.get("lof.rgb.channel_order"),
-        Some(MetadataValue::String(value)) if value == "BGR"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.rgb.channel_order_source"),
-        Some(MetadataValue::String(value)) if value == "ChannelDescription BytesInc"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.rgb.channel_order_offsets"),
-        Some(MetadataValue::String(value)) if value == "0,1,2"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.inverse_rgb"),
-        Some(MetadataValue::String(value)) if value == "true"
-    ));
     assert_eq!(reader.open_bytes(0).unwrap(), vec![30, 20, 10, 60, 50, 40]);
-
-    let _ = std::fs::remove_file(path);
-}
-
-#[test]
-fn lof_projects_structured_instrument_detector_roi_and_stage_metadata() {
-    let pixels = vec![1u8, 2, 3, 4];
-    let xml = "\
-<Image><ImageDescription>\
-<InstrumentDescription Manufacturer=\"Leica\" Model=\"SP8\"/>\
-<DetectorDescription Name=\"HyD 1\" Type=\"HyD\" Gain=\"1.25\" Offset=\"2\"/>\
-<StagePosition X=\"12.5\" Y=\"-3.25\" Z=\"1.5\"/>\
-<AcquisitionDescription Mode=\"Sequential\" LaserPower=\"7.5\"/>\
-<ROI Name=\"Cell 1\" X=\"10\" Y=\"20\" Width=\"30\" Height=\"40\"/>\
-<Channels><ChannelDescription Name=\"DAPI\" Resolution=\"8\" BytesInc=\"1\"/></Channels>\
-<Dimensions>\
-<DimensionDescription DimID=\"1\" NumberOfElements=\"4\" BytesInc=\"1\"/>\
-<DimensionDescription DimID=\"2\" NumberOfElements=\"1\" BytesInc=\"4\"/>\
-</Dimensions>\
-</ImageDescription></Image>";
-    let bytes = build_lof_with_xml(xml, &pixels);
-    let path = temp_path("structured_metadata.lof");
-    std::fs::write(&path, &bytes).unwrap();
-
-    let mut reader = LOFReader::new();
-    reader.set_id(&path).unwrap();
-    let meta = reader.metadata();
-    assert!(matches!(
-        meta.series_metadata.get("lof.instrument.0.manufacturer"),
-        Some(MetadataValue::String(value)) if value == "Leica"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.detector.0.type"),
-        Some(MetadataValue::String(value)) if value == "HyD"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.stage.0.x"),
-        Some(MetadataValue::Float(value)) if (*value - 12.5).abs() < f64::EPSILON
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.acquisition.0.mode"),
-        Some(MetadataValue::String(value)) if value == "Sequential"
-    ));
-    assert!(matches!(
-        meta.series_metadata.get("lof.roi.0.name"),
-        Some(MetadataValue::String(value)) if value == "Cell 1"
-    ));
-
-    let ome = reader.ome_metadata().unwrap();
-    assert_eq!(ome.images[0].instrument_ref, Some(0));
-    assert_eq!(ome.instruments.len(), 1);
-    assert_eq!(
-        ome.instruments[0].microscope_manufacturer.as_deref(),
-        Some("Leica")
-    );
-    assert_eq!(ome.instruments[0].microscope_model.as_deref(), Some("SP8"));
-    assert_eq!(ome.instruments[0].detectors.len(), 1);
-    assert_eq!(
-        ome.instruments[0].detectors[0].model.as_deref(),
-        Some("HyD 1")
-    );
-    assert_eq!(
-        ome.instruments[0].detectors[0].detector_type.as_deref(),
-        Some("HyD")
-    );
-    assert_eq!(ome.rois.len(), 1);
-    assert_eq!(ome.rois[0].name.as_deref(), Some("Cell 1"));
 
     let _ = std::fs::remove_file(path);
 }

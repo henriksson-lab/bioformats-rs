@@ -46,6 +46,10 @@ pub struct OmePixels {
     pub bits_per_pixel: u16,
     pub dimension_order: crate::common::metadata::DimensionOrder,
     pub is_little_endian: bool,
+    /// OME `Pixels/@Interleaved`; `MetadataTools.populatePixels` always sets it
+    /// from `r.isInterleaved()`.
+    #[serde(default)]
+    pub is_interleaved: bool,
 }
 
 impl From<&ImageMetadata> for OmePixels {
@@ -60,6 +64,7 @@ impl From<&ImageMetadata> for OmePixels {
             bits_per_pixel: meta.bits_per_pixel,
             dimension_order: meta.dimension_order,
             is_little_endian: meta.is_little_endian,
+            is_interleaved: meta.is_interleaved,
         }
     }
 }
@@ -76,6 +81,7 @@ impl From<&OmePixels> for ImageMetadata {
             bits_per_pixel: pixels.bits_per_pixel,
             dimension_order: pixels.dimension_order,
             is_little_endian: pixels.is_little_endian,
+            is_interleaved: pixels.is_interleaved,
             ..Default::default()
         }
     }
@@ -91,6 +97,10 @@ pub struct OmeImage {
     pub description: Option<String>,
     /// Acquisition timestamp/date string as represented in OME-XML.
     pub acquisition_date: Option<String>,
+    /// OME `Image/ExperimenterRef/@ID` (Java `setImageExperimenterRef`): the
+    /// ID of an `Experimenter` in `OmeMetadata::experimenters`.
+    #[serde(default)]
+    pub experimenter_ref: Option<String>,
     /// Physical pixel size in X (micrometres, unless `physical_size_x_unit`).
     pub physical_size_x: Option<f64>,
     /// Physical pixel size in Y (micrometres, unless `physical_size_y_unit`).
@@ -210,6 +220,10 @@ pub struct OmeChannel {
     /// `<LightSourceSettings>` attenuation as a 0.0..1.0 fraction
     /// (Java `PercentFraction(intensity / 100f)`).
     pub light_source_settings_attenuation: Option<f64>,
+    /// `<LightSourceSettings>` Wavelength in nm (Java
+    /// `setChannelLightSourceSettingsWavelength`, `FormatTools.getWavelength`).
+    #[serde(default)]
+    pub light_source_settings_wavelength: Option<f64>,
 }
 
 /// Instrument metadata (microscope, objectives, detectors, light sources).
@@ -484,6 +498,13 @@ pub struct OmePlate {
     pub description: Option<String>,
     pub rows: u32,
     pub columns: u32,
+    /// OME `Plate/@RowNamingConvention` (Java `setPlateRowNamingConvention`):
+    /// the `NamingConvention` value, `"letter"` or `"number"`.
+    #[serde(default)]
+    pub row_naming_convention: Option<String>,
+    /// OME `Plate/@ColumnNamingConvention`; see `row_naming_convention`.
+    #[serde(default)]
+    pub column_naming_convention: Option<String>,
     /// OME `Plate/@WellOriginX`, in `well_origin_x_unit` (Java
     /// `setPlateWellOriginX`).
     #[serde(default)]
@@ -635,6 +656,12 @@ impl OmeMetadata {
             }
             if let Some(v) = &plate.external_identifier {
                 let _ = write!(xml, r#" ExternalIdentifier="{}""#, xml_escape(v));
+            }
+            if let Some(v) = &plate.row_naming_convention {
+                let _ = write!(xml, r#" RowNamingConvention="{}""#, xml_escape(v));
+            }
+            if let Some(v) = &plate.column_naming_convention {
+                let _ = write!(xml, r#" ColumnNamingConvention="{}""#, xml_escape(v));
             }
             // ome-xml writes every set quantity with its unit symbol
             // (`Plate.asXMLElement`: WellOriginX + WellOriginXUnit).
@@ -997,6 +1024,9 @@ impl OmeMetadata {
                     xml_escape(date)
                 );
             }
+            if let Some(id) = &img.experimenter_ref {
+                let _ = write!(xml, r#"<ExperimenterRef ID="{}"/>"#, xml_escape(id));
+            }
             if let Some(desc) = &img.description {
                 write_description_xml(&mut xml, desc);
             }
@@ -1061,13 +1091,14 @@ impl OmeMetadata {
             let pt_str = ome_pixel_type_str(meta.pixel_type);
             let _ = write!(
                 xml,
-                r#"<Pixels ID="Pixels:{i}" DimensionOrder="{dim_order}" Type="{pt_str}" SizeX="{}" SizeY="{}" SizeZ="{}" SizeC="{}" SizeT="{}" BigEndian="{}""#,
+                r#"<Pixels ID="Pixels:{i}" DimensionOrder="{dim_order}" Type="{pt_str}" SizeX="{}" SizeY="{}" SizeZ="{}" SizeC="{}" SizeT="{}" BigEndian="{}" Interleaved="{}""#,
                 meta.size_x,
                 meta.size_y,
                 meta.size_z,
                 meta.size_c,
                 meta.size_t,
-                !meta.is_little_endian
+                !meta.is_little_endian,
+                meta.is_interleaved
             );
 
             if meta.bits_per_pixel > 0 {
@@ -1145,22 +1176,17 @@ impl OmeMetadata {
                     let _ = write!(xml, r#" AcquisitionMode="{}""#, xml_escape(s));
                 }
                 let has_light_source_settings = ch.light_source_settings_id.is_some()
-                    || ch.light_source_settings_attenuation.is_some();
+                    || ch.light_source_settings_attenuation.is_some()
+                    || ch.light_source_settings_wavelength.is_some();
                 let has_detector_settings = ch.detector_settings_gain.is_some()
                     || ch.detector_settings_offset.is_some()
                     || ch.detector_settings_voltage.is_some()
                     || ch.detector_settings_binning.is_some()
                     || ch.detector_settings_read_out_rate.is_some()
                     || ch.detector_ref.is_some();
-                let has_light_path = light_path.is_some_and(|path| {
-                    !path.excitation_filter_ids.is_empty()
-                        || path.dichroic_id.is_some()
-                        || !path.emission_filter_ids.is_empty()
-                });
-                if has_light_source_settings
-                    || has_detector_settings
-                    || has_light_path
-                    || ch.filter_set_ref.is_some()
+                // OMEXMLMetadataImpl.setChannelID creates an empty LightPath
+                // whenever the Channel has none, so every Channel Java writes
+                // carries a <LightPath> (empty: `<LightPath/>`).
                 {
                     xml.push('>');
                     if has_light_source_settings {
@@ -1175,6 +1201,9 @@ impl OmeMetadata {
                         );
                         if let Some(v) = ch.light_source_settings_attenuation {
                             let _ = write!(xml, r#" Attenuation="{v}""#);
+                        }
+                        if let Some(v) = ch.light_source_settings_wavelength {
+                            let _ = write!(xml, r#" Wavelength="{v}" WavelengthUnit="nm""#);
                         }
                         xml.push_str("/>");
                     }
@@ -1212,29 +1241,27 @@ impl OmeMetadata {
                     if let Some(id) = &ch.filter_set_ref {
                         let _ = write!(xml, r#"<FilterSetRef ID="{}"/>"#, xml_escape(id));
                     }
-                    if let Some(path) = light_path {
-                        if has_light_path {
-                            xml.push_str("<LightPath>");
-                            for id in &path.excitation_filter_ids {
-                                let _ = write!(
-                                    xml,
-                                    r#"<ExcitationFilterRef ID="{}"/>"#,
-                                    xml_escape(id)
-                                );
-                            }
-                            if let Some(id) = &path.dichroic_id {
-                                let _ = write!(xml, r#"<DichroicRef ID="{}"/>"#, xml_escape(id));
-                            }
-                            for id in &path.emission_filter_ids {
-                                let _ =
-                                    write!(xml, r#"<EmissionFilterRef ID="{}"/>"#, xml_escape(id));
-                            }
-                            xml.push_str("</LightPath>");
+                    let path = light_path.cloned().unwrap_or_default();
+                    if path.excitation_filter_ids.is_empty()
+                        && path.dichroic_id.is_none()
+                        && path.emission_filter_ids.is_empty()
+                    {
+                        xml.push_str("<LightPath/>");
+                    } else {
+                        xml.push_str("<LightPath>");
+                        for id in &path.excitation_filter_ids {
+                            let _ =
+                                write!(xml, r#"<ExcitationFilterRef ID="{}"/>"#, xml_escape(id));
                         }
+                        if let Some(id) = &path.dichroic_id {
+                            let _ = write!(xml, r#"<DichroicRef ID="{}"/>"#, xml_escape(id));
+                        }
+                        for id in &path.emission_filter_ids {
+                            let _ = write!(xml, r#"<EmissionFilterRef ID="{}"/>"#, xml_escape(id));
+                        }
+                        xml.push_str("</LightPath>");
                     }
                     xml.push_str("</Channel>");
-                } else {
-                    xml.push_str("/>");
                 }
             }
 
@@ -2060,6 +2087,10 @@ impl OmeMetadata {
                         z,
                     }
                 });
+            let experimenter_ref = all_tag_positions(img_xml, "ExperimenterRef")
+                .into_iter()
+                .next()
+                .and_then(|p| xml_attr(start_tag_at(img_xml, p), "ID"));
             let roi_refs = all_tag_positions(img_xml, "ROIRef")
                 .into_iter()
                 .filter_map(|p| xml_attr(start_tag_at(img_xml, p), "ID"))
@@ -2152,6 +2183,7 @@ impl OmeMetadata {
                             (pixel_type.bytes_per_sample() * 8) as u16
                         }),
                     is_little_endian: xml_attr(pt, "BigEndian").as_deref() != Some("true"),
+                    is_interleaved: xml_attr(pt, "Interleaved").as_deref() == Some("true"),
                 })
             });
             let mut channels = pixels_xml.map(parse_channels).unwrap_or_default();
@@ -2211,6 +2243,7 @@ impl OmeMetadata {
                 name,
                 description,
                 acquisition_date,
+                experimenter_ref,
                 physical_size_x: physical_size_x.as_ref().map(|(v, _)| *v),
                 physical_size_y: physical_size_y.as_ref().map(|(v, _)| *v),
                 physical_size_z: physical_size_z.as_ref().map(|(v, _)| *v),
@@ -2326,6 +2359,8 @@ impl OmeMetadata {
                     id: xml_attr(tag, "ID"),
                     name: xml_attr(tag, "Name"),
                     external_identifier: xml_attr(tag, "ExternalIdentifier"),
+                    row_naming_convention: xml_attr(tag, "RowNamingConvention"),
+                    column_naming_convention: xml_attr(tag, "ColumnNamingConvention"),
                     description: xml_text_content(&body[..head_end], "Description"),
                     plate_acquisitions: all_tag_positions(body, "PlateAcquisition")
                         .into_iter()
@@ -2481,17 +2516,13 @@ fn parse_channels(pixels_xml: &str) -> Vec<OmeChannel> {
                 find_end_tag(pixels_xml, "Channel", body_start).unwrap_or(body_start)
             };
             let body = pixels_xml.get(pos..body_end.max(pos)).unwrap_or("");
-            let (lss_id, lss_atten) = all_tag_positions(body, "LightSourceSettings")
+            let lss = all_tag_positions(body, "LightSourceSettings")
                 .into_iter()
                 .next()
-                .map(|lp| {
-                    let lt = start_tag_at(body, lp);
-                    (
-                        xml_attr(lt, "ID"),
-                        xml_attr(lt, "Attenuation").and_then(|s| s.parse::<f64>().ok()),
-                    )
-                })
-                .unwrap_or((None, None));
+                .map(|lp| start_tag_at(body, lp))
+                .unwrap_or("");
+            let lss_id = xml_attr(lss, "ID");
+            let lss_atten = xml_attr(lss, "Attenuation").and_then(|s| s.parse::<f64>().ok());
             let detector = all_tag_positions(body, "DetectorSettings")
                 .into_iter()
                 .next()
@@ -2548,6 +2579,7 @@ fn parse_channels(pixels_xml: &str) -> Vec<OmeChannel> {
                 excitation_wavelength: length(tag, "ExcitationWavelength", "nm", "nm"),
                 light_source_settings_id: lss_id,
                 light_source_settings_attenuation: lss_atten,
+                light_source_settings_wavelength: length(lss, "Wavelength", "nm", "nm"),
             }
         })
         .collect()
@@ -5170,9 +5202,48 @@ mod tests {
     }
 
     #[test]
+    fn pixels_interleaved_and_empty_light_path_match_java() {
+        // bf9 ImageInfo -omexml on tests/fixtures/test_8x8_gray8.tif:
+        //   <Pixels BigEndian="false" ... Interleaved="false" ...>
+        //   <Channel ID="Channel:0:0" SamplesPerPixel="1"><LightPath/></Channel>
+        // MetadataTools.populatePixels always sets Interleaved, and
+        // OMEXMLMetadataImpl.setChannelID gives every Channel a LightPath.
+        let java = r#"<OME><Image ID="Image:0" Name="test_8x8_gray8.tif"><Pixels BigEndian="false" DimensionOrder="XYCZT" ID="Pixels:0" Interleaved="false" SignificantBits="8" SizeC="1" SizeT="1" SizeX="8" SizeY="8" SizeZ="1" Type="uint8"><Channel ID="Channel:0:0" SamplesPerPixel="1"><LightPath/></Channel><MetadataOnly/></Pixels></Image></OME>"#;
+        let parsed = OmeMetadata::from_ome_xml(java);
+        assert!(!parsed.images[0].pixels.as_ref().unwrap().is_interleaved);
+        assert!(parsed.images[0].light_paths[0].emission_filter_ids.is_empty());
+        let xml = parsed.to_ome_xml(&ImageMetadata::default());
+        assert!(xml.contains(r#"BigEndian="false" Interleaved="false""#), "{xml}");
+        assert!(xml.contains(
+            r#"<Channel ID="Channel:0:0" SamplesPerPixel="1"><LightPath/></Channel>"#
+        ));
+
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 2,
+            size_c: 3,
+            image_count: 1,
+            is_rgb: true,
+            is_interleaved: true,
+            ..Default::default()
+        };
+        let mut ome = OmeMetadata::from_image_metadata(&meta);
+        ome.images[0].channels[0].light_source_settings_wavelength = Some(561.0);
+        let xml = ome.to_ome_xml(&meta);
+        assert!(xml.contains(r#"Interleaved="true""#), "{xml}");
+        assert!(xml.contains(r#"<LightSourceSettings ID="LightSource:0" Wavelength="561" WavelengthUnit="nm"/><LightPath/></Channel>"#), "{xml}");
+        let reparsed = OmeMetadata::from_ome_xml(&xml);
+        assert!(reparsed.images[0].pixels.as_ref().unwrap().is_interleaved);
+        assert_eq!(
+            reparsed.images[0].channels[0].light_source_settings_wavelength,
+            Some(561.0)
+        );
+    }
+
+    #[test]
     fn rich_ome_graph_roundtrip_and_optional_java_schema_validation() {
         // Arbitrary input image IDs ensure HCS refs resolve by ID, not a numeric suffix.
-        let input = r#"<OME><Plate ID="Plate:custom" Name="plate &amp; one" Rows="8" Columns="12" ExternalIdentifier="ext-1" WellOriginX="0.5" WellOriginXUnit="mm" WellOriginY="1"><Description>plate desc</Description><Well ID="Well:custom" Row="2" Column="3"><WellSample ID="WellSample:custom" Index="7" PositionX="-1.5" PositionY="2.5" PositionYUnit="µm"><ImageRef ID="Image:second"/></WellSample></Well><PlateAcquisition ID="PlateAcquisition:0:0" Name="run" EndTime="2017-08-08T02:00:00" StartTime="2017-08-08T01:51:39.113" MaximumFieldCount="4"><Description>acq desc</Description><WellSampleRef ID="WellSample:custom"/></PlateAcquisition></Plate><Screen ID="Screen:custom" Name="screen" ProtocolDescription="protocol"/><Instrument ID="Instrument:0"><Microscope Type="Other"/><Laser ID="LightSource:0" Type="Other" LaserMedium="Other"/><Detector ID="Detector:0" Type="PMT" Voltage="100"/><Objective ID="Objective:0" Immersion="Oil" Correction="PlanApo"/><FilterSet ID="FilterSet:0"><ExcitationFilterRef ID="Filter:0"/><DichroicRef ID="Dichroic:0"/><EmissionFilterRef ID="Filter:0"/></FilterSet><Filter ID="Filter:0" Type="BandPass"><TransmittanceRange CutIn="400" CutOut="500"/></Filter><Dichroic ID="Dichroic:0"/></Instrument><Image ID="Image:first"><AcquisitionDate>2026-10-26T12:00:00</AcquisitionDate><Description>description</Description><InstrumentRef ID="Instrument:0"/><ObjectiveSettings ID="Objective:0" RefractiveIndex="1.5"/><ImagingEnvironment Temperature="20"/><StageLabel Name="origin" X="1"/><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="3" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0" SamplesPerPixel="1" EmissionWavelength="0.5" EmissionWavelengthUnit="µm" PinholeSize="1"><LightSourceSettings ID="LightSource:0"/><DetectorSettings ID="Detector:0" ReadOutRate="10" ReadOutRateUnit="Hz" Voltage="5"/><FilterSetRef ID="FilterSet:0"/><LightPath><EmissionFilterRef ID="Filter:0"/></LightPath></Channel><MetadataOnly/><Plane TheZ="0" TheC="0" TheT="0" DeltaT="2" ExposureTime="10" ExposureTimeUnit="ms" PositionX="3"/></Pixels><ROIRef ID="ROI:0"/></Image><Image ID="Image:second"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="4" SizeY="5" SizeZ="2" SizeC="1" SizeT="1"><Channel ID="Channel:1" SamplesPerPixel="1"/><MetadataOnly/></Pixels></Image><StructuredAnnotations><CommentAnnotation ID="Annotation:0"><Value>annotation</Value></CommentAnnotation></StructuredAnnotations><ROI ID="ROI:0"><Union><Rectangle ID="Shape:0" X="1" Y="2" Width="3" Height="4" FontSize="12" StrokeWidth="0.5"><Transform A00="1" A01="0" A02="10" A10="0" A11="1" A12="20"/></Rectangle></Union></ROI></OME>"#;
+        let input = r#"<OME><Plate ID="Plate:custom" Name="plate &amp; one" Rows="8" Columns="12" ExternalIdentifier="ext-1" RowNamingConvention="letter" ColumnNamingConvention="number" WellOriginX="0.5" WellOriginXUnit="mm" WellOriginY="1"><Description>plate desc</Description><Well ID="Well:custom" Row="2" Column="3"><WellSample ID="WellSample:custom" Index="7" PositionX="-1.5" PositionY="2.5" PositionYUnit="µm"><ImageRef ID="Image:second"/></WellSample></Well><PlateAcquisition ID="PlateAcquisition:0:0" Name="run" EndTime="2017-08-08T02:00:00" StartTime="2017-08-08T01:51:39.113" MaximumFieldCount="4"><Description>acq desc</Description><WellSampleRef ID="WellSample:custom"/></PlateAcquisition></Plate><Screen ID="Screen:custom" Name="screen" ProtocolDescription="protocol"/><Experimenter ID="Experimenter:0" LastName="Doe"/><Instrument ID="Instrument:0"><Microscope Type="Other"/><Laser ID="LightSource:0" Type="Other" LaserMedium="Other"/><Detector ID="Detector:0" Type="PMT" Voltage="100"/><Objective ID="Objective:0" Immersion="Oil" Correction="PlanApo"/><FilterSet ID="FilterSet:0"><ExcitationFilterRef ID="Filter:0"/><DichroicRef ID="Dichroic:0"/><EmissionFilterRef ID="Filter:0"/></FilterSet><Filter ID="Filter:0" Type="BandPass"><TransmittanceRange CutIn="400" CutOut="500"/></Filter><Dichroic ID="Dichroic:0"/></Instrument><Image ID="Image:first"><AcquisitionDate>2026-10-26T12:00:00</AcquisitionDate><ExperimenterRef ID="Experimenter:0"/><Description>description</Description><InstrumentRef ID="Instrument:0"/><ObjectiveSettings ID="Objective:0" RefractiveIndex="1.5"/><ImagingEnvironment Temperature="20"/><StageLabel Name="origin" X="1"/><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="2" SizeY="3" SizeZ="1" SizeC="1" SizeT="1" Interleaved="true"><Channel ID="Channel:0" SamplesPerPixel="1" EmissionWavelength="0.5" EmissionWavelengthUnit="µm" PinholeSize="1"><LightSourceSettings ID="LightSource:0" Wavelength="488"/><DetectorSettings ID="Detector:0" ReadOutRate="10" ReadOutRateUnit="Hz" Voltage="5"/><FilterSetRef ID="FilterSet:0"/><LightPath><EmissionFilterRef ID="Filter:0"/></LightPath></Channel><MetadataOnly/><Plane TheZ="0" TheC="0" TheT="0" DeltaT="2" ExposureTime="10" ExposureTimeUnit="ms" PositionX="3"/></Pixels><ROIRef ID="ROI:0"/></Image><Image ID="Image:second"><Pixels ID="Pixels:1" DimensionOrder="XYCZT" Type="uint16" SizeX="4" SizeY="5" SizeZ="2" SizeC="1" SizeT="1"><Channel ID="Channel:1" SamplesPerPixel="1"/><MetadataOnly/></Pixels></Image><StructuredAnnotations><CommentAnnotation ID="Annotation:0"><Value>annotation</Value></CommentAnnotation></StructuredAnnotations><ROI ID="ROI:0"><Union><Rectangle ID="Shape:0" X="1" Y="2" Width="3" Height="4" FontSize="12" StrokeWidth="0.5"><Transform A00="1" A01="0" A02="10" A10="0" A11="1" A12="20"/></Rectangle></Union></ROI></OME>"#;
         let mut ome = OmeMetadata::from_ome_xml(input);
         ome.images[1].modulo_z = Some(crate::metadata::ModuloAnnotation {
             parent_dimension: "Z".into(),
@@ -5240,10 +5311,26 @@ mod tests {
             r#"CutIn="400" CutInUnit="nm""#,
             r#"Temperature="20" TemperatureUnit="°C""#,
             r#"X="1" XUnit="reference frame""#,
+            r#"RowNamingConvention="letter""#,
+            r#"ColumnNamingConvention="number""#,
+            r#"<LightSourceSettings ID="LightSource:0" Wavelength="488" WavelengthUnit="nm"/>"#,
+            r#"<AcquisitionDate>2026-10-26T12:00:00</AcquisitionDate><ExperimenterRef ID="Experimenter:0"/><Description>"#,
+            r#"BigEndian="false" Interleaved="true""#,
+            r#"BigEndian="false" Interleaved="false""#,
+            // Image:second's Channel has no LightPath children: Java's
+            // setChannelID still creates an empty LightPath.
+            r#"<Channel ID="Channel:1:0" SamplesPerPixel="1"><LightPath/></Channel>"#,
         ] {
             assert!(xml.contains(attr), "missing {attr} in {xml}");
         }
         let plate = &parsed.plates[0];
+        assert_eq!(plate.row_naming_convention.as_deref(), Some("letter"));
+        assert_eq!(plate.column_naming_convention.as_deref(), Some("number"));
+        assert_eq!(parsed.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
+        assert_eq!(parsed.images[1].experimenter_ref, None);
+        assert!(parsed.images[0].pixels.as_ref().unwrap().is_interleaved);
+        assert!(!parsed.images[1].pixels.as_ref().unwrap().is_interleaved);
+        assert_eq!(parsed.images[0].channels[0].light_source_settings_wavelength, Some(488.0));
         assert_eq!(plate.well_origin_x, Some(0.5));
         assert_eq!(plate.well_origin_x_unit.as_deref(), Some("mm"));
         assert_eq!(plate.well_origin_y_unit.as_deref(), Some("reference frame"));

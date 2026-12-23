@@ -5,7 +5,7 @@
 use bioformats::common::metadata::MetadataValue;
 use bioformats::common::pixel_type::PixelType;
 use bioformats::formats::flim2::XlefReader;
-use bioformats::formats::gpl::leica_lms::{image_metadata_from_xlif, XlifDocument};
+use bioformats::formats::gpl::leica_lms::{translate_metadata, XlifDocument};
 use bioformats::{FormatReader, ImageReader, OmeShape};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -86,7 +86,7 @@ fn xlef_lms_four_byte_x_stride_maps_to_float_like_java() {
     .unwrap();
 
     let xlif = XlifDocument::new(&lms).unwrap();
-    let meta = image_metadata_from_xlif(&xlif).unwrap();
+    let (meta, _) = translate_metadata(&xlif, xlif.image_format).unwrap();
     assert_eq!(meta.pixel_type, PixelType::Float32);
     assert_eq!(meta.bits_per_pixel, 32);
 

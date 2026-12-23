@@ -1740,7 +1740,14 @@ impl FormatReader for IcsReader {
         // populate Image data
         {
             let img = ome.images.get_mut(0)?;
-            img.name = hdr.image_name.clone();
+            // MetadataTools.populatePixels(store, this, true) names the image
+            // after the current file; a header `filename` then replaces it.
+            img.name = hdr.image_name.clone().or_else(|| {
+                self.path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            });
             // Java: if (date != null) store.setImageAcquisitionDate(new Timestamp(date), 0);
             if let Some(date) = &hdr.date {
                 img.acquisition_date = Some(date.clone());
@@ -2208,6 +2215,25 @@ mod tests {
                 .and_then(|name| name.to_str())
         );
 
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ics_without_filename_key_names_image_after_current_file() {
+        // MetadataTools.populatePixels(store, this, true) names the image
+        // after the file when the header has no `filename` line.
+        let dir = tmp_dir("no_filename_key");
+        let ics = dir.join("unnamed_header.ics");
+        std::fs::write(
+            &ics,
+            "ics_version\t1.0\nlayout\torder\tbits x y\nlayout\tsizes\t8 2 2\nrepresentation\tformat\tinteger\nrepresentation\tsign\tunsigned\nrepresentation\tcompression\tuncompressed\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("unnamed_header.ids"), [1, 2, 3, 4]).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&ics).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images[0].name.as_deref(), Some("unnamed_header.ics"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

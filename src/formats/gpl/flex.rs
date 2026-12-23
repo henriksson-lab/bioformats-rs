@@ -2281,6 +2281,9 @@ impl FormatReader for FlexReader {
             id: Some(create_lsid("Plate", &[0])),
             name: self.plate_name.clone().or(parent_name),
             external_identifier: self.plate_external_identifier.clone(),
+            // FlexReader.java:614-615
+            row_naming_convention: Some("letter".to_string()),
+            column_naming_convention: Some("number".to_string()),
             rows: self.well_rows,
             columns: self.well_columns,
             wells: Vec::new(),

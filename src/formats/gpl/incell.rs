@@ -1688,6 +1688,24 @@ impl FormatReader for InCellReader {
             } else {
                 Some(h.plate_name.clone())
             },
+            // InCellReader.java:603-606, 615-616:
+            // Character.isDigit(rowName.charAt(0)) ? "Number" : "Letter"
+            row_naming_convention: Some(
+                if h.row_name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    "number"
+                } else {
+                    "letter"
+                }
+                .to_string(),
+            ),
+            column_naming_convention: Some(
+                if h.col_name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                    "number"
+                } else {
+                    "letter"
+                }
+                .to_string(),
+            ),
             rows: h.well_rows as u32,
             columns: h.well_cols as u32,
             // InCellReader.java:809-810 (inside the non-MINIMUM block; this

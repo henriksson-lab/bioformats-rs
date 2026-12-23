@@ -74,13 +74,18 @@ fn parse_amira_header(path: &Path) -> Result<AmiraHeader> {
     let mut bounding_box: Option<[f64; 6]> = None;
     let mut unit = None;
 
-    let mut line = String::new();
+    let mut raw_line = Vec::new();
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(BioFormatsError::Io)?;
+        raw_line.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw_line)
+            .map_err(BioFormatsError::Io)?;
         if n == 0 {
             break;
         }
+        // AmiraParameters.readByte: `c = (char) in.read()` -- one byte per char
+        // (Latin-1), so header strings with non-UTF-8 bytes do not fail.
+        let line: String = raw_line.iter().map(|&b| b as char).collect();
         let t = line.trim();
 
         // First line: encoding token determines endianness / ASCII mode.
@@ -1212,6 +1217,20 @@ mod amira_tests {
             assert_eq!(ome.images[0].physical_size_z, Some(7.));
             assert_eq!(ome.images[0].physical_size_x_unit.as_deref(), Some("nm"));
         }
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn amira_header_with_latin1_bytes_opens_like_java() {
+        // Real SerialEM/MRC-derived headers carry raw non-UTF-8 bytes in string
+        // parameters (e.g. `extType "    \xacN"`); Java reads one char per byte.
+        let path = temp_amira_path("latin1_header");
+        let mut bytes = b"# AmiraMesh BINARY-LITTLE-ENDIAN 3.0\ndefine Lattice 2 1 1\nParameters {\n    extType \"  \xacN\",\n}\nLattice { byte Data } @1\n@1\n".to_vec();
+        bytes.extend_from_slice(&[7, 9]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = AmiraReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_x, 2);
+        assert_eq!(reader.open_bytes(0).unwrap(), [7, 9]);
         std::fs::remove_file(path).unwrap();
     }
     #[test]

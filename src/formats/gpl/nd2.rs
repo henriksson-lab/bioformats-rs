@@ -287,9 +287,14 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
     let mut image_count = 0usize;
     let mut max_image_index: Option<usize> = None;
 
-    for (name, position) in raw_entries {
-        let image_index = image_data_index(&name);
-        f.seek(SeekFrom::Start(position))?;
+    // Read the block headers in file order: chunk maps may list blocks in
+    // descending offset order, and one backwards seek per plane defeats
+    // readahead (minutes on a cold disk for a few thousand planes).
+    let mut header_order: Vec<usize> = (0..raw_entries.len()).collect();
+    header_order.sort_by_key(|&i| raw_entries[i].1);
+    let mut headers = vec![(0u64, 0u64); raw_entries.len()];
+    for i in header_order {
+        f.seek(SeekFrom::Start(raw_entries[i].1))?;
         let mut chunk_magic = [0u8; 4];
         f.read_exact(&mut chunk_magic)?;
         if chunk_magic != ND2_MAGIC {
@@ -299,8 +304,16 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
         let mut actual_data_len_bytes = [0u8; 8];
         f.read_exact(&mut actual_name_len_bytes)?;
         f.read_exact(&mut actual_data_len_bytes)?;
-        let actual_name_len = u32::from_le_bytes(actual_name_len_bytes) as u64;
-        let actual_data_len = u64::from_le_bytes(actual_data_len_bytes);
+        headers[i] = (
+            u32::from_le_bytes(actual_name_len_bytes) as u64,
+            u64::from_le_bytes(actual_data_len_bytes),
+        );
+    }
+
+    for ((name, position), (actual_name_len, actual_data_len)) in
+        raw_entries.into_iter().zip(headers)
+    {
+        let image_index = image_data_index(&name);
         let data_offset = position + 16 + actual_name_len;
         if data_offset > file_len || data_offset + actual_data_len > file_len {
             return Ok(None);
@@ -6544,6 +6557,20 @@ impl FormatReader for Nd2Reader {
             });
         }
 
+        // ND2Reader.initFile:1799-1808 reads `split ? imageCount / sizeC :
+        // imageCount` AcqTimesCache doubles per series, not one per
+        // ImageDataSeq block; populateMetadataStore keys off tsT.size().
+        let ts_count: usize = metas
+            .iter()
+            .map(|m| {
+                if split_channels {
+                    (m.image_count / m.size_c.max(1)) as usize
+                } else {
+                    m.image_count as usize
+                }
+            })
+            .sum();
+        self.ts_t.truncate(ts_count);
         self.meta = metas;
         self.current_series = 0;
         self.old_jp2_planes.clear();
@@ -7048,14 +7075,17 @@ impl FormatReader for Nd2Reader {
             let image_count = meta.image_count;
             let split = self.split_channels;
             let order = meta.dimension_order;
+            // getZCTCoords/getIndex/getEffectiveSizeC work on the effective
+            // channel count (imageCount / (sizeZ * sizeT)), 1 for RGB planes.
+            let effective_c = (image_count / (size_z * size_t)).max(1);
             // FormatTools.getIndex(order, sizeZ, sizeC, sizeT, z, c, t) adapter.
             let get_index = |z: u32, c: u32, t: u32| -> u32 {
                 let (sizes, vals) = match order {
-                    DimensionOrder::XYZCT => ([size_z, size_c], [z, c, t]),
+                    DimensionOrder::XYZCT => ([size_z, effective_c], [z, c, t]),
                     DimensionOrder::XYZTC => ([size_z, size_t], [z, t, c]),
-                    DimensionOrder::XYCZT => ([size_c, size_z], [c, z, t]),
-                    DimensionOrder::XYCTZ => ([size_c, size_t], [c, t, z]),
-                    DimensionOrder::XYTCZ => ([size_t, size_c], [t, c, z]),
+                    DimensionOrder::XYCZT => ([effective_c, size_z], [c, z, t]),
+                    DimensionOrder::XYCTZ => ([effective_c, size_t], [c, t, z]),
+                    DimensionOrder::XYTCZ => ([size_t, effective_c], [t, c, z]),
                     DimensionOrder::XYTZC => ([size_t, size_z], [t, z, c]),
                 };
                 vals[0] + sizes[0] * (vals[1] + sizes[1] * vals[2])
@@ -7076,7 +7106,11 @@ impl FormatReader for Nd2Reader {
             let mut planes = Vec::with_capacity(image_count as usize);
             for n in 0..image_count {
                 let (z, c, t) = crate::common::ome_metadata::zct_coords_from_order(
-                    order, size_z, size_c, size_t, n,
+                    order,
+                    size_z,
+                    effective_c,
+                    size_t,
+                    n,
                 );
                 let mut plane = OmePlane {
                     the_z: z,
@@ -7095,7 +7129,7 @@ impl FormatReader for Nd2Reader {
                     } else if self.ts_t.len() == size_z as usize {
                         stamp_index = z as usize;
                     } else if self.ts_t.len() == (size_z * size_t) as usize {
-                        stamp_index = (n / size_c) as usize;
+                        stamp_index = (n / effective_c) as usize;
                     }
                     if let Some(&stamp) = self.ts_t.get(stamp_index) {
                         plane.delta_t = Some(stamp);
@@ -7339,6 +7373,50 @@ mod tests {
             tenth.block_offset + 16 + "ImageDataSeq|10!".len() as u64
         );
         assert_eq!(tenth.data_length, 10);
+    }
+
+    #[test]
+    fn nd2_chunk_map_listed_in_descending_offsets_pairs_headers_with_entries() {
+        // Some files (e.g. jonas/2.nd2) list blocks back to front; headers are
+        // read in file order but each entry keeps its own header and length.
+        let path = temp_nd2_path("chunk_map_descending_offsets.nd2");
+        let mut bytes = Vec::new();
+        let mut blocks = Vec::new();
+        for i in 0..4u8 {
+            let name = format!("ImageDataSeq|{i}!");
+            let position = bytes.len() as u64;
+            let payload = vec![i; 4 + i as usize];
+            bytes.extend_from_slice(&nd2_chunk(&name, &payload));
+            let length = 16 + name.len() as u64 + payload.len() as u64;
+            blocks.push((name, position, length));
+        }
+        let mut entries = Vec::new();
+        for (name, position, length) in blocks.iter().rev() {
+            entries.extend_from_slice(name.as_bytes());
+            entries.extend_from_slice(&position.to_le_bytes());
+            entries.extend_from_slice(&length.to_le_bytes());
+        }
+        let map_offset = bytes.len() as u64;
+        bytes.extend_from_slice(&nd2_chunk("ImageMetadataSeqLV|0!", &entries));
+        bytes.extend_from_slice(b"ND2 CHUNK MAP SIGNATURE 0000001");
+        bytes.push(0);
+        bytes.extend_from_slice(&map_offset.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut reader = BufReader::new(File::open(&path).unwrap());
+        let chunks = read_chunk_map(&mut reader).unwrap().unwrap();
+        let names: Vec<_> = chunks.iter().map(|c| c.name.as_str()).collect();
+        // read_chunk_map finally orders chunks by data offset.
+        assert_eq!(
+            names,
+            ["ImageDataSeq|0!", "ImageDataSeq|1!", "ImageDataSeq|2!", "ImageDataSeq|3!"]
+        );
+        for (chunk, (_, position, _)) in chunks.iter().zip(blocks.iter()) {
+            assert_eq!(chunk.block_offset, *position);
+            assert_eq!(chunk.data_offset, position + 16 + chunk.name.len() as u64);
+            assert_eq!(chunk.data_length, 4 + chunk.name.as_bytes()[13] as u64 - b'0' as u64);
+        }
+        std::fs::remove_file(path).ok();
     }
 
     #[test]
@@ -8276,6 +8354,23 @@ mod tests {
         let dt: Vec<_> = planes.iter().map(|p| p.delta_t.unwrap()).collect();
         assert_eq!(dt, vec![0.5, 0.5, 1.5, 1.5, 2.5, 2.5, 3.5, 3.5]);
         assert!(planes.iter().all(|p| p.exposure_time == Some(0.2)));
+    }
+
+    #[test]
+    fn nd2_rgb_planes_use_effective_channel_count_like_java() {
+        // aryeh/"Time sequence 24.nd2": RGB (sizeC 3, one plane per T), XYCTZ.
+        // getZCTCoords works on getEffectiveSizeC() == 1, so every plane is C 0
+        // and T advances with the plane index; tsT (one per plane) maps 1:1.
+        let mut reader = plane_reader(DimensionOrder::XYCTZ, 1, 3, 4, false);
+        reader.meta[0].is_rgb = true;
+        reader.meta[0].image_count = 4;
+        reader.ts_t = vec![1.0, 2.0, 3.0, 4.0];
+        let ome = reader.ome_metadata().unwrap();
+        let planes = &ome.images[0].planes;
+        let zct: Vec<_> = planes.iter().map(|p| (p.the_z, p.the_c, p.the_t)).collect();
+        assert_eq!(zct, vec![(0, 0, 0), (0, 0, 1), (0, 0, 2), (0, 0, 3)]);
+        let dt: Vec<_> = planes.iter().map(|p| p.delta_t.unwrap()).collect();
+        assert_eq!(dt, vec![1.0, 2.0, 3.0, 4.0]);
     }
 
     #[test]

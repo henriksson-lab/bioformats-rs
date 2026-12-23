@@ -23,6 +23,7 @@ use crate::common::ome_metadata::{
     create_lsid, OmeDetector, OmeExperimenter, OmeInstrument, OmePlane, OmeROI, OmeShape,
 };
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::common::region::crop_full_plane;
 
@@ -624,125 +625,56 @@ impl Default for ZeissZviReader {
     }
 }
 
-/// A simple little-endian byte cursor over an in-memory stream, mirroring the
-/// subset of RandomAccessInputStream behaviour used by ZeissZVIReader.
-struct Cursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Cursor { data, pos: 0 }
-    }
-
-    fn len(&self) -> usize {
-        self.data.len()
-    }
-
-    fn skip(&mut self, n: usize) {
-        self.pos = self.pos.saturating_add(n);
-    }
-
-    fn seek(&mut self, pos: usize) {
-        self.pos = pos;
-    }
-
-    fn read_i16(&mut self) -> Option<i16> {
-        let b = self.data.get(self.pos..self.pos + 2)?;
-        self.pos += 2;
-        Some(i16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_u16(&mut self) -> Option<u16> {
-        let b = self.data.get(self.pos..self.pos + 2)?;
-        self.pos += 2;
-        Some(u16::from_le_bytes([b[0], b[1]]))
-    }
-
-    fn read_i32(&mut self) -> Option<i32> {
-        let b = self.data.get(self.pos..self.pos + 4)?;
-        self.pos += 4;
-        Some(i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-
-    fn read_u64(&mut self) -> Option<u64> {
-        let b = self.data.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
-        Some(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn read_f64(&mut self) -> Option<f64> {
-        let b = self.data.get(self.pos..self.pos + 8)?;
-        self.pos += 8;
-        Some(f64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
-        let b = self.data.get(self.pos..self.pos + len)?;
-        self.pos += len;
-        Some(b)
-    }
-
-    fn read_string(&mut self, len: usize) {
-        // We only need to advance past the string for layout purposes.
-        self.pos = self.pos.saturating_add(len);
-    }
-}
-
-/// Port of ZeissZVIReader.getNextTag — advances the cursor past one VARIANT-typed
-/// tag value. We only need the side effect on the cursor position, not the value.
-fn skip_next_tag(s: &mut Cursor) {
-    let ty = match s.read_i16() {
-        Some(t) => t,
-        None => return,
-    };
-    match ty {
-        0 | 1 => {} // VT_EMPTY / VT_NULL
-        2 | 11 => {
-            s.skip(2);
-        } // VT_I2 / VT_BOOL (readShort)
-        3 | 22 | 19 | 23 | 4 => {
-            s.skip(4);
-        } // VT_I4/INT/UI4/UINT/R4
-        5 | 7 | 20 | 21 => {
-            s.skip(8);
-        } // VT_R8/DATE/I8/UI8
+/// Port of ZeissZVIReader.getNextTag: reads one VARIANT-typed tag value.
+fn get_next_tag(s: &mut RandomAccessInputStream) -> Result<String> {
+    // See
+    // https://msdn.microsoft.com/en-us/library/windows/desktop/ms221170(v=vs.85).aspx
+    // for VARENUM enumeration values
+    let ty = s.read_short()?;
+    Ok(match ty {
+        0 | 1 => String::new(),                    // VT_EMPTY / VT_NULL
+        2 => s.read_short()?.to_string(),          // VT_I2
+        3 | 22 => s.read_int()?.to_string(),       // VT_I4 / VT_INT
+        19 | 23 => s.read_unsigned_int()?.to_string(), // VT_UI4 / VT_UINT
+        4 => s.read_float()?.to_string(),          // VT_R4
+        5 | 7 => s.read_double()?.to_string(),     // VT_R8 / VT_DATE
+        20 => s.read_long()?.to_string(),          // VT_I8
+        21 => {
+            // VT_UI8: new BigInteger(1, raw)
+            let mut raw = [0u8; 8];
+            s.read_bytes(&mut raw)?;
+            u64::from_be_bytes(raw).to_string()
+        }
         8 | 69 => {
-            // VT_BSTR / VT_STORED_OBJECT: int length then string
-            let len = s.read_i32().unwrap_or(0).max(0) as usize;
-            s.read_string(len);
+            // VT_BSTR / VT_STORED_OBJECT
+            let len = s.read_int()?;
+            s.read_string(len as i64)?
         }
         9 | 13 => {
-            s.skip(16);
-        } // VT_DISPATCH / VT_UNKNOWN
+            // VT_DISPATCH / VT_UNKNOWN
+            s.skip_bytes(16);
+            String::new()
+        }
+        11 => (s.read_short()? != 0).to_string(), // VT_BOOL
         63 | 65 => {
-            // VT_BLOB: int length then skip
-            let len = s.read_i32().unwrap_or(0).max(0) as usize;
-            s.skip(len);
+            // ??? / VT_BLOB
+            let len = s.read_int()?;
+            s.skip_bytes(len as i64);
+            String::new()
         }
         66 => {
-            // VT_STREAM: short length then string
-            let len = s.read_i16().unwrap_or(0).max(0) as usize;
-            s.read_string(len);
+            // VT_STREAM
+            let len = s.read_short()?;
+            s.read_string(len as i64)?
         }
         _ => {
-            // Unknown: scan forward until a short value of 3 (VT_I4) is found.
-            let old = s.pos;
-            while s.len() >= s.pos + 2 {
-                if s.read_i16() == Some(3) {
-                    break;
-                }
-            }
-            let fp = s.pos.saturating_sub(2);
-            s.pos = old.saturating_sub(2);
-            s.read_string(fp.saturating_sub(old).saturating_add(2));
+            let old = s.get_file_pointer();
+            while s.read_short()? != 3 && s.get_file_pointer() + 2 < s.length() {}
+            let fp = s.get_file_pointer() - 2;
+            s.seek(old - 2)?;
+            s.read_string(fp - old + 2)?
         }
-    }
+    })
 }
 
 const ZVI_ROI_SIGNATURE: u64 = 0x21fff6977547000d;
@@ -847,34 +779,32 @@ struct ZviParsedShape {
     points: Vec<(f64, f64)>,
 }
 
-fn parse_zvi_roi_string(s: &mut Cursor) -> Option<String> {
-    while s.pos < s.len().saturating_sub(4) {
-        if s.read_u16()? == 8 {
-            break;
-        }
+/// Port of ZeissZVIReader.parseROIString (the stream's encoding is UTF-16LE).
+fn parse_zvi_roi_string(s: &mut RandomAccessInputStream) -> Result<Option<String>> {
+    // String is 0x0008 followed by int length for string+NUL.
+    while s.get_file_pointer() < s.length() - 4 && s.read_short()? != 8 {}
+    if s.get_file_pointer() >= s.length() - 8 {
+        return Ok(None);
     }
-    if s.pos >= s.len().saturating_sub(8) {
-        return None;
+    let strlen = s.read_int()?;
+    if strlen as i64 + s.get_file_pointer() > s.length() {
+        return Ok(None);
     }
-    let strlen = s.read_i32()?.max(0) as usize;
-    if strlen.checked_add(s.pos)? > s.len() {
-        return None;
-    }
+    // Strip off NUL.
+    // Deliberate differences from Java: a string shorter than its NUL gives
+    // "" rather than null (null would abort the remaining shapes), and the
+    // text is cut at the first embedded NUL instead of keeping NUL garbage.
+    let mut text = Some(String::new());
     if strlen >= 2 {
-        let raw = s.read_bytes(strlen - 2)?;
-        s.skip(2);
-        let utf16: Vec<u16> = raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .take_while(|&ch| ch != 0)
-            .collect();
-        Some(String::from_utf16_lossy(&utf16))
+        // Don't read NUL
+        let raw = s.read_string(strlen as i64 - 2)?;
+        text = Some(raw.split('\0').next().unwrap_or_default().to_string());
+        s.skip_bytes(2);
     } else {
-        s.skip(strlen);
-        Some(String::new())
+        s.skip_bytes(strlen as i64);
     }
+
+    Ok(text)
 }
 
 fn zvi_points_to_shape(shape: &ZviParsedShape) -> Vec<OmeShape> {
@@ -1099,147 +1029,177 @@ fn zvi_points_to_shape(shape: &ZviParsedShape) -> Vec<OmeShape> {
     }
 }
 
-fn parse_zvi_roi_stream(data: &[u8]) -> Vec<OmeROI> {
-    let mut s = Cursor::new(data);
-    if s.len() < 18 {
-        return Vec::new();
+/// Port of ZeissZVIReader.parseROIs (the shape-stream scan).
+fn parse_zvi_rois(
+    data: &[u8],
+    layer_name: &mut Option<String>,
+    shapes: &mut Vec<ZviParsedShape>,
+) -> Result<()> {
+    let mut s = RandomAccessInputStream::from_bytes(data.to_vec());
+    s.set_encoding("UTF-16LE");
+    s.order(true);
+
+    // Bytes 0x0-1 == 0x3
+    // Bytes 0x2-5 == Layer version (04100010)
+    // Byte 0x10 == Shape count
+
+    s.seek(2)?;
+    let _layer_version = s.read_int()?;
+
+    // Layer name (assumed).  This is usually NULL in most files, so
+    // we need to explicitly check whether it's a string prior to
+    // parsing it.
+    {
+        let tmp = s.get_file_pointer();
+        if s.read_short()? == 8 {
+            s.seek(tmp)?;
+            *layer_name = parse_zvi_roi_string(&mut s)?;
+        }
     }
 
-    // ZeissZVIReader.parseROIs seeks to byte 2, reads the layer version, then
-    // optionally reads a UTF-16LE BSTR layer name before the shape count.
-    s.seek(2);
-    let _layer_version = match s.read_i32() {
-        Some(v) => v,
-        None => return Vec::new(),
-    };
-    let tmp = s.pos;
-    let layer_name = if s.read_u16() == Some(8) {
-        s.seek(tmp);
-        parse_zvi_roi_string(&mut s)
-    } else {
-        None
-    };
-    s.skip(8);
-    let Some(roi_count) = s.read_u16() else {
-        return Vec::new();
-    };
+    s.skip_bytes(8);
 
-    let mut shapes = Vec::new();
-    while shapes.len() < roi_count as usize && s.pos < s.len().saturating_sub(8) {
-        let mut signature = match s.read_u64() {
-            Some(v) => v,
-            None => break,
-        };
+    let roi_count = s.read_short()? as i32;
+    let mut roi_found = 0;
+
+    while roi_found < roi_count && s.get_file_pointer() < s.length() - 8 {
+        // find next ROI signature
+        let mut signature = s.read_long()? as u64;
         while signature != ZVI_ROI_SIGNATURE {
-            if s.pos >= s.len() {
+            if s.get_file_pointer() >= s.length() {
                 break;
             }
-            s.seek(s.pos.saturating_sub(6));
-            signature = match s.read_u64() {
-                Some(v) => v,
-                None => break,
-            };
+            s.seek(s.get_file_pointer() - 6)?;
+            signature = s.read_long()? as u64;
         }
-        if s.pos >= s.len() {
+        if s.get_file_pointer() >= s.length() {
             break;
         }
 
-        let roi_offset = s.pos.saturating_sub(8);
-        s.seek(roi_offset + 26);
-        let Some(length) = s.read_i32() else {
-            break;
-        };
-        s.skip(length.max(0) as usize + 6);
+        let roi_offset = s.get_file_pointer() - 8;
 
-        let Some(shape_attr_length) = s.read_i32() else {
-            break;
-        };
-        let Some(shape_type) = s.read_i32() else {
-            break;
-        };
-        let ty = ZviFeatureType::get(shape_type);
+        s.seek(roi_offset + 26)?;
+        let length = s.read_int()?;
+
+        s.skip_bytes(length as i64 + 6);
+
+        let shape_attr_length = s.read_int()?;
+        let ty = ZviFeatureType::get(s.read_int()?);
+
         if shape_attr_length < 32 {
+            // Broken attrs.
             break;
         }
+        // read the bounding box
+        s.skip_bytes(8);
+        let _x1 = s.read_int()?;
+        let _y1 = s.read_int()?;
+        let _x2 = s.read_int()?;
+        let _y2 = s.read_int()?;
 
-        s.skip(8);
-        let (Some(_x1), Some(_y1), Some(_x2), Some(_y2)) =
-            (s.read_i32(), s.read_i32(), s.read_i32(), s.read_i32())
-        else {
-            break;
-        };
         if shape_attr_length >= 72 {
-            s.skip(16 + 7 * 4);
+            // Basic shape styling
+            s.skip_bytes(16);
+            for _ in 0..7 {
+                s.read_int()?; // fill/text/draw colour, line width, draw/fill style, strikeout
+            }
         }
         if shape_attr_length >= 100 {
-            s.skip(5 * 4);
+            // Font styles
+            for _ in 0..5 {
+                s.read_int()?; // weight, size, italic, underline, alignment
+            }
         }
         if shape_attr_length >= 148 {
-            s.skip(36 + 4 * 4);
+            // Line styles
+            s.skip_bytes(36);
+            for _ in 0..4 {
+                s.read_int()?; // line end style, point style, line end size/positions
+            }
         }
         if shape_attr_length >= 152 {
-            s.skip(4);
+            s.read_int()?; // displayTag
         }
+        // Deliberate difference from Java: Java tests `>= 152` twice and so
+        // reads the charset 4 bytes past a 152-byte attribute block,
+        // misaligning the label scan; the charset field needs 156 bytes.
         if shape_attr_length >= 156 {
-            s.skip(4);
+            s.read_int()?; // charset
         }
 
-        let tmp = s.pos;
-        let text = if s.read_u16() == Some(8) {
-            s.seek(tmp);
-            parse_zvi_roi_string(&mut s)
-        } else if s.read_u16() == Some(8) {
-            s.seek(tmp + 2);
-            parse_zvi_roi_string(&mut s)
-        } else {
-            None
-        };
+        // Label (text).  This label can be NULL in some files, so we
+        // need to explicitly check whether it's a string prior to
+        // parsing it.  It can also be present 0 or 2 bytes after the
+        // ShapeAttrs block, so check for both eventualities.
+        let mut text = None;
+        {
+            let tmp = s.get_file_pointer();
+            for _ in 0..2 {
+                if s.read_short()? == 8 {
+                    s.seek(tmp)?;
+                    text = parse_zvi_roi_string(&mut s)?;
+                    break;
+                }
+            }
+        }
 
-        if s.pos + 8 > s.len() {
+        // Tag ID
+        if s.get_file_pointer() + 8 > s.length() {
             break;
         }
-        s.skip(4);
-        let _tag_id = s.read_i32();
+        s.skip_bytes(4);
+        let _tag_id = s.read_int()?;
 
-        if parse_zvi_roi_string(&mut s).is_none() {
+        // Font name
+        if parse_zvi_roi_string(&mut s)?.is_none() {
             break;
         }
-        let name = match parse_zvi_roi_string(&mut s) {
+
+        // Label (name).
+        let name = match parse_zvi_roi_string(&mut s)? {
             Some(v) => (!v.is_empty()).then_some(v),
             None => break,
         };
 
-        if s.pos + 20 > s.len() {
+        // Handle size and point count.
+        if s.get_file_pointer() + 20 > s.length() {
             break;
         }
-        s.skip(4);
-        let _handle_size = s.read_i32();
-        s.skip(2);
-        let Some(point_count) = s.read_i32() else {
-            break;
-        };
-        s.skip(6);
-        if point_count < 0 || s.pos + (16 * point_count as usize) > s.len() {
-            break;
-        }
+        s.skip_bytes(4);
+        let _handle_size = s.read_int()?;
+        s.skip_bytes(2);
+        let point_count = s.read_int()?;
+        s.skip_bytes(6);
 
+        if point_count < 0 || s.get_file_pointer() + 8 * 2 * point_count as i64 > s.length() {
+            break;
+        }
         let mut points = Vec::with_capacity(point_count as usize);
         for _ in 0..point_count {
-            let (Some(x), Some(y)) = (s.read_f64(), s.read_f64()) else {
-                points.clear();
-                break;
-            };
+            let x = s.read_double()?;
+            let y = s.read_double()?;
             points.push((x, y));
         }
-        if points.len() == point_count as usize {
-            shapes.push(ZviParsedShape {
-                ty,
-                name,
-                text,
-                points,
-            });
-        }
+
+        shapes.push(ZviParsedShape {
+            ty,
+            name,
+            text,
+            points,
+        });
+
+        roi_found += 1;
     }
+    Ok(())
+}
+
+fn parse_zvi_roi_stream(data: &[u8]) -> Vec<OmeROI> {
+    let mut layer_name = None;
+    let mut shapes = Vec::new();
+    // Java: try { parseROIs(s, ...) } catch (IOException e) {
+    //   LOGGER.debug("Could not parse all ROIs.", e); }
+    // -- the shapes found before the failure are kept.
+    let _ = parse_zvi_rois(data, &mut layer_name, &mut shapes);
 
     let mut rois = Vec::new();
     for shape in shapes {
@@ -1284,111 +1244,98 @@ fn parse_zvi_item(data: &[u8], stream_len: usize) -> Result<Option<ParsedItem>> 
         return Ok(None);
     }
 
-    let mut s = Cursor::new(data);
+    // Deliberate difference from Java: end of file inside the item header
+    // skips this item (as the Rust reader always did) instead of failing
+    // initFile with EOFException; the other planes stay readable.
+    let parsed = (|| -> Result<Option<ParsedItem>> {
+        // Java: poi.getDocumentStream(name) (a ByteArrayHandle stream); s.order(true).
+        let mut s = RandomAccessInputStream::from_bytes(data.to_vec());
+        s.order(true);
 
-    // 11 leading tags.
-    for _ in 0..11 {
-        skip_next_tag(&mut s);
-    }
-
-    s.skip(2);
-    let Some(len_raw) = s.read_i32() else {
-        return Ok(None);
-    };
-    let len = len_raw - 20;
-    s.skip(8);
-
-    let Some(zidx) = s.read_i32() else {
-        return Ok(None);
-    };
-    let Some(cidx) = s.read_i32() else {
-        return Ok(None);
-    };
-    let Some(tidx) = s.read_i32() else {
-        return Ok(None);
-    };
-    s.skip(4);
-    let Some(tile_index) = s.read_i32() else {
-        return Ok(None);
-    };
-
-    // skipBytes(len - 8)
-    let skip_len = (len - 8).max(0) as usize;
-    s.skip(skip_len);
-
-    // 5 more tags.
-    for _ in 0..5 {
-        skip_next_tag(&mut s);
-    }
-
-    s.skip(4);
-    let Some(size_x) = s.read_i32() else {
-        return Ok(None);
-    };
-    let Some(size_y) = s.read_i32() else {
-        return Ok(None);
-    };
-    s.skip(4);
-    let Some(bpp) = s.read_i32() else {
-        return Ok(None);
-    };
-    if size_x <= 0 || size_y <= 0 {
-        return Err(BioFormatsError::Format(format!(
-            "ZVI: invalid non-positive image dimensions {size_x}x{size_y}"
-        )));
-    }
-    // Java only uses this field to initialize the global bpp once. Later item
-    // streams still carry a 4-byte field here, but Bio-Formats skips it without
-    // validation; some real Zeiss stacked/mosaic files contain non-bpp values in
-    // those later streams.
-    // Java skips exactly one 4-byte field here (ZeissZVIReader.java:311) before
-    // reading `valid`. Our pixel-data offset = filePointer - 4 depends on this
-    // being a single skip; a second skip would push the offset 4 bytes too far.
-    s.skip(4);
-
-    let Some(valid) = s.read_i32() else {
-        return Ok(None);
-    };
-    let check_bytes = data.get(s.pos..s.pos + 4).unwrap_or(&[]);
-    let check = String::from_utf8_lossy(check_bytes).trim().to_string();
-    s.skip(4);
-
-    let is_zlib = (valid == 0 || valid == 1) && check == "WZL";
-    let is_jpeg = (valid == 0 || valid == 1) && !is_zlib;
-
-    // Pixel data offset = filePointer - 4 (+8 for zlib).
-    let mut data_offset = s.pos.saturating_sub(4);
-    if is_zlib {
-        data_offset += 8;
-    }
-
-    if !is_zlib && !is_jpeg {
-        // Validate the offset is in range, but tolerate a plane that is a few
-        // bytes short of the declared size: ZeissZVIReader.openBytes reads into
-        // a pre-zeroed buffer via readPlane, so a stream that ends a few bytes
-        // early (seen in real Zeiss exports) simply leaves the tail zero rather
-        // than failing. open_bytes mirrors this by zero-padding and uses the
-        // global bpp chosen from the first valid image stream; later item streams
-        // may contain non-bpp values in the same field.
-        if data_offset > stream_len {
-            return Err(BioFormatsError::InvalidData(
-                "ZVI: pixel data offset is past end of stream".into(),
-            ));
+        for _ in 0..11 {
+            get_next_tag(&mut s)?;
         }
-    }
 
-    Ok(Some(ParsedItem {
-        z: zidx.max(0) as u32,
-        c: cidx.max(0) as u32,
-        t: tidx.max(0) as u32,
-        tile: tile_index.max(0) as u32,
-        size_x: size_x.max(0) as u32,
-        size_y: size_y.max(0) as u32,
-        bpp: bpp.max(0) as u32,
-        data_offset,
-        is_zlib,
-        is_jpeg,
-    }))
+        s.skip_bytes(2);
+        let len = s.read_int()?.wrapping_sub(20);
+        s.skip_bytes(8);
+
+        let zidx = s.read_int()?;
+        let cidx = s.read_int()?;
+        let tidx = s.read_int()?;
+        s.skip_bytes(4);
+        let tile_index = s.read_int()?;
+
+        s.skip_bytes(len as i64 - 8);
+
+        for _ in 0..5 {
+            get_next_tag(&mut s)?;
+        }
+
+        s.skip_bytes(4);
+        let size_x = s.read_int()?;
+        let size_y = s.read_int()?;
+        s.skip_bytes(4);
+        // Java reads bpp only for the first valid stream (`if (bpp == 0)`) and
+        // otherwise skips the same 4 bytes; the caller keeps the first value.
+        let bpp = s.read_int()?;
+        if size_x <= 0 || size_y <= 0 {
+            return Err(BioFormatsError::Format(format!(
+                "ZVI: invalid non-positive image dimensions {size_x}x{size_y}"
+            )));
+        }
+        s.skip_bytes(4);
+
+        let valid = s.read_int()?;
+
+        let check_start = s.get_file_pointer();
+        let check = s.read_string(4)?.trim_matches(|c: char| c <= ' ').to_string();
+        // Deliberate difference from Java: when the stream ends inside the
+        // check bytes, readString(4) reads fewer bytes and Java's offset
+        // (filePointer - 4) points back into `valid`, giving a garbage pixel.
+        // Advance past all four bytes so the short plane is zero-padded.
+        s.seek(check_start + 4)?;
+        let is_zlib = (valid == 0 || valid == 1) && check == "WZL";
+        let is_jpeg = (valid == 0 || valid == 1) && !is_zlib;
+
+        // offsets[imageNum] = (int) s.getFilePointer() - 4 (+8 for zlib).
+        let mut data_offset = (s.get_file_pointer() as usize).saturating_sub(4);
+        if is_zlib {
+            data_offset += 8;
+        }
+
+        if !is_zlib && !is_jpeg {
+            // Validate the offset is in range, but tolerate a plane that is a few
+            // bytes short of the declared size: ZeissZVIReader.openBytes reads into
+            // a pre-zeroed buffer via readPlane, so a stream that ends a few bytes
+            // early (seen in real Zeiss exports) simply leaves the tail zero rather
+            // than failing. open_bytes mirrors this by zero-padding and uses the
+            // global bpp chosen from the first valid image stream; later item streams
+            // may contain non-bpp values in the same field.
+            if data_offset > stream_len {
+                return Err(BioFormatsError::InvalidData(
+                    "ZVI: pixel data offset is past end of stream".into(),
+                ));
+            }
+        }
+
+        Ok(Some(ParsedItem {
+            z: zidx.max(0) as u32,
+            c: cidx.max(0) as u32,
+            t: tidx.max(0) as u32,
+            tile: tile_index.max(0) as u32,
+            size_x: size_x.max(0) as u32,
+            size_y: size_y.max(0) as u32,
+            bpp: bpp.max(0) as u32,
+            data_offset,
+            is_zlib,
+            is_jpeg,
+        }))
+    })();
+    match parsed {
+        Err(BioFormatsError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        other => other,
+    }
 }
 
 fn parse_zvi_item_stream<R: Read + Seek>(stream: &mut R) -> Result<Option<ParsedItem>> {
@@ -1402,7 +1349,9 @@ fn parse_zvi_item_stream<R: Read + Seek>(stream: &mut R) -> Result<Option<Parsed
     stream.read_exact(&mut data).map_err(BioFormatsError::Io)?;
     match parse_zvi_item(&data, stream_len) {
         Ok(Some(item)) => Ok(Some(item)),
-        Ok(None) if initial_len < stream_len => {
+        // The 64 KiB prefix ended inside the item header: parse the whole
+        // stream.
+        Ok(None) | Err(_) if initial_len < stream_len => {
             stream
                 .seek(SeekFrom::Start(0))
                 .map_err(BioFormatsError::Io)?;
@@ -2549,11 +2498,32 @@ mod tests {
     }
 
     #[test]
+    fn zvi_roi_string_keeps_empty_and_cuts_at_nul() {
+        // Deliberate differences from Java parseROIString: strlen < 2 gives
+        // "" (Java null would abort the remaining shapes) and text stops at
+        // the first embedded NUL.
+        let stream = |strlen: i32, text: &[u8]| {
+            let mut b = vec![8, 0];
+            b.extend(strlen.to_le_bytes());
+            b.extend_from_slice(text);
+            b.extend([0u8; 12]);
+            let mut s = RandomAccessInputStream::from_bytes(b);
+            s.set_encoding("UTF-16LE");
+            s.order(true);
+            s
+        };
+        let mut s = stream(0, b"");
+        assert_eq!(parse_zvi_roi_string(&mut s).unwrap().as_deref(), Some(""));
+        let mut s = stream(8, b"A\0\0\0B\0\0\0");
+        assert_eq!(parse_zvi_roi_string(&mut s).unwrap().as_deref(), Some("A"));
+    }
+
+    #[test]
     fn zvi_zero_pads_a_short_raw_plane() {
         // ZeissZVIReader.openBytes reads into a pre-zeroed buffer, so a stream
-        // that ends a few bytes short of a full plane leaves the tail zero
-        // rather than failing. Here the single uncompressed pixel byte (99) is
-        // truncated away, so the decoded plane must be a single zero byte.
+        // that ends a few bytes short of a full plane leaves the tail zero.
+        // Here the check/pixel bytes are truncated away; Java's offset would
+        // point back into `valid` (a deliberate difference keeps zero).
         let path = temp_path("short_plane");
         let mut item = build_item(0, 0, 0, 0, 99);
         item.truncate(item.len() - 4);

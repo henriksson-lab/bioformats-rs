@@ -198,7 +198,7 @@ fn metadata_tools_project_generic_prefixed_metadata_to_ome() {
     assert!(
         xml.contains(r#"<Detector ID="Detector:0:0" Model="Prime BSI" Type="sCMOS" Gain="2.5"/>"#)
     );
-    assert!(xml.contains(r#"<Channel ID="Channel:0:0" SamplesPerPixel="1" Name="DAPI" EmissionWavelength="460" EmissionWavelengthUnit="nm" ExcitationWavelength="405" ExcitationWavelengthUnit="nm"/>"#));
+    assert!(xml.contains(r#"<Channel ID="Channel:0:0" SamplesPerPixel="1" Name="DAPI" EmissionWavelength="460" EmissionWavelengthUnit="nm" ExcitationWavelength="405" ExcitationWavelengthUnit="nm"><LightPath/></Channel>"#));
 }
 
 #[test]

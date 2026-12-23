@@ -11852,9 +11852,10 @@ fn imaris_preserves_recording_spacing_and_dataset_metadata() {
     assert_eq!(image.physical_size_z, Some(3.0));
     assert_eq!(image.description.as_deref(), Some("synthetic Imaris notes"));
     assert_eq!(image.channels[0].name.as_deref(), Some("DAPI"));
+    // ImarisHDFReader truncates: (int) (0.1 * 255) = 25, (int) (0.3 * 255) = 76.
     assert_eq!(
         image.channels[0].color,
-        Some(u32::from_be_bytes([26, 51, 77, 255]) as i32)
+        Some(u32::from_be_bytes([25, 51, 76, 255]) as i32)
     );
     // ImarisHDFReader parses LSMEmission/ExcitationWavelength into lists but
     // never calls setChannelEmissionWavelength/ExcitationWavelength.

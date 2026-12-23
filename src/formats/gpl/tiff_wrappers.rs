@@ -363,6 +363,9 @@ impl NdpiReader {
         if let Some(ifd_idx) = self.target_ifd_index(logical_series, resolution) {
             meta.is_interleaved = self.ndpi_ifd_interleaved(ifd_idx);
         }
+        // NDPIReader.initStandardMetadata: ms.thumbnail = index != 0, over
+        // every core entry (sub-resolutions and the macro/map images).
+        meta.thumbnail = logical_series != 0 || resolution != 0;
         self.current_public_series = series;
         self.current_public_metadata = Some(meta);
         Ok(())
@@ -1411,6 +1414,23 @@ impl LeicaScnReader {
             meta.resolution_count = 1;
         }
         meta.is_interleaved = false;
+        // LeicaSCNReader.initCoreMetadata: ms.thumbnail = i.imageThumbnail ==
+        // resolution, where LeicaSCNHandler picks the narrowest dimension.
+        let resolution_count = self
+            .inner
+            .series_list()
+            .get(logical_series)
+            .map_or(1, |series| series.metadata.resolution_count.max(1) as usize);
+        let mut image_thumbnail = 0;
+        let mut thumb_size_x = u32::MAX;
+        for r in 0..resolution_count {
+            let size_x = self.inner.metadata_at(logical_series, r)?.size_x;
+            if r == 0 || thumb_size_x > size_x {
+                thumb_size_x = size_x;
+                image_thumbnail = r;
+            }
+        }
+        meta.thumbnail = image_thumbnail == resolution;
         self.current_public_series = series;
         self.current_public_metadata = Some(meta);
         Ok(())
@@ -2461,6 +2481,12 @@ impl VentanaReader {
 
     fn refresh_metadata_override(&mut self) {
         self.metadata_override = None;
+        // VentanaReader.initStandardMetadata: ms.thumbnail = s != 0 || r != 0.
+        if self.inner.series() != 0 || self.inner.resolution() != 0 {
+            let mut meta = self.inner.metadata().clone();
+            meta.thumbnail = true;
+            self.metadata_override = Some(meta);
+        }
         if !self.reassemble {
             return;
         }
@@ -2471,6 +2497,7 @@ impl VentanaReader {
         };
         if let Some(&(sx, sy)) = self.stitched_resolution_sizes.get(level) {
             let mut meta = self.inner.metadata().clone();
+            meta.thumbnail = level != 0;
             meta.size_x = sx;
             meta.size_y = sy;
             meta.resolution_count = 1;

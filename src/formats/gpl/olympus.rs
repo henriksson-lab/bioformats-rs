@@ -1507,6 +1507,10 @@ impl FormatReader for Fv1000Reader {
             if let Some(channel) = img.channels.get_mut(c) {
                 channel.detector_ref = Some(detector_id);
                 channel.light_source_settings_id = Some(light_source_id);
+                // FV1000Reader.java:1078,1089-1091:
+                // FormatTools.getWavelength(channel.exWave)
+                channel.light_source_settings_wavelength =
+                    self.channels.get(c).and_then(|ch| ch.excitation);
             }
             if img.light_paths.len() <= c {
                 img.light_paths.resize_with(c + 1, Default::default);

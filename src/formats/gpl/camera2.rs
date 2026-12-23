@@ -11,6 +11,7 @@ use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::common::region::crop_full_plane;
 
@@ -2864,96 +2865,6 @@ const PHOTOSHOP_IMAGE_SOURCE_DATA: u16 = 37724;
 const PHOTOSHOP_PACKBITS: i32 = 1;
 const PHOTOSHOP_ZIP: i32 = 3;
 
-/// Endianness-aware byte cursor over the `IMAGE_SOURCE_DATA` payload.
-///
-/// Mirrors the `tag` `RandomAccessInputStream` of the Java reader, whose byte
-/// order is taken from the host TIFF (`tag.order(isLittleEndian())`). Reads that
-/// run past the end clamp to zero / empty, never panic.
-struct PsTag<'a> {
-    d: &'a [u8],
-    p: usize,
-    little_endian: bool,
-}
-
-impl<'a> PsTag<'a> {
-    fn new(d: &'a [u8], little_endian: bool) -> Self {
-        PsTag {
-            d,
-            p: 0,
-            little_endian,
-        }
-    }
-    fn fp(&self) -> usize {
-        self.p
-    }
-    fn len(&self) -> usize {
-        self.d.len()
-    }
-    fn seek(&mut self, p: usize) {
-        self.p = p.min(self.d.len());
-    }
-    fn skip_bytes(&mut self, n: usize) {
-        self.p = self.p.saturating_add(n).min(self.d.len());
-    }
-    /// Read one byte (Java `read()`), returning 0 past the end.
-    fn read(&mut self) -> u8 {
-        let v = self.d.get(self.p).copied().unwrap_or(0);
-        if self.p < self.d.len() {
-            self.p += 1;
-        }
-        v
-    }
-    fn read_short(&mut self) -> i16 {
-        let v = if self.p + 2 <= self.d.len() {
-            let b = [self.d[self.p], self.d[self.p + 1]];
-            if self.little_endian {
-                i16::from_le_bytes(b)
-            } else {
-                i16::from_be_bytes(b)
-            }
-        } else {
-            0
-        };
-        self.skip_bytes(2);
-        v
-    }
-    fn read_int(&mut self) -> i32 {
-        let v = if self.p + 4 <= self.d.len() {
-            let b = [
-                self.d[self.p],
-                self.d[self.p + 1],
-                self.d[self.p + 2],
-                self.d[self.p + 3],
-            ];
-            if self.little_endian {
-                i32::from_le_bytes(b)
-            } else {
-                i32::from_be_bytes(b)
-            }
-        } else {
-            0
-        };
-        self.skip_bytes(4);
-        v
-    }
-    /// Read `n` raw bytes (Java `readString(n)` body), clamping at the end.
-    fn read_string(&mut self, n: usize) -> &'a [u8] {
-        let end = self.p.saturating_add(n).min(self.d.len());
-        let s = &self.d[self.p..end];
-        self.p = end;
-        s
-    }
-    /// Read a NUL-terminated ASCII string (Java `readCString()`).
-    fn read_cstring(&mut self) {
-        while self.p < self.d.len() && self.d[self.p] != 0 {
-            self.p += 1;
-        }
-        if self.p < self.d.len() {
-            self.p += 1; // consume the terminator
-        }
-    }
-}
-
 /// Strip non-ASCII bytes and trim, mirroring Java's
 /// `replaceAll("[^\\p{ASCII}]", "").trim()` on decoded layer names.
 fn photoshop_clean_layer_name(bytes: &[u8]) -> String {
@@ -3021,45 +2932,47 @@ impl PhotoshopTiffReader {
     /// reversed) block it decodes each layer's bounds, channel table, and name,
     /// applying Java's name-acceptance filter. Accepted names become `layer_names`
     /// and `"Layer name"` global-metadata list entries.
-    fn init_file(&mut self, source_data: &[u8]) {
+    fn init_file(&mut self, source_data: &[u8]) -> Result<()> {
         self.source_data = source_data.to_vec();
         self.layer_offsets.clear();
         self.layer_data_sizes.clear();
         self.compression.clear();
         self.channel_order.clear();
         let little_endian = self.inner.is_little_endian();
-        let mut tag = PsTag::new(source_data, little_endian);
+        // Java openPixelTag(): tag = new RandomAccessInputStream(b);
+        // tag.order(isLittleEndian());
+        let mut tag = RandomAccessInputStream::from_bytes(source_data.to_vec());
+        tag.order(little_endian);
 
-        // Java: String checkString = tag.readCString();
-        tag.read_cstring();
+        let _check_string = tag.read_c_string()?;
 
         // Series 0 ("Merged") is the inner TIFF; further series are layers.
         let mut series_count: usize = 1;
         let mut layer_metas: Vec<ImageMetadata> = Vec::new();
 
-        while tag.fp() < tag.len().saturating_sub(12) && tag.fp() > 0 {
-            let _signature = tag.read_string(4);
-            let block_type = tag.read_string(4).to_vec();
-            let length = tag.read_int();
-            let mut skip = (length as i64).rem_euclid(4);
+        while tag.get_file_pointer() < tag.length() - 12 && tag.get_file_pointer() > 0 {
+            let _signature = tag.read_string(4)?;
+            let block_type = tag.read_string(4)?;
+            let length = tag.read_int()?;
+            let mut skip = length % 4;
             if skip != 0 {
                 skip = 4 - skip;
             }
 
-            if block_type == b"ryaL" {
-                let n_layers = (tag.read_short() as i32).unsigned_abs() as usize;
+            if block_type == "ryaL" {
+                let n_layers = (tag.read_short()? as i32).unsigned_abs() as usize;
                 let mut accepted_channel_orders: Vec<Vec<usize>> = Vec::new();
                 let mut accepted_data_sizes: Vec<Vec<usize>> = Vec::new();
 
                 for layer in 0..n_layers {
-                    let top = tag.read_int();
-                    let left = tag.read_int();
-                    let bottom = tag.read_int();
-                    let right = tag.read_int();
+                    let top = tag.read_int()?;
+                    let left = tag.read_int()?;
+                    let bottom = tag.read_int()?;
+                    let right = tag.read_int()?;
 
                     let layer_size_x = right.wrapping_sub(left);
                     let layer_size_y = bottom.wrapping_sub(top);
-                    let layer_size_c = tag.read_short() as i32;
+                    let layer_size_c = tag.read_short()? as i32;
 
                     // Java: if sizeX==0 || sizeY==0 || (sizeC>1 && !RGB) -> reset
                     // to a single series and break. The merged image is not RGB
@@ -3076,12 +2989,12 @@ impl PhotoshopTiffReader {
                     let mut layer_channel_order = vec![0usize; channel_count];
                     let mut layer_data_sizes = vec![0usize; channel_count];
                     for _c in 0..channel_count {
-                        let mut channel_id = tag.read_short();
+                        let mut channel_id = tag.read_short()?;
                         if channel_id < 0 {
                             channel_id = (layer_size_c - 1) as i16;
                         }
                         let channel_index = usize::try_from(channel_id).unwrap_or(usize::MAX);
-                        let data_size = tag.read_int().max(0) as usize;
+                        let data_size = tag.read_int()?.max(0) as usize;
                         if channel_index < layer_channel_order.len() {
                             layer_channel_order[channel_index] = _c;
                         }
@@ -3090,28 +3003,30 @@ impl PhotoshopTiffReader {
 
                     tag.skip_bytes(12);
 
-                    let len = tag.read_int();
-                    let fp = tag.fp();
+                    let len = tag.read_int()?;
+                    let fp = tag.get_file_pointer();
 
-                    let mask = tag.read_int();
+                    let mask = tag.read_int()?;
                     if mask != 0 {
-                        tag.skip_bytes(mask.max(0) as usize);
+                        tag.skip_bytes(mask as i64);
                     }
-                    let blending = tag.read_int();
-                    tag.skip_bytes(blending.max(0) as usize);
+                    let blending = tag.read_int()?;
+                    tag.skip_bytes(blending as i64);
 
-                    let name_length = tag.read() as usize;
+                    // Java `tag.read()` is signed; a name length byte >= 0x80
+                    // makes `readString` fail with a negative length.
+                    let name_length = tag.read()?;
                     let mut pad = name_length % 4;
                     if pad != 0 {
                         pad = 4 - pad;
                     }
-                    let raw_name = tag.read_string(name_length + pad);
-                    let layer_name = photoshop_clean_layer_name(raw_name);
+                    let raw_name = tag.read_string((name_length + pad) as i64)?;
+                    let layer_name = photoshop_clean_layer_name(raw_name.as_bytes());
 
                     // Java tests the cleaned String length after
                     // replaceAll(...).trim(), not the number of bytes read.
                     let synthetic = format!("Layer {layer}M");
-                    if layer_name.len() == name_length + pad
+                    if layer_name.len() as i32 == name_length + pad
                         && !layer_name.eq_ignore_ascii_case(&synthetic)
                     {
                         let mut layer_meta = self.inner.metadata().clone();
@@ -3131,13 +3046,7 @@ impl PhotoshopTiffReader {
                         series_count += 1;
                     }
 
-                    // Java: tag.skipBytes(fp + len - tag.getFilePointer());
-                    let target = fp.saturating_add(len.max(0) as usize);
-                    if target > tag.fp() {
-                        tag.skip_bytes(target - tag.fp());
-                    } else {
-                        tag.seek(target);
-                    }
+                    tag.skip_bytes(fp + len as i64 - tag.get_file_pointer());
                 }
 
                 let accepted_layers = layer_metas.len();
@@ -3151,14 +3060,14 @@ impl PhotoshopTiffReader {
                             .unwrap_or_default(),
                     );
                     for c in 0..size_c {
-                        let start_fp = tag.fp();
-                        let compression = tag.read_short() as i32;
+                        let start_fp = tag.get_file_pointer();
+                        let compression = tag.read_short()? as i32;
                         self.compression[layer] = compression;
-                        let mut offset = tag.fp();
+                        let mut offset = tag.get_file_pointer() as usize;
                         if compression == PHOTOSHOP_PACKBITS {
                             let skip = if layer == 0 { 256 * 6 + 36 } else { 192 };
                             tag.skip_bytes(skip);
-                            offset = tag.fp();
+                            offset = tag.get_file_pointer() as usize;
                         }
                         self.layer_offsets.push(offset);
                         self.layer_data_sizes.push(
@@ -3169,13 +3078,12 @@ impl PhotoshopTiffReader {
                                 .unwrap_or(0),
                         );
                         let data_size = self.layer_data_sizes.last().copied().unwrap_or(0);
-                        tag.seek(start_fp.saturating_add(data_size));
+                        tag.seek(start_fp + data_size as i64)?;
                     }
                 }
             } else {
                 // Java: tag.skipBytes((long) length + skip);
-                let advance = (length.max(0) as usize).saturating_add(skip as usize);
-                tag.skip_bytes(advance);
+                tag.skip_bytes(length as i64 + skip as i64);
             }
         }
 
@@ -3206,6 +3114,7 @@ impl PhotoshopTiffReader {
         let _ = series_count;
         self.metas = metas;
         self.current_series = 0;
+        Ok(())
     }
 
     fn layer_plane_bytes(&self, series: usize) -> Result<Vec<u8>> {
@@ -3315,7 +3224,20 @@ impl FormatReader for PhotoshopTiffReader {
         // Mirror Java openPixelTag()/initFile(): parse the layer payload when
         // the IMAGE_SOURCE_DATA tag is present, else fall back to plain TIFF.
         match self.open_pixel_tag() {
-            Some(source_data) => self.init_file(&source_data),
+            Some(source_data) => {
+                // Deliberate difference from Java: a truncated
+                // IMAGE_SOURCE_DATA layer block (EOFException in Java's
+                // initFile) falls back to the merged image only, which the
+                // inner TIFF reads fine.
+                if self.init_file(&source_data).is_err() {
+                    self.layer_names.clear();
+                    self.layer_offsets.clear();
+                    self.layer_data_sizes.clear();
+                    self.compression.clear();
+                    self.channel_order.clear();
+                    self.metas = vec![self.inner.metadata().clone()];
+                }
+            }
             None => self.metas = vec![self.inner.metadata().clone()],
         }
         Ok(())
@@ -4538,29 +4460,43 @@ mod tests {
     }
 
     #[test]
-    fn ps_tag_reads_respect_endianness_and_clamp() {
-        let data = [0x01, 0x02, 0x03, 0x04, b'A', b'B'];
-        let mut le = PsTag::new(&data, true);
-        assert_eq!(le.read_int(), 0x04030201);
-        assert_eq!(le.read_string(2), b"AB");
-        // Past the end yields zero / empty, never panics.
-        assert_eq!(le.read_short(), 0);
-        assert_eq!(le.read_string(4), b"");
+    fn photoshop_truncated_layer_block_falls_back_to_merged_image() {
+        let mut payload = b"Adobe Photoshop Document Data Block\0".to_vec();
+        payload.extend_from_slice(b"MIB8ryaL");
+        payload.extend_from_slice(&100i32.to_le_bytes());
+        payload.extend_from_slice(&1i16.to_le_bytes());
+        payload.extend_from_slice(&0i32.to_le_bytes());
+        payload.extend_from_slice(&[0u8; 4]);
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&11u16.to_le_bytes());
+        push_tiff_entry(&mut tiff, 256, 4, 1, 1);
+        push_tiff_entry(&mut tiff, 257, 4, 1, 1);
+        push_tiff_entry(&mut tiff, 258, 3, 1, 8);
+        push_tiff_entry(&mut tiff, 259, 3, 1, 1);
+        push_tiff_entry(&mut tiff, 262, 3, 1, 1);
+        push_tiff_entry(&mut tiff, 273, 4, 1, 146);
+        push_tiff_entry(&mut tiff, 277, 3, 1, 1);
+        push_tiff_entry(&mut tiff, 278, 4, 1, 1);
+        push_tiff_entry(&mut tiff, 279, 4, 1, 1);
+        push_tiff_entry(&mut tiff, 284, 3, 1, 1);
+        push_tiff_entry(&mut tiff, PHOTOSHOP_IMAGE_SOURCE_DATA, 7, payload.len() as u32, 150);
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff.extend_from_slice(&[9, 0, 0, 0]); // pixel at 146, pad to 150
+        tiff.extend_from_slice(&payload);
 
-        let mut be = PsTag::new(&data, false);
-        assert_eq!(be.read_int(), 0x01020304);
-        assert_eq!(be.read(), b'A');
-        be.skip_bytes(100);
-        assert_eq!(be.fp(), be.len());
-    }
-
-    #[test]
-    fn ps_tag_read_cstring_consumes_terminator() {
-        let data = [b'P', b'h', b'o', b't', 0, b'X', b'Y'];
-        let mut tag = PsTag::new(&data, false);
-        tag.read_cstring();
-        // Positioned just past the NUL terminator.
-        assert_eq!(tag.read_string(2), b"XY");
+        let root = temp_dir("photoshop_truncated_layers");
+        let path = root.join("layers.tif");
+        fs::write(&path, &tiff).unwrap();
+        let mut reader = PhotoshopTiffReader::new();
+        assert!(reader.init_file(&payload).is_err());
+        let mut reader = PhotoshopTiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![9]);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4652,7 +4588,7 @@ mod tests {
 
         let mut reader = PhotoshopTiffReader::new();
         // Drive init_file directly against the synthetic payload (little-endian).
-        reader.init_file(&payload);
+        reader.init_file(&payload).unwrap();
 
         assert_eq!(reader.layer_names, vec!["Backgrnd".to_string()]);
         assert_eq!(reader.series_count(), 2);
@@ -4722,7 +4658,7 @@ mod tests {
         payload.extend_from_slice(&[0u8; 16]);
 
         let mut reader = PhotoshopTiffReader::new();
-        reader.init_file(&payload);
+        reader.init_file(&payload).unwrap();
 
         assert!(reader.layer_names.is_empty());
         match reader
@@ -4774,7 +4710,7 @@ mod tests {
         payload.extend_from_slice(&[1, 2, 3, 4]);
 
         let mut reader = PhotoshopTiffReader::new();
-        reader.init_file(&payload);
+        reader.init_file(&payload).unwrap();
         reader.set_series(1).unwrap();
 
         assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 2, 3, 4]);

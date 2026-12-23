@@ -1962,6 +1962,9 @@ impl FormatReader for JdceReader {
                     name: self.plate_name.clone(),
                     rows: self.plate_rows,
                     columns: self.plate_columns,
+                    // JDCEReader.java:481-482
+                    row_naming_convention: Some("letter".to_string()),
+                    column_naming_convention: Some("number".to_string()),
                     wells: Vec::new(),
                     plate_acquisitions: vec![OmePlateAcquisition {
                         id: Some(create_lsid("PlateAcquisition", &[0, 0])),

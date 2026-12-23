@@ -1196,6 +1196,12 @@ struct InveonHeader {
     date: Option<String>,
     /// "study" value (Java `description`).
     description: Option<String>,
+    /// "institution" value (Java `institution`).
+    institution: Option<String>,
+    /// "investigator" value (Java `investigator`).
+    investigator: Option<String>,
+    /// transformModel("model" value) (Java `model`).
+    model: Option<String>,
     metadata: HashMap<String, MetadataValue>,
 }
 
@@ -1234,6 +1240,9 @@ fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
     let mut physical_size_z = None;
     let mut date: Option<String> = None;
     let mut description: Option<String> = None;
+    let mut institution: Option<String> = None;
+    let mut investigator: Option<String> = None;
+    let mut model: Option<String> = None;
     let mut meta: HashMap<String, MetadataValue> = HashMap::new();
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
 
@@ -1309,8 +1318,14 @@ fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
             // Java: key = line.substring(0, space); value = line.substring(space + 1)
             if key == "scan_time" {
                 date = Some(value.to_string());
+            } else if key == "institution" {
+                institution = Some(value.to_string());
+            } else if key == "investigator" {
+                investigator = Some(value.to_string());
             } else if key == "study" {
                 description = Some(value.to_string());
+            } else if key == "model" {
+                model = Some(inveon_transform_model(value));
             }
         }
         if lo.starts_with("pixel_size_x") {
@@ -1388,6 +1403,9 @@ fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
         physical_size_z,
         date,
         description,
+        institution,
+        investigator,
+        model,
         metadata: meta,
     })
 }
@@ -1403,6 +1421,9 @@ pub struct InveonReader {
     physical_size_z: Option<f64>,
     acquisition_date: Option<String>,
     description: Option<String>,
+    institution: Option<String>,
+    investigator: Option<String>,
+    model: Option<String>,
 }
 
 impl InveonReader {
@@ -1418,6 +1439,9 @@ impl InveonReader {
             physical_size_z: None,
             acquisition_date: None,
             description: None,
+            institution: None,
+            investigator: None,
+            model: None,
         }
     }
 
@@ -1568,6 +1592,9 @@ impl FormatReader for InveonReader {
             .as_deref()
             .and_then(|d| crate::common::date_tools::format_date(d, "EEE MMM dd HH:mm:ss yyyy", None));
         self.description = header.description;
+        self.institution = header.institution;
+        self.investigator = header.investigator;
+        self.model = header.model;
         Ok(())
     }
 
@@ -1582,6 +1609,9 @@ impl FormatReader for InveonReader {
         self.physical_size_z = None;
         self.acquisition_date = None;
         self.description = None;
+        self.institution = None;
+        self.investigator = None;
+        self.model = None;
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -1680,6 +1710,24 @@ impl FormatReader for InveonReader {
             image.physical_size_x = positive(self.physical_size_x);
             image.physical_size_y = positive(self.physical_size_y);
             image.physical_size_z = positive(self.physical_size_z);
+        }
+        // InveonReader.java:398-407,419-424 (non-MINIMUM metadata level)
+        let experimenter = crate::common::ome_metadata::create_lsid("Experimenter", &[0]);
+        ome.experimenters = vec![crate::common::ome_metadata::OmeExperimenter {
+            id: Some(experimenter.clone()),
+            user_name: self.investigator.clone(),
+            institution: self.institution.clone(),
+            ..Default::default()
+        }];
+        let instrument = crate::common::ome_metadata::create_lsid("Instrument", &[0]);
+        ome.instruments = vec![crate::common::ome_metadata::OmeInstrument {
+            id: Some(instrument),
+            microscope_model: self.model.clone(),
+            ..Default::default()
+        }];
+        for image in &mut ome.images {
+            image.experimenter_ref = Some(experimenter.clone());
+            image.instrument_ref = Some(0);
         }
         Some(ome)
     }
@@ -2608,6 +2656,20 @@ mod clinical_metadata_tests {
             meta_str(&meta.series_metadata, "file_type").as_deref(),
             Some("Image data")
         );
+        // InveonReader.java:398-407,419-424
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
+        assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("Dr Smith"));
+        assert_eq!(ome.experimenters[0].institution.as_deref(), Some("Acme Labs"));
+        assert_eq!(
+            ome.instruments[0].microscope_model.as_deref(),
+            Some("Inveon_Dedicated_PET")
+        );
+        assert_eq!(ome.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
+        assert_eq!(ome.images[0].instrument_ref, Some(0));
+        let xml = ome.to_ome_xml(meta);
+        assert!(xml.contains(r#"<ExperimenterRef ID="Experimenter:0"/>"#));
+        assert!(xml.contains(r#"<InstrumentRef ID="Instrument:0"/>"#));
         let _ = std::fs::remove_file(&hdr);
         let _ = std::fs::remove_file(&img);
     }

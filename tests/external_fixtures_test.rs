@@ -1810,3 +1810,147 @@ fn external_nikon_nrw_candidate_opens_metadata_if_present() {
         "nikon-nrw/raw.pixls.us/data/Nikon/Coolpix%20P7000/RAW_NIKON_P7000.NRW",
     );
 }
+
+// ── Real-file parity regressions from the BX sweep over /big/henriksson/ome_images
+// (Bio-Formats 9.0.0 values). Each test skips when the file is absent.
+
+fn ome_images_file(relative: &str) -> Option<PathBuf> {
+    let path = PathBuf::from("/big/henriksson/ome_images").join(relative);
+    if path.exists() {
+        Some(path)
+    } else {
+        eprintln!("skipping missing ome_images fixture {}", path.display());
+        None
+    }
+}
+
+#[test]
+fn external_amira_header_with_latin1_bytes_opens_like_java() {
+    let Some(path) = ome_images_file("AmiraMesh/zenodo-18337391/Electron_tomogram.am") else {
+        return;
+    };
+    let mut reader = ImageReader::open(&path).unwrap();
+    let meta = reader.metadata().clone();
+    assert_eq!((meta.size_x, meta.size_y, meta.size_z), (1291, 1591, 116));
+    assert!(!reader.open_bytes_region(115, 0, 0, 16, 16).unwrap().is_empty());
+}
+
+#[test]
+fn external_nrrd_gzip_byte_skip_minus_one_reads_like_java() {
+    let Some(path) = ome_images_file("NRRD/midas/01011-dwi.nhdr") else {
+        return;
+    };
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.metadata().image_count, 85 * 59);
+    let plane = reader.open_bytes(0).unwrap();
+    // Java 9.0.0: CRC32 be52283f over the 144x144 16-bit first plane.
+    assert_eq!(crc32_ieee(&plane), 0xbe52283f);
+}
+
+#[test]
+fn external_dicom_wsi_series_follow_java_compare_order_and_have_ome_images() {
+    let Some(path) = ome_images_file("DICOM/wsi/2023-04-28/PAWDLM-0BLLXP_A2_RAW/DCM_0") else {
+        return;
+    };
+    let mut reader = ImageReader::open(&path).unwrap();
+    let mut sizes = Vec::new();
+    for s in 0..reader.series_count() {
+        reader.set_series(s).unwrap();
+        sizes.push((reader.metadata().size_x, reader.metadata().size_y));
+    }
+    // DicomFileInfo.compareTo: VOLUME levels largest first, then THUMBNAIL,
+    // OVERVIEW and LABEL, whichever file was opened.
+    assert_eq!(
+        sizes,
+        [(9959, 13840), (2489, 3460), (1244, 1730), (552, 768), (1600, 609), (807, 837)]
+    );
+    let ome = reader.ome_metadata().unwrap();
+    let names: Vec<_> = ome.images.iter().map(|i| i.name.as_deref()).collect();
+    assert_eq!(
+        names,
+        [
+            Some("VOLUME"),
+            Some("VOLUME"),
+            Some("VOLUME"),
+            Some("THUMBNAIL"),
+            Some("OVERVIEW"),
+            Some("LABEL")
+        ]
+    );
+    assert_eq!(ome.images[1].physical_size_x_unit.as_deref(), Some("mm"));
+    assert!((ome.images[1].physical_size_x.unwrap() - 0.001010704459622).abs() < 1e-12);
+}
+
+#[test]
+fn external_nd2_acq_times_follow_java_per_series_count() {
+    let Some(path) = ome_images_file("ND2/jonas/multicolorTest.nd2") else {
+        return;
+    };
+    let reader = ImageReader::open(&path).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    let dt: Vec<f64> = ome.images[0].planes[..6]
+        .iter()
+        .map(|p| p.delta_t.unwrap())
+        .collect();
+    // Java 9.0.0: split XYCZT, tsT holds Z*T stamps, so stampIndex = n / sizeC.
+    let expected = [0.16411, 0.16411, 2.57375, 2.57375, 4.98202, 4.98202];
+    for (got, want) in dt.iter().zip(expected) {
+        assert!((got - want).abs() < 1e-3, "{dt:?}");
+    }
+}
+
+#[test]
+fn external_nd2_rgb_plane_coordinates_use_effective_channels() {
+    let Some(path) = ome_images_file("ND2/aryeh/Time sequence 24.nd2") else {
+        return;
+    };
+    let reader = ImageReader::open(&path).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    let zct: Vec<_> = ome.images[0].planes[..3]
+        .iter()
+        .map(|p| (p.the_z, p.the_c, p.the_t))
+        .collect();
+    assert_eq!(zct, [(0, 0, 0), (0, 0, 1), (0, 0, 2)]);
+}
+
+#[test]
+fn external_wsi_sub_resolutions_are_thumbnail_series_like_java() {
+    for (relative, expected) in [
+        (
+            "Hamamatsu-NDPI/openslide/CMU-1/CMU-1.ndpi",
+            &[false, true, true, true, true][..],
+        ),
+        (
+            "Leica-SCN/openslide/Leica-1/Leica-1.scn",
+            &[false, false, true, false, false, false, false, true][..],
+        ),
+        ("Ventana/openslide/Ventana-1.bif", &[false, true, true][..]),
+    ] {
+        let Some(path) = ome_images_file(relative) else {
+            continue;
+        };
+        let mut reader = ImageReader::open(&path).unwrap();
+        for (s, &thumbnail) in expected.iter().enumerate() {
+            reader.set_series(s).unwrap();
+            assert_eq!(reader.metadata().thumbnail, thumbnail, "{relative} series {s}");
+        }
+    }
+}
+
+#[test]
+fn external_imaris_flattens_resolutions_like_java() {
+    let Some(path) = ome_images_file("Imaris-IMS/bitplane/performance/performanceTestImage.ims") else {
+        return;
+    };
+    let mut reader = ImageReader::open(&path).unwrap();
+    let mut sizes = Vec::new();
+    for s in 0..reader.series_count() {
+        reader.set_series(s).unwrap();
+        sizes.push((reader.metadata().size_x, reader.metadata().size_z));
+    }
+    assert_eq!(sizes, [(1024, 98), (512, 98), (256, 49), (128, 24)]);
+    let ome = reader.ome_metadata().unwrap();
+    assert_eq!(ome.images.len(), 4);
+    assert_eq!(ome.images[0].physical_size_x, Some(0.143));
+    assert_eq!(ome.images[0].physical_size_z, Some(0.364));
+}

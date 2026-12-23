@@ -100,11 +100,13 @@ pub fn decompress_packbits(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Decompress JPEG data (both lossy and lossless/SOF3 variants).
 ///
-/// Standard baseline/progressive streams are decoded with `zune-jpeg` (faster,
-/// and numerically closer to libjpeg-turbo). Anything `zune-jpeg` cannot handle
-/// — lossless SOF3, CMYK/YCCK, RGB, 16-bit, or any decode error — falls back to
-/// `jpeg-decoder`. 12-bit DCT streams use `decompress_jpeg_12bit` (neither crate
-/// supports them). Output is interleaved samples; 3-component input is RGB.
+/// 8-bit Huffman (SOF0/SOF1/SOF2) 1- and 3-component streams are decoded by
+/// `decompress_jpeg_libjpeg`, which matches libjpeg's samples. Anything it
+/// rejects uses `zune-jpeg` for grayscale and
+/// 3-component frames; anything `zune-jpeg` cannot handle — lossless SOF3,
+/// CMYK/YCCK, 16-bit, or any decode error — falls back to `jpeg-decoder`.
+/// 12-bit DCT streams use `decompress_jpeg_12bit` (neither crate supports
+/// them). Output is interleaved samples; 3-component input is RGB.
 ///
 /// Java decodes through `ImageIO` (libjpeg 6b plus `imageioJPEG.c`), so the
 /// 3-component colour space follows its rules rather than either crate's:
@@ -202,14 +204,23 @@ pub fn decompress_jpeg(data: &[u8]) -> Result<Vec<u8>> {
             ycbcr = ids == [1, 2, 3] || components.iter().any(|c| c.1 != sampling);
         }
     }
+    // Sequential 8-bit grayscale and 3-component frames decode as libjpeg.
+    if let Some(out) = decompress_jpeg_libjpeg(data, ycbcr) {
+        return Ok(out);
+    }
     if three && !ycbcr {
+        // Raw components; zune-jpeg's IDCT is closer to libjpeg's than
+        // jpeg-decoder's.
+        if let Some(out) = try_decompress_jpeg_zune(data, false) {
+            return Ok(out);
+        }
         let mut decoder = jpeg_decoder::Decoder::new(data);
         decoder.set_color_transform(jpeg_decoder::ColorTransform::RGB);
         return decoder
             .decode()
             .map_err(|e| BioFormatsError::Codec(e.to_string()));
     }
-    if let Some(out) = try_decompress_jpeg_zune(data) {
+    if let Some(out) = try_decompress_jpeg_zune(data, true) {
         return Ok(out);
     }
     let mut decoder = jpeg_decoder::Decoder::new(data);
@@ -226,6 +237,933 @@ pub(crate) fn jpeg_payload(data: &[u8]) -> &[u8] {
         .position(|pair| pair == [0xff, 0xd8])
         .map(|start| &data[start..])
         .unwrap_or(data)
+}
+
+/// Decode an 8-bit Huffman JPEG (sequential SOF0/SOF1 or progressive SOF2)
+/// with one or three components as Java's `ImageIO` does: the libjpeg 6b it
+/// bundles, with `imageioJPEG.c`'s defaults (`JDCT_ISLOW`,
+/// `do_fancy_upsampling`). Adapter for that library call; it follows jdhuff.c
+/// `decode_mcu`, jdphuff.c, jidctint.c `jpeg_idct_islow`, jdsample.c and
+/// jdcolor.c so that the samples match libjpeg's bytes, which neither Rust
+/// crate's IDCT or upsampling does. `ycbcr_to_rgb` selects JCS_YCbCr →
+/// JCS_RGB (`ycc_rgb_convert`) for three components, else the components are
+/// copied out (`null_convert`). Returns `None` for anything else (arithmetic,
+/// lossless, 12-bit, other component counts, fractional sampling, bad tables
+/// or progression) so the caller falls back to the crates.
+pub(crate) fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool) -> Option<Vec<u8>> {
+    // jutils.c jpeg_natural_order, with the 16 extra entries that keep a
+    // corrupt run from indexing past the block.
+    const NATURAL: [usize; 80] = [
+        0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
+        20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+        58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63, 63, 63, 63, 63, 63, 63, 63,
+        63, 63, 63, 63, 63, 63, 63, 63, 63,
+    ];
+    // jdhuff.c d_derived_tbl: maxcode/valoffset per length, HUFF_LOOKAHEAD
+    // bits of lookahead ((length << 8) | symbol, 0 = longer code).
+    struct Huff {
+        maxcode: [i32; 18],
+        valoffset: [i32; 17],
+        huffval: [u8; 256],
+        look: [u16; 512],
+    }
+    // jdhuff.c bitread state; `real` counts the bits that came from the
+    // data, the rest of `bits` are the zeros libjpeg inserts at a marker.
+    struct Bits<'a> {
+        data: &'a [u8],
+        pos: usize,
+        acc: u64,
+        bits: u32,
+        real: u32,
+        unread_marker: Option<u8>,
+        // Where the 0xFF of `unread_marker` starts.
+        marker_pos: usize,
+        insufficient: bool,
+    }
+    impl Bits<'_> {
+        // jpeg_fill_bit_buffer
+        #[inline(never)]
+        fn fill(&mut self) {
+            while self.bits <= 56 {
+                let mut byte = 0u8;
+                let mut real = false;
+                if self.unread_marker.is_none() {
+                    match self.data.get(self.pos) {
+                        // The ImageIO source inserts EOI at the end of data.
+                        None => {
+                            self.unread_marker = Some(0xd9);
+                            self.marker_pos = self.data.len();
+                        }
+                        Some(&c) => {
+                            self.pos += 1;
+                            byte = c;
+                            real = true;
+                            if c == 0xff {
+                                let start = self.pos - 1;
+                                let mut c = 0xff;
+                                while c == 0xff {
+                                    c = self.data.get(self.pos).copied().unwrap_or(0xd9);
+                                    self.pos += 1;
+                                }
+                                if c != 0 {
+                                    self.pos = self.pos.min(self.data.len());
+                                    self.marker_pos = start;
+                                    self.unread_marker = Some(c);
+                                    byte = 0;
+                                    real = false;
+                                }
+                            }
+                        }
+                    }
+                }
+                self.acc |= (byte as u64) << (56 - self.bits);
+                self.bits += 8;
+                if real {
+                    self.real = self.bits;
+                }
+            }
+        }
+        #[inline(always)]
+        fn consume(&mut self, n: u32) {
+            if n > self.real {
+                // JWRN_HIT_MARKER: the rest of the segment decodes as zeros.
+                self.insufficient = true;
+                self.real = 0;
+            } else {
+                self.real -= n;
+            }
+            self.acc <<= n;
+            self.bits -= n;
+        }
+        // GET_BITS
+        #[inline(always)]
+        fn get(&mut self, n: u32) -> i32 {
+            if n == 0 {
+                return 0;
+            }
+            if self.bits < n {
+                self.fill();
+            }
+            let value = (self.acc >> (64 - n)) as i32;
+            self.consume(n);
+            value
+        }
+        // HUFF_DECODE / jpeg_huff_decode
+        #[inline(always)]
+        fn decode(&mut self, table: &Huff) -> u8 {
+            if self.bits < 17 {
+                self.fill();
+            }
+            let look = table.look[(self.acc >> 55) as usize];
+            if look != 0 {
+                self.consume((look >> 8) as u32);
+                return look as u8;
+            }
+            let mut l = 10usize;
+            let mut code = (self.acc >> (64 - l)) as i32;
+            while code > table.maxcode[l] {
+                l += 1;
+                code = (self.acc >> (64 - l)) as i32;
+            }
+            self.consume(l as u32);
+            if l > 16 {
+                // JWRN_HUFF_BAD_CODE: "fake a zero as the safest result".
+                return 0;
+            }
+            table.huffval[((code + table.valoffset[l]) & 0xff) as usize]
+        }
+    }
+    // HUFF_EXTEND
+    let extend = |x: i32, s: u32| {
+        if x < 1 << (s - 1) {
+            x + ((-1) << s) + 1
+        } else {
+            x
+        }
+    };
+    struct Component {
+        id: u8,
+        h: usize,
+        v: usize,
+        tq: usize,
+        quant: Option<[i32; 64]>,
+        // Samples in whole MCUs, `stride` wide.
+        plane: Vec<u8>,
+        stride: usize,
+        width_in_blocks: usize,
+        height_in_blocks: usize,
+        downsampled_width: usize,
+        downsampled_height: usize,
+    }
+    let mut quant: [Option<[i32; 64]>; 4] = [None; 4];
+    let mut dc_tables: [Option<Box<Huff>>; 4] = Default::default();
+    let mut ac_tables: [Option<Box<Huff>>; 4] = Default::default();
+    let mut components: Vec<Component> = Vec::new();
+    let (mut width, mut height, mut h_max, mut v_max) = (0usize, 0usize, 1usize, 1usize);
+    let (mut mcus_x, mut mcus_y) = (0usize, 0usize);
+    let mut restart_interval = 0usize;
+    let mut scans = 0usize;
+    // SOF2: jdphuff.c decodes into whole-image coefficient buffers
+    // (jdcoefct.c, pre-zeroed) that are transformed after the last scan.
+    let mut progressive = false;
+    let mut coefficients: Vec<Vec<[i16; 64]>> = Vec::new();
+    let mut pos = 2usize;
+    if data.get(..2) != Some(&[0xff, 0xd8]) {
+        return None;
+    }
+    loop {
+        // jdmarker.c next_marker: skip garbage and fill bytes.
+        while pos < data.len() && data[pos] != 0xff {
+            pos += 1;
+        }
+        while pos < data.len() && data[pos] == 0xff {
+            pos += 1;
+        }
+        let Some(&marker) = data.get(pos) else { break };
+        pos += 1;
+        match marker {
+            0x00 | 0x01 | 0xd0..=0xd8 => continue,
+            0xd9 => break,
+            _ => {}
+        }
+        let length = u16::from_be_bytes([*data.get(pos)?, *data.get(pos + 1)?]) as usize;
+        let segment = data.get(pos + 2..pos + length.max(2))?;
+        pos += length.max(2);
+        match marker {
+            // get_dqt: stored in natural order.
+            0xdb => {
+                let mut s = segment;
+                while !s.is_empty() {
+                    let (wide, id) = (s[0] >> 4 != 0, (s[0] & 15) as usize);
+                    let size = if wide { 128 } else { 64 };
+                    let values = s.get(1..1 + size)?;
+                    let mut table = [0i32; 64];
+                    for k in 0..64 {
+                        table[NATURAL[k]] = if wide {
+                            u16::from_be_bytes([values[2 * k], values[2 * k + 1]]) as i32
+                        } else {
+                            values[k] as i32
+                        };
+                    }
+                    *quant.get_mut(id)? = Some(table);
+                    s = &s[1 + size..];
+                }
+            }
+            // get_dht + jpeg_make_d_derived_tbl
+            0xc4 => {
+                let mut s = segment;
+                while !s.is_empty() {
+                    let (class, id) = (s[0] >> 4, (s[0] & 15) as usize);
+                    let counts = s.get(1..17)?;
+                    let total: usize = counts.iter().map(|&n| n as usize).sum();
+                    if total > 256 || class > 1 || id > 3 {
+                        return None;
+                    }
+                    let values = s.get(17..17 + total)?;
+                    let mut table = Box::new(Huff {
+                        maxcode: [-1; 18],
+                        valoffset: [0; 17],
+                        huffval: [0; 256],
+                        look: [0; 512],
+                    });
+                    table.huffval[..total].copy_from_slice(values);
+                    let (mut code, mut p) = (0i32, 0i32);
+                    for l in 1..=16usize {
+                        let n = counts[l - 1] as i32;
+                        if n > 0 {
+                            table.valoffset[l] = p - code;
+                            for _ in 0..n {
+                                if l <= 9 {
+                                    let shift = 9 - l;
+                                    let entry = ((l as u16) << 8) | values[p as usize] as u16;
+                                    for low in 0..1usize << shift {
+                                        table.look[((code as usize) << shift) | low] = entry;
+                                    }
+                                }
+                                code += 1;
+                                p += 1;
+                            }
+                            table.maxcode[l] = code - 1;
+                        }
+                        // JERR_BAD_HUFF_TABLE
+                        if code >= 1 << l {
+                            return None;
+                        }
+                        code <<= 1;
+                    }
+                    table.maxcode[17] = 0xfffff;
+                    // DC symbols above 15 are JERR_BAD_HUFF_TABLE.
+                    if class == 0 {
+                        if values.iter().any(|&v| v > 15) {
+                            return None;
+                        }
+                        dc_tables[id] = Some(table);
+                    } else {
+                        ac_tables[id] = Some(table);
+                    }
+                    s = &s[17 + total..];
+                }
+            }
+            0xc0..=0xc2 => {
+                if segment.len() < 6 || segment[0] != 8 || !components.is_empty() {
+                    return None;
+                }
+                progressive = marker == 0xc2;
+                height = u16::from_be_bytes([segment[1], segment[2]]) as usize;
+                width = u16::from_be_bytes([segment[3], segment[4]]) as usize;
+                let count = segment[5] as usize;
+                if width == 0 || height == 0 || !(count == 1 || count == 3) {
+                    return None;
+                }
+                for c in 0..count {
+                    let spec = segment.get(6 + 3 * c..9 + 3 * c)?;
+                    let (h, v) = ((spec[1] >> 4) as usize, (spec[1] & 15) as usize);
+                    if !(1..=4).contains(&h) || !(1..=4).contains(&v) {
+                        return None;
+                    }
+                    components.push(Component {
+                        id: spec[0],
+                        h,
+                        v,
+                        tq: (spec[2] & 3) as usize,
+                        quant: None,
+                        plane: Vec::new(),
+                        stride: 0,
+                        width_in_blocks: 0,
+                        height_in_blocks: 0,
+                        downsampled_width: 0,
+                        downsampled_height: 0,
+                    });
+                }
+                h_max = components.iter().map(|c| c.h).max()?;
+                v_max = components.iter().map(|c| c.v).max()?;
+                // jdsample.c: JERR_FRACT_SAMPLE_NOTIMPL.
+                if components.iter().any(|c| h_max % c.h != 0 || v_max % c.v != 0) {
+                    return None;
+                }
+                mcus_x = width.div_ceil(8 * h_max);
+                mcus_y = height.div_ceil(8 * v_max);
+                // Sequential Huffman scans spend at least two bits per block;
+                // progressive EOB runs can cover thousands of blocks.
+                let blocks: usize = components.iter().map(|c| mcus_x * c.h * mcus_y * c.v).sum();
+                if blocks > data.len() * if progressive { 1024 } else { 4 } {
+                    return None;
+                }
+                for c in components.iter_mut() {
+                    // jdinput.c initial_setup
+                    c.downsampled_width = (width * c.h).div_ceil(h_max);
+                    c.downsampled_height = (height * c.v).div_ceil(v_max);
+                    c.width_in_blocks = (width * c.h).div_ceil(8 * h_max);
+                    c.height_in_blocks = (height * c.v).div_ceil(8 * v_max);
+                    c.stride = mcus_x * c.h * 8;
+                    c.plane = vec![0u8; c.stride * mcus_y * c.v * 8];
+                    if progressive {
+                        coefficients.push(vec![[0i16; 64]; mcus_x * c.h * mcus_y * c.v]);
+                    }
+                }
+            }
+            // Lossless, arithmetic, hierarchical: not handled here.
+            0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => return None,
+            0xdd if segment.len() >= 2 => {
+                restart_interval = u16::from_be_bytes([segment[0], segment[1]]) as usize;
+            }
+            0xda => {
+                if components.is_empty() {
+                    return None;
+                }
+                let count = *segment.first()? as usize;
+                // get_sos: spectral selection and successive approximation.
+                let params = segment.get(1 + 2 * count..4 + 2 * count)?;
+                let (ss, se) = (params[0] as usize, params[1] as usize);
+                let (ah, al) = ((params[2] >> 4) as u32, (params[2] & 15) as u32);
+                if progressive {
+                    // jdphuff.c start_pass_phuff: JERR_BAD_PROGRESSION.
+                    let bad = if ss == 0 { se != 0 } else { se < ss || se > 63 || count != 1 };
+                    if bad || (ah != 0 && al != ah - 1) || al > 13 {
+                        return None;
+                    }
+                }
+                // Tables each scan's decoder needs (JERR_NO_HUFF_TABLE).
+                let (needs_dc, needs_ac) = if progressive {
+                    (ss == 0 && ah == 0, ss != 0)
+                } else {
+                    (true, true)
+                };
+                let mut members: Vec<(usize, usize, usize)> = Vec::new();
+                for i in 0..count {
+                    let spec = segment.get(1 + 2 * i..3 + 2 * i)?;
+                    let ci = components.iter().position(|c| c.id == spec[0])?;
+                    let (td, ta) = ((spec[1] >> 4) as usize, (spec[1] & 15) as usize);
+                    if td > 3 || ta > 3 {
+                        return None;
+                    }
+                    if (needs_dc && dc_tables[td].is_none()) || (needs_ac && ac_tables[ta].is_none())
+                    {
+                        return None;
+                    }
+                    // jdinput.c latch_quant_tables
+                    if components[ci].quant.is_none() {
+                        components[ci].quant = Some(quant[components[ci].tq]?);
+                    }
+                    members.push((ci, td, ta));
+                }
+                if members.is_empty() || members.len() > 4 {
+                    return None;
+                }
+                // Each scan's entropy data starts after its header.
+                let mut reader = Bits {
+                    data,
+                    pos,
+                    acc: 0,
+                    bits: 0,
+                    real: 0,
+                    unread_marker: None,
+                    marker_pos: 0,
+                    insufficient: false,
+                };
+                // jdinput.c per_scan_setup: one block per MCU when
+                // non-interleaved, else every component's h x v blocks.
+                let interleaved = members.len() > 1;
+                let (scan_mcus_x, scan_mcus_y) = if interleaved {
+                    (mcus_x, mcus_y)
+                } else {
+                    let c = &components[members[0].0];
+                    (c.width_in_blocks, c.height_in_blocks)
+                };
+                let mut last_dc = [0i32; 4];
+                let mut eobrun = 0u32;
+                let mut restarts_to_go = restart_interval;
+                let mut next_restart = 0u8;
+                let mut block = [0i16; 64];
+                for mcu_y in 0..scan_mcus_y {
+                    for mcu_x in 0..scan_mcus_x {
+                        if restart_interval > 0 {
+                            if restarts_to_go == 0 {
+                                // process_restart: discard the buffered bits,
+                                // read_restart_marker / jpeg_resync_to_restart.
+                                reader.acc = 0;
+                                reader.bits = 0;
+                                reader.real = 0;
+                                loop {
+                                    let marker = match reader.unread_marker.take() {
+                                        Some(m) => m,
+                                        // next_marker
+                                        None => {
+                                            let mut p = reader.pos;
+                                            let marker = loop {
+                                                while p < data.len() && data[p] != 0xff {
+                                                    p += 1;
+                                                }
+                                                reader.marker_pos = p;
+                                                while p < data.len() && data[p] == 0xff {
+                                                    p += 1;
+                                                }
+                                                match data.get(p) {
+                                                    None => break 0xd9,
+                                                    Some(0) => p += 1,
+                                                    Some(&m) => {
+                                                        p += 1;
+                                                        break m;
+                                                    }
+                                                }
+                                            };
+                                            reader.pos = p.min(data.len());
+                                            marker
+                                        }
+                                    };
+                                    let desired = next_restart;
+                                    let rst = |n: u8| 0xd0 + (n & 7);
+                                    let action = if marker < 0xc0 {
+                                        2
+                                    } else if !(0xd0..=0xd7).contains(&marker) {
+                                        3
+                                    } else if marker == rst(desired.wrapping_add(1))
+                                        || marker == rst(desired.wrapping_add(2))
+                                    {
+                                        3
+                                    } else if marker == rst(desired.wrapping_sub(1))
+                                        || marker == rst(desired.wrapping_sub(2))
+                                    {
+                                        2
+                                    } else {
+                                        1
+                                    };
+                                    match action {
+                                        // Discard the marker and go on.
+                                        1 => break,
+                                        // Scan ahead to the next marker.
+                                        2 => continue,
+                                        // Leave the marker for later.
+                                        _ => {
+                                            reader.unread_marker = Some(marker);
+                                            break;
+                                        }
+                                    }
+                                }
+                                next_restart = (next_restart + 1) & 7;
+                                last_dc = [0; 4];
+                                eobrun = 0;
+                                restarts_to_go = restart_interval;
+                                if reader.unread_marker.is_none() {
+                                    reader.insufficient = false;
+                                }
+                            }
+                            restarts_to_go -= 1;
+                        }
+                        for (slot, &(ci, td, ta)) in members.iter().enumerate() {
+                            let (h, v) = if interleaved {
+                                (components[ci].h, components[ci].v)
+                            } else {
+                                (1, 1)
+                            };
+                            for by in 0..v {
+                                for bx in 0..h {
+                                    let (bcol, brow) = if interleaved {
+                                        (mcu_x * h + bx, mcu_y * v + by)
+                                    } else {
+                                        (mcu_x, mcu_y)
+                                    };
+                                    if progressive {
+                                        let index = brow * mcus_x * components[ci].h + bcol;
+                                        let block = coefficients[ci].get_mut(index)?;
+                                        if reader.insufficient {
+                                            continue;
+                                        }
+                                        if ss == 0 && ah == 0 {
+                                            // decode_mcu_DC_first
+                                            let dc = dc_tables[td].as_deref()?;
+                                            let s = reader.decode(dc) as u32;
+                                            let diff = if s != 0 {
+                                                let r = reader.get(s);
+                                                extend(r, s)
+                                            } else {
+                                                0
+                                            };
+                                            last_dc[slot] = last_dc[slot].wrapping_add(diff);
+                                            block[0] = last_dc[slot].wrapping_shl(al) as i16;
+                                        } else if ss == 0 {
+                                            // decode_mcu_DC_refine
+                                            if reader.get(1) != 0 {
+                                                block[0] |= 1 << al;
+                                            }
+                                        } else if ah == 0 {
+                                            // decode_mcu_AC_first
+                                            let ac = ac_tables[ta].as_deref()?;
+                                            if eobrun > 0 {
+                                                eobrun -= 1;
+                                                continue;
+                                            }
+                                            let mut k = ss;
+                                            while k <= se {
+                                                let rs = reader.decode(ac);
+                                                let (r, s) = ((rs >> 4) as usize, (rs & 15) as u32);
+                                                if s != 0 {
+                                                    k += r;
+                                                    let value = reader.get(s);
+                                                    block[NATURAL[k]] =
+                                                        extend(value, s).wrapping_shl(al) as i16;
+                                                } else if r == 15 {
+                                                    k += 15;
+                                                } else {
+                                                    eobrun = 1 << r;
+                                                    if r != 0 {
+                                                        eobrun += reader.get(r as u32) as u32;
+                                                    }
+                                                    eobrun -= 1;
+                                                    break;
+                                                }
+                                                k += 1;
+                                            }
+                                        } else {
+                                            // decode_mcu_AC_refine
+                                            let ac = ac_tables[ta].as_deref()?;
+                                            let p1 = 1i16 << al;
+                                            let m1 = (-1i16) << al;
+                                            let mut k = ss;
+                                            if eobrun == 0 {
+                                                while k <= se {
+                                                    let rs = reader.decode(ac);
+                                                    let mut r = (rs >> 4) as i32;
+                                                    let mut s = (rs & 15) as i16;
+                                                    if s != 0 {
+                                                        // s != 1 is JWRN_HUFF_BAD_CODE only.
+                                                        s = if reader.get(1) != 0 { p1 } else { m1 };
+                                                    } else if r != 15 {
+                                                        eobrun = 1 << r;
+                                                        if r != 0 {
+                                                            eobrun += reader.get(r as u32) as u32;
+                                                        }
+                                                        break;
+                                                    }
+                                                    // Advance over already-nonzero coefs and r
+                                                    // still-zero coefs, appending correction bits
+                                                    // to the nonzeroes.
+                                                    loop {
+                                                        let coef = &mut block[NATURAL[k]];
+                                                        if *coef != 0 {
+                                                            if reader.get(1) != 0 && *coef & p1 == 0 {
+                                                                *coef = coef.wrapping_add(if *coef >= 0 {
+                                                                    p1
+                                                                } else {
+                                                                    m1
+                                                                });
+                                                            }
+                                                        } else {
+                                                            r -= 1;
+                                                            if r < 0 {
+                                                                break;
+                                                            }
+                                                        }
+                                                        k += 1;
+                                                        if k > se {
+                                                            break;
+                                                        }
+                                                    }
+                                                    if s != 0 {
+                                                        block[NATURAL[k]] = s;
+                                                    }
+                                                    k += 1;
+                                                }
+                                            }
+                                            if eobrun > 0 {
+                                                // Scan any remaining coefficient positions
+                                                // after the end-of-band.
+                                                while k <= se {
+                                                    let coef = &mut block[NATURAL[k]];
+                                                    if *coef != 0
+                                                        && reader.get(1) != 0
+                                                        && *coef & p1 == 0
+                                                    {
+                                                        *coef = coef.wrapping_add(if *coef >= 0 {
+                                                            p1
+                                                        } else {
+                                                            m1
+                                                        });
+                                                    }
+                                                    k += 1;
+                                                }
+                                                eobrun -= 1;
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                    let dc = dc_tables[td].as_deref()?;
+                                    let ac = ac_tables[ta].as_deref()?;
+                                    block.fill(0);
+                                    // decode_mcu leaves the MCU zero once the
+                                    // data has run out.
+                                    if !reader.insufficient {
+                                        let s = reader.decode(dc) as u32;
+                                        let diff = if s != 0 {
+                                            let r = reader.get(s);
+                                            extend(r, s)
+                                        } else {
+                                            0
+                                        };
+                                        last_dc[slot] = last_dc[slot].wrapping_add(diff);
+                                        block[0] = last_dc[slot] as i16;
+                                        let mut k = 1usize;
+                                        while k < 64 {
+                                            let rs = reader.decode(ac);
+                                            let (r, s) = ((rs >> 4) as usize, (rs & 15) as u32);
+                                            if s != 0 {
+                                                k += r;
+                                                let value = reader.get(s);
+                                                block[NATURAL[k]] = extend(value, s) as i16;
+                                            } else {
+                                                if r != 15 {
+                                                    break;
+                                                }
+                                                k += 15;
+                                            }
+                                            k += 1;
+                                        }
+                                    }
+                                    let component = &mut components[ci];
+                                    let q = component.quant.as_ref()?;
+                                    let stride = component.stride;
+                                    let offset = brow * 8 * stride + bcol * 8;
+                                    let out = component.plane.get_mut(offset..)?;
+                                    jpeg_idct_islow(&block, q, out, stride);
+                                }
+                            }
+                        }
+                    }
+                }
+                scans += 1;
+                // Resume the marker loop at the marker that ended the data.
+                pos = if reader.unread_marker.is_some() {
+                    reader.marker_pos
+                } else {
+                    reader.pos
+                };
+            }
+            _ => {}
+        }
+    }
+    if scans == 0 || components.is_empty() {
+        return None;
+    }
+    // jdcoefct.c decompress_data: transform the final coefficients.
+    for (component, blocks) in components.iter_mut().zip(&coefficients) {
+        let q = component.quant.as_ref()?;
+        let (stride, blocks_per_row) = (component.stride, mcus_x * component.h);
+        for (index, block) in blocks.iter().enumerate() {
+            let offset = index / blocks_per_row * 8 * stride + index % blocks_per_row * 8;
+            jpeg_idct_islow(block, q, &mut component.plane[offset..], stride);
+        }
+    }
+    // jdcolor.c build_ycc_rgb_table constants
+    const SCALEBITS: i32 = 16;
+    const ONE_HALF: i32 = 1 << (SCALEBITS - 1);
+    let fix = |x: f64| (x * (1i64 << SCALEBITS) as f64 + 0.5) as i32;
+    let (cr_r, cb_b) = (fix(1.40200), fix(1.77200));
+    let (cr_g, cb_g) = (fix(0.71414), fix(0.34414));
+    let count = components.len();
+    let mut out = vec![0u8; width * height * count];
+    // jdsample.c sep_upsample, one output row at a time, into `wide`.
+    let mut wide: Vec<Vec<u8>> = components
+        .iter()
+        .map(|c| vec![0u8; (2 * c.downsampled_width).max(width)])
+        .collect();
+    let mut colsums = vec![0u32; components.iter().map(|c| c.downsampled_width).max()?];
+    for y in 0..height {
+        for (c, wide) in components.iter().zip(wide.iter_mut()) {
+            let (hs, vs) = (h_max / c.h, v_max / c.v);
+            let (dw, dh) = (c.downsampled_width, c.downsampled_height);
+            let fancy = dw > 2;
+            let row = |y: usize| &c.plane[y * c.stride..(y + 1) * c.stride];
+            if hs == 1 && vs == 1 {
+                // fullsize_upsample: read from the plane below.
+            } else if hs == 2 && vs == 1 && fancy {
+                // h2v1_fancy_upsample
+                let input = &row(y)[..dw];
+                wide[0] = input[0];
+                wide[1] = ((input[0] as u32 * 3 + input[1] as u32 + 2) >> 2) as u8;
+                for (pair, w) in wide[2..2 * dw - 2].chunks_exact_mut(2).zip(input.windows(3)) {
+                    let value = w[1] as u32 * 3;
+                    pair[0] = ((value + w[0] as u32 + 1) >> 2) as u8;
+                    pair[1] = ((value + w[2] as u32 + 2) >> 2) as u8;
+                }
+                let value = input[dw - 1] as u32;
+                wide[2 * dw - 2] = ((value * 3 + input[dw - 2] as u32 + 1) >> 2) as u8;
+                wide[2 * dw - 1] = value as u8;
+            } else if hs == 2 && vs == 2 && fancy {
+                // h2v2_fancy_upsample; jdmainct.c replicates the first and
+                // last sample rows as the context above and below the image.
+                let inrow = y / 2;
+                let input0 = &row(inrow)[..dw];
+                let input1 = if y % 2 == 0 {
+                    &row(inrow.saturating_sub(1))[..dw]
+                } else {
+                    &row((inrow + 1).min(dh - 1))[..dw]
+                };
+                for ((sum, &a), &b) in colsums.iter_mut().zip(input0).zip(input1) {
+                    *sum = a as u32 * 3 + b as u32;
+                }
+                let sums = &colsums[..dw];
+                wide[0] = ((sums[0] * 4 + 8) >> 4) as u8;
+                wide[1] = ((sums[0] * 3 + sums[1] + 7) >> 4) as u8;
+                // lastcolsum, thiscolsum, nextcolsum
+                for (pair, w) in wide[2..2 * dw - 2].chunks_exact_mut(2).zip(sums.windows(3)) {
+                    pair[0] = ((w[1] * 3 + w[0] + 8) >> 4) as u8;
+                    pair[1] = ((w[1] * 3 + w[2] + 7) >> 4) as u8;
+                }
+                wide[2 * dw - 2] = ((sums[dw - 1] * 3 + sums[dw - 2] + 8) >> 4) as u8;
+                wide[2 * dw - 1] = ((sums[dw - 1] * 4 + 7) >> 4) as u8;
+            } else {
+                // h2v1_upsample, h2v2_upsample, int_upsample: replication.
+                for (chunk, &value) in wide[..width].chunks_mut(hs).zip(row(y / vs)) {
+                    chunk.fill(value);
+                }
+            }
+        }
+        let mut rows: [&[u8]; 3] = [&[]; 3];
+        for ((slot, c), wide) in rows.iter_mut().zip(&components).zip(&wide) {
+            *slot = if c.h == h_max && c.v == v_max {
+                &c.plane[y * c.stride..y * c.stride + width]
+            } else {
+                &wide[..width]
+            };
+        }
+        let target = &mut out[y * width * count..(y + 1) * width * count];
+        if count == 1 {
+            target.copy_from_slice(rows[0]);
+        } else if ycbcr_to_rgb {
+            // jdcolor.c ycc_rgb_convert; the table entries are computed
+            // in place (same integers) so that the loop vectorises.
+            for (((pixel, &y), &cb), &cr) in
+                target.chunks_exact_mut(3).zip(rows[0]).zip(rows[1]).zip(rows[2])
+            {
+                let (y, cb, cr) = (y as i32, cb as i32 - 128, cr as i32 - 128);
+                // Cr_r_tab, Cb_g_tab + Cr_g_tab, Cb_b_tab
+                let r = (cr_r * cr + ONE_HALF) >> SCALEBITS;
+                let g = (-cb_g * cb + ONE_HALF + -cr_g * cr) >> SCALEBITS;
+                let b = (cb_b * cb + ONE_HALF) >> SCALEBITS;
+                pixel[0] = (y + r).clamp(0, 255) as u8;
+                pixel[1] = (y + g).clamp(0, 255) as u8;
+                pixel[2] = (y + b).clamp(0, 255) as u8;
+            }
+        } else {
+            // null_convert
+            for (((pixel, &a), &b), &c) in
+                target.chunks_exact_mut(3).zip(rows[0]).zip(rows[1]).zip(rows[2])
+            {
+                pixel[0] = a;
+                pixel[1] = b;
+                pixel[2] = c;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// jidctint.c `jpeg_idct_islow` (8-bit samples: CONST_BITS 13, PASS1_BITS 2),
+/// including its zero-AC shortcuts and `range_limit[x & RANGE_MASK]` clamp.
+fn jpeg_idct_islow(
+    coef: &[i16; 64],
+    quant: &[i32; 64],
+    out: &mut [u8],
+    stride: usize,
+) {
+    const CONST_BITS: i32 = 13;
+    const PASS1_BITS: i32 = 2;
+    const FIX_0_298631336: i32 = 2446;
+    const FIX_0_390180644: i32 = 3196;
+    const FIX_0_541196100: i32 = 4433;
+    const FIX_0_765366865: i32 = 6270;
+    const FIX_0_899976223: i32 = 7373;
+    const FIX_1_175875602: i32 = 9633;
+    const FIX_1_501321110: i32 = 12299;
+    const FIX_1_847759065: i32 = 15137;
+    const FIX_1_961570560: i32 = 16069;
+    const FIX_2_053119869: i32 = 16819;
+    const FIX_2_562915447: i32 = 20995;
+    const FIX_3_072711026: i32 = 25172;
+    #[inline(always)]
+    fn descale(x: i32, n: i32) -> i32 {
+        x.wrapping_add(1 << (n - 1)) >> n
+    }
+    // jdmaster.c prepare_range_limit_table, the post-IDCT part indexed by
+    // x & RANGE_MASK (1023).
+    const RANGE_LIMIT: [u8; 1024] = {
+        let mut table = [0u8; 1024];
+        let mut x = 0;
+        while x < 1024 {
+            table[x] = match x {
+                0..=127 => (x + 128) as u8,
+                128..=511 => 255,
+                512..=895 => 0,
+                _ => (x - 896) as u8,
+            };
+            x += 1;
+        }
+        table
+    };
+    #[inline(always)]
+    fn range_limit(x: i32) -> u8 {
+        RANGE_LIMIT[(x & 1023) as usize]
+    }
+    // The same table, branch-free for the vectorised rows: x + 128 masked
+    // to 0..1023 is the sample below 256, 255 up to 639, else 0.
+    #[inline(always)]
+    fn range_limit_lanes(x: i32) -> u8 {
+        let v = x.wrapping_add(128) & 1023;
+        if v < 256 {
+            v as u8
+        } else if v < 640 {
+            255
+        } else {
+            0
+        }
+    }
+    // The even/odd butterfly shared by both passes, for eight independent
+    // lanes: `x[k][lane]` is input k of each lane; returns the undescaled
+    // outputs in order 0..7. Written over lanes so that it vectorises.
+    #[inline(always)]
+    fn butterfly(x: &[[i32; 8]; 8]) -> [[i32; 8]; 8] {
+        let mut out = [[0i32; 8]; 8];
+        for l in 0..8 {
+            // Even part.
+            let z2 = x[2][l];
+            let z3 = x[6][l];
+            let z1 = z2.wrapping_add(z3).wrapping_mul(FIX_0_541196100);
+            let tmp2 = z1.wrapping_add(z3.wrapping_mul(-FIX_1_847759065));
+            let tmp3 = z1.wrapping_add(z2.wrapping_mul(FIX_0_765366865));
+            let tmp0 = x[0][l].wrapping_add(x[4][l]).wrapping_shl(CONST_BITS as u32);
+            let tmp1 = x[0][l].wrapping_sub(x[4][l]).wrapping_shl(CONST_BITS as u32);
+            let tmp10 = tmp0.wrapping_add(tmp3);
+            let tmp13 = tmp0.wrapping_sub(tmp3);
+            let tmp11 = tmp1.wrapping_add(tmp2);
+            let tmp12 = tmp1.wrapping_sub(tmp2);
+            // Odd part.
+            let (mut tmp0, mut tmp1, mut tmp2, mut tmp3) = (x[7][l], x[5][l], x[3][l], x[1][l]);
+            let z1 = tmp0.wrapping_add(tmp3);
+            let z2 = tmp1.wrapping_add(tmp2);
+            let z3 = tmp0.wrapping_add(tmp2);
+            let z4 = tmp1.wrapping_add(tmp3);
+            let z5 = z3.wrapping_add(z4).wrapping_mul(FIX_1_175875602);
+            tmp0 = tmp0.wrapping_mul(FIX_0_298631336);
+            tmp1 = tmp1.wrapping_mul(FIX_2_053119869);
+            tmp2 = tmp2.wrapping_mul(FIX_3_072711026);
+            tmp3 = tmp3.wrapping_mul(FIX_1_501321110);
+            let z1 = z1.wrapping_mul(-FIX_0_899976223);
+            let z2 = z2.wrapping_mul(-FIX_2_562915447);
+            let z3 = z3.wrapping_mul(-FIX_1_961570560).wrapping_add(z5);
+            let z4 = z4.wrapping_mul(-FIX_0_390180644).wrapping_add(z5);
+            tmp0 = tmp0.wrapping_add(z1).wrapping_add(z3);
+            tmp1 = tmp1.wrapping_add(z2).wrapping_add(z4);
+            tmp2 = tmp2.wrapping_add(z2).wrapping_add(z3);
+            tmp3 = tmp3.wrapping_add(z1).wrapping_add(z4);
+            out[0][l] = tmp10.wrapping_add(tmp3);
+            out[7][l] = tmp10.wrapping_sub(tmp3);
+            out[1][l] = tmp11.wrapping_add(tmp2);
+            out[6][l] = tmp11.wrapping_sub(tmp2);
+            out[2][l] = tmp12.wrapping_add(tmp1);
+            out[5][l] = tmp12.wrapping_sub(tmp1);
+            out[3][l] = tmp13.wrapping_add(tmp0);
+            out[4][l] = tmp13.wrapping_sub(tmp0);
+        }
+        out
+    }
+    // jidctint.c skips the butterfly for columns/rows whose AC terms are all
+    // zero; its shortcut values (dcval << PASS1_BITS, DESCALE(wsptr[0],
+    // PASS1_BITS+3)) equal what the full butterfly gives, so it is omitted.
+    // A block without AC terms takes both shortcuts: every sample is
+    // range_limit[DESCALE(dcval << PASS1_BITS, PASS1_BITS+3)].
+    if coef[1..].iter().all(|&c| c == 0) {
+        let dcval = (coef[0] as i32).wrapping_mul(quant[0]).wrapping_shl(PASS1_BITS as u32);
+        let value = range_limit(descale(dcval, PASS1_BITS + 3));
+        for r in 0..8 {
+            out[r * stride..r * stride + 8].fill(value);
+        }
+        return;
+    }
+    // Pass 1: process columns from input (lanes = columns), store into work
+    // array scaled up by 2**PASS1_BITS.
+    let mut x = [[0i32; 8]; 8];
+    for k in 0..8 {
+        for c in 0..8 {
+            x[k][c] = (coef[8 * k + c] as i32).wrapping_mul(quant[8 * k + c]);
+        }
+    }
+    let pass1 = butterfly(&x);
+    // Transpose so that pass 2's lanes are the rows.
+    for k in 0..8 {
+        for r in 0..8 {
+            x[k][r] = descale(pass1[r][k], CONST_BITS - PASS1_BITS);
+        }
+    }
+    let pass2 = butterfly(&x);
+    let mut samples = [[0u8; 8]; 8];
+    for k in 0..8 {
+        for r in 0..8 {
+            samples[r][k] = range_limit_lanes(descale(pass2[k][r], CONST_BITS + PASS1_BITS + 3));
+        }
+    }
+    for (r, row) in samples.iter().enumerate() {
+        out[r * stride..r * stride + 8].copy_from_slice(row);
+    }
 }
 
 /// Decode a 12-bit sequential Huffman (SOF0/SOF1) single-component JPEG, the
@@ -790,11 +1728,15 @@ fn decompress_lossless_jpeg(data: &[u8]) -> Result<Vec<u8>> {
 /// Attempt to decode a standard baseline/progressive JPEG with `zune-jpeg`.
 ///
 /// Returns `Some(bytes)` only for the cases whose output layout provably matches
-/// `jpeg-decoder`'s default: 1-component (Luma → 1 byte/px) and 3-component
-/// YCbCr (→ interleaved RGB). For any other input colorspace (RGB/CMYK/YCCK),
-/// lossless SOF3 (which `zune-jpeg` does not support), or any decode error,
-/// returns `None` so the caller falls back to `jpeg-decoder`.
-pub(crate) fn try_decompress_jpeg_zune(data: &[u8]) -> Option<Vec<u8>> {
+/// `jpeg-decoder`'s: 1-component (Luma → 1 byte/px) and 3-component frames
+/// (→ 3 interleaved bytes/px). With `ycbcr_to_rgb`, a 3-component frame must
+/// be YCbCr to zune-jpeg and is converted to RGB (libjpeg JCS_YCbCr →
+/// JCS_RGB); without it, the components zune-jpeg sees as YCbCr or RGB (or
+/// Adobe transform 0, which it maps to RGB) are copied out unconverted, like
+/// libjpeg's JCS_RGB → JCS_RGB null conversion. 4-component (CMYK/YCCK)
+/// frames, lossless SOF3 (which `zune-jpeg` does not support), or any decode
+/// error return `None` so the caller falls back to `jpeg-decoder`.
+pub(crate) fn try_decompress_jpeg_zune(data: &[u8], ycbcr_to_rgb: bool) -> Option<Vec<u8>> {
     use zune_core::bytestream::ZCursor;
     use zune_core::colorspace::ColorSpace;
     use zune_core::options::DecoderOptions;
@@ -806,8 +1748,12 @@ pub(crate) fn try_decompress_jpeg_zune(data: &[u8]) -> Option<Vec<u8>> {
     let info = decoder.info()?;
     let out_colorspace = match (decoder.input_colorspace()?, info.components) {
         (ColorSpace::Luma, 1) => ColorSpace::Luma,
-        (ColorSpace::YCbCr, 3) => ColorSpace::RGB,
-        // RGB/CMYK/YCCK/other: defer to jpeg-decoder to preserve exact bytes.
+        (ColorSpace::YCbCr, 3) if ycbcr_to_rgb => ColorSpace::RGB,
+        // Output colour space == input colour space: zune-jpeg's
+        // copy_removing_padding, no conversion.
+        (ColorSpace::YCbCr, 3) => ColorSpace::YCbCr,
+        (ColorSpace::RGB, 3) if !ycbcr_to_rgb => ColorSpace::RGB,
+        // CMYK/YCCK/other: defer to jpeg-decoder to preserve exact bytes.
         _ => return None,
     };
     decoder.set_options(DecoderOptions::default().jpeg_set_out_colorspace(out_colorspace));
@@ -3787,6 +4733,190 @@ mod tests {
         // Component ids 'R','G','B'.
         let rgb_ids = patched_rgb_jpeg(|_, sof| set_ids(sof, *b"RGB", 0x11));
         assert!(near(&decompress_jpeg(&rgb_ids).unwrap(), ycbcr));
+    }
+
+    // JPEGs written by Pillow, with FNV-1a 64 digests of the samples Java
+    // ImageIO (JDK libjpeg 6b, as ome-codecs JPEGCodec uses it) decodes from
+    // them, read band-interleaved from the raster.
+    const JPEG_GRAY: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300010101010101010101010101010101020201010101",
+        "03020202020303040403030303040406050404050403030507050506060606060405070707060706060606ffc000",
+        "0b08000d001301011100ffc4001f0000010501010101010100000000000000000102030405060708090a0bffc400",
+        "b5100002010303020403050504040000017d01020300041105122131410613516107227114328191a1082342b1c1",
+        "1552d1f02433627282090a161718191a25262728292a3435363738393a434445464748494a535455565758595a63",
+        "6465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6",
+        "b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffda0008",
+        "010100003f00ccf825fb287c1bf821e17f176a7f17534fd0bc27f0a750d166d5f57d13c496b77a7f86e7694bdcb4",
+        "91dd5daa2c91c37f6d3a5a44eb732daca1e159a796ced5fe9ff19f8c3c55f173e1fe9de1cf85561aafc33f06246b",
+        "63a55ab24ef77e23d4af2eaeed8696d6f651c9737ab75a6dce9936db6cc11ccd77f6882fd61b4913f2cbc5ff00b4",
+        "dfeca7f0dfc4179e0cd7b45d1fe3b6a9a3c16c66f8aba168fa5f882cf558e681268bc9d42f246b89d218e548034a",
+        "c5c793824e2bed9f869fb0ff00c3f5f1da43e21d4878aa766d3ad0df6a3a418a78ec3fb2ee1acad629639848b15a",
+        "c1a22db44a58848645893cb810c327ad7fc14175bf1b7ece5fb3d689e04fd9e75eb0f87f63f12bc7767e16d5f5ed",
+        "5ecef354d5f46b5bcf0ed9df4977a05ca5ec22c2f1edee2e2ca499966262937422ddc64f92fecd9fb12fc29f1b7c",
+        "0ef877e26934fd23496d434791469f65a23491c6b0cf244b869272c4911824927926bfffd9",
+    );
+    const JPEG_YCC420: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300010101010101010101010101010101020201010101",
+        "03020202020303040403030303040406050404050403030507050506060606060405070707060706060606ffdb00",
+        "43010101010101010302020306040304060606060606060606060606060606060606060606060606060606060606",
+        "0606060606060606060606060606060606060606ffc0001108000d001303012200021101031101ffc4001f000001",
+        "0501010101010100000000000000000102030405060708090a0bffc400b510000201030302040305050404000001",
+        "7d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25",
+        "262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a8384",
+        "85868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5",
+        "d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000",
+        "000102030405060708090a0bffc400b5110002010204040304070504040001027700010203110405213106124151",
+        "0761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a43",
+        "4445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a929394959697",
+        "98999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8",
+        "e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00ccf825fb287c1bf821e17f176a7f17534fd0bc27f0",
+        "a750d166d5f57d13c496b77a7f86e7694bdcb491dd5daa2c91c37f6d3a5a44eb732daca1e159a796ced5fe9ff19f",
+        "8c3c55f173e1fe9de1cf85561aafc33f06246b63a55ab24ef77e23d4af2eaeed8696d6f651c9737ab75a6dce9936",
+        "db6cc11ccd77f6882fd61b4913c2fe1a7ec3ff000fd7c7690f887521e2a9d9b4eb437da8e90629e3b0fecbb86b2b",
+        "58a58e6122c56b0688b6d1296212191624f2e0430c9eb5ff000505d6fc6dfb397ecf5a27813f679d7ac3e1fd8fc4",
+        "af1dd9f85b57d7b57b3bcd5357d1ad6f3c3b677d25de817297b08b0bc7b7b8b8b2926659898a4dd08b77193f0bc3",
+        "ff00491cebc34ce32ee01e3b94b33a54ea374b1b771584a534ea3954a2dd696224a7395a515cca1c9eefb484dd6f",
+        "4bc3fcfb80fc05f0ebfb62a63658fcf6af2ac254c452ab1a146bce8b507cb4ead49c9ce709b526d724dc1b94573c",
+        "9fe6678bff0069bfd94fe1bf882f3c19af68ba3fc76d534782d8cdf15742d1f4bf1059eab1cd024d1793a85e48d7",
+        "13a431ca9006958b8f27049c515f6cfecd9fb12fc29f1b7c0ef877e26934fd23496d434791469f65a23491c6b0cf",
+        "244b869272c49118249279268afa9c67d31bf65460f193a38ce29c6aaf09353bd0c727ce9da5754f053827cc9dd4",
+        "27282775194959bfe04adc53c2d85ad2a58dcfb367888b6aa72e33134e3ceb49f2c215f9211e64ed087bb15a4744",
+        "8fffd9",
+    );
+    const JPEG_YCC422: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300010101010101010101010101010101020201010101",
+        "03020202020303040403030303040406050404050403030507050506060606060405070707060706060606ffdb00",
+        "43010101010101010302020306040304060606060606060606060606060606060606060606060606060606060606",
+        "0606060606060606060606060606060606060606ffc0001108000d001303012100021101031101ffc4001f000001",
+        "0501010101010100000000000000000102030405060708090a0bffc400b510000201030302040305050404000001",
+        "7d01020300041105122131410613516107227114328191a1082342b1c11552d1f02433627282090a161718191a25",
+        "262728292a3435363738393a434445464748494a535455565758595a636465666768696a737475767778797a8384",
+        "85868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5",
+        "d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000",
+        "000102030405060708090a0bffc400b5110002010204040304070504040001027700010203110405213106124151",
+        "0761711322328108144291a1b1c109233352f0156272d10a162434e125f11718191a262728292a35363738393a43",
+        "4445464748494a535455565758595a636465666768696a737475767778797a82838485868788898a929394959697",
+        "98999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8",
+        "e9eaf2f3f4f5f6f7f8f9faffda000c03010002110311003f00ccf825fb287c1bf821e17f176a7f17534fd0bc27f0",
+        "a750d166d5f57d13c496b77a7f86e7694bdcb491dd5daa2c91c37f6d3a5a44eb732daca1e159a796ced5fe9ff19f",
+        "8c3c55f173e1fe9de1cf85561aafc33f06246b63a55ab24ef77e23d4af2eaeed8696d6f651c9737ab75a6dce9936",
+        "db6cc11ccd77f6882fd61b4913f48fa3cf8c589fa5278118379b636789c564756a52af4ebcdcab547293a94eab8d",
+        "7a9ed3d9c6855a13f6d351c342551422951a32a67a9f436fad62f87319e21f1062a9432eca17b682c452ab38d6a9",
+        "2a119ae6a54a0bdb252a94ea429439eb4e55a353d94e9b842bfe5978bff69bfd94fe1bf882f3c19af68ba3fc76d5",
+        "34782d8cdf15742d1f4bf1059eab1cd024d1793a85e48d713a431ca9006958b8f27049c515f711fa27fd22b388ac",
+        "5d2c53c3c2afbea94b153a4e9297bca9ba71872d3704f95c23eec1ae55a23f84f0d2fa6af1461e399c31d94c6388",
+        "4aaa55f26c357ac9545ce956ad8bc9ab62ab5557fde55c4d5ab88a93bceb549d47293fb67e1a7ec3ff000fd7c769",
+        "0f887521e2a9d9b4eb437da8e90629e3b0fecbb86b2b58a58e6122c56b0688b6d1296212191624f2e0430c9eb5ff",
+        "000505d6fc6dfb397ecf5a27813f679d7ac3e1fd8fc4af1dd9f85b57d7b57b3bcd5357d1ad6f3c3b677d25de8172",
+        "97b08b0bc7b7b8b8b2926659898a4dd08b77193fe62788bc559c7863f4a7ca332c04dbc2e0ea46b4f0cdca347109",
+        "52d28d55071fdcca12952a905a4a94ea429fb2e7bafee8f127c75cd6b783583ca732a1edb078974e8f245d3838fb",
+        "7a75210719ca8d594634650a75611a7ece6a704e1529abdfc97f66cfd897e14f8dbe077c3bf1349a7e91a4b6a1a3",
+        "c8a34fb2d11a48e358679225c3493962488c12493c93457b39dffa401c519667388c3637836357114e738d49c331",
+        "95284e71935294293c1d474e32926e34dd4a8e09a8b9cadccffcf4cd7c70e34ca734ad85f6d397b29ca1772577ca",
+        "dabbf77776b9ffd9",
+    );
+    const JPEG_RAW012: &str = concat!(
+        "ffd8ffdb004300010101010101010101010101010101020201010101030202020203030404030303030404060504",
+        "04050403030507050506060606060405070707060706060606ffdb00430101010101010103020203060403040606",
+        "06060606060606060606060606060606060606060606060606060606060606060606060606060606060606060606",
+        "0606ffc0001108000d001303001100011101021101ffc4001f000001050101010101010000000000000000010203",
+        "0405060708090a0bffc400b5100002010303020403050504040000017d0102030004110512213141061351610722",
+        "7114328191a1082342b1c11552d1f02433627282090a161718191a25262728292a3435363738393a434445464748",
+        "494a535455565758595a636465666768696a737475767778797a838485868788898a92939495969798999aa2a3a4",
+        "a5a6a7a8a9aab2b3b4b5b6b7b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae1e2e3e4e5e6e7e8e9eaf1f2f3",
+        "f4f5f6f7f8f9faffc4001f0100030101010101010101010000000000000102030405060708090a0bffc400b51100",
+        "020102040403040705040400010277000102031104052131061241510761711322328108144291a1b1c109233352",
+        "f0156272d10a162434e125f11718191a262728292a35363738393a434445464748494a535455565758595a636465",
+        "666768696a737475767778797a82838485868788898a92939495969798999aa2a3a4a5a6a7a8a9aab2b3b4b5b6b7",
+        "b8b9bac2c3c4c5c6c7c8c9cad2d3d4d5d6d7d8d9dae2e3e4e5e6e7e8e9eaf2f3f4f5f6f7f8f9faffdd00040002ff",
+        "da000c03000001110211003f00ccf825fb287c1bf821e17f176a7f17534fd0bc27f0a750d166d5f57d13c496b77a",
+        "7f86e7694bdcb491dd5daa2c91c37f6d3a5a44eb732daca1e159a796ced5fe73e857fb45b89f2ee20adc05c5399e",
+        "26a56cc23469e5f5b1756b4212a5423eca5439f11556170d87a30a72a8a71a5184e746ad0ab5aaca9e1e93fe55f0",
+        "8b893c4bf1133fcbb07967357af8b8d654e3529ced89508ca9463fbba32ab2829c6746a62129428548cde2a34e9c",
+        "713888fd3fe33f1878abe2e7c3fd3bc39f0aac355f867e0c48d6c74ab5649deefc47a95e5d5ddb0d2dadeca392e6",
+        "f56eb4db9d326db6d982399aefed105fac369227f6be7be16e5196626a67d8aaf4f32f6d0f6d4ebd374e54618754",
+        "6356189a75a753d84211a8a518cea3bca8c6846856a1295552ff005f320e19e07fa1970a4b8bb88b34c262732ab8",
+        "8a14b0b0ad4311898ca5cd4552c3d0a54d54ab4a53ab4f114a328613195a14a14719469a850af85aff00ffd0f8fb",
+        "c5ff00b4dfeca7f0dfc4179e0cd7b45d1fe3b6a9a3c16c66f8aba168fa5f882cf558e681268bc9d42f246b89d218",
+        "e548034ac5c793824e2bf7f87d183e907c577c7e1a52cbe9cdb5f579d7961a54dc5b8493a14a0a9d3bca2e5682e5",
+        "69f32d19fc4385cfbe9a3e24627179cd1c665d0a757138a5158ccae38cafcb4f1356945fd6734cab1598d4a528c1",
+        "4b0cb1988a95a9e19d2a52e5e4e48fdb3f0d3f61ff0087ebe3b487c43a90f154ecda75a1bed4748314f1d87f65dc",
+        "3595ac52c7309162b583445b6894b1090c8b12797021864fe16fa4965d82cab2ca7f558fb36dd57a28d9ca3520a7",
+        "294797964eacf11ed26dae694e2e5394e72e78ff00a63e1378f7c6d9270d4b1f857183a75674dc1463ece737569c",
+        "aad59c1a6a53ab3afcf3bfc5285e4e73973affd1f72ff8282eb7e36fd9cbf67ad13c09fb3cebd61f0fec7e2578ee",
+        "cfc2dabebdabd9de6a9abe8d6b79e1db3be92ef40b94bd84585e3dbdc5c5949332cc4c526e845bb8c9ff003c7e87",
+        "9e3371ef817e2f6619c63f112ce68c70d2ff0063c54eafd4a6e9622187a0ebd0551fb5786860e8c70fefc3929455",
+        "09fb4a2a305f15e3678df82f15f8c737e14ceb0329fd5b15569539c674214e2b2fa783a95e5182c27d639f1f0cf1",
+        "616ba962e74de130d5a8ce9d5fafd6943c97f66cfd897e14f8dbe077c3bf1349a7e91a4b6a1a3c8a34fb2d11a48e",
+        "358679225c3493962488c12493c935fd01c67fb7cf8eb8738ab1582cdf84a9e271709be7a9471b3c35295fde8f25",
+        "0961b10e1cb16a2ef5a7ccd397bbcdcabf9238a3c60e33e15e21af96ac44ea2a1270e67249c94744da51b2f45a2e",
+        "892d0fffd9",
+    );
+    const JPEG_PROG420: &str = concat!(
+        "ffd8ffe000104a46494600010100000100010000ffdb004300010101010101010101010101010101020201010101",
+        "03020202020303040403030303040406050404050403030507050506060606060405070707060706060606ffdb00",
+        "43010101010101010302020306040304060606060606060606060606060606060606060606060606060606060606",
+        "0606060606060606060606060606060606060606ffc20011080011002103012200021101031101ffc4001b000001",
+        "04030000000000000000000000000005060708010304ffc4001a0100010501000000000000000000000000000405",
+        "06070809ffda000c0301000210031000000167d804289152e6ac849133c687f155c1fb72f05d8db9ec0cc931b120",
+        "6f6e327fffc4001f1000010401050100000000000000000000040203050600010716333515ffda00080101000105",
+        "02afc6d4a10428c7e4c533e54be04418b7b8856701da56046ec16f9051200312234b46898de3b2b969f6eb3eec77",
+        "41fd79ffc4002c110001030202070901000000000000000002010311040506120007212223323710141856747594",
+        "b1b4d4ffda0008010301013f01b63d4581b06bb7eb71f7bac0d8dabc480c81ac20b9ca48a40859b2ef173120cc2a",
+        "6abed4dd25b9dbb56b24e65cce2c8ca9a944ef6de23cb31249c29dab39b4f12b823cde5f0c7fb34d7674ae93dba9",
+        "3ef4c27d25ba7a7a8fc05d9fffc4002c110002000403040b010000000000000000010203050611000421122274b3",
+        "0810143132333738435592e4ffda0008010201013f019154533cb65524b31851736900b5a39f04285a100a0d494d",
+        "42eaedbc2caa556f5cd334dd55121c392e6d6244dadc5670b12fb4ab72be60673dc47c62ca4dc1c763e927f70ffb",
+        "fe8c539ed3e49c1af2df0deb6ca38ecbf313abffc400321000020103020403030d00000000000000020301040511",
+        "0012061321221432b31015612331353641727374759193b4d3ffda0008010100063f025cdc6eb6f631e24db526dc",
+        "fe731e7898c0c0ce2472a60e4a7118dbbbe69d151da2dd501c3746920a9636896d3ad59303180956e0f29ed2ed9f",
+        "2ce43acebdd34552aa5a1a48a62bcdc29ea16bb7542b6842a37cce4fede9da3043e5dd8984dda8db6e62e2b891c3",
+        "34e70e47c8936726950e0f9b80cc94c8e3a774768ebe92b2fee7fefa175cdf49454e81132adaa772046730396667",
+        "a77163a7c3e1aa7b3f059724a9e449ef7316e85840c17600110c1f7b17391dc1b4f767744050d89123cc461fc4af",
+        "f151e1941059912218f304a8ba1ced1e933125b642e57cb21564d11ae96838597e1e9c214dda7097394cf30c34d8",
+        "cc88916d32e90305b7eabaff008dbae2bfc53fea86ac1fa4547ad53ae3bfcadebd78d58fefbbd4a4f67fffc4001e",
+        "1001010002020203000000000000000000011100213141102061c1f0ffda0008010100013f2188724b8fa64c1bac",
+        "64ecc89072ecb2d5574a388206a5acb63a52f30aefd2788d6b6546e5e1d3abd5a830da54f9287866b310ad49db44",
+        "45b065d8f835f6d2554b4142c00e121675e15b419709fc7fd7b16fc48b7fffda000c03010002000300000010cba0",
+        "02880fffc4001b110100020203000000000000000000000001102100115171f0ffda0008010301013f107b64a38a",
+        "95ead009a1e4ef171ee764d98280a381df0b94a1ffc4001a11010100020300000000000000000000000111002021",
+        "31e1ffda0008010201013f10ead2777010803201b124f9b2ba50293111c829cf57a762dfffc4001a100101010100",
+        "030000000000000000000001110021203141ffda0008010100013f100bfeb79bd556b2872a056aa0862102d0a1b3",
+        "2841fbda6f12554f473def41db0a49a8c53994d3b67df41a2a83e4713512cad0dbeb30ccaa2609b9441ddbf26206",
+        "eb78d73383c3dbf380e51d6a4fffd9",
+    );
+
+    #[test]
+    fn jpeg_matches_imageio_bytes() {
+        let unhex = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let fnv = |bytes: &[u8]| {
+            bytes.iter().fold(0xcbf29ce484222325u64, |h, &b| {
+                (h ^ b as u64).wrapping_mul(0x100000001b3)
+            })
+        };
+        let cases = [
+            // JFIF grayscale.
+            (JPEG_GRAY, 19 * 13, 0xd59e77a0f4e99a7fu64),
+            // JFIF YCbCr 4:2:0 (h2v2 fancy upsampling).
+            (JPEG_YCC420, 19 * 13 * 3, 0x7a0bfd053fe0d6fdu64),
+            // JFIF YCbCr 4:2:2 (h2v1 fancy upsampling).
+            (JPEG_YCC422, 19 * 13 * 3, 0xca5e57c849b2f581u64),
+            // No JFIF/Adobe, ids 0/1/2, equal sampling, restart interval 2:
+            // ImageIO keeps the components (CellSens/Aperio photometric RGB).
+            (JPEG_RAW012, 19 * 13 * 3, 0x9785a902955e87bfu64),
+            // Progressive JFIF 4:2:0 with DC/AC first and refinement scans.
+            (JPEG_PROG420, 33 * 17 * 3, 0x3a7ad5c61658e904u64),
+        ];
+        for (index, (hex, len, digest)) in cases.into_iter().enumerate() {
+            let out = decompress_jpeg(&unhex(hex)).unwrap();
+            assert_eq!(out.len(), len, "case {index}");
+            assert_eq!(fnv(&out), digest, "case {index}");
+        }
     }
 
     #[test]

@@ -404,3 +404,67 @@ fn oir_z_stack_timelapse_matches_java_plane_timing() {
     assert_eq!(channels[0].detector_ref.as_deref(), Some("Detector:0:2"));
     assert_eq!(channels[1].detector_ref.as_deref(), Some("Detector:0:3"));
 }
+
+/// Oracle (Bio-Formats 9.0.0) on etienne/amy slice z stack_0001.oir:
+/// Laser Wavelength 960 (mainLaser laserDataId -> enabled imagingMainLaser),
+/// Channel LightSourceSettings LightSource:0:0 (parseChannel laser linkage),
+/// Channel Color -16776961 (last entry of the linear lut:LUT), Indexed = true.
+#[cfg(feature = "gpl")]
+#[test]
+fn oir_laser_wavelength_channel_laser_and_lut_color_match_java() {
+    let path = Path::new(
+        "/big/henriksson/ome_images/Olympus-OIR/etienne/amy slice z stack_0001.oir",
+    );
+    if !path.exists() {
+        eprintln!("skipping: {} not present", path.display());
+        return;
+    }
+    let mut reader = OirReader::new();
+    reader.set_id(path).unwrap();
+    assert!(reader.metadata().is_indexed);
+    let ome = reader.ome_metadata().unwrap();
+    let lasers = &ome.instruments[0].light_sources;
+    assert_eq!(lasers.len(), 1);
+    assert_eq!(lasers[0].model.as_deref(), Some("INSIGHT DS-OL_65792"));
+    assert_eq!(lasers[0].wavelength, Some(960.0));
+    let channel = &ome.images[0].channels[0];
+    assert_eq!(channel.color, Some(-16776961));
+    assert_eq!(
+        channel.light_source_settings_id.as_deref(),
+        Some("LightSource:0:0")
+    );
+}
+
+/// Oracle (Bio-Formats 9.0.0) on zenodo-12773657/DAPI-mCherry_3T_4Z_5Lambda...:
+/// only the enabled LD405 imagingMainLaser gets a Wavelength, the lambda
+/// channel has no laser linkage (LambdaChannel), Channel:0:0 Color -1, and the
+/// LAMBDA axis yields ModuloAlongC spectra 420..620 step 50 (AnnotationRef).
+#[cfg(feature = "gpl")]
+#[test]
+fn oir_lambda_axis_modulo_and_laser_wavelengths_match_java() {
+    let path = Path::new(
+        "/big/henriksson/ome_images/Olympus-OIR/gh-4205/zenodo-12773657/DAPI-mCherry_3T_4Z_5Lambda-420-630-w10nm-s50nm.oir",
+    );
+    if !path.exists() {
+        eprintln!("skipping: {} not present", path.display());
+        return;
+    }
+    let mut reader = OirReader::new();
+    reader.set_id(path).unwrap();
+    let ome = reader.ome_metadata().unwrap();
+    let wavelengths: Vec<Option<f64>> = ome.instruments[0]
+        .light_sources
+        .iter()
+        .map(|laser| laser.wavelength)
+        .collect();
+    assert_eq!(wavelengths, vec![Some(405.0), None, None, None]);
+    let image = &ome.images[0];
+    assert_eq!(image.channels[0].color, Some(-1));
+    assert!(image
+        .channels
+        .iter()
+        .all(|channel| channel.light_source_settings_id.is_none()));
+    let modulo = image.modulo_c.as_ref().expect("ModuloAlongC");
+    assert_eq!(modulo.modulo_type, "spectra");
+    assert_eq!((modulo.start, modulo.step, modulo.end), (420.0, 50.0, 620.0));
+}

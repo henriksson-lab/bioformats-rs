@@ -22,7 +22,7 @@ use crate::common::metadata::{MetadataLevel, MetadataOptions, MetadataValue};
 #[cfg(feature = "gpl")]
 use crate::common::ome_metadata::{
     create_lsid, OmeChannel, OmeDetector, OmeImage, OmeInstrument, OmeMetadata, OmeObjective,
-    OmePlane, OmePlate, OmePlateAcquisition, OmeROI, OmeShape, OmeWell, OmeWellSample,
+    OmePlane, OmePlate, OmePlateAcquisition, OmeWell, OmeWellSample,
 };
 #[cfg(feature = "gpl")]
 use crate::tiff::jpeg_restart;
@@ -4519,6 +4519,22 @@ fn hamamatsu_vms_parse_optional_index(path: &Path) -> Result<HashMap<String, Str
 
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_decode_jpeg(path: &Path, scale_denom: u32) -> Result<(u32, u32, Vec<u8>)> {
+    // Full resolution: Java reads the tile through JPEGReader (ImageIO) or
+    // libjpeg-turbo, whose ISLOW samples `decompress_jpeg` reproduces. The
+    // 1/scale_denom levels have no Java counterpart (HamamatsuVMSReader
+    // exposes no pyramid) and keep jpeg-decoder's DCT-domain scaling.
+    if scale_denom <= 1 {
+        let (width, height) = hamamatsu_vms_jpeg_dimensions(path)?;
+        let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::codec::decompress_jpeg(&bytes).map_err(|err| {
+            BioFormatsError::UnsupportedFormat(format!(
+                "Hamamatsu VMS JPEG tile decode failed for {}: {err}",
+                path.display()
+            ))
+        })?;
+        let rgb = hamamatsu_vms_jpeg_pixels_to_rgb(data, width, height, path)?;
+        return Ok((width, height, rgb));
+    }
     let file = File::open(path).map_err(BioFormatsError::Io)?;
     let mut decoder = jpeg_decoder::Decoder::new(file);
     if scale_denom > 1 {
@@ -11168,16 +11184,11 @@ mod yokogawa_tests {
 ///      `<ImageDescription>`.
 ///
 /// The header / layout parsing (`checkForLofLayout`) and pixel addressing
-/// (`openBytes` / `seekStartOfPlane`) are ported directly. Dimension and pixel
-/// type parsing reuses the Leica `<ImageDescription>` schema shared with LIF
-/// (`<Dimensions>`/`<DimensionDescription>` with `DimID` 1=X 2=Y 3=Z 4=T,
-/// 10=tile, plus `<Channels>`/`<ChannelDescription>`), mirroring
-/// `translateImageNodes`. Direct channel attributes (names, wavelengths, LUT
-/// names) are projected as conservative metadata. Wider Leica metadata is
-/// bounded to safe scalar XML attributes for instruments, detectors, ROI, stage
-/// and acquisition fields. RGB channel order is recorded from explicit
-/// `ChannelDescription BytesInc` offsets when the simple Leica XML layout is
-/// unambiguous. BGR pixels are converted to RGB on read.
+/// (`openBytes` / `seekStartOfPlane`) are ported directly. As in Java, the XML
+/// is wrapped in a `LofXmlDocument` and run through the shared
+/// `LMSFileReader.translateMetadata` path (`leica_lms::translate_metadata`),
+/// and the OME store is populated by the same `MetadataStoreInitializer` port
+/// the XLEF reader uses (`flim2::xlef_lms_ome_metadata`).
 #[cfg(feature = "gpl")]
 const LOF_MAGIC_BYTE: u32 = 0x70;
 #[cfg(feature = "gpl")]
@@ -11325,7 +11336,8 @@ impl<'a> ByteCursor<'a> {
 pub struct LOFReader {
     file: Option<File>,
     meta: Option<ImageMetadata>,
-    ome: Option<OmeImage>,
+    /// Java `metaTemp.inverseRgb[0]`: RGB planes are stored in BGR order.
+    inverse_rgb: bool,
     /// File offset of the first pixel byte (Java `offsets.get(0)`).
     data_offset: u64,
     /// End of the declared memory block, excluding the XML trailer.
@@ -11344,7 +11356,7 @@ impl LOFReader {
         LOFReader {
             file: None,
             meta: None,
-            ome: None,
+            inverse_rgb: false,
             data_offset: 0,
             end_pointer: 0,
             tile_count: 1,
@@ -11506,17 +11518,31 @@ impl FormatReader for LOFReader {
         file.read_exact(&mut xml)?;
         let lof_xml = ByteCursor::new(&xml, true).read_utf16(xml_length, "LOF xml content")?;
 
-        // Translate the Leica <ImageDescription> into core metadata.
-        let info = lof_translate_metadata(&lof_xml)?;
+        // String name = id.replaceAll("^.*[\\/\\\\]", "").replace(".lof", "");
+        let id = path.to_string_lossy();
+        let name = id
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .replace(".lof", "");
+        // LofXmlDocument doc = new LofXmlDocument(lofXml, name); translateMetadata(doc);
+        use crate::formats::gpl::leica_lms::{
+            translate_metadata, DimensionKey, ImageFormat, LofXmlDocument,
+        };
+        let doc = LofXmlDocument::new(&lof_xml, &name)
+            .ok_or_else(|| BioFormatsError::Format("Invalid LOF XML".into()))?;
+        let (meta, meta_temp) = translate_metadata(&doc, ImageFormat::Lof)?;
 
         self.file = Some(file);
-        self.meta = Some(info.meta);
-        self.ome = Some(info.ome);
+        self.meta = Some(meta);
         self.data_offset = data_offset;
         self.end_pointer = end_pointer;
-        self.tile_count = info.tile_count.max(1);
-        self.tile_bytes_inc = info.tile_bytes_inc;
-        self.row_stride = info.row_stride;
+        self.tile_count = (meta_temp.tile_count.max(1)) as u32;
+        self.tile_bytes_inc = meta_temp.tile_bytes_inc.max(0) as u64;
+        self.inverse_rgb = meta_temp.inverse_rgb;
+        self.row_stride = meta_temp
+            .get_dimension(DimensionKey::Y)
+            .map_or(0, |y| y.bytes_inc.max(0) as u64);
         self.current_series = 0;
         Ok(())
     }
@@ -11524,7 +11550,7 @@ impl FormatReader for LOFReader {
     fn close(&mut self) -> Result<()> {
         self.file = None;
         self.meta = None;
-        self.ome = None;
+        self.inverse_rgb = false;
         self.data_offset = 0;
         self.end_pointer = 0;
         self.tile_count = 1;
@@ -11583,7 +11609,15 @@ impl FormatReader for LOFReader {
         }
         crate::common::region::validate_region("Leica LOF", meta.size_x, meta.size_y, x, y, w, h)?;
         let bytes = meta.pixel_type.bytes_per_sample();
-        let channels = if meta.is_rgb { meta.size_c.max(1) } else { 1 };
+        // int bpp = bytes * getRGBChannelCount(); getRGBChannelCount() is
+        // sizeC / effectiveSizeC, i.e. sizeC / (imageCount / (sizeZ * sizeT)).
+        let channels = if meta.is_rgb {
+            let effective_size_c =
+                (meta.image_count / (meta.size_z * meta.size_t).max(1)).max(1);
+            (meta.size_c / effective_size_c).max(1)
+        } else {
+            1
+        };
         let bpp = bytes as u64 * u64::from(channels);
         let overflow = || BioFormatsError::Format("LOF pixel layout overflow".into());
         let packed = u64::from(meta.size_x)
@@ -11613,8 +11647,14 @@ impl FormatReader for LOFReader {
             row_bytes,
             &mut out,
         )?;
-        if channels == 3 && lof_meta_inverse_rgb(meta) {
-            lof_bgr_to_rgb(&mut out, bytes);
+        // rearrange if color planes are stored in BGR order
+        if channels == 3 && self.inverse_rgb {
+            crate::formats::gpl::lif::bgr_to_rgb(
+                &mut out,
+                meta.is_interleaved,
+                bytes,
+                channels as usize,
+            );
         }
         Ok(out)
     }
@@ -11624,21 +11664,9 @@ impl FormatReader for LOFReader {
     }
 
     fn ome_metadata(&self) -> Option<OmeMetadata> {
-        let meta = self.meta.as_ref()?;
-        let mut ome = OmeMetadata::from_image_metadata(meta);
-        if let (Some(img), Some(src)) = (ome.images.get_mut(0), self.ome.as_ref()) {
-            img.name = src.name.clone();
-            img.physical_size_x = src.physical_size_x;
-            img.physical_size_y = src.physical_size_y;
-            img.physical_size_z = src.physical_size_z;
-            img.instrument_ref = src.instrument_ref;
-            if !src.channels.is_empty() {
-                img.channels = src.channels.clone();
-            }
-        }
-        ome.instruments = lof_ome_instruments_from_metadata(meta);
-        ome.rois = lof_ome_rois_from_metadata(meta);
-        Some(ome)
+        // LMSFileReader.translateMetadata -> MetadataStoreInitializer.initMetadataStore,
+        // shared with the XLEF/XLIF path.
+        Some(crate::formats::flim2::xlef_lms_ome_metadata(self.meta.as_ref()?))
     }
 
     fn resolution_count(&self) -> usize {
@@ -11654,926 +11682,6 @@ impl FormatReader for LOFReader {
         } else {
             Ok(())
         }
-    }
-}
-
-/// Core metadata derived from a LOF `<ImageDescription>`.
-#[cfg(feature = "gpl")]
-struct LofImageInfo {
-    row_stride: u64,
-    meta: ImageMetadata,
-    ome: OmeImage,
-    tile_count: u32,
-    tile_bytes_inc: u64,
-}
-
-/// Minimal Leica `<ImageDescription>` DOM node (tag name + attributes).
-#[cfg(feature = "gpl")]
-struct LofNode {
-    name: String,
-    attrs: HashMap<String, String>,
-}
-
-/// Translate a LOF XML description into core metadata, mirroring the Leica
-/// `translateImageNodes` dimension/channel logic shared with the LIF reader.
-#[cfg(feature = "gpl")]
-fn lof_translate_metadata(xml: &str) -> Result<LofImageInfo> {
-    use quick_xml::events::Event;
-
-    let mut reader = quick_xml::Reader::from_str(xml);
-    reader.config_mut().trim_text(false);
-
-    let mut nodes: Vec<LofNode> = Vec::new();
-    let mut has_image = false;
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
-                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                if name == "Image" {
-                    has_image = true;
-                }
-                let mut attrs = HashMap::new();
-                for a in e.attributes().flatten() {
-                    let key = String::from_utf8_lossy(a.key.as_ref()).to_string();
-                    let val = a
-                        .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                        .map(|v| v.to_string())
-                        .unwrap_or_default();
-                    attrs.insert(key, val);
-                }
-                nodes.push(LofNode { name, attrs });
-            }
-            Ok(Event::Eof) => break,
-            Ok(_) => {}
-            Err(e) => return Err(BioFormatsError::Format(format!("LOF XML parse error: {e}"))),
-        }
-    }
-
-    if !has_image {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "Leica LOF XML does not contain image data, it cannot be opened directly".into(),
-        ));
-    }
-
-    // Channels.
-    let channel_nodes: Vec<&LofNode> = nodes
-        .iter()
-        .filter(|n| n.name == "ChannelDescription")
-        .collect();
-    let mut size_c = channel_nodes.len().max(1) as u32;
-
-    let attr_u64 = |n: &LofNode, k: &str| -> u64 {
-        n.attrs
-            .get(k)
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(0)
-    };
-    let attr_i32 = |n: &LofNode, k: &str| -> i32 {
-        n.attrs
-            .get(k)
-            .and_then(|v| v.trim().parse::<i32>().ok())
-            .unwrap_or(0)
-    };
-    let attr_u32 = |n: &LofNode, k: &str| -> u32 {
-        n.attrs
-            .get(k)
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(0)
-    };
-
-    // Dimensions.
-    let dim_nodes: Vec<&LofNode> = nodes
-        .iter()
-        .filter(|n| n.name == "DimensionDescription")
-        .collect();
-    if dim_nodes.is_empty() {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "Leica LOF XML has no <DimensionDescription> elements".into(),
-        ));
-    }
-
-    let mut row_stride = 0;
-    let mut tile_count: u32 = 1;
-    let mut tile_bytes_inc: u64 = 0;
-    let mut extras: u64 = 1;
-    let mut size_z: u32 = 0;
-    let mut size_t: u32 = 0;
-    let mut size_x: u32 = 0;
-    let mut size_y: u32 = 0;
-    let mut is_rgb = false;
-    let mut pixel_type = PixelType::Uint8;
-
-    let mut physical_size_x: Option<f64> = None;
-    let mut physical_size_y: Option<f64> = None;
-    let mut physical_size_z: Option<f64> = None;
-
-    for d in &dim_nodes {
-        let id = attr_i32(d, "DimID");
-        let len = attr_u32(d, "NumberOfElements");
-        let mut n_bytes = attr_u64(d, "BytesInc");
-        let phys = lof_physical_size_um(d, len);
-
-        match id {
-            1 => {
-                size_x = len;
-                physical_size_x = phys;
-                is_rgb = n_bytes > 0 && n_bytes % 3 == 0;
-                if is_rgb {
-                    n_bytes /= 3;
-                }
-                pixel_type = lof_pixel_type_from_bytes(n_bytes);
-            }
-            2 => {
-                if size_y != 0 {
-                    if size_z <= 1 {
-                        size_z = len;
-                        physical_size_z = phys.map(f64::abs);
-                    } else if size_t <= 1 {
-                        size_t = len;
-                    }
-                } else {
-                    size_y = len;
-                    row_stride = n_bytes;
-                    physical_size_y = phys;
-                }
-            }
-            3 => {
-                if size_y == 0 {
-                    size_y = len;
-                    size_z = 1;
-                    physical_size_y = phys;
-                } else {
-                    size_z = len;
-                    physical_size_z = phys.map(f64::abs);
-                }
-            }
-            4 => {
-                if size_y == 0 {
-                    size_y = len;
-                    size_t = 1;
-                    physical_size_y = phys;
-                } else {
-                    size_t = len;
-                }
-            }
-            10 => {
-                tile_count = tile_count.saturating_mul(len.max(1));
-                tile_bytes_inc = n_bytes;
-            }
-            _ => {
-                extras = extras.saturating_mul(len.max(1) as u64);
-            }
-        }
-    }
-
-    if extras > 1 {
-        if size_z <= 1 {
-            size_z = extras as u32;
-        } else if size_t == 0 {
-            size_t = extras as u32;
-        } else {
-            size_t = size_t.saturating_mul(extras as u32);
-        }
-    }
-
-    if size_c == 0 {
-        size_c = 1;
-    }
-    let size_z = size_z.max(1);
-    let size_t = size_t.max(1);
-    let size_x = size_x.max(1);
-    let size_y = size_y.max(1);
-
-    let rgb_channel_count = if is_rgb { size_c } else { 1 };
-    let image_count = size_z
-        .checked_mul(size_t)
-        .and_then(|n| n.checked_mul((size_c / rgb_channel_count.max(1)).max(1)))
-        .ok_or_else(|| BioFormatsError::Format("LOF plane count overflow".into()))?;
-
-    let mut series_metadata = HashMap::new();
-    for (channel_index, channel_node) in channel_nodes.iter().enumerate() {
-        lof_insert_channel_metadata(&mut series_metadata, channel_index, channel_node);
-    }
-    lof_insert_rgb_channel_order_metadata(
-        &mut series_metadata,
-        &channel_nodes,
-        is_rgb,
-        pixel_type.bytes_per_sample() as u64,
-    );
-    lof_insert_channel_lut_metadata(&mut series_metadata, &channel_nodes);
-    let (instruments, _rois) = lof_insert_structured_metadata(&mut series_metadata, &nodes);
-
-    let effective_c = (size_c / rgb_channel_count.max(1)).max(1) as usize;
-    let channels = lof_ome_channels(&channel_nodes, effective_c, rgb_channel_count);
-
-    let meta = ImageMetadata {
-        size_x,
-        size_y,
-        size_z,
-        size_c,
-        size_t,
-        pixel_type,
-        bits_per_pixel: (pixel_type.bytes_per_sample() * 8) as u16,
-        image_count,
-        dimension_order: DimensionOrder::XYCZT,
-        is_rgb,
-        is_interleaved: is_rgb,
-        is_indexed: !is_rgb,
-        is_little_endian: true,
-        resolution_count: 1,
-        thumbnail: false,
-        false_color: true,
-        series_metadata,
-        lookup_table: None,
-        modulo_z: None,
-        modulo_c: None,
-        modulo_t: None,
-    };
-
-    let ome = OmeImage {
-        physical_size_x: physical_size_x.filter(|v| *v > 0.0),
-        physical_size_y: physical_size_y.filter(|v| *v > 0.0),
-        physical_size_z: physical_size_z.filter(|v| *v > 0.0),
-        channels,
-        instrument_ref: (!instruments.is_empty()).then_some(0),
-        ..OmeImage::default()
-    };
-
-    Ok(LofImageInfo {
-        row_stride,
-        meta,
-        ome,
-        tile_count,
-        tile_bytes_inc,
-    })
-}
-
-#[cfg(feature = "gpl")]
-fn lof_insert_structured_metadata(
-    metadata: &mut HashMap<String, MetadataValue>,
-    nodes: &[LofNode],
-) -> (Vec<OmeInstrument>, Vec<OmeROI>) {
-    let mut instruments = Vec::new();
-    let mut rois = Vec::new();
-    let mut detector_count = 0usize;
-    let mut stage_count = 0usize;
-    let mut acquisition_count = 0usize;
-    let mut lut_count = 0usize;
-
-    for node in nodes {
-        let lower = node.name.to_ascii_lowercase();
-        if lower.contains("instrument") || lower.contains("microscope") {
-            let idx = instruments.len();
-            let prefix = format!("lof.instrument.{idx}");
-            lof_insert_node_scalar_attrs(metadata, &prefix, node);
-            let instrument = OmeInstrument {
-                id: Some(create_lsid("Instrument", &[idx])),
-                microscope_model: lof_first_attr(node, &["Model", "Name", "SystemName", "Type"]),
-                microscope_manufacturer: lof_first_attr(node, &["Manufacturer", "Vendor"]),
-                ..OmeInstrument::default()
-            };
-            if instrument.microscope_model.is_some() || instrument.microscope_manufacturer.is_some()
-            {
-                instruments.push(instrument);
-            }
-        } else if lower.contains("detector") || lower.contains("camera") || lower.contains("pmt") {
-            let idx = detector_count;
-            detector_count += 1;
-            let prefix = format!("lof.detector.{idx}");
-            lof_insert_node_scalar_attrs(metadata, &prefix, node);
-            let detector = OmeDetector {
-                voltage: None,
-                zoom: None,
-                amplification_gain: None,
-                serial_number: None,
-                lot_number: None,
-                id: Some(create_lsid("Detector", &[0, idx])),
-                model: lof_first_attr(node, &["Model", "Name", "DetectorName"]),
-                manufacturer: lof_first_attr(node, &["Manufacturer", "Vendor"]),
-                detector_type: lof_first_attr(node, &["Type", "DetectorType"]),
-                gain: lof_first_f64(node, &["Gain", "DetectorGain"]),
-                offset: lof_first_f64(node, &["Offset", "DetectorOffset"]),
-            };
-            if detector.model.is_some()
-                || detector.manufacturer.is_some()
-                || detector.detector_type.is_some()
-                || detector.gain.is_some()
-                || detector.offset.is_some()
-            {
-                if instruments.is_empty() {
-                    instruments.push(OmeInstrument {
-                        id: Some(create_lsid("Instrument", &[0])),
-                        ..OmeInstrument::default()
-                    });
-                }
-                instruments[0].detectors.push(detector);
-            }
-        } else if lower == "roi" || lower.ends_with("roi") || lower.contains("regionofinterest") {
-            let idx = rois.len();
-            let prefix = format!("lof.roi.{idx}");
-            lof_insert_node_scalar_attrs(metadata, &prefix, node);
-            if let Some(roi) = lof_ome_roi(node, idx) {
-                rois.push(roi);
-            }
-        } else if lower.contains("stage") || lower.contains("position") {
-            lof_insert_node_scalar_attrs(metadata, &format!("lof.stage.{stage_count}"), node);
-            stage_count += 1;
-        } else if lower.contains("acquisition") {
-            lof_insert_node_scalar_attrs(
-                metadata,
-                &format!("lof.acquisition.{acquisition_count}"),
-                node,
-            );
-            acquisition_count += 1;
-        } else if lower.contains("lut") {
-            lof_insert_node_scalar_attrs(metadata, &format!("lof.lut.{lut_count}"), node);
-            lut_count += 1;
-        }
-    }
-
-    (instruments, rois)
-}
-
-#[cfg(feature = "gpl")]
-fn lof_insert_node_scalar_attrs(
-    metadata: &mut HashMap<String, MetadataValue>,
-    prefix: &str,
-    node: &LofNode,
-) {
-    for (key, value) in &node.attrs {
-        let trimmed = value.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let key = format!("{prefix}.{}", lof_key_name(key));
-        if let Ok(v) = trimmed.parse::<i64>() {
-            metadata.insert(key, MetadataValue::Int(v));
-        } else if let Ok(v) = trimmed.parse::<f64>() {
-            if v.is_finite() {
-                metadata.insert(key, MetadataValue::Float(v));
-            }
-        } else {
-            metadata.insert(key, MetadataValue::String(trimmed.to_string()));
-        }
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_first_attr(node: &LofNode, keys: &[&str]) -> Option<String> {
-    keys.iter().find_map(|key| lof_clean_attr(node, key))
-}
-
-#[cfg(feature = "gpl")]
-fn lof_first_f64(node: &LofNode, keys: &[&str]) -> Option<f64> {
-    keys.iter().find_map(|key| lof_attr_f64(node, key))
-}
-
-#[cfg(feature = "gpl")]
-fn lof_ome_roi(node: &LofNode, idx: usize) -> Option<OmeROI> {
-    let x = lof_first_f64(node, &["X", "Left", "PosX", "StageX"])?;
-    let y = lof_first_f64(node, &["Y", "Top", "PosY", "StageY"])?;
-    let shape = match (
-        lof_first_f64(node, &["Width", "SizeX"]),
-        lof_first_f64(node, &["Height", "SizeY"]),
-    ) {
-        (Some(width), Some(height)) if width >= 0.0 && height >= 0.0 => OmeShape::Rectangle {
-            x,
-            y,
-            width,
-            height,
-            the_z: None,
-            the_t: None,
-            the_c: None,
-        },
-        _ => OmeShape::Point {
-            x,
-            y,
-            the_z: None,
-            the_t: None,
-            the_c: None,
-        },
-    };
-    Some(OmeROI {
-        id: Some(create_lsid("ROI", &[idx])),
-        name: lof_first_attr(node, &["Name", "Label"]),
-        shapes: vec![shape],
-    })
-}
-
-#[cfg(feature = "gpl")]
-fn lof_insert_channel_metadata(
-    metadata: &mut HashMap<String, MetadataValue>,
-    channel_index: usize,
-    channel_node: &LofNode,
-) {
-    let prefix = format!("lof.channel.{channel_index}");
-    for key in ["Name", "DyeName", "Dye", "LUTName"] {
-        if let Some(value) = lof_clean_attr(channel_node, key) {
-            metadata.insert(
-                format!("{prefix}.{}", lof_key_name(key)),
-                MetadataValue::String(value),
-            );
-        }
-    }
-    for key in [
-        "ExcitationWavelength",
-        "EmissionWavelength",
-        "Pinhole",
-        "PinholeAiry",
-        "PinholeSize",
-        "BytesInc",
-    ] {
-        if let Some(value) = lof_attr_f64(channel_node, key) {
-            metadata.insert(
-                format!("{prefix}.{}", lof_key_name(key)),
-                MetadataValue::Float(value),
-            );
-        }
-    }
-    if let Some(bits) = channel_node
-        .attrs
-        .get("Resolution")
-        .and_then(|v| v.trim().parse::<i64>().ok())
-    {
-        metadata.insert(format!("{prefix}.resolution"), MetadataValue::Int(bits));
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_insert_rgb_channel_order_metadata(
-    metadata: &mut HashMap<String, MetadataValue>,
-    channel_nodes: &[&LofNode],
-    is_rgb: bool,
-    bytes_per_sample: u64,
-) {
-    if !is_rgb || bytes_per_sample == 0 || channel_nodes.len() < 3 {
-        return;
-    }
-
-    let mut components = Vec::with_capacity(channel_nodes.len());
-    for (index, node) in channel_nodes.iter().enumerate() {
-        let Some(bytes_inc) = node
-            .attrs
-            .get("BytesInc")
-            .and_then(|value| value.trim().parse::<u64>().ok())
-        else {
-            return;
-        };
-        let Some(label) = lof_channel_component_label(node, index) else {
-            return;
-        };
-        components.push((bytes_inc, label));
-    }
-
-    components.sort_by_key(|(bytes_inc, _)| *bytes_inc);
-    let mut order = String::with_capacity(components.len());
-    let mut offsets = String::new();
-    for (idx, (bytes_inc, label)) in components.iter().enumerate() {
-        if idx > 0 {
-            offsets.push(',');
-        }
-        if bytes_inc % bytes_per_sample != 0 {
-            return;
-        }
-        offsets.push_str(&bytes_inc.to_string());
-        order.push(*label);
-    }
-
-    if order.len() >= 3 {
-        metadata.insert("lof.rgb.channel_order".into(), MetadataValue::String(order));
-        metadata.insert(
-            "lof.rgb.channel_order_source".into(),
-            MetadataValue::String("ChannelDescription BytesInc".into()),
-        );
-        metadata.insert(
-            "lof.rgb.channel_order_offsets".into(),
-            MetadataValue::String(offsets),
-        );
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_channel_component_label(node: &LofNode, fallback_index: usize) -> Option<char> {
-    for key in ["Color", "Colour", "LUTColor", "LutColor", "ColorRGB", "RGB"] {
-        if let Some(value) = lof_clean_attr(node, key) {
-            if let Some(label) = lof_component_label_from_text(&value) {
-                return Some(label);
-            }
-        }
-    }
-    lof_channel_name(node)
-        .as_deref()
-        .and_then(lof_component_label_from_text)
-        .or_else(|| {
-            ["R", "G", "B", "A"]
-                .get(fallback_index)
-                .and_then(|s| s.chars().next())
-        })
-}
-
-#[cfg(feature = "gpl")]
-fn lof_component_label_from_text(value: &str) -> Option<char> {
-    let lower = value.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return None;
-    }
-    if lower.contains("red") || lower == "r" {
-        Some('R')
-    } else if lower.contains("green") || lower == "g" {
-        Some('G')
-    } else if lower.contains("blue") || lower == "b" {
-        Some('B')
-    } else if lower.contains("alpha") || lower == "a" {
-        Some('A')
-    } else {
-        None
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_ome_channels(
-    channel_nodes: &[&LofNode],
-    effective_c: usize,
-    samples_per_pixel: u32,
-) -> Vec<OmeChannel> {
-    (0..effective_c)
-        .map(|channel_index| {
-            let node = channel_nodes.get(channel_index).copied();
-            // Mirror the Leica `translateLuts` positional mapping: channel `i`
-            // takes its colour from the `i`-th channel description's `LUTName`.
-            // Only RGB-interleaved planes lack per-channel OME colours (the
-            // component LUTs are folded into a single packed channel), matching
-            // the Java behaviour where `translateLut` runs for every described
-            // channel of the (non-RGB) image.
-            let color = (samples_per_pixel <= 1)
-                .then(|| node.map(|n| lof_translate_lut(lof_lut_name(n))))
-                .flatten();
-            OmeChannel {
-                name: node.and_then(lof_channel_name),
-                samples_per_pixel,
-                color,
-                excitation_wavelength: node.and_then(|n| lof_attr_f64(n, "ExcitationWavelength")),
-                emission_wavelength: node.and_then(|n| lof_attr_f64(n, "EmissionWavelength")),
-                ..Default::default()
-            }
-        })
-        .collect()
-}
-
-/// Java `LMSMetadataExtractor.translateLut`: maps a Leica `LUTName` (a named
-/// colour or a `Gradient(b,g,r)` triple) to a packed RGBA colour. Whitespace is
-/// stripped first; unknown names fall back to opaque white. The packed value
-/// uses the OME convention `(R<<24)|(G<<16)|(B<<8)|A` (alpha 255).
-#[cfg(feature = "gpl")]
-fn lof_translate_lut(lut_name: &str) -> i32 {
-    let stripped: String = lut_name.chars().filter(|c| !c.is_whitespace()).collect();
-    // Some LUTs are stored as gradients: `Gradient(b,g,r)`. Java reads the three
-    // components in reverse (index 2 = red, 1 = green, 0 = blue).
-    if let Some(rgb) = lof_parse_gradient_lut(&stripped) {
-        let (b, g, r) = rgb;
-        return lof_pack_rgba(r, g, b);
-    }
-    match stripped.to_ascii_lowercase().as_str() {
-        "red" => lof_pack_rgba(255, 0, 0),
-        "green" => lof_pack_rgba(0, 255, 0),
-        "blue" => lof_pack_rgba(0, 0, 255),
-        "cyan" => lof_pack_rgba(0, 255, 255),
-        "magenta" => lof_pack_rgba(255, 0, 255),
-        "yellow" => lof_pack_rgba(255, 255, 0),
-        _ => lof_pack_rgba(255, 255, 255),
-    }
-}
-
-/// Parse a Leica `Gradient(<u8>,<u8>,<u8>)` LUT (case-insensitive). Returns the
-/// three numeric components in source order, or `None` for any other text.
-#[cfg(feature = "gpl")]
-fn lof_parse_gradient_lut(stripped: &str) -> Option<(u8, u8, u8)> {
-    let lower = stripped.to_ascii_lowercase();
-    let inner = lower
-        .strip_prefix("gradient(")
-        .and_then(|rest| rest.strip_suffix(')'))?;
-    let parts: Vec<&str> = inner.split(',').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let a = parts[0].parse::<i32>().ok()?;
-    let b = parts[1].parse::<i32>().ok()?;
-    let c = parts[2].parse::<i32>().ok()?;
-    if !(0..=255).contains(&a) || !(0..=255).contains(&b) || !(0..=255).contains(&c) {
-        return None;
-    }
-    Some((a as u8, b as u8, c as u8))
-}
-
-/// Pack an RGB triple as an OME-style signed RGBA integer with opaque alpha,
-/// matching `ome.xml.model.primitives.Color(r, g, b, 255)`.
-#[cfg(feature = "gpl")]
-fn lof_pack_rgba(r: u8, g: u8, b: u8) -> i32 {
-    (((r as u32) << 24) | ((g as u32) << 16) | ((b as u32) << 8) | 0xff) as i32
-}
-
-/// Java `LMSMetadataExtractor.getChannelPriority`: maps a Leica `LUTName` to the
-/// channel-priority index that drives the synthetic 8/16-bit lookup table in
-/// `LOFReader.get8BitLookupTable`. Matching is case-sensitive lowercase (as in
-/// the Java `switch`), so capitalised names such as `"Red"` fall through to the
-/// default `8` (gray/identity).
-#[cfg(feature = "gpl")]
-fn lof_channel_priority(lut_name: &str) -> i32 {
-    match lut_name {
-        "red" => 0,
-        "green" => 1,
-        "blue" => 2,
-        "cyan" => 3,
-        "magenta" => 4,
-        "yellow" => 5,
-        "black" => 6,
-        "gray" => 7,
-        _ => 8,
-    }
-}
-
-/// Java `LMSMetadataExtractor.translateChannelDescriptions` inverse-RGB test:
-/// BGR ordering is assumed unless the first three channels are explicitly
-/// described as `Red`, `Green`, `Blue` (in that order).
-#[cfg(feature = "gpl")]
-fn lof_inverse_rgb(channel_nodes: &[&LofNode]) -> bool {
-    if channel_nodes.len() < 3 {
-        return true;
-    }
-    !(lof_lut_name(channel_nodes[0]) == "Red"
-        && lof_lut_name(channel_nodes[1]) == "Green"
-        && lof_lut_name(channel_nodes[2]) == "Blue")
-}
-
-/// The raw `LUTName` attribute of a channel description (empty string if absent),
-/// matching the Java `getAttribute("LUTName")` default.
-#[cfg(feature = "gpl")]
-fn lof_lut_name(node: &LofNode) -> &str {
-    node.attrs.get("LUTName").map(String::as_str).unwrap_or("")
-}
-
-/// Capture the Leica per-channel LUT object-graph scalars that Java derives in
-/// `translateLuts` / `translateChannelDescriptions` but the LOF reader keeps in
-/// its transient `metaTemp` buffer (channel colour, channel priority, and the
-/// image-level inverse-RGB flag).
-#[cfg(feature = "gpl")]
-fn lof_insert_channel_lut_metadata(
-    metadata: &mut HashMap<String, MetadataValue>,
-    channel_nodes: &[&LofNode],
-) {
-    for (channel_index, node) in channel_nodes.iter().enumerate() {
-        let lut_name = lof_lut_name(node);
-        let prefix = format!("lof.channel.{channel_index}");
-        metadata.insert(
-            format!("{prefix}.lut_color"),
-            MetadataValue::Int(lof_translate_lut(lut_name) as i64),
-        );
-        metadata.insert(
-            format!("{prefix}.channel_priority"),
-            MetadataValue::Int(lof_channel_priority(lut_name) as i64),
-        );
-    }
-    if !channel_nodes.is_empty() {
-        metadata.insert(
-            "lof.inverse_rgb".into(),
-            MetadataValue::String(lof_inverse_rgb(channel_nodes).to_string()),
-        );
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_meta_inverse_rgb(meta: &ImageMetadata) -> bool {
-    matches!(
-        meta.series_metadata.get("lof.inverse_rgb"),
-        Some(MetadataValue::String(value)) if value == "true"
-    )
-}
-
-#[cfg(feature = "gpl")]
-fn lof_bgr_to_rgb(buf: &mut [u8], bytes_per_sample: usize) {
-    if bytes_per_sample == 0 {
-        return;
-    }
-    let pixel_stride = bytes_per_sample * 3;
-    for pixel in buf.chunks_exact_mut(pixel_stride) {
-        for i in 0..bytes_per_sample {
-            pixel.swap(i, 2 * bytes_per_sample + i);
-        }
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_channel_name(node: &LofNode) -> Option<String> {
-    ["Name", "DyeName", "Dye"]
-        .into_iter()
-        .find_map(|key| lof_clean_attr(node, key))
-}
-
-#[cfg(feature = "gpl")]
-fn lof_clean_attr(node: &LofNode, key: &str) -> Option<String> {
-    let trimmed = node.attrs.get(key)?.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_attr_f64(node: &LofNode, key: &str) -> Option<f64> {
-    let parsed = node.attrs.get(key)?.trim().parse::<f64>().ok()?;
-    parsed.is_finite().then_some(parsed)
-}
-
-#[cfg(feature = "gpl")]
-fn lof_ome_instruments_from_metadata(meta: &ImageMetadata) -> Vec<OmeInstrument> {
-    let mut instrument = OmeInstrument::default();
-    let mut has_instrument = false;
-
-    if let Some(value) = metadata_string(meta, "lof.instrument.0.model")
-        .or_else(|| metadata_string(meta, "lof.instrument.0.name"))
-        .or_else(|| metadata_string(meta, "lof.instrument.0.system_name"))
-    {
-        instrument.microscope_model = Some(value);
-        has_instrument = true;
-    }
-    if let Some(value) = metadata_string(meta, "lof.instrument.0.manufacturer")
-        .or_else(|| metadata_string(meta, "lof.instrument.0.vendor"))
-    {
-        instrument.microscope_manufacturer = Some(value);
-        has_instrument = true;
-    }
-
-    let mut detector_index = 0usize;
-    loop {
-        let base = format!("lof.detector.{detector_index}");
-        let detector = OmeDetector {
-            voltage: None,
-            zoom: None,
-            amplification_gain: None,
-            serial_number: None,
-            lot_number: None,
-            id: Some(create_lsid("Detector", &[0, detector_index])),
-            model: metadata_string(meta, &format!("{base}.model"))
-                .or_else(|| metadata_string(meta, &format!("{base}.name")))
-                .or_else(|| metadata_string(meta, &format!("{base}.detector_name"))),
-            manufacturer: metadata_string(meta, &format!("{base}.manufacturer"))
-                .or_else(|| metadata_string(meta, &format!("{base}.vendor"))),
-            detector_type: metadata_string(meta, &format!("{base}.type"))
-                .or_else(|| metadata_string(meta, &format!("{base}.detector_type"))),
-            gain: metadata_float(meta, &format!("{base}.gain"))
-                .or_else(|| metadata_float(meta, &format!("{base}.detector_gain"))),
-            offset: metadata_float(meta, &format!("{base}.offset"))
-                .or_else(|| metadata_float(meta, &format!("{base}.detector_offset"))),
-        };
-        if detector.model.is_none()
-            && detector.manufacturer.is_none()
-            && detector.detector_type.is_none()
-            && detector.gain.is_none()
-            && detector.offset.is_none()
-        {
-            break;
-        }
-        has_instrument = true;
-        instrument.detectors.push(detector);
-        detector_index += 1;
-    }
-
-    if has_instrument {
-        instrument.id = Some(create_lsid("Instrument", &[0]));
-        vec![instrument]
-    } else {
-        Vec::new()
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_ome_rois_from_metadata(meta: &ImageMetadata) -> Vec<OmeROI> {
-    let mut rois = Vec::new();
-    let mut idx = 0usize;
-    loop {
-        let base = format!("lof.roi.{idx}");
-        let Some(x) = metadata_float(meta, &format!("{base}.x"))
-            .or_else(|| metadata_float(meta, &format!("{base}.left")))
-            .or_else(|| metadata_float(meta, &format!("{base}.pos_x")))
-        else {
-            break;
-        };
-        let Some(y) = metadata_float(meta, &format!("{base}.y"))
-            .or_else(|| metadata_float(meta, &format!("{base}.top")))
-            .or_else(|| metadata_float(meta, &format!("{base}.pos_y")))
-        else {
-            break;
-        };
-        let shape = match (
-            metadata_float(meta, &format!("{base}.width"))
-                .or_else(|| metadata_float(meta, &format!("{base}.size_x"))),
-            metadata_float(meta, &format!("{base}.height"))
-                .or_else(|| metadata_float(meta, &format!("{base}.size_y"))),
-        ) {
-            (Some(width), Some(height)) => OmeShape::Rectangle {
-                x,
-                y,
-                width,
-                height,
-                the_z: None,
-                the_t: None,
-                the_c: None,
-            },
-            _ => OmeShape::Point {
-                x,
-                y,
-                the_z: None,
-                the_t: None,
-                the_c: None,
-            },
-        };
-        rois.push(OmeROI {
-            id: Some(create_lsid("ROI", &[idx])),
-            name: metadata_string(meta, &format!("{base}.name"))
-                .or_else(|| metadata_string(meta, &format!("{base}.label"))),
-            shapes: vec![shape],
-        });
-        idx += 1;
-    }
-    rois
-}
-
-#[cfg(feature = "gpl")]
-fn metadata_string(meta: &ImageMetadata, key: &str) -> Option<String> {
-    match meta.series_metadata.get(key) {
-        Some(MetadataValue::String(value)) => Some(value.clone()),
-        _ => None,
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn metadata_float(meta: &ImageMetadata, key: &str) -> Option<f64> {
-    match meta.series_metadata.get(key) {
-        Some(MetadataValue::Float(value)) => Some(*value),
-        Some(MetadataValue::Int(value)) => Some(*value as f64),
-        _ => None,
-    }
-}
-
-#[cfg(feature = "gpl")]
-fn lof_key_name(key: &str) -> String {
-    match key {
-        "DyeName" => return "dye_name".to_string(),
-        "LUTName" => return "lut_name".to_string(),
-        "ExcitationWavelength" => return "excitation_wavelength".to_string(),
-        "EmissionWavelength" => return "emission_wavelength".to_string(),
-        "PinholeAiry" => return "pinhole_airy".to_string(),
-        "PinholeSize" => return "pinhole_size".to_string(),
-        "BytesInc" => return "bytes_inc".to_string(),
-        _ => {}
-    }
-    let mut out = String::new();
-    for (i, ch) in key.chars().enumerate() {
-        if ch.is_ascii_uppercase() && i > 0 {
-            out.push('_');
-        }
-        out.push(ch.to_ascii_lowercase());
-    }
-    out
-}
-
-/// Leica calibration: `length / (numElements - 1)`, normalised to µm
-/// (`Unit="m"` → ×1e6, `Unit="Ks"` → ÷1000). Returns `None` when there is no
-/// usable calibration.
-#[cfg(feature = "gpl")]
-fn lof_physical_size_um(node: &LofNode, num_elements: u32) -> Option<f64> {
-    if num_elements <= 1 {
-        return None;
-    }
-    let raw = node.attrs.get("Length").map(|s| s.trim()).unwrap_or("");
-    if raw.is_empty() {
-        return None;
-    }
-    let length: f64 = raw.parse().ok()?;
-    let mut value = length / (num_elements as f64 - 1.0);
-    match node.attrs.get("Unit").map(String::as_str) {
-        Some("Ks") => value /= 1000.0,
-        Some("m") => value *= 1_000_000.0,
-        _ => {}
-    }
-    if value.is_finite() {
-        Some(value)
-    } else {
-        None
-    }
-}
-
-/// Java `FormatTools.pixelTypeFromBytes(nBytes, signed=false, fp=...)` as used
-/// by the Leica readers: unsigned integer types (8-byte → double).
-#[cfg(feature = "gpl")]
-fn lof_pixel_type_from_bytes(n_bytes: u64) -> PixelType {
-    match n_bytes {
-        0 | 1 => PixelType::Uint8,
-        2 => PixelType::Uint16,
-        4 => PixelType::Uint32,
-        8 => PixelType::Float64,
-        _ => PixelType::Uint8,
     }
 }
 
@@ -14745,158 +13853,3 @@ mod mrw_tests {
     }
 }
 
-#[cfg(feature = "gpl")]
-#[cfg(test)]
-mod lof_lut_tests {
-    use super::{
-        lof_channel_priority, lof_insert_channel_lut_metadata, lof_inverse_rgb, lof_pack_rgba,
-        lof_translate_lut, lof_translate_metadata, LofNode,
-    };
-    use crate::common::metadata::MetadataValue;
-    use std::collections::HashMap;
-
-    fn channel_node(lut_name: &str) -> LofNode {
-        let mut attrs = HashMap::new();
-        if !lut_name.is_empty() {
-            attrs.insert("LUTName".to_string(), lut_name.to_string());
-        }
-        LofNode {
-            name: "ChannelDescription".to_string(),
-            attrs,
-        }
-    }
-
-    #[test]
-    fn translate_lut_maps_named_colours() {
-        // Java translateLut: named LUTs -> packed RGBA (alpha 255).
-        assert_eq!(lof_translate_lut("Red"), lof_pack_rgba(255, 0, 0));
-        assert_eq!(lof_translate_lut("green"), lof_pack_rgba(0, 255, 0));
-        assert_eq!(lof_translate_lut("Blue"), lof_pack_rgba(0, 0, 255));
-        assert_eq!(lof_translate_lut("Cyan"), lof_pack_rgba(0, 255, 255));
-        assert_eq!(lof_translate_lut("Magenta"), lof_pack_rgba(255, 0, 255));
-        assert_eq!(lof_translate_lut("Yellow"), lof_pack_rgba(255, 255, 0));
-        // Whitespace is stripped before matching.
-        assert_eq!(lof_translate_lut("  Red "), lof_pack_rgba(255, 0, 0));
-        // Unknown / empty falls back to opaque white.
-        assert_eq!(lof_translate_lut(""), lof_pack_rgba(255, 255, 255));
-        assert_eq!(lof_translate_lut("Glow"), lof_pack_rgba(255, 255, 255));
-    }
-
-    #[test]
-    fn translate_lut_decodes_gradient_in_reverse() {
-        // Gradient(b,g,r): Java reads component 2 as red, 1 as green, 0 as blue.
-        assert_eq!(
-            lof_translate_lut("Gradient(10,20,30)"),
-            lof_pack_rgba(30, 20, 10)
-        );
-        // Case-insensitive name and stripped whitespace.
-        assert_eq!(
-            lof_translate_lut("gradient( 1 , 2 , 3 )"),
-            lof_pack_rgba(3, 2, 1)
-        );
-        // Out-of-range components are not a gradient -> white fallback.
-        assert_eq!(
-            lof_translate_lut("Gradient(300,0,0)"),
-            lof_pack_rgba(255, 255, 255)
-        );
-    }
-
-    #[test]
-    fn channel_priority_is_case_sensitive_lowercase() {
-        // Java getChannelPriority switches on exact lowercase strings.
-        assert_eq!(lof_channel_priority("red"), 0);
-        assert_eq!(lof_channel_priority("green"), 1);
-        assert_eq!(lof_channel_priority("blue"), 2);
-        assert_eq!(lof_channel_priority("cyan"), 3);
-        assert_eq!(lof_channel_priority("magenta"), 4);
-        assert_eq!(lof_channel_priority("yellow"), 5);
-        assert_eq!(lof_channel_priority("black"), 6);
-        assert_eq!(lof_channel_priority("gray"), 7);
-        // Capitalised LUT names fall through to the default (gray/identity).
-        assert_eq!(lof_channel_priority("Red"), 8);
-        assert_eq!(lof_channel_priority(""), 8);
-    }
-
-    #[test]
-    fn inverse_rgb_requires_explicit_rgb_order() {
-        let rgb = [
-            &channel_node("Red"),
-            &channel_node("Green"),
-            &channel_node("Blue"),
-        ];
-        assert!(!lof_inverse_rgb(&rgb));
-
-        let bgr = [
-            &channel_node("Blue"),
-            &channel_node("Green"),
-            &channel_node("Red"),
-        ];
-        assert!(lof_inverse_rgb(&bgr));
-
-        // Fewer than three channels -> BGR assumed.
-        let two = [&channel_node("Red"), &channel_node("Green")];
-        assert!(lof_inverse_rgb(&two));
-    }
-
-    #[test]
-    fn channel_lut_metadata_records_colour_priority_and_order() {
-        let nodes = [
-            &channel_node("red"),
-            &channel_node("green"),
-            &channel_node("blue"),
-        ];
-        let mut metadata = HashMap::new();
-        lof_insert_channel_lut_metadata(&mut metadata, &nodes);
-
-        let red = lof_pack_rgba(255, 0, 0) as i64;
-        assert!(matches!(
-            metadata.get("lof.channel.0.lut_color"),
-            Some(MetadataValue::Int(v)) if *v == red
-        ));
-        assert!(matches!(
-            metadata.get("lof.channel.0.channel_priority"),
-            Some(MetadataValue::Int(0))
-        ));
-        assert!(matches!(
-            metadata.get("lof.channel.2.channel_priority"),
-            Some(MetadataValue::Int(2))
-        ));
-        // Lowercase r/g/b is not the explicit "Red"/"Green"/"Blue" order.
-        assert!(matches!(
-            metadata.get("lof.inverse_rgb"),
-            Some(MetadataValue::String(v)) if v == "true"
-        ));
-    }
-
-    #[test]
-    fn translate_metadata_populates_channel_colours() {
-        let xml = r#"<Data><Image>
-            <ImageDescription>
-              <Channels>
-                <ChannelDescription DataType="0" ChannelTag="0" Resolution="8"
-                  NameOfMeasurement="" Min="0" Max="255" Unit="" LUTName="Red"
-                  IsLUTInverted="0" BytesInc="0" BitInc="0"/>
-                <ChannelDescription DataType="0" ChannelTag="0" Resolution="8"
-                  NameOfMeasurement="" Min="0" Max="255" Unit="" LUTName="Green"
-                  IsLUTInverted="0" BytesInc="1" BitInc="0"/>
-              </Channels>
-              <Dimensions>
-                <DimensionDescription DimID="1" NumberOfElements="4" Length="0"
-                  Unit="" BytesInc="1" BitInc="0"/>
-                <DimensionDescription DimID="2" NumberOfElements="3" Length="0"
-                  Unit="" BytesInc="4" BitInc="0"/>
-              </Dimensions>
-            </ImageDescription>
-          </Image></Data>"#;
-
-        let info = lof_translate_metadata(xml).unwrap();
-        assert_eq!(info.ome.channels.len(), 2);
-        assert_eq!(info.ome.channels[0].color, Some(lof_pack_rgba(255, 0, 0)));
-        assert_eq!(info.ome.channels[1].color, Some(lof_pack_rgba(0, 255, 0)));
-        let green = lof_pack_rgba(0, 255, 0) as i64;
-        assert!(matches!(
-            info.meta.series_metadata.get("lof.channel.1.lut_color"),
-            Some(MetadataValue::Int(v)) if *v == green
-        ));
-    }
-}

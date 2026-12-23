@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::common::region::crop_full_plane;
 use crate::common::writer::FormatWriter;
@@ -299,51 +300,16 @@ struct GifDecoded {
     global_lut_size: usize,
 }
 
-struct GifCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
+/// Java `GIFReader.readLut(int size)`.
+fn read_gif_lut(c: &mut RandomAccessInputStream, size: usize) -> Result<LookupTable> {
+    let nbytes = 3 * size;
+    let mut bytes = vec![0u8; nbytes];
+    let n = c.read_bytes(&mut bytes).unwrap_or(0);
 
-impl<'a> GifCursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+    if n < nbytes as i32 {
+        return Err(BioFormatsError::Format("Color table not found".into()));
     }
 
-    fn read_u8(&mut self) -> Result<u8> {
-        let value = *self
-            .data
-            .get(self.pos)
-            .ok_or_else(|| BioFormatsError::InvalidData("truncated GIF".into()))?;
-        self.pos += 1;
-        Ok(value)
-    }
-
-    fn read_u16_le(&mut self) -> Result<u16> {
-        let lo = self.read_u8()?;
-        let hi = self.read_u8()?;
-        Ok(u16::from_le_bytes([lo, hi]))
-    }
-
-    fn read_exact(&mut self, len: usize) -> Result<&'a [u8]> {
-        let end = self
-            .pos
-            .checked_add(len)
-            .ok_or_else(|| BioFormatsError::InvalidData("GIF offset overflow".into()))?;
-        let bytes = self
-            .data
-            .get(self.pos..end)
-            .ok_or_else(|| BioFormatsError::InvalidData("truncated GIF".into()))?;
-        self.pos = end;
-        Ok(bytes)
-    }
-
-    fn skip(&mut self, len: usize) -> Result<()> {
-        self.read_exact(len).map(|_| ())
-    }
-}
-
-fn read_gif_lut(c: &mut GifCursor<'_>, size: usize) -> Result<LookupTable> {
-    let bytes = c.read_exact(3 * size)?;
     let mut red = vec![0u16; 256];
     let mut green = vec![0u16; 256];
     let mut blue = vec![0u16; 256];
@@ -355,27 +321,56 @@ fn read_gif_lut(c: &mut GifCursor<'_>, size: usize) -> Result<LookupTable> {
     Ok(LookupTable { red, green, blue })
 }
 
-fn read_gif_sub_blocks(c: &mut GifCursor<'_>, last_block_size: &mut u8) -> Result<Vec<u8>> {
+/// Java `GIFReader.readBlock()`: `-1` at end of file, otherwise the number of
+/// bytes of the next data sub-block read into `d_block` (a truncated block
+/// returns what was read); `block_size` is the declared size.
+fn read_gif_block(
+    c: &mut RandomAccessInputStream,
+    block_size: &mut u8,
+    d_block: &mut [u8; 256],
+) -> Result<i32> {
+    if c.get_file_pointer() == c.length() {
+        return Ok(-1);
+    }
+    *block_size = (c.read()? & 0xff) as u8;
+    let mut n = 0usize;
+
+    let size = *block_size as usize;
+    if size > 0 {
+        while n < size {
+            match c.read_bytes(&mut d_block[n..size]) {
+                Ok(count) if count != -1 => n += count as usize,
+                // LOGGER.trace("Truncated block") / count == -1
+                _ => break,
+            }
+        }
+    }
+    Ok(n as i32)
+}
+
+/// The data sub-blocks read by Java `GIFReader.decodeImageData()` (one
+/// `readBlock()` per block until a block yields no bytes).
+fn read_gif_sub_blocks(c: &mut RandomAccessInputStream, block_size: &mut u8) -> Result<Vec<u8>> {
     let mut out = Vec::new();
+    let mut d_block = [0u8; 256];
     loop {
-        let size = c.read_u8()?;
-        *last_block_size = size;
-        if size == 0 {
+        let count = read_gif_block(c, block_size, &mut d_block)?;
+        if count <= 0 {
             break;
         }
-        out.extend_from_slice(c.read_exact(size as usize)?);
+        out.extend_from_slice(&d_block[..count as usize]);
     }
     Ok(out)
 }
 
-fn skip_gif_sub_blocks(c: &mut GifCursor<'_>, last_block_size: &mut u8) -> Result<()> {
+/// Java `GIFReader.skipBlocks()`.
+fn skip_gif_sub_blocks(c: &mut RandomAccessInputStream, block_size: &mut u8) -> Result<()> {
+    let mut d_block = [0u8; 256];
     loop {
-        let size = c.read_u8()?;
-        *last_block_size = size;
-        if size == 0 {
+        let check = read_gif_block(c, block_size, &mut d_block)?;
+        if !(*block_size > 0 && check != -1) {
             return Ok(());
         }
-        c.skip(size as usize)?;
     }
 }
 
@@ -545,19 +540,19 @@ fn gif_set_pixels(
 }
 
 fn decode_gif_indexed(path: &Path) -> Result<GifDecoded> {
-    let bytes = std::fs::read(path)?;
-    let mut c = GifCursor::new(&bytes);
-    let ident = c.read_exact(6)?;
-    if !ident.starts_with(b"GIF") {
+    let mut c = RandomAccessInputStream::new(path)?;
+    c.order(true);
+    let ident = c.read_string(6)?;
+    if !ident.starts_with("GIF") {
         return Err(BioFormatsError::Format("Not a valid GIF file.".into()));
     }
 
-    let width = c.read_u16_le()? as u32;
-    let height = c.read_u16_le()? as u32;
-    let packed = c.read_u8()?;
+    let width = c.read_short()? as u16 as u32;
+    let height = c.read_short()? as u16 as u32;
+    let packed = (c.read()? & 0xff) as u8;
     let gct_flag = (packed & 0x80) != 0;
     let global_lut_size = 2usize << (packed & 7);
-    c.skip(2)?;
+    c.skip_bytes(2);
 
     let global_lut = if gct_flag {
         Some(read_gif_lut(&mut c, global_lut_size)?)
@@ -572,18 +567,23 @@ fn decode_gif_indexed(path: &Path) -> Result<GifDecoded> {
     let mut last_block_size = 0u8;
     let mut last_interlace = false;
 
-    loop {
-        let code = match c.read_u8() {
-            Ok(v) => v,
+    let mut done = false;
+    while !done {
+        // Deliberate difference from Java: end of file before the trailer
+        // (0x3b) ends the block loop and keeps the frames decoded so far;
+        // Java's in.read() throws EOFException and rejects truncated GIFs.
+        let code = match c.read() {
+            Ok(v) => v & 0xff,
             Err(_) => break,
         };
         match code {
             0x2c => {
-                let ix = c.read_u16_le()? as usize;
-                let iy = c.read_u16_le()? as usize;
-                let iw = c.read_u16_le()? as usize;
-                let ih = c.read_u16_le()? as usize;
-                let packed = c.read_u8()?;
+                // readImageBlock()
+                let ix = c.read_short()? as u16 as usize;
+                let iy = c.read_short()? as u16 as usize;
+                let iw = c.read_short()? as u16 as usize;
+                let ih = c.read_short()? as u16 as usize;
+                let packed = c.read()?;
                 let lct_flag = (packed & 0x80) != 0;
                 let interlace = (packed & 0x40) != 0;
                 let lct_size = 2usize << (packed & 7);
@@ -595,7 +595,8 @@ fn decode_gif_indexed(path: &Path) -> Result<GifDecoded> {
                         .ok_or_else(|| BioFormatsError::Format("Color table not found.".into()))?
                 };
 
-                let min_code_size = c.read_u8()?;
+                // decodeImageData(): dataSize, then the LZW sub-blocks.
+                let min_code_size = (c.read()? & 0xff) as u8;
                 let lzw_data = read_gif_sub_blocks(&mut c, &mut last_block_size)?;
                 let pixels = decode_gif_lzw(min_code_size, &lzw_data, iw * ih);
                 let frame = gif_set_pixels(
@@ -613,28 +614,28 @@ fn decode_gif_indexed(path: &Path) -> Result<GifDecoded> {
                 last_dispose = graphic.dispose;
             }
             0x21 => {
-                let ext = c.read_u8()?;
-                if ext == 0xf9 {
-                    let block_len = c.read_u8()?;
-                    if block_len >= 4 {
-                        let packed = c.read_u8()?;
+                let code = c.read()? & 0xff;
+                match code {
+                    0xf9 => {
+                        c.skip_bytes(1);
+                        let packed = (c.read()? & 0xff) as u8;
                         graphic.dispose = (packed & 0x1c) >> 1;
                         graphic.transparency = (packed & 1) != 0;
-                        c.skip(2)?;
-                        graphic.trans_index = c.read_u8()?;
-                        if block_len > 4 {
-                            c.skip((block_len - 4) as usize)?;
-                        }
-                    } else {
-                        c.skip(block_len as usize)?;
+                        c.skip_bytes(2);
+                        graphic.trans_index = (c.read()? & 0xff) as u8;
+                        c.skip_bytes(1);
                     }
-                    let terminator = c.read_u8()?;
-                    last_block_size = terminator;
-                } else {
-                    skip_gif_sub_blocks(&mut c, &mut last_block_size)?;
+                    _ => {
+                        let mut d_block = [0u8; 256];
+                        if read_gif_block(&mut c, &mut last_block_size, &mut d_block)? == -1 {
+                            done = true;
+                        } else {
+                            skip_gif_sub_blocks(&mut c, &mut last_block_size)?;
+                        }
+                    }
                 }
             }
-            0x3b => break,
+            0x3b => done = true,
             _ => {}
         }
     }
@@ -1774,6 +1775,43 @@ impl FormatWriter for PnmWriter {
 mod targa_tests {
     use super::*;
     use std::io::Write;
+
+    /// 2x2 GIF (2-colour global table) holding one LZW-coded image.
+    fn tiny_gif(trailer: bool) -> Vec<u8> {
+        let mut b = b"GIF89a".to_vec();
+        b.extend(2u16.to_le_bytes());
+        b.extend(2u16.to_le_bytes());
+        b.extend([0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        b.push(0x2c);
+        for v in [0u16, 0, 2, 2] {
+            b.extend(v.to_le_bytes());
+        }
+        b.push(0);
+        // min code size 2; 3-bit codes: clear(4), 1, 0, 0, 1, eoi(5)
+        b.extend([2, 3, 0x0c, 0x90, 0x02, 0]);
+        if trailer {
+            b.push(0x3b);
+        }
+        b
+    }
+
+    #[test]
+    fn gif_without_trailer_decodes_present_frames() {
+        // Deliberate difference from Java (EOFException): a GIF truncated
+        // before its trailer still yields the frames that are present.
+        let with = std::env::temp_dir().join(format!("bf_gif_trailer_{}.gif", std::process::id()));
+        let without =
+            std::env::temp_dir().join(format!("bf_gif_notrailer_{}.gif", std::process::id()));
+        std::fs::write(&with, tiny_gif(true)).unwrap();
+        std::fs::write(&without, tiny_gif(false)).unwrap();
+        let a = decode_gif_indexed(&with).unwrap();
+        let b = decode_gif_indexed(&without).unwrap();
+        assert_eq!(a.frames.len(), 1);
+        assert_eq!(a.frames[0].len(), 4);
+        assert_eq!(b.frames, a.frames);
+        std::fs::remove_file(with).ok();
+        std::fs::remove_file(without).ok();
+    }
 
     fn tmp_path(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()

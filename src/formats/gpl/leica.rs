@@ -23,6 +23,7 @@ use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
 use crate::common::path::confined_join;
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::tiff::TiffReader;
 
@@ -56,99 +57,12 @@ fn dimension_name(id: i32) -> &'static str {
     }
 }
 
-// ── Little/big endian byte readers over an in-memory buffer ───────────────────
-
-struct Cursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-    little: bool,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8], little: bool) -> Self {
-        Cursor {
-            data,
-            pos: 0,
-            little,
-        }
-    }
-    fn seek(&mut self, p: usize) {
-        self.pos = p.min(self.data.len());
-    }
-    fn skip(&mut self, n: usize) {
-        self.pos = (self.pos + n).min(self.data.len());
-    }
-    fn read_i32(&mut self) -> i32 {
-        if self.pos + 4 > self.data.len() {
-            self.pos = self.data.len();
-            return 0;
-        }
-        let b = &self.data[self.pos..self.pos + 4];
-        self.pos += 4;
-        if self.little {
-            i32::from_le_bytes([b[0], b[1], b[2], b[3]])
-        } else {
-            i32::from_be_bytes([b[0], b[1], b[2], b[3]])
-        }
-    }
-    fn read_i16(&mut self) -> i16 {
-        if self.pos + 2 > self.data.len() {
-            self.pos = self.data.len();
-            return 0;
-        }
-        let b = &self.data[self.pos..self.pos + 2];
-        self.pos += 2;
-        if self.little {
-            i16::from_le_bytes([b[0], b[1]])
-        } else {
-            i16::from_be_bytes([b[0], b[1]])
-        }
-    }
-    fn read_f32(&mut self) -> f32 {
-        if self.pos + 4 > self.data.len() {
-            self.pos = self.data.len();
-            return 0.0;
-        }
-        let b = &self.data[self.pos..self.pos + 4];
-        self.pos += 4;
-        let bits = if self.little {
-            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
-        } else {
-            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
-        };
-        f32::from_bits(bits)
-    }
-    fn read_f64(&mut self) -> f64 {
-        if self.pos + 8 > self.data.len() {
-            self.pos = self.data.len();
-            return 0.0;
-        }
-        let b = &self.data[self.pos..self.pos + 8];
-        self.pos += 8;
-        let bits = if self.little {
-            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        } else {
-            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        };
-        f64::from_bits(bits)
-    }
-    fn read_u8(&mut self) -> u8 {
-        if self.pos >= self.data.len() {
-            return 0;
-        }
-        let value = self.data[self.pos];
-        self.pos += 1;
-        value
-    }
-    /// Read `len` bytes and strip null bytes, mirroring DataTools.stripString
-    /// over a UTF-16 buffer (keeps only the non-null bytes as ASCII).
-    fn read_string(&mut self, len: usize) -> String {
-        let end = (self.pos + len).min(self.data.len());
-        let slice = &self.data[self.pos..end];
-        self.pos = end;
-        let bytes: Vec<u8> = slice.iter().copied().filter(|&c| c != 0).collect();
-        String::from_utf8_lossy(&bytes).to_string()
-    }
+/// Java `LeicaReader.getString(int len)`:
+/// `DataTools.stripString(in.readString(len))` (NULs removed, then trimmed).
+fn get_string(in_: &mut RandomAccessInputStream, len: i64) -> Result<String> {
+    let raw = in_.read_string(len)?;
+    let stripped: String = raw.chars().filter(|&c| c != '\0').collect();
+    Ok(stripped.trim_matches(|c: char| c <= ' ').to_string())
 }
 
 /// Per-series parsed state.
@@ -219,20 +133,18 @@ fn is_leica_instrument_block(tag: i32) -> bool {
 
 #[cfg(test)]
 fn parse_leica_instrument_channel_names(
-    data: &[u8],
-    little: bool,
+    in_: &mut RandomAccessInputStream,
     ifd: &HeaderIfd,
     effective_size_c: usize,
-) -> Vec<Option<String>> {
-    parse_leica_instrument_metadata(data, little, ifd, effective_size_c).channel_names
+) -> Result<Vec<Option<String>>> {
+    Ok(parse_leica_instrument_metadata(in_, ifd, effective_size_c)?.channel_names)
 }
 
 fn parse_leica_instrument_metadata(
-    data: &[u8],
-    little: bool,
+    in_: &mut RandomAccessInputStream,
     ifd: &HeaderIfd,
     effective_size_c: usize,
-) -> LeiInstrumentMetadata {
+) -> Result<LeiInstrumentMetadata> {
     let mut keys: Vec<i32> = ifd.keys().copied().collect();
     keys.sort_unstable();
     let sequential = keys.contains(&SEQ_SCANNERSET);
@@ -257,9 +169,11 @@ fn parse_leica_instrument_metadata(
         let Some(&offset) = ifd.get(&key) else {
             continue;
         };
-        parse_leica_instrument_block(
-            data,
-            little,
+        // Deliberate difference from Java: a block that runs past the end of
+        // the .lei file keeps the elements parsed so far instead of failing
+        // initFile with EOFException (the pixels live in the TIFFs).
+        let _ = parse_leica_instrument_block(
+            in_,
             offset,
             &mut instrument,
             &mut detectors,
@@ -295,30 +209,28 @@ fn parse_leica_instrument_metadata(
         detectors.clear();
     }
 
-    instrument
+    Ok(instrument)
 }
 
 fn parse_leica_instrument_block(
-    data: &[u8],
-    little: bool,
+    in_: &mut RandomAccessInputStream,
     offset: usize,
     instrument: &mut LeiInstrumentMetadata,
     detectors: &mut Vec<LeiDetector>,
     active_channel_indices: &mut Vec<i32>,
     effective_size_c: usize,
     block_num: usize,
-) {
-    let mut c = Cursor::new(data, little);
-    c.seek(offset);
-    c.skip(4);
-    let cb_elements = c.read_i32();
-    c.skip(8);
-    let n_elements = c.read_i32();
-    c.skip(4);
+) -> Result<()> {
+    in_.seek(offset as i64)?;
+    in_.skip_bytes(4);
+    let cb_elements = in_.read_int()?;
+    in_.skip_bytes(8);
+    let n_elements = in_.read_int()?;
+    in_.skip_bytes(4);
     if cb_elements <= 0 || n_elements <= 0 {
-        return;
+        return Ok(());
     }
-    let initial_offset = c.pos;
+    let initial_offset = in_.get_file_pointer() as usize;
 
     for j in 0..n_elements as usize {
         let Some(element_offset) =
@@ -326,28 +238,28 @@ fn parse_leica_instrument_block(
         else {
             break;
         };
-        if element_offset >= data.len() {
+        if element_offset as i64 >= in_.length() {
             break;
         }
-        c.seek(element_offset);
-        let content_id = c.read_string(128);
-        let _description = c.read_string(64);
-        let mut value = c.read_string(64);
-        let data_type = c.read_i16();
-        c.skip(6);
+        in_.seek(element_offset as i64)?;
+        let content_id = get_string(in_, 128)?;
+        let _description = get_string(in_, 64)?;
+        let mut value = get_string(in_, 64)?;
+        let data_type = in_.read_short()?;
+        in_.skip_bytes(6);
         value = match data_type {
-            2 => c.read_i16().to_string(),
-            3 => c.read_i32().to_string(),
-            4 => c.read_f32().to_string(),
-            5 => c.read_f64().to_string(),
+            2 => in_.read_short()?.to_string(),
+            3 => in_.read_int()?.to_string(),
+            4 => in_.read_float()?.to_string(),
+            5 => in_.read_double()?.to_string(),
             7 | 11 => {
-                if c.read_u8() == 0 {
+                if in_.read()? == 0 {
                     "false".to_string()
                 } else {
                     "true".to_string()
                 }
             }
-            17 => c.read_string(1),
+            17 => in_.read_string(1)?,
             _ => value,
         };
         let value = value.trim();
@@ -530,6 +442,7 @@ fn parse_leica_instrument_block(
     instrument
         .channel_filter_refs
         .resize(effective_size_c, None);
+    Ok(())
 }
 
 fn parse_leica_objective(value: &str, objective: &mut LeiObjective) {
@@ -576,28 +489,27 @@ fn parse_leica_objective(value: &str, objective: &mut LeiObjective) {
     objective.immersion = Some(get_immersion(immersion.as_deref()).into());
 }
 
-fn parse_leica_lut(data: &[u8], little: bool, offset: usize) -> Vec<Option<i32>> {
-    let mut c = Cursor::new(data, little);
-    c.seek(offset);
-    let n_channels = c.read_i32();
+fn parse_leica_lut(in_: &mut RandomAccessInputStream, offset: usize) -> Result<Vec<Option<i32>>> {
+    in_.seek(offset as i64)?;
+    let n_channels = in_.read_int()?;
     if n_channels <= 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    c.skip(4);
+    in_.skip_bytes(4);
     let mut colors = Vec::with_capacity(n_channels as usize);
     for _ in 0..n_channels as usize {
-        c.skip(4);
-        c.skip(1);
-        let description_len = c.read_i32().max(0) as usize * 2;
-        c.skip(description_len);
-        let filename_len = c.read_i32().max(0) as usize * 2;
-        c.skip(filename_len);
-        let lut_len = c.read_i32().max(0) as usize * 2;
-        let lut = c.read_string(lut_len);
+        in_.skip_bytes(4);
+        in_.skip_bytes(1);
+        let description_len = in_.read_int()?.max(0) as usize * 2;
+        in_.skip_bytes(description_len as i64);
+        let filename_len = in_.read_int()?.max(0) as usize * 2;
+        in_.skip_bytes(filename_len as i64);
+        let lut_len = in_.read_int()?.max(0) as usize * 2;
+        let lut = get_string(in_, lut_len as i64)?;
         colors.push(leica_lut_color(&lut));
-        c.skip(8);
+        in_.skip_bytes(8);
     }
-    colors
+    Ok(colors)
 }
 
 fn leica_lut_color(lut: &str) -> Option<i32> {
@@ -625,52 +537,51 @@ fn insert_string_metadata(meta_map: &mut HashMap<String, MetadataValue>, key: St
     }
 }
 
-fn read_leica_length_string(c: &mut Cursor<'_>, double_length: bool) -> String {
-    let mut len = c.read_i32().max(0) as usize;
+/// Java `LeicaReader.getString(boolean doubleLength)`.
+fn read_leica_length_string(in_: &mut RandomAccessInputStream, double_length: bool) -> Result<String> {
+    let mut len = in_.read_int()?.max(0) as usize;
     if double_length {
         len = len.saturating_mul(2);
     }
-    c.read_string(len)
+    get_string(in_, len as i64)
 }
 
 fn parse_leica_experiment_metadata(
-    data: &[u8],
-    little: bool,
+    in_: &mut RandomAccessInputStream,
     offset: usize,
     meta_map: &mut HashMap<String, MetadataValue>,
-) {
-    let mut c = Cursor::new(data, little);
-    c.seek(offset);
-    c.skip(8);
+) -> Result<()> {
+    in_.seek(offset as i64)?;
+    in_.skip_bytes(8);
     for key in [
         "Image Description",
         "Main file extension",
         "Image format identifier",
         "Single image extension",
     ] {
-        let value = read_leica_length_string(&mut c, true);
+        let value = read_leica_length_string(in_, true)?;
         insert_string_metadata(meta_map, key.into(), &value);
     }
+    Ok(())
 }
 
 fn parse_leica_channel_metadata(
-    data: &[u8],
-    little: bool,
+    in_: &mut RandomAccessInputStream,
     offset: usize,
     meta_map: &mut HashMap<String, MetadataValue>,
-) {
-    let mut c = Cursor::new(data, little);
-    c.seek(offset);
-    let n_bands = c.read_i32().max(0) as usize;
+) -> Result<()> {
+    in_.seek(offset as i64)?;
+    let n_bands = in_.read_int()?.max(0) as usize;
     for band in 0..n_bands {
         let prefix = format!("Band #{} ", band + 1);
-        insert_float_metadata(meta_map, format!("{prefix}Lower wavelength"), c.read_f64());
-        c.skip(4);
-        insert_float_metadata(meta_map, format!("{prefix}Higher wavelength"), c.read_f64());
-        c.skip(4);
-        insert_float_metadata(meta_map, format!("{prefix}Gain"), c.read_f64());
-        insert_float_metadata(meta_map, format!("{prefix}Offset"), c.read_f64());
+        insert_float_metadata(meta_map, format!("{prefix}Lower wavelength"), in_.read_double()?);
+        in_.skip_bytes(4);
+        insert_float_metadata(meta_map, format!("{prefix}Higher wavelength"), in_.read_double()?);
+        in_.skip_bytes(4);
+        insert_float_metadata(meta_map, format!("{prefix}Gain"), in_.read_double()?);
+        insert_float_metadata(meta_map, format!("{prefix}Offset"), in_.read_double()?);
     }
+    Ok(())
 }
 
 fn insert_leica_instrument_metadata(
@@ -846,41 +757,39 @@ fn insert_leica_plane_metadata(
 }
 
 fn parse_leica_time_metadata(
-    data: &[u8],
-    little: bool,
+    in_: &mut RandomAccessInputStream,
     offset: usize,
     meta_map: &mut HashMap<String, MetadataValue>,
     image_count: u32,
-) {
-    let mut c = Cursor::new(data, little);
-    c.seek(offset);
-    let n_dims = c.read_i32();
+) -> Result<()> {
+    in_.seek(offset as i64)?;
+    let n_dims = in_.read_int()?;
     meta_map.insert(
         "Number of time-stamped dimensions".into(),
         MetadataValue::Int(i64::from(n_dims)),
     );
     meta_map.insert(
         "Time-stamped dimension".into(),
-        MetadataValue::Int(i64::from(c.read_i32())),
+        MetadataValue::Int(i64::from(in_.read_int()?)),
     );
 
     for j in 0..n_dims.max(0) as usize {
         let dim_prefix = format!("Dimension {j}");
         meta_map.insert(
             format!("{dim_prefix} ID"),
-            MetadataValue::Int(i64::from(c.read_i32())),
+            MetadataValue::Int(i64::from(in_.read_int()?)),
         );
         meta_map.insert(
             format!("{dim_prefix} size"),
-            MetadataValue::Int(i64::from(c.read_i32())),
+            MetadataValue::Int(i64::from(in_.read_int()?)),
         );
         meta_map.insert(
             format!("{dim_prefix} distance"),
-            MetadataValue::Int(i64::from(c.read_i32())),
+            MetadataValue::Int(i64::from(in_.read_int()?)),
         );
     }
 
-    let num_stamps = c.read_i32().max(0) as usize;
+    let num_stamps = in_.read_int()?.max(0) as usize;
     meta_map.insert(
         "Number of time-stamps".into(),
         MetadataValue::Int(num_stamps as i64),
@@ -890,7 +799,7 @@ fn parse_leica_time_metadata(
         // Java: DateTools.convertDate(DateTools.getTime(getString(64),
         // DATE_FORMAT, ":"), DateTools.UNIX, DATE_FORMAT + ":SSS"), where
         // getString strips NULs and trims (DataTools.stripString).
-        let raw = c.read_string(64);
+        let raw = get_string(in_, 64)?;
         // A raw stamp without ":SSS" loses its seconds to the ":" separator, so
         // Java's getTime returns -1 and stores 1969:12:31,23:59:59:999 (a
         // bug); corrected by falling back to a parse without the separator.
@@ -923,6 +832,7 @@ fn parse_leica_time_metadata(
             );
         }
     }
+    Ok(())
 }
 
 /// Java `LeicaReader.DATE_FORMAT`.
@@ -1049,10 +959,13 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
     // Endianness: the four marker bytes are all 0x49 ('I') for little-endian.
     let little = data[0] == 0x49 && data[1] == 0x49 && data[2] == 0x49 && data[3] == 0x49;
 
-    let mut c = Cursor::new(&data, little);
-    c.seek(4);
-    c.skip(8);
-    let mut addr = c.read_i32();
+    // Java: in = new RandomAccessInputStream(data); in.order(isLittleEndian());
+    let mut stream = RandomAccessInputStream::from_bytes(data);
+    let in_ = &mut stream;
+    in_.order(little);
+    in_.seek(4)?;
+    in_.skip_bytes(8);
+    let mut addr = in_.read_int()?;
 
     // Walk the linked list of header IFD blocks.
     let mut header_ifds: Vec<HeaderIfd> = Vec::new();
@@ -1060,21 +973,21 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
     while addr != 0 && guard < 4096 {
         guard += 1;
         let mut ifd: HeaderIfd = HashMap::new();
-        c.seek(addr as usize + 4);
-        let mut tag = c.read_i32();
+        in_.seek(addr as i64 + 4)?;
+        let mut tag = in_.read_int()?;
         let mut tag_guard = 0;
         while tag != 0 && tag_guard < 65536 {
             tag_guard += 1;
-            let offset = c.read_i32();
-            let pos = c.pos;
-            c.seek(offset as usize + 12);
-            let _size = c.read_i32();
-            ifd.insert(tag, c.pos);
-            c.seek(pos);
-            tag = c.read_i32();
+            let offset = in_.read_int()?;
+            let pos = in_.get_file_pointer() as usize;
+            in_.seek((offset as usize + 12) as i64)?;
+            let _size = in_.read_int()?;
+            ifd.insert(tag, in_.get_file_pointer() as usize);
+            in_.seek(pos as i64)?;
+            tag = in_.read_int()?;
         }
         header_ifds.push(ifd);
-        addr = c.read_i32();
+        addr = in_.read_int()?;
     }
 
     if header_ifds.is_empty() {
@@ -1087,9 +1000,9 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
 
     for ifd in &header_ifds {
         if let Some(&series_ptr) = ifd.get(&SERIES) {
-            c.seek(series_ptr);
-            c.skip(8);
-            name_length = (c.read_i32() as usize).saturating_mul(2);
+            in_.seek(series_ptr as i64)?;
+            in_.skip_bytes(8);
+            name_length = (in_.read_int()? as usize).saturating_mul(2);
         }
 
         let images_ptr = match ifd.get(&IMAGES) {
@@ -1098,14 +1011,17 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         };
 
         // parseFilenames
-        c.seek(images_ptr);
-        let mut temp_images = c.read_i32();
-        if (temp_images as i64).saturating_mul(name_length as i64) > data.len() as i64 {
-            // wrong endianness guess for this count
-            let other = !little;
-            let mut c2 = Cursor::new(&data, other);
-            c2.seek(images_ptr);
-            temp_images = c2.read_i32();
+        in_.seek(images_ptr as i64)?;
+        let mut temp_images = in_.read_int()?;
+        if (temp_images as i64).saturating_mul(name_length as i64) > in_.length() {
+            // Deliberate difference from Java: Java swaps the byte order and
+            // reads the *next* int as the count (shifting sizeX/sizeY by one
+            // field). Re-read the same count in the other byte order instead,
+            // then continue after it.
+            in_.seek(images_ptr as i64)?;
+            in_.order(!little);
+            temp_images = in_.read_int()?;
+            in_.order(little);
         }
         if temp_images <= 0 {
             return Err(BioFormatsError::Format(
@@ -1114,8 +1030,8 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         }
         let temp_images = temp_images as usize;
 
-        let raw_size_x = c.read_i32();
-        let raw_size_y = c.read_i32();
+        let raw_size_x = in_.read_int()?;
+        let raw_size_y = in_.read_int()?;
         if raw_size_x <= 0 || raw_size_y <= 0 {
             return Err(BioFormatsError::Format(format!(
                 "LEI: invalid image dimensions {raw_size_x}x{raw_size_y}"
@@ -1123,8 +1039,8 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         }
         let mut size_x = raw_size_x as u32;
         let mut size_y = raw_size_y as u32;
-        c.skip(4);
-        let raw_samples_per_pixel = c.read_i32();
+        in_.skip_bytes(4);
+        let raw_samples_per_pixel = in_.read_int()?;
         if raw_samples_per_pixel <= 0 {
             return Err(BioFormatsError::Format(format!(
                 "LEI: invalid samples per pixel {raw_samples_per_pixel}"
@@ -1137,7 +1053,7 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         let mut files: Vec<PathBuf> = Vec::with_capacity(temp_images);
         if name_length > 0 {
             for _ in 0..temp_images {
-                let name = c.read_string(name_length);
+                let name = get_string(in_, name_length as i64)?;
                 if !name.is_empty() {
                     if let Some(path) = confined_join(dir, &name) {
                         files.push(path);
@@ -1183,14 +1099,14 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
 
         // DIMDESCR block: pixel type and dimensions.
         if let Some(&dim_ptr) = ifd.get(&DIMDESCR) {
-            c.seek(dim_ptr);
-            c.skip(4); // version/unused
+            in_.seek(dim_ptr as i64)?;
+            in_.skip_bytes(4); // version/unused
                        // ms.rgb = in.readInt() == 20
-            let voxel = c.read_i32();
+            let voxel = in_.read_int()?;
             if voxel == 20 {
                 is_rgb = true;
             }
-            let mut bpp = c.read_i32();
+            let mut bpp = in_.read_int()?;
             if bpp <= 0 {
                 return Err(BioFormatsError::Format(format!(
                     "LEI: invalid bytes per pixel {bpp}"
@@ -1213,29 +1129,29 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
                 }
             };
 
-            let _resolution = c.read_i32(); // bits per pixel / real-world resolution
+            let _resolution = in_.read_int()?; // bits per pixel / real-world resolution
                                             // Maximum/Minimum voxel intensity strings (getString(true)).
             for _ in 0..2 {
-                let l = c.read_i32().max(0) as usize * 2;
-                c.skip(l);
+                let l = in_.read_int()?.max(0) as usize * 2;
+                in_.skip_bytes(l as i64);
             }
-            let len = c.read_i32().max(0) as usize;
-            c.skip(len * 2 + 4);
+            let len = in_.read_int()?.max(0) as usize;
+            in_.skip_bytes((len * 2 + 4) as i64);
 
-            let dim_count = c.read_i32().max(0);
+            let dim_count = in_.read_int()?.max(0);
             for j in 0..dim_count {
-                let dim_id = c.read_i32();
+                let dim_id = in_.read_int()?;
                 let dim_type = dimension_name(dim_id);
-                let raw_size = c.read_i32();
+                let raw_size = in_.read_int()?;
                 if raw_size <= 0 {
                     return Err(BioFormatsError::Format(format!(
                         "LEI: invalid dimension size {raw_size}"
                     )));
                 }
                 let size = raw_size as u32;
-                let distance = c.read_i32();
-                let strlen = c.read_i32().max(0) as usize * 2;
-                let size_data = c.read_string(strlen);
+                let distance = in_.read_int()?;
+                let strlen = in_.read_int()?.max(0) as usize * 2;
+                let size_data = get_string(in_, strlen as i64)?;
 
                 // Java: sizeData.split(" "); physical = value / size; "m" -> µm.
                 let mut parts = size_data.split_whitespace();
@@ -1300,8 +1216,8 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
                     MetadataValue::String(format!("{physical_str} {unit}")),
                 );
                 // physical origin (getString(true)): length-prefixed UTF-16.
-                let origin_len = c.read_i32().max(0) as usize * 2;
-                let origin = c.read_string(origin_len);
+                let origin_len = in_.read_int()?.max(0) as usize * 2;
+                let origin = get_string(in_, origin_len as i64)?;
                 meta_map.insert(
                     format!("{dim_prefix} physical origin"),
                     MetadataValue::String(origin),
@@ -1309,15 +1225,15 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
             }
 
             // Series name and description (getString(false)).
-            let name_len = c.read_i32().max(0) as usize * 2;
-            let series_name = c.read_string(name_len);
+            let name_len = in_.read_int()?.max(0) as usize * 2;
+            let series_name = get_string(in_, name_len as i64)?;
             meta_map.insert(
                 "Series name".into(),
                 MetadataValue::String(series_name.clone()),
             );
             insert_string_metadata(&mut meta_map, "image.name".into(), &series_name);
-            let descr_len = c.read_i32().max(0) as usize * 2;
-            let series_descr = c.read_string(descr_len);
+            let descr_len = in_.read_int()?.max(0) as usize * 2;
+            let series_descr = get_string(in_, descr_len as i64)?;
             meta_map.insert(
                 "Series description".into(),
                 MetadataValue::String(series_descr.clone()),
@@ -1330,7 +1246,7 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         } else {
             size_c.max(1)
         } as usize;
-        let instrument = parse_leica_instrument_metadata(&data, little, ifd, effective_size_c);
+        let instrument = parse_leica_instrument_metadata(in_, ifd, effective_size_c)?;
         for (index, value) in instrument.physical_sizes.iter().enumerate() {
             if let Some(value) = value {
                 physical_sizes[index] = *value;
@@ -1338,7 +1254,9 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         }
         let channel_colors = ifd
             .get(&LUTDESC)
-            .map(|&offset| parse_leica_lut(&data, little, offset))
+            // Deliberate difference from Java: a truncated LUT block is
+            // ignored rather than failing initFile.
+            .and_then(|&offset| parse_leica_lut(in_, offset).ok())
             .unwrap_or_default();
         insert_leica_instrument_metadata(
             &mut meta_map,
@@ -1394,14 +1312,16 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         }
 
         let image_count = (size_z * size_c * size_t).max(files.len() as u32);
+        // Deliberate difference from Java: these metadata-only blocks keep
+        // whatever was read before an end-of-file instead of failing initFile.
         if let Some(&time_ptr) = ifd.get(&TIMEINFO) {
-            parse_leica_time_metadata(&data, little, time_ptr, &mut meta_map, image_count);
+            let _ = parse_leica_time_metadata(in_, time_ptr, &mut meta_map, image_count);
         }
         if let Some(&experiment_ptr) = ifd.get(&EXPERIMENT) {
-            parse_leica_experiment_metadata(&data, little, experiment_ptr, &mut meta_map);
+            let _ = parse_leica_experiment_metadata(in_, experiment_ptr, &mut meta_map);
         }
         if let Some(&channel_ptr) = ifd.get(&CHANDESC) {
-            parse_leica_channel_metadata(&data, little, channel_ptr, &mut meta_map);
+            let _ = parse_leica_channel_metadata(in_, channel_ptr, &mut meta_map);
         }
         insert_leica_plane_metadata(&mut meta_map, &instrument, image_count);
 
@@ -1930,6 +1850,13 @@ fn tiff_has_tag(header: &[u8], target: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Little-endian `RandomAccessInputStream` over a synthetic LEI buffer.
+    fn le_stream(data: &[u8]) -> RandomAccessInputStream {
+        let mut s = RandomAccessInputStream::from_bytes(data.to_vec());
+        s.order(true);
+        s
+    }
     use crate::ImageWriter;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -2191,7 +2118,7 @@ mod tests {
                 push_leica_instrument_record(&mut data, key, value, 0);
             }
         }
-        let instrument = parse_leica_instrument_metadata(&data, true, &ifd, 1);
+        let instrument = parse_leica_instrument_metadata(&mut le_stream(&data), &ifd, 1).unwrap();
         assert_eq!(instrument.detectors.len(), 2);
         assert_eq!(instrument.channel_detector_refs, vec![Some(0)]);
         assert_eq!(instrument.detectors[1].offset, Some(-5.0));
@@ -2231,7 +2158,7 @@ mod tests {
 
         let mut ifd = HeaderIfd::new();
         ifd.insert(FILTERSET, 0);
-        let names = parse_leica_instrument_channel_names(&data, true, &ifd, 1);
+        let names = parse_leica_instrument_channel_names(&mut le_stream(&data), &ifd, 1).unwrap();
         assert_eq!(names.len(), 1);
         assert_eq!(names[0].as_deref(), Some("DAPI"));
     }
@@ -2254,7 +2181,7 @@ mod tests {
 
         let mut ifd = HeaderIfd::new();
         ifd.insert(FILTERSET, 0);
-        let instrument = parse_leica_instrument_metadata(&data, true, &ifd, 1);
+        let instrument = parse_leica_instrument_metadata(&mut le_stream(&data), &ifd, 1).unwrap();
         let mut meta_map = HashMap::new();
         insert_leica_instrument_metadata(&mut meta_map, &instrument, &[], 1);
 
@@ -2321,8 +2248,8 @@ mod tests {
         data.extend_from_slice(&lut);
         ifd.insert(LUTDESC, lut_offset);
 
-        let instrument = parse_leica_instrument_metadata(&data, true, &ifd, 1);
-        let colors = parse_leica_lut(&data, true, lut_offset);
+        let instrument = parse_leica_instrument_metadata(&mut le_stream(&data), &ifd, 1).unwrap();
+        let colors = parse_leica_lut(&mut le_stream(&data), lut_offset).unwrap();
         let mut meta_map = HashMap::new();
         insert_leica_instrument_metadata(&mut meta_map, &instrument, &colors, 1);
         insert_leica_plane_metadata(&mut meta_map, &instrument, 2);
@@ -2397,6 +2324,90 @@ mod tests {
         assert_eq!(reader.metadata().size_x, 2);
         assert_eq!(reader.metadata().size_y, 3);
         assert_eq!(reader.open_bytes(0).unwrap(), plane);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lei_byte_swapped_image_count_is_reread_in_place() {
+        // Deliberate difference from Java, which reads the *next* int in the
+        // swapped order and shifts sizeX/sizeY by one field.
+        let dir = temp_dir("swapped_count");
+        let tiff = dir.join("plane0.tif");
+        let lei = dir.join("sample.lei");
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            pixel_type: PixelType::Uint8,
+            bits_per_pixel: 8,
+            image_count: 1,
+            ..Default::default()
+        };
+        ImageWriter::save(&tiff, &meta, &[vec![5, 6]]).unwrap();
+        let mut data = minimal_lei("plane0.tif", 2, 1);
+        let images_ptr =
+            i32::from_le_bytes(data[48..52].try_into().unwrap()) as usize + 16;
+        data[images_ptr..images_ptr + 4].copy_from_slice(&1i32.to_be_bytes());
+        std::fs::write(&lei, data).unwrap();
+
+        let mut reader = LeicaReader::new();
+        reader.set_id(&lei).unwrap();
+        assert_eq!(reader.series_count(), 1);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![5, 6]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lei_truncated_time_block_keeps_parsed_metadata() {
+        // Deliberate difference from Java (EOFException from initFile): a
+        // TIMEINFO block cut off by the end of the .lei keeps what was read.
+        let dir = temp_dir("truncated_time");
+        let tiff = dir.join("plane0.tif");
+        let lei = dir.join("sample.lei");
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_z: 1,
+            size_c: 1,
+            size_t: 1,
+            pixel_type: PixelType::Uint8,
+            bits_per_pixel: 8,
+            image_count: 1,
+            ..Default::default()
+        };
+        ImageWriter::save(&tiff, &meta, &[vec![7, 8]]).unwrap();
+        let mut data = minimal_lei("plane0.tif", 2, 1);
+        let read = |d: &[u8], at: usize| i32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+        let (series_offset, images_offset) = (read(&data, 40), read(&data, 48));
+        // New header block at the end, its TIMEINFO block last and truncated.
+        let header = data.len();
+        put_i32(&mut data, 12, header as i32);
+        data.resize(header + 4, 0);
+        for v in [SERIES, series_offset, IMAGES, images_offset, TIMEINFO] {
+            push_i32(&mut data, v);
+        }
+        let time_slot = data.len();
+        push_i32(&mut data, 0); // TIMEINFO offset, patched below
+        push_i32(&mut data, 0); // end of tags
+        push_i32(&mut data, 0); // next header
+        let mut time = Vec::new();
+        push_i32(&mut time, 1); // nDims
+        push_i32(&mut time, 3); // time-stamped dimension
+        push_i32(&mut time, 116); // Dimension 0 ID, then EOF
+        let time_offset = append_leica_block(&mut data, &time);
+        put_i32(&mut data, time_slot, time_offset);
+        std::fs::write(&lei, data).unwrap();
+
+        let mut reader = LeicaReader::new();
+        reader.set_id(&lei).unwrap();
+        assert_metadata_int(
+            &reader.metadata().series_metadata,
+            "Number of time-stamped dimensions",
+            1,
+        );
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![7, 8]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2773,7 +2784,7 @@ mod tests {
         push_leica_fixed_utf16_string(&mut data, "2024:01:02,03:04:08:500", 32);
 
         let mut meta_map = HashMap::new();
-        parse_leica_time_metadata(&data, true, 0, &mut meta_map, 2);
+        parse_leica_time_metadata(&mut le_stream(&data), 0, &mut meta_map, 2).unwrap();
 
         // Corrected ":" separator (Java's formatDate without it gives null).
         assert!(matches!(
@@ -2807,7 +2818,7 @@ mod tests {
         push_i32(&mut data, 1);
         push_leica_fixed_utf16_string(&mut data, "2024:01:02,03:04:05", 32);
         let mut meta_map = HashMap::new();
-        parse_leica_time_metadata(&data, true, 0, &mut meta_map, 1);
+        parse_leica_time_metadata(&mut le_stream(&data), 0, &mut meta_map, 1).unwrap();
         assert_eq!(
             meta_map.get("Timestamp.0").map(|v| v.to_string()).as_deref(),
             Some("2024:01:02,03:04:05:000")
@@ -2833,8 +2844,8 @@ mod tests {
         push_f64(&mut channel, -1.25);
 
         let mut meta_map = HashMap::new();
-        parse_leica_experiment_metadata(&experiment, true, 0, &mut meta_map);
-        parse_leica_channel_metadata(&channel, true, 0, &mut meta_map);
+        parse_leica_experiment_metadata(&mut le_stream(&experiment), 0, &mut meta_map).unwrap();
+        parse_leica_channel_metadata(&mut le_stream(&channel), 0, &mut meta_map).unwrap();
 
         assert_metadata_string(&meta_map, "Image Description", "Experiment description");
         assert_metadata_string(&meta_map, "Main file extension", "lei");

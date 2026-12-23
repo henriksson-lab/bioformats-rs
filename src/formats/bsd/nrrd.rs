@@ -369,7 +369,14 @@ fn data_start_offset(path: &Path, base: u64, hdr: &NrrdHeader) -> Result<u64> {
             .filter(|&start| start >= base)
             .ok_or_else(bad_skip);
     }
-    let skip = u64::try_from(hdr.byte_skip).map_err(|_| bad_skip())?;
+    let compressed = matches!(hdr.encoding, Encoding::Gzip | Encoding::Bzip2);
+    // NRRDReader.readGZIPPlane: safeSkip(fis, offset) skips nothing for a
+    // negative "byte skip", so `-1` on gzip data reads from the stream start.
+    let skip = if compressed && hdr.byte_skip == -1 {
+        0
+    } else {
+        u64::try_from(hdr.byte_skip).map_err(|_| bad_skip())?
+    };
     let mut offset = base;
     if hdr.line_skip > 0 {
         let mut file = BufReader::new(File::open(path)?);
@@ -385,7 +392,7 @@ fn data_start_offset(path: &Path, base: u64, hdr: &NrrdHeader) -> Result<u64> {
         }
     }
     // Line skips precede decompression. Byte skips apply to decoded bytes.
-    if matches!(hdr.encoding, Encoding::Gzip | Encoding::Bzip2) {
+    if compressed {
         Ok(offset)
     } else {
         offset.checked_add(skip).ok_or_else(bad_skip)
@@ -406,7 +413,8 @@ fn decoder(file: File, hdr: &NrrdHeader) -> Result<Box<dyn Read + Send + Sync>> 
         Encoding::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
         _ => unreachable!(),
     };
-    let skip = hdr.byte_skip as u64;
+    // A negative skip (`-1`) skips nothing, as Java's safeSkip.
+    let skip = u64::try_from(hdr.byte_skip).unwrap_or(0);
     if skip > 0 && std::io::copy(&mut reader.by_ref().take(skip), &mut std::io::sink())? != skip {
         return Err(BioFormatsError::InvalidData(
             "NRRD byte skip exceeds decoded stream".into(),
@@ -820,6 +828,46 @@ mod sidecar_path_tests {
     }
 
     #[test]
+    fn unknown_space_units_fall_back_to_micrometres_like_java() {
+        // glencoe/version4/dt-helix.nhdr: `space units: "microns" ...` is not a
+        // UnitsLength symbol, so Java stores the spacing in micrometres.
+        let path = tmp_path("space_units_microns");
+        let mut bytes = b"NRRD0004\ntype: uint8\ndimension: 3\nsizes: 2 1 1\nencoding: raw\nspace dimension: 3\nspace directions: (0.5,0,0) (0,0.5,0) (0,0,2.0)\nspace units: \"microns\" \"mm\" \"microns\"\n\n".to_vec();
+        bytes.extend_from_slice(&[1, 2]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = NrrdReader::new();
+        reader.set_id(&path).unwrap();
+        let ome = reader.ome_metadata().unwrap();
+        let img = &ome.images[0];
+        assert_eq!(img.physical_size_x, Some(0.5));
+        assert_eq!(img.physical_size_x_unit, None);
+        assert_eq!(img.physical_size_y_unit.as_deref(), Some("mm"));
+        assert_eq!(img.physical_size_z_unit, None);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn gzip_byte_skip_minus_one_reads_from_stream_start_like_java() {
+        // Real DWI headers (e.g. NA-MIC 01011-dwi.nhdr) pair `encoding: gzip`
+        // with `byteskip: -1`; Java's safeSkip ignores the negative skip.
+        let path = tmp_path("gzip_byteskip_minus_one");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&[1, 2, 3, 4, 5, 6]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut bytes =
+            b"NRRD0005\ntype: uint8\ndimension: 2\nsizes: 3 2\nencoding: gzip\nbyteskip: -1\n\n"
+                .to_vec();
+        bytes.extend_from_slice(&compressed);
+        std::fs::write(&path, bytes).unwrap();
+
+        let mut reader = NrrdReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), [5, 6]);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
     fn gzip_region_nonzero_y_uses_relative_rows() {
         let path = tmp_path("gzip_region_nonzero_y");
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -1063,10 +1111,21 @@ impl FormatReader for NrrdReader {
             img.physical_size_x = get_f("physical_size_x");
             img.physical_size_y = get_f("physical_size_y");
             img.physical_size_z = get_f("physical_size_z");
+            // FormatTools.getPhysicalSize(value, unit): a unit UnitsLength.fromString
+            // rejects (e.g. "microns") falls back to micrometres.
             let units = &self.header.as_ref()?.pixel_size_units;
-            img.physical_size_x_unit = units.first().cloned();
-            img.physical_size_y_unit = units.get(1).cloned();
-            img.physical_size_z_unit = units.get(2).cloned();
+            let unit = |i: usize| {
+                units
+                    .get(i)
+                    .filter(|u| {
+                        crate::common::ome_metadata::microns_per_unit(u).is_some()
+                            || matches!(u.as_str(), "pixel" | "reference frame")
+                    })
+                    .cloned()
+            };
+            img.physical_size_x_unit = unit(0);
+            img.physical_size_y_unit = unit(1);
+            img.physical_size_z_unit = unit(2);
         }
         Some(ome)
     }

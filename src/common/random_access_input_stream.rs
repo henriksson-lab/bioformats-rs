@@ -21,9 +21,10 @@
 //!   remaining; seeking past the end grows the array with zero bytes.
 //!
 //! Strings are decoded as UTF-8 (`Constants.ENCODING`) with replacement
-//! characters for malformed input, like Java's `new String(bytes, "UTF-8")`.
+//! characters for malformed input, like Java's `new String(bytes, "UTF-8")`,
+//! or in the charset given to `setEncoding` (ISO-8859-1, US-ASCII, UTF-16LE/BE).
 //! `findString` matches on bytes rather than on decoded characters, so it is
-//! exact for ASCII terminators and ASCII/ISO-8859-1 data; Java's
+//! exact for ASCII terminators and single-byte encodings (UTF-8 included); Java's
 //! `InputStreamReader` read-ahead (which can leave the file pointer up to one
 //! decoder buffer past the bytes examined when no terminator is found) is not
 //! modelled: an unsuccessful search leaves the pointer at the end of the bytes
@@ -66,6 +67,8 @@ pub(crate) struct RandomAccessInputStream {
     length: u64,
     fp: u64,
     little_endian: bool,
+    /// `setEncoding` charset name (`Constants.ENCODING`, UTF-8, by default).
+    encoding: String,
 }
 
 fn eof() -> BioFormatsError {
@@ -91,6 +94,7 @@ impl RandomAccessInputStream {
             length,
             fp: 0,
             little_endian: false,
+            encoding: "UTF-8".to_string(),
         })
     }
 
@@ -103,6 +107,7 @@ impl RandomAccessInputStream {
             length,
             fp: 0,
             little_endian: false,
+            encoding: "UTF-8".to_string(),
         }
     }
 
@@ -113,6 +118,57 @@ impl RandomAccessInputStream {
     /// `order(boolean little)`.
     pub(crate) fn order(&mut self, little: bool) {
         self.little_endian = little;
+    }
+
+    /// `setEncoding(String encoding)`: the charset `readString` decodes with.
+    pub(crate) fn set_encoding(&mut self, encoding: &str) {
+        self.encoding = encoding.to_string();
+    }
+
+    /// `getEncoding()`.
+    pub(crate) fn get_encoding(&self) -> &str {
+        &self.encoding
+    }
+
+    /// `new String(bytes, encoding)` for the charsets readers set: UTF-8,
+    /// ISO-8859-1, US-ASCII and UTF-16 (LE/BE; a trailing odd byte and
+    /// unpaired surrogates decode to U+FFFD, as in Java). Any other name fails
+    /// like Java's `UnsupportedEncodingException`.
+    fn decode(&self, b: &[u8]) -> Result<String> {
+        let name = self.encoding.to_ascii_uppercase().replace('_', "-");
+        let utf16 = |little: bool| {
+            let units: Vec<u16> = b
+                .chunks_exact(2)
+                .map(|c| {
+                    if little {
+                        u16::from_le_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_be_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            let mut s = String::from_utf16_lossy(&units);
+            if b.len() % 2 == 1 {
+                s.push('\u{fffd}');
+            }
+            s
+        };
+        Ok(match name.as_str() {
+            "UTF-8" | "UTF8" => String::from_utf8_lossy(b).into_owned(),
+            "ISO-8859-1" | "ISO8859-1" | "LATIN1" => b.iter().map(|&c| c as char).collect(),
+            "US-ASCII" | "ASCII" => b
+                .iter()
+                .map(|&c| if c < 0x80 { c as char } else { '\u{fffd}' })
+                .collect(),
+            "UTF-16LE" => utf16(true),
+            "UTF-16BE" => utf16(false),
+            _ => {
+                return Err(BioFormatsError::Format(format!(
+                    "Unsupported encoding: {}",
+                    self.encoding
+                )))
+            }
+        })
     }
 
     /// `isLittleEndian()`.
@@ -377,7 +433,7 @@ impl RandomAccessInputStream {
         }
         let mut b = vec![0u8; n as usize];
         self.read_fully(&mut b)?;
-        Ok(String::from_utf8_lossy(&b).into_owned())
+        self.decode(&b)
     }
 
     /// `readCString()`: `findString("\0")`, i.e. the bytes up to and
@@ -480,7 +536,7 @@ impl RandomAccessInputStream {
                 self.seek(start_pos + bytes_dropped + min as i64 + tag_len as i64)?;
                 if save_string {
                     out.truncate(min + tag_len);
-                    return Ok(Some(String::from_utf8_lossy(&out).into_owned()));
+                    return Ok(Some(self.decode(&out)?));
                 }
                 return Ok(None);
             }
@@ -495,7 +551,7 @@ impl RandomAccessInputStream {
             )));
         }
         Ok(if save_string {
-            Some(String::from_utf8_lossy(&out).into_owned())
+            Some(self.decode(&out)?)
         } else {
             None
         })
@@ -537,6 +593,22 @@ mod tests {
         assert_eq!(s.read_c_string().unwrap(), None);
         s.seek(13).unwrap();
         assert_eq!(s.read_string(100).unwrap(), "rest\0");
+    }
+
+    #[test]
+    fn set_encoding_decodes_read_string() {
+        let mut s = RandomAccessInputStream::from_bytes(vec![0xb5, b'm', b'A', 0, b'B', 0, 0x41]);
+        assert_eq!(s.get_encoding(), "UTF-8");
+        assert_eq!(s.read_string(2).unwrap(), "\u{fffd}m");
+        s.seek(0).unwrap();
+        s.set_encoding("ISO-8859-1");
+        assert_eq!(s.read_string(2).unwrap(), "\u{b5}m");
+        s.set_encoding("UTF-16LE");
+        assert_eq!(s.read_string(4).unwrap(), "AB");
+        assert_eq!(s.read_string(1).unwrap(), "\u{fffd}");
+        s.seek(2).unwrap();
+        s.set_encoding("bogus");
+        assert!(s.read_string(1).is_err());
     }
 
     #[test]

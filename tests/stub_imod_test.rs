@@ -199,5 +199,9 @@ fn imod_rejects_truncated_header() {
 
     let mut reader = ImodReader::new();
     let err = reader.set_id(&path).unwrap_err();
-    assert!(matches!(err, BioFormatsError::Format(_)), "{err:?}");
+    // Java RandomAccessInputStream.readInt: EOFException (an IOException).
+    assert!(
+        matches!(err, BioFormatsError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof),
+        "{err:?}"
+    );
 }

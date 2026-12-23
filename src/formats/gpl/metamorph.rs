@@ -2241,6 +2241,7 @@ impl FormatReader for MetamorphReader {
                                 ..Default::default()
                             });
                             channel.light_source_settings_id = Some(light_source_id);
+                            channel.light_source_settings_wavelength = physical_size(w);
                             channel.emission_wavelength = physical_size(w);
                         } else {
                             channel.emission_wavelength = None;
@@ -2425,6 +2426,8 @@ impl FormatReader for MetamorphReader {
                     name: None,
                     rows: self.plate_size.0,
                     columns: self.plate_size.1,
+                    row_naming_convention: Some("letter".to_string()),
+                    column_naming_convention: Some("number".to_string()),
                     wells: self
                         .wells
                         .iter()
@@ -2540,6 +2543,8 @@ impl FormatReader for MetamorphReader {
                 name: None,
                 rows: self.plate_size.0,
                 columns: self.plate_size.1,
+                row_naming_convention: Some("letter".to_string()),
+                column_naming_convention: Some("number".to_string()),
                 wells: self
                     .wells
                     .iter()
@@ -3602,6 +3607,9 @@ mod tests {
         assert_eq!(ome.plates.len(), 1);
         assert_eq!(ome.plates[0].rows, 2);
         assert_eq!(ome.plates[0].columns, 2);
+        // MetamorphReader.java:923-924: NamingConvention.LETTER / NUMBER
+        assert_eq!(ome.plates[0].row_naming_convention.as_deref(), Some("letter"));
+        assert_eq!(ome.plates[0].column_naming_convention.as_deref(), Some("number"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1352,6 +1352,9 @@ fn add_mias_spw_metadata(ome: &mut OmeMetadata, reader: &MiasReader) {
             .as_deref()
             .and_then(mias_java_plate_label)
             .or(template_meta.plate_external_id),
+        // MIASReader.java:869-870
+        column_naming_convention: Some("number".to_string()),
+        row_naming_convention: Some("letter".to_string()),
         rows,
         columns: well_columns,
         wells,

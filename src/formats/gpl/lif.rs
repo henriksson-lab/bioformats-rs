@@ -1031,7 +1031,7 @@ fn is_ordered_non_overlapping_planar_color(
 /// in place; for the planar case the entire first and third sample planes are
 /// exchanged. The callers only invoke this for three-sample RGB groups,
 /// matching Java `openBytes`' `getRGBChannelCount() == 3` gate.
-fn bgr_to_rgb(buf: &mut [u8], interleaved: bool, bpp: usize, c: usize) {
+pub(crate) fn bgr_to_rgb(buf: &mut [u8], interleaved: bool, bpp: usize, c: usize) {
     if c < 3 {
         return;
     }

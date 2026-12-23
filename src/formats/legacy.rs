@@ -12,6 +12,7 @@ use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::common::region::{crop_full_plane, validate_region};
 
@@ -771,70 +772,6 @@ pub(crate) struct PictDecoded {
     pub(crate) pixels: Vec<u8>,
 }
 
-struct PictCursor<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> PictCursor<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
-    }
-
-    fn seek(&mut self, pos: usize) -> Result<()> {
-        if pos > self.data.len() {
-            return Err(BioFormatsError::Format(
-                "PICT: seek past end of file".into(),
-            ));
-        }
-        self.pos = pos;
-        Ok(())
-    }
-
-    fn position(&self) -> usize {
-        self.pos
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.pos)
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        if self.pos >= self.data.len() {
-            return Err(BioFormatsError::Format(
-                "PICT: unexpected end of file".into(),
-            ));
-        }
-        let v = self.data[self.pos];
-        self.pos += 1;
-        Ok(v)
-    }
-
-    fn read_u16(&mut self) -> Result<u16> {
-        let b = self.read_exact(2)?;
-        Ok(u16::from_be_bytes([b[0], b[1]]))
-    }
-
-    fn read_i16(&mut self) -> Result<i16> {
-        Ok(self.read_u16()? as i16)
-    }
-
-    fn read_exact(&mut self, len: usize) -> Result<&'a [u8]> {
-        if self.pos + len > self.data.len() {
-            return Err(BioFormatsError::Format(
-                "PICT: unexpected end of file".into(),
-            ));
-        }
-        let out = &self.data[self.pos..self.pos + len];
-        self.pos += len;
-        Ok(out)
-    }
-
-    fn skip(&mut self, len: usize) -> Result<()> {
-        self.read_exact(len).map(|_| ())
-    }
-}
-
 fn new_pict_meta(
     width: u32,
     height: u32,
@@ -882,14 +819,14 @@ fn new_pict_meta(
 /// first EOI (0xFFD9). Each stream is concatenated and decoded, then exposed as
 /// interleaved 3-channel RGB (`sizeC = 3`, `rgb = true`, `interleaved = true`).
 fn decode_pict_jpeg(
-    c: &mut PictCursor<'_>,
+    c: &mut RandomAccessInputStream,
+    data: &[u8],
     fallback_width: u32,
     fallback_height: u32,
     version_one: bool,
 ) -> Result<PictDecoded> {
-    let data = c.data;
     // jpegOffsets[0] = filePointer + 2 (current position is just past opcode).
-    let first = c.position() + 2;
+    let first = c.get_file_pointer() as usize + 2;
     if first >= data.len() {
         return Err(BioFormatsError::Format(
             "PICT: truncated JPEG payload".into(),
@@ -1008,35 +945,35 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
         ));
     }
 
-    let mut c = PictCursor::new(data);
+    let mut c = RandomAccessInputStream::from_bytes(data.to_vec());
     c.seek(518)?;
-    let mut height = c.read_i16()?.max(0) as u32;
-    let mut width = c.read_i16()?.max(0) as u32;
+    let mut height = c.read_short()?.max(0) as u32;
+    let mut width = c.read_short()?.max(0) as u32;
 
-    let ver_opcode = c.read_u8()?;
-    let ver_number = c.read_u8()?;
+    let ver_opcode = c.read_unsigned_byte()? as u8;
+    let ver_number = c.read_unsigned_byte()? as u8;
     let version_one = if ver_opcode == 0x11 && ver_number == 0x01 {
         true
     } else if ver_opcode == 0x00 && ver_number == 0x11 {
-        let ver_number2 = c.read_u16()?;
+        let ver_number2 = c.read_unsigned_short()? as u16;
         if ver_number2 != 0x02ff {
             return Err(BioFormatsError::Format(format!(
                 "Invalid PICT file: {ver_number2}"
             )));
         }
-        c.skip(6)?;
-        let _pixels_per_inch_x = c.read_exact(4)?;
-        let _pixels_per_inch_y = c.read_exact(4)?;
-        c.skip(4)?;
-        let y = c.read_i16()?;
-        let x = c.read_i16()?;
+        c.skip_bytes((6) as i64);
+        let _pixels_per_inch_x = c.read_int()?;
+        let _pixels_per_inch_y = c.read_int()?;
+        c.skip_bytes((4) as i64);
+        let y = c.read_short()?;
+        let x = c.read_short()?;
         if y > 0 {
             height = y as u32;
         }
         if x > 0 {
             width = x as u32;
         }
-        c.skip(4)?;
+        c.skip_bytes((4) as i64);
         false
     } else {
         return Err(BioFormatsError::Format("Invalid PICT file".into()));
@@ -1045,23 +982,23 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
     let mut decoded = None;
     loop {
         let opcode = if version_one {
-            if c.remaining() == 0 {
+            if c.length() - c.get_file_pointer() <= 0 {
                 break;
             }
-            c.read_u8()? as u16
+            (c.read_unsigned_byte()? as u8) as u16
         } else {
-            if c.position() & 1 != 0 {
-                c.skip(1)?;
+            if c.get_file_pointer() & 1 != 0 {
+                c.skip_bytes((1) as i64);
             }
-            if c.remaining() < 2 {
+            if c.length() - c.get_file_pointer() < 2 {
                 break;
             }
-            c.read_u16()?
+            c.read_unsigned_short()? as u16
         };
 
         match opcode {
             PICT_BITSRECT | PICT_BITSRGN | PICT_PACKBITSRECT | PICT_PACKBITSRGN => {
-                let row_bytes = c.read_u16()?;
+                let row_bytes = c.read_unsigned_short()? as u16;
                 decoded = Some(parse_pict_image(
                     &mut c,
                     opcode,
@@ -1082,27 +1019,27 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
                 )?);
             }
             PICT_CLIP_RGN => {
-                let len = c.read_u16()? as usize;
+                let len = (c.read_unsigned_short()? as u16) as usize;
                 if len < 2 {
                     return Err(BioFormatsError::Format("PICT: invalid clip region".into()));
                 }
-                c.skip(len - 2)?;
+                c.skip_bytes((len - 2) as i64);
             }
             PICT_LONGCOMMENT => {
-                c.skip(2)?;
-                let len = c.read_u16()? as usize;
-                c.skip(len)?;
+                c.skip_bytes((2) as i64);
+                let len = (c.read_unsigned_short()? as u16) as usize;
+                c.skip_bytes((len) as i64);
             }
             PICT_JPEG => {
-                decoded = Some(decode_pict_jpeg(&mut c, width, height, version_one)?);
+                decoded = Some(decode_pict_jpeg(&mut c, data, width, height, version_one)?);
                 break;
             }
             PICT_TYPE_1 | PICT_TYPE_2 => {
-                let len = c.read_u8()? as usize;
-                c.skip(len)?;
+                let len = (c.read_unsigned_byte()? as u8) as usize;
+                c.skip_bytes((len) as i64);
             }
             PICT_END => break,
-            _ if c.remaining() == 0 => break,
+            _ if c.length() - c.get_file_pointer() <= 0 => break,
             _ => {}
         }
     }
@@ -1116,7 +1053,7 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
 }
 
 fn parse_pict_image(
-    c: &mut PictCursor<'_>,
+    c: &mut RandomAccessInputStream,
     opcode: u16,
     row_bytes_raw: u16,
     version_one: bool,
@@ -1143,9 +1080,9 @@ fn parse_pict_image(
         (row_bytes_raw & 0x3fff) as usize
     };
     let (width, height) = read_pict_image_rect(c, opcode, fallback_width, fallback_height)?;
-    let pixel_size = c.read_u16()?;
-    let comp_count = c.read_u16()? as usize;
-    c.skip(14)?;
+    let pixel_size = c.read_unsigned_short()? as u16;
+    let comp_count = (c.read_unsigned_short()? as u16) as usize;
+    c.skip_bytes((14) as i64);
 
     let lookup_table = if opcode == PICT_PIXMAP_9A {
         match pixel_size {
@@ -1161,25 +1098,25 @@ fn parse_pict_image(
         }
         None
     } else {
-        c.skip(4)?;
-        c.skip(2)?;
-        let count = c.read_u16()? as usize + 1;
+        c.skip_bytes((4) as i64);
+        c.skip_bytes((2) as i64);
+        let count = (c.read_unsigned_short()? as u16) as usize + 1;
         let mut red = Vec::with_capacity(count);
         let mut green = Vec::with_capacity(count);
         let mut blue = Vec::with_capacity(count);
         for _ in 0..count {
-            c.skip(2)?;
-            red.push((c.read_u8()? as u16) << 8);
-            c.skip(1)?;
-            green.push((c.read_u8()? as u16) << 8);
-            c.skip(1)?;
-            blue.push((c.read_u8()? as u16) << 8);
-            c.skip(1)?;
+            c.skip_bytes((2) as i64);
+            red.push(((c.read_unsigned_byte()? as u8) as u16) << 8);
+            c.skip_bytes((1) as i64);
+            green.push(((c.read_unsigned_byte()? as u8) as u16) << 8);
+            c.skip_bytes((1) as i64);
+            blue.push(((c.read_unsigned_byte()? as u8) as u16) << 8);
+            c.skip_bytes((1) as i64);
         }
         Some(LookupTable { red, green, blue })
     };
 
-    c.skip(18)?;
+    c.skip_bytes((18) as i64);
     skip_pict_mask_region(c, opcode)?;
 
     let rows = read_pict_rows(
@@ -1202,30 +1139,30 @@ fn parse_pict_image(
     )
 }
 
-fn skip_pict_mask_region(c: &mut PictCursor<'_>, opcode: u16) -> Result<()> {
+fn skip_pict_mask_region(c: &mut RandomAccessInputStream, opcode: u16) -> Result<()> {
     if opcode == PICT_BITSRGN || opcode == PICT_PACKBITSRGN {
-        let len = c.read_u16()? as usize;
+        let len = (c.read_unsigned_short()? as u16) as usize;
         if len < 2 {
             return Err(BioFormatsError::Format("PICT: invalid mask region".into()));
         }
-        c.skip(len - 2)?;
+        c.skip_bytes((len - 2) as i64);
     }
     Ok(())
 }
 
 fn read_pict_image_rect(
-    c: &mut PictCursor<'_>,
+    c: &mut RandomAccessInputStream,
     opcode: u16,
     fallback_width: u32,
     fallback_height: u32,
 ) -> Result<(u32, u32)> {
     if opcode == PICT_PIXMAP_9A {
-        c.skip(6)?;
+        c.skip_bytes((6) as i64);
     }
-    let top = c.read_i16()?;
-    let left = c.read_i16()?;
-    let bottom = c.read_i16()?;
-    let right = c.read_i16()?;
+    let top = c.read_short()?;
+    let left = c.read_short()?;
+    let bottom = c.read_short()?;
+    let right = c.read_short()?;
     let width = if right > left {
         (right - left) as u32
     } else {
@@ -1236,7 +1173,7 @@ fn read_pict_image_rect(
     } else {
         fallback_height
     };
-    c.skip(18)?;
+    c.skip_bytes((18) as i64);
     if width == 0 || height == 0 {
         return Err(BioFormatsError::Format(
             "PICT: missing image dimensions".into(),
@@ -1246,7 +1183,7 @@ fn read_pict_image_rect(
 }
 
 fn read_pict_rows(
-    c: &mut PictCursor<'_>,
+    c: &mut RandomAccessInputStream,
     _opcode: u16,
     row_bytes: usize,
     width: usize,
@@ -1259,11 +1196,15 @@ fn read_pict_rows(
     for _ in 0..height {
         let row = if compressed {
             let raw_len = if row_bytes > 250 {
-                c.read_u16()? as usize
+                (c.read_unsigned_short()? as u16) as usize
             } else {
-                c.read_u8()? as usize
+                (c.read_unsigned_byte()? as u8) as usize
             };
-            let packed = c.read_exact(raw_len)?;
+            // Java: in.read(buf, 0, rawLen) (short at end of file).
+            let mut buf = vec![0u8; raw_len];
+            let n = c.read_bytes(&mut buf)?.max(0) as usize;
+            buf.truncate(n);
+            let packed = &buf[..];
             if pixel_size == 16 {
                 unpack_pict_16_packbits(packed, width)?
             } else {
@@ -1281,7 +1222,10 @@ fn read_pict_rows(
                 out
             }
         } else {
-            c.read_exact(row_bytes)?.to_vec()
+            // Java: in.read(buf, 0, rowBytes) (the tail stays zero at end of file).
+            let mut buf = vec![0u8; row_bytes];
+            c.read_bytes(&mut buf)?;
+            buf
         };
         rows.push(row);
     }

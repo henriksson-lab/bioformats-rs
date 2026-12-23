@@ -42,6 +42,9 @@ pub struct ImarisHdfReader {
     series: Vec<Vec<usize>>,
     current_series: usize,
     current_resolution: usize,
+    /// Java `setFlattenedResolutions` (default true): every resolution of
+    /// every series is exposed as its own series.
+    flattened_resolutions: bool,
     // pixel type for raw reads
     bytes_per_sample: usize,
     // Spatial extents from DataSetInfo/Image: [minX,minY,minZ,maxX,maxY,maxZ].
@@ -104,6 +107,7 @@ impl ImarisHdfReader {
             series: Vec::new(),
             current_series: 0,
             current_resolution: 0,
+            flattened_resolutions: true,
             bytes_per_sample: 1,
             extents: None,
             recording_spacing: [None; 3],
@@ -497,6 +501,97 @@ mod tests {
         }
         assert!(reader.open_bytes(6).is_err());
         assert!(reader.open_bytes_region(0, 4, 0, 4, 1).is_err());
+
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Java flattens pyramid levels into series (one OME Image each), reads
+    /// RecordingEntry*Spacing from any group (LSM-derived files keep them in
+    /// SubblockRecording) and truncates the 0..1 channel colour to bytes.
+    #[test]
+    fn imaris_flattens_levels_reads_subblock_spacing_and_truncates_colour() {
+        let path = tmp_ims_path("flattened_levels");
+        {
+            let mut writable = hdf5_pure_rust::WritableFile::create(&path).unwrap();
+            let mut info = writable.create_group("DataSetInfo").unwrap();
+            {
+                let mut image = info.create_group("Image").unwrap();
+                for (name, v) in [
+                    ("ExtMin0", "0"),
+                    ("ExtMin1", "0"),
+                    ("ExtMin2", "0"),
+                    ("ExtMax0", "8"),
+                    ("ExtMax1", "8"),
+                    ("ExtMax2", "2"),
+                ] {
+                    image.add_fixed_ascii_attr(name, v, v.len()).unwrap();
+                }
+            }
+            {
+                let mut recording = info.create_group("SubblockRecording").unwrap();
+                for (name, v) in [
+                    ("RecordingEntrySampleSpacing", "0.143"),
+                    ("RecordingEntryLineSpacing", "0.143"),
+                    ("RecordingEntryPlaneSpacing", "0.364"),
+                ] {
+                    recording.add_fixed_ascii_attr(name, v, v.len()).unwrap();
+                }
+            }
+            {
+                let mut channel = info.create_group("Channel 0").unwrap();
+                // 0.188 * 255 = 47.94: Java (int) gives 47 (0x2f), not 48.
+                let colour = "0.188 0.875 0.188";
+                channel.add_fixed_ascii_attr("Color", colour, colour.len()).unwrap();
+            }
+            drop(info);
+            let mut data_set = writable.create_group("DataSet").unwrap();
+            for (level, n) in [(0usize, 4usize), (1, 2)] {
+                let mut resolution = data_set
+                    .create_group(&format!("ResolutionLevel {level}"))
+                    .unwrap();
+                let mut timepoint = resolution.create_group("TimePoint 0").unwrap();
+                let mut channel = timepoint.create_group("Channel 0").unwrap();
+                for (name, v) in ["ImageSizeX", "ImageSizeY", "ImageSizeZ"]
+                    .iter()
+                    .zip([n, n, 2])
+                {
+                    let v = v.to_string();
+                    channel.add_fixed_ascii_attr(name, &v, v.len()).unwrap();
+                }
+                channel
+                    .new_dataset_builder("Data")
+                    .shape(&[2, n as u64, n as u64])
+                    .write::<u8>(&vec![level as u8; 2 * n * n])
+                    .unwrap();
+            }
+            drop(data_set);
+            writable.flush().unwrap();
+        }
+
+        let mut reader = ImarisHdfReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.metadata().resolution_count, 1);
+        reader.set_series(1).unwrap();
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 2));
+        assert!(reader.metadata().thumbnail);
+        assert_eq!(reader.open_bytes(0).unwrap(), vec![1; 4]);
+
+        let ome = reader.ome_metadata().unwrap();
+        assert_eq!(ome.images.len(), 2);
+        assert!(ome.images[1]
+            .name
+            .as_deref()
+            .is_some_and(|n| n.ends_with("Resolution Level 2")));
+        assert_eq!(ome.images[0].physical_size_x, Some(0.143));
+        assert_eq!(ome.images[0].physical_size_z, Some(0.364));
+        assert_eq!(ome.images[0].channels[0].color, Some(0x2fdf2fff_u32 as i32));
+
+        let mut unflattened = ImarisHdfReader::new();
+        unflattened.set_flattened_resolutions(false).unwrap();
+        unflattened.set_id(&path).unwrap();
+        assert_eq!(unflattened.series_count(), 1);
+        assert_eq!(unflattened.resolution_count(), 2);
 
         let _ = std::fs::remove_file(path);
     }
@@ -921,11 +1016,31 @@ fn parse_ims(path: &Path) -> Result<ImsParse> {
         (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) => Some([a, b, c, d, e, f]),
         _ => None,
     };
-    let recording_spacing = [
-        ext_val("RecordingEntrySampleSpacing"),
-        ext_val("RecordingEntryLineSpacing"),
-        ext_val("RecordingEntryPlaneSpacing"),
+    // ImarisHDFReader.parseAttributes matches the RecordingEntry*Spacing
+    // attribute names in every group (the last one seen wins); LSM-derived
+    // files keep them in DataSetInfo/SubblockRecording, not DataSetInfo/Image.
+    let mut recording_spacing = [None; 3];
+    let spacing_names = [
+        "RecordingEntrySampleSpacing",
+        "RecordingEntryLineSpacing",
+        "RecordingEntryPlaneSpacing",
     ];
+    let info_path = ims_path(&path_prefix, "DataSetInfo");
+    if let Ok(info) = file.group(&info_path) {
+        let mut members = info.member_names().unwrap_or_default();
+        members.sort();
+        for member in members {
+            let Ok(group) = file.group(&format!("{info_path}/{member}")) else {
+                continue;
+            };
+            for (slot, name) in recording_spacing.iter_mut().zip(spacing_names) {
+                if let Some(v) = read_str_attr(&group, name).and_then(|s| s.trim().parse::<f64>().ok())
+                {
+                    *slot = Some(v);
+                }
+            }
+        }
+    }
     let image_description = read_str_attr(&img_group, "Description");
 
     // The DataSetInfo/Image X/Y/Z attributes are advisory and unreliable — some
@@ -3214,13 +3329,20 @@ impl FormatReader for ImarisHdfReader {
         // Build the Java series grouping, then fix up each level's reported
         // resolution_count to its series' resolution count (Java's per-series
         // core.size(series)) rather than the global ResolutionLevel total.
-        let series = imaris_group_series(&resolutions);
+        let mut series = imaris_group_series(&resolutions);
         for group in &series {
             let count = group.len() as u32;
             for &level in group {
                 if let Some(meta) = resolutions.get_mut(level) {
                     meta.resolution_count = count;
                 }
+            }
+        }
+        if self.flattened_resolutions {
+            // Flattened core order: series 0's resolutions, then series 1's...
+            series = series.into_iter().flatten().map(|level| vec![level]).collect();
+            for meta in &mut resolutions {
+                meta.resolution_count = 1;
             }
         }
         self.resolutions = resolutions;
@@ -3263,6 +3385,15 @@ impl FormatReader for ImarisHdfReader {
 
     fn series_count(&self) -> usize {
         self.series.len()
+    }
+
+    fn has_flattened_resolutions(&self) -> bool {
+        self.flattened_resolutions
+    }
+
+    fn set_flattened_resolutions(&mut self, flattened: bool) -> Result<()> {
+        self.flattened_resolutions = flattened;
+        Ok(())
     }
 
     fn set_series(&mut self, s: usize) -> Result<()> {
@@ -3456,14 +3587,21 @@ impl FormatReader for ImarisHdfReader {
     }
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
-        let level = self.current_imaris_level()?;
-        let meta = self.resolutions.get(level)?;
-        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
+        let first_meta = self.resolutions.get(*self.series.first()?.first()?)?;
+        let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(first_meta);
+        ome.images.clear();
         if let Some(instrument) = imaris_ome_instrument(&self.instrument) {
             ome.instruments.push(instrument);
         }
-        {
-            let img = ome.images.get_mut(0)?;
+        // MetadataTools.populatePixels and initFile's `for (s < getSeriesCount())`
+        // loops: one Image per (public) series, from that series' core metadata.
+        for (series_index, group) in self.series.iter().enumerate() {
+            let meta = self.resolutions.get(*group.first()?)?;
+            let mut image = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta)
+                .images
+                .into_iter()
+                .next()?;
+            let img = &mut image;
 
             // Image name = "<basename> Resolution Level <level+1>" (Java
             // ImarisHDFReader sets the name per series/resolution-level).
@@ -3474,10 +3612,7 @@ impl FormatReader for ImarisHdfReader {
                     .unwrap_or_default();
                 // Java sets store.setImageName(name + " Resolution Level " +
                 // (s + 1), s) per series s (initFile ~361-363).
-                img.name = Some(format!(
-                    "{base} Resolution Level {}",
-                    self.current_series + 1
-                ));
+                img.name = Some(format!("{base} Resolution Level {}", series_index + 1));
             }
             img.description = self.image_description.clone();
 
@@ -3517,8 +3652,12 @@ impl FormatReader for ImarisHdfReader {
                 if let Some(Some(name)) = self.channel_names.get(ci) {
                     ch.name = Some(name.clone());
                 }
-                if let Some(Some(color)) = self.channel_colors.get(ci) {
-                    ch.color = Some(*color);
+                // ImarisHDFReader.initFile: new Color((int) (color[0] * 255),
+                // (int) (color[1] * 255), (int) (color[2] * 255), 255) from the
+                // raw `Color` doubles -- truncated, not rounded.
+                if let Some(Some(color)) = self.channel_colors_normalized.get(ci) {
+                    let [r, g, b] = color.map(|v| (v * 255.0) as i32);
+                    ch.color = Some((r << 24) | (g << 16) | (b << 8) | 255);
                 }
             }
             if !ome.instruments.is_empty() {
@@ -3527,8 +3666,9 @@ impl FormatReader for ImarisHdfReader {
                     img.objective_ref = Some(0);
                 }
             }
+            ome.images.push(image);
         }
-        ome.rois.extend(imaris_ome_rois_from_metadata(meta));
+        ome.rois.extend(imaris_ome_rois_from_metadata(first_meta));
 
         Some(ome)
     }

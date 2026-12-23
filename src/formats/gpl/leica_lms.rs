@@ -364,6 +364,14 @@ pub enum ImageFormat {
     Unknown,
 }
 
+/// Mirror of the abstract LMSImageXmlDocument.
+pub trait LmsImageXmlDocument {
+    /// Returns the image node of the xml document which contains image metadata.
+    fn get_image_node(&self) -> Option<&XmlNode>;
+    /// Returns the name of the image (from the XML or e.g. the file name).
+    fn get_image_name(&self) -> Option<String>;
+}
+
 // ---------------------------------------------------------------------------
 // XlifDocument (LMSImageXmlDocument)
 // ---------------------------------------------------------------------------
@@ -394,29 +402,6 @@ impl XlifDocument {
         xlif.init_image_paths();
         xlif.image_format = xlif.check_image_format();
         Some(xlif)
-    }
-
-    /// Mirror of XlifDocument.getImageNode: Element -> Data -> Image traversal.
-    pub fn get_image_node(&self) -> Option<&XmlNode> {
-        for child in &self.doc.children {
-            if child.name == "Element" {
-                for element_child in &child.children {
-                    if element_child.name == "Data" {
-                        for data_child in &element_child.children {
-                            if data_child.name == "Image" {
-                                return Some(data_child);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    /// Mirror of XlifDocument.getImageName / getName.
-    pub fn get_image_name(&self) -> Option<String> {
-        first_descendant(&self.doc, "Element").and_then(|e| e.get_attr("Name"))
     }
 
     /// Mirror of XlifDocument.getTileCount: NumberOfElements of DimID==10.
@@ -483,6 +468,79 @@ impl XlifDocument {
             let corrected = file_exists(&path).unwrap_or(path);
             self.image_paths.push(corrected);
         }
+    }
+}
+
+impl LmsImageXmlDocument for XlifDocument {
+    /// Mirror of XlifDocument.getImageNode: Element -> Data -> Image traversal.
+    fn get_image_node(&self) -> Option<&XmlNode> {
+        for child in &self.doc.children {
+            if child.name == "Element" {
+                for element_child in &child.children {
+                    if element_child.name == "Data" {
+                        for data_child in &element_child.children {
+                            if data_child.name == "Image" {
+                                return Some(data_child);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Mirror of XlifDocument.getImageName / getName.
+    fn get_image_name(&self) -> Option<String> {
+        first_descendant(&self.doc, "Element").and_then(|e| e.get_attr("Name"))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// LofXmlDocument
+// ---------------------------------------------------------------------------
+
+/// Mirror of LofXmlDocument: the Leica XML document extracted from a LOF file.
+pub struct LofXmlDocument {
+    pub doc: XmlNode,
+    name: String,
+}
+
+impl LofXmlDocument {
+    /// Mirror of `LofXmlDocument(String xml, String name)`.
+    pub fn new(xml: &str, name: &str) -> Option<LofXmlDocument> {
+        Some(LofXmlDocument {
+            doc: parse_dom(xml)?,
+            name: name.to_string(),
+        })
+    }
+}
+
+impl LmsImageXmlDocument for LofXmlDocument {
+    /// Mirror of LofXmlDocument.getImageNode.
+    fn get_image_node(&self) -> Option<&XmlNode> {
+        let child = get_child_with_name(&self.doc, "Image");
+        if child.is_some() {
+            return child;
+        }
+        if let Some(child) = get_child_with_name(&self.doc, "Element") {
+            let element_child = get_child_with_name(child, "Image");
+            if element_child.is_some() {
+                return element_child;
+            }
+            if let Some(element_child) = get_child_with_name(child, "Data") {
+                let data_child = get_child_with_name(element_child, "Image");
+                if data_child.is_some() {
+                    return data_child;
+                }
+            }
+        }
+        None
+    }
+
+    /// Mirror of LofXmlDocument.getImageName.
+    fn get_image_name(&self) -> Option<String> {
+        Some(self.name.clone())
     }
 }
 
@@ -2449,22 +2507,23 @@ fn pack_color(r: i32, g: i32, b: i32, a: i32) -> i32 {
 // Public entry point used by XlefReader
 // ---------------------------------------------------------------------------
 
-/// Build an `ImageMetadata` from an XLIF image node by faithfully running the
-/// LMS dimension/channel extraction. Mirrors the per-image portion of
-/// LMSFileReader.translateMetadata / LMSMetadataExtractor.translateImage that
-/// populates CoreMetadata and the channel/physical-size buffer.
-pub fn image_metadata_from_xlif(xlif: &XlifDocument) -> Result<ImageMetadata> {
+/// Mirror of LMSFileReader.translateMetadata(LMSImageXmlDocument doc) for one
+/// image document: runs the LMS dimension/channel extraction and returns the
+/// CoreMetadata (as `ImageMetadata`) together with the reader's `metaTemp`
+/// buffer. `image_format` stands in for Java's `r.getImageFormat()` (XLIF
+/// delegates report the referenced file format, LOFReader reports LOF).
+pub fn translate_metadata(
+    xlif: &dyn LmsImageXmlDocument,
+    image_format: ImageFormat,
+) -> Result<(ImageMetadata, ImageBuffer)> {
     let image_node = xlif.get_image_node().ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "Leica XLIF {} has no Image node",
-            xlif.filepath.display()
-        ))
+        BioFormatsError::UnsupportedFormat("Leica LMS XML document has no Image node".into())
     })?;
 
-    let is_tif_or_jpeg = matches!(xlif.image_format, ImageFormat::Tif | ImageFormat::Jpeg);
+    let is_tif_or_jpeg = matches!(image_format, ImageFormat::Tif | ImageFormat::Jpeg);
 
     let mut extractor = LmsMetadataExtractor::new();
-    extractor.image_format = xlif.image_format;
+    extractor.image_format = image_format;
     extractor.translate_channel_descriptions(image_node);
     // Java reads old-physical-size from metadata options; default is false.
     let core = extractor.translate_dimension_descriptions(image_node, false, is_tif_or_jpeg)?;
@@ -2566,7 +2625,7 @@ pub fn image_metadata_from_xlif(xlif: &XlifDocument) -> Result<ImageMetadata> {
         &mut meta,
     );
 
-    Ok(meta)
+    Ok((meta, extractor.buffer))
 }
 
 // Adapters for Java MetadataTools.getCorrection/getImmersion, whose enum

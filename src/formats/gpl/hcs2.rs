@@ -4798,56 +4798,6 @@ fn probe_tiff(path: &Path) -> Option<(u32, u32, PixelType, u16, bool)> {
     }
 }
 
-/// Adapter for Java `new ome.xml.model.primitives.Timestamp(String)` (Joda
-/// `ISODateTimeFormat.dateTimeParser`, printed in UTC with milliseconds only
-/// when non-zero). Joda keeps millisecond precision, so longer fractions
-/// (Harmony writes 7 digits) are truncated before parsing. Java throws on an
-/// unparseable value; `None` here.
-pub(crate) fn java_timestamp(value: &str) -> Option<String> {
-    let ms = java_timestamp_millis(value)?;
-    let format = if ms % 1000 != 0 {
-        date_tools::ISO8601_FORMAT_MS
-    } else {
-        date_tools::ISO8601_FORMAT
-    };
-    Some(date_tools::convert_date(ms, date_tools::UNIX, format))
-}
-
-/// Java `new Timestamp(value).asInstant().getMillis()`; see `java_timestamp`.
-fn java_timestamp_millis(value: &str) -> Option<i64> {
-    let value = value.trim();
-    let mut normalized = String::with_capacity(value.len());
-    let mut chars = value.char_indices().peekable();
-    while let Some((i, ch)) = chars.next() {
-        normalized.push(ch);
-        if ch == '.' && i > 10 {
-            let mut digits = 0;
-            while let Some(&(_, d)) = chars.peek() {
-                if !d.is_ascii_digit() {
-                    break;
-                }
-                if digits < 3 {
-                    normalized.push(d);
-                }
-                digits += 1;
-                chars.next();
-            }
-            for _ in digits..3 {
-                normalized.push('0');
-            }
-        }
-    }
-    [
-        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
-        "yyyy-MM-dd'T'HH:mm:ssZ",
-        "yyyy-MM-dd'T'HH:mm:ss.SSS",
-        "yyyy-MM-dd'T'HH:mm:ss",
-    ]
-    .iter()
-    .map(|format| date_tools::get_time(&normalized, format, None))
-    .find(|&ms| ms != -1)
-}
-
 /// Java `MetadataTools.getAcquisitionMode` / `getContrastMethod`: the OME
 /// enumeration value when `value` names one, otherwise `Other` (the enum
 /// handler's fallback).
@@ -6118,7 +6068,7 @@ mod operetta {
             plate_acq.maximum_field_count = Some(fields.len() as u32);
         }
         if let Some(start_time) = &plate_info.measurement_time {
-            plate_acq.start_time = super::java_timestamp(start_time);
+            plate_acq.start_time = crate::common::date_tools::java_timestamp(start_time);
         }
 
         let mut well = 0usize;
@@ -6153,7 +6103,8 @@ mod operetta {
                     {
                         if let Some(abs) = &p0.absolute_time {
                             if let Some(image) = store.images.get_mut(image_index) {
-                                image.acquisition_date = super::java_timestamp(abs);
+                                image.acquisition_date =
+                                    crate::common::date_tools::java_timestamp(abs);
                             }
                             // Length(meters, METRE); the OME well-sample
                             // position here is recorded in metres.
@@ -7319,11 +7270,13 @@ mod columbus {
             ..Default::default()
         };
         let image_prefix = format!("{} Well ", plate_name.as_deref().unwrap_or("null"));
-        let date = acquisition_date.as_deref().and_then(super::java_timestamp);
+        let date = acquisition_date
+            .as_deref()
+            .and_then(crate::common::date_tools::java_timestamp);
         // long timestampSeconds = date.asInstant().getMillis() / 1000;
         let timestamp_seconds = acquisition_date
             .as_deref()
-            .and_then(super::java_timestamp_millis)
+            .and_then(crate::common::date_tools::java_timestamp_millis)
             .map(|ms| ms / 1000)
             .unwrap_or(0);
         let lookup = |row: i32, col: i32, field: i32, t: u32, c: u32, z: u32| {
@@ -7828,7 +7781,7 @@ mod columbus {
                 // the raw text is kept for metadata projection.
                 if !value.is_empty() {
                     p.abs_time = Some(value.to_string());
-                    if let Some(ms) = super::java_timestamp_millis(value) {
+                    if let Some(ms) = crate::common::date_tools::java_timestamp_millis(value) {
                         p.abs_delta_t = Some(ms as f64 / 1000.0);
                     }
                 }
@@ -9183,7 +9136,9 @@ mod bd {
                             &crate::tiff::DATE_FORMATS,
                             Some("."),
                         ) {
-                            if let Some(ms) = super::java_timestamp_millis(&stamp) {
+                            if let Some(ms) =
+                                crate::common::date_tools::java_timestamp_millis(&stamp)
+                            {
                                 return ms;
                             }
                         }
@@ -9722,8 +9677,12 @@ mod cellvoyager {
                 .map(|n| n as u32);
             let begin_time = root.child_text(&["BeginTime"]);
             let end_time = root.child_text(&["EndTime"]);
-            plate_acq.start_time = begin_time.as_deref().and_then(super::java_timestamp);
-            plate_acq.end_time = end_time.as_deref().and_then(super::java_timestamp);
+            plate_acq.start_time = begin_time
+                .as_deref()
+                .and_then(crate::common::date_tools::java_timestamp);
+            plate_acq.end_time = end_time
+                .as_deref()
+                .and_then(crate::common::date_tools::java_timestamp);
             plate.name = begin_time;
         }
 

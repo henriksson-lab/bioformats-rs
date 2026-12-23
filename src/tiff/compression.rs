@@ -34,6 +34,9 @@ pub(crate) fn decompress_jpeg_color(data: &[u8], color: JpegColor) -> Result<Vec
             // Java TiffParser's codecOptions.ycbcr converts the components
             // that ImageIO's marker rules leave untouched.
             let payload = crate::common::codec::jpeg_payload(data);
+            if let Some(out) = decompress_jpeg_libjpeg(payload, true) {
+                return Ok(out);
+            }
             let mut decoder = jpeg_decoder::Decoder::new(payload);
             if decoder.read_info().is_ok()
                 && decoder
@@ -43,7 +46,7 @@ pub(crate) fn decompress_jpeg_color(data: &[u8], color: JpegColor) -> Result<Vec
                             && info.coding_process != jpeg_decoder::CodingProcess::Lossless
                     })
             {
-                if let Some(out) = try_decompress_jpeg_zune(payload) {
+                if let Some(out) = try_decompress_jpeg_zune(payload, true) {
                     return Ok(out);
                 }
                 decoder.set_color_transform(jpeg_decoder::ColorTransform::YCbCr);

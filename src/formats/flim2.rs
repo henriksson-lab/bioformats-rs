@@ -9464,7 +9464,9 @@ impl XlefReader {
             return;
         };
         for xlif in project.get_xlifs() {
-            let Ok(meta) = crate::formats::gpl::leica_lms::image_metadata_from_xlif(xlif) else {
+            let Ok((meta, _)) =
+                crate::formats::gpl::leica_lms::translate_metadata(xlif, xlif.image_format)
+            else {
                 continue;
             };
             // An xlif may reference one image (TIF/LOF) or several frames; apply
@@ -12218,7 +12220,9 @@ fn xlef_lms_emission_filter_ref_count(meta: &ImageMetadata) -> usize {
 }
 
 #[cfg(feature = "gpl")]
-fn xlef_lms_ome_metadata(meta: &ImageMetadata) -> crate::common::ome_metadata::OmeMetadata {
+pub(crate) fn xlef_lms_ome_metadata(
+    meta: &ImageMetadata,
+) -> crate::common::ome_metadata::OmeMetadata {
     let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
     if let Some(image) = ome.images.get_mut(0) {
         image.name = xlef_lms_metadata_string(meta, "xlef.lms.image.name")
@@ -12992,6 +12996,10 @@ struct OirNative {
     /// Per-channel Java `Channel.pinhole` (µm) and DetectorSettings ID.
     channel_pinholes: Vec<Option<f64>>,
     channel_detector_refs: Vec<Option<String>>,
+    /// Per-channel Java `Channel.laserIndex` as a LightSourceSettings ID.
+    channel_light_source_refs: Vec<Option<String>>,
+    /// Per-channel Java `Channel.color` (OME RGBA int), from `parseLUT`.
+    channel_colors: Vec<Option<i32>>,
     timing: OirTiming,
 }
 
@@ -12999,7 +13007,9 @@ struct OirNative {
 #[cfg(feature = "gpl")]
 struct OirLaser {
     id: Option<String>,
+    data_id: Option<String>,
     name: Option<String>,
+    wavelength: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -13070,6 +13080,7 @@ fn oir_scan_file(
     is_current: bool,
     pixel_blocks: &mut Vec<(String, OirPixelBlock)>,
     xml_blocks: &mut Vec<String>,
+    luts: &mut Vec<(String, String)>,
     blocks_per_plane: &mut i32,
 ) {
     s.order(true);
@@ -13103,11 +13114,11 @@ fn oir_scan_file(
         s.skip_bytes(4);
     }
 
-    oir_read_xml_block(s, is_current, xml_blocks);
+    oir_read_xml_block(s, is_current, xml_blocks, luts);
 
     while oir_skip_pixel_block(file, s, true, pixel_blocks, blocks_per_plane) {}
 
-    oir_read_xml_block(s, is_current, xml_blocks);
+    oir_read_xml_block(s, is_current, xml_blocks, luts);
 
     while (s.get_file_pointer() as usize) + 16 < (s.length() as usize) {
         // findNextXMLBlock: s.findString("<?xml") in ASCII. The match is
@@ -13142,8 +13153,8 @@ fn oir_scan_file(
         }
         let xml = xml.trim().to_string();
         let expect_pixel_block = xml.trim_end().ends_with(":frameProperties>");
-        if is_current {
-            xml_blocks.push(xml);
+        if is_current || xml.contains("lut:LUT") {
+            oir_parse_xml(s, xml, fp as i64, xml_blocks, luts);
         }
         if expect_pixel_block {
             while oir_skip_pixel_block(file, s, true, pixel_blocks, blocks_per_plane) {}
@@ -13232,6 +13243,7 @@ fn oir_read_xml_block(
     s: &mut RandomAccessInputStream,
     is_current: bool,
     xml_blocks: &mut Vec<String>,
+    luts: &mut Vec<(String, String)>,
 ) {
     let offset = s.get_file_pointer() as usize;
     if offset + 8 >= (s.length() as usize) {
@@ -13270,15 +13282,57 @@ fn oir_read_xml_block(
         if xml_length <= 32 || (s.get_file_pointer() as usize) + xml_length as usize > end + 8 {
             break;
         }
+        let fp = s.get_file_pointer();
         let xml = s.read_string(xml_length).unwrap_or_default();
         let xml = xml.trim().to_string();
         if !xml.starts_with("<?xml") {
             break;
         }
         if is_current || xml.contains("lut:LUT") {
-            xml_blocks.push(xml);
+            oir_parse_xml(s, xml, fp, xml_blocks, luts);
         }
     }
+}
+
+/// Port of `OIRReader.parseXML`. A `lut:LUT` root reads its channel UID from
+/// `startFilePointer - 44` (int length + string) and is kept for `parseLUT`;
+/// every other document is kept for the image/frame property parsers.
+#[cfg(feature = "gpl")]
+fn oir_parse_xml(
+    s: &mut RandomAccessInputStream,
+    xml: String,
+    start_file_pointer: i64,
+    xml_blocks: &mut Vec<String>,
+    luts: &mut Vec<(String, String)>,
+) {
+    use quick_xml::events::Event;
+    // root = XMLTools.parseDOM(xml).getDocumentElement(); name = root.getNodeName()
+    let mut reader = quick_xml::Reader::from_str(&xml);
+    let name = loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                break Some(String::from_utf8_lossy(e.name().as_ref()).into_owned());
+            }
+            Ok(Event::Eof) | Err(_) => break None,
+            _ => {}
+        }
+    };
+    if name.as_deref() == Some("lut:LUT") {
+        let fp = s.get_file_pointer();
+        let uid = if s.seek(start_file_pointer - 44).is_ok() {
+            s.read_int()
+                .ok()
+                .and_then(|uid_length| s.read_string(uid_length as i64).ok())
+        } else {
+            None
+        };
+        let _ = s.seek(fp);
+        if let Some(uid) = uid {
+            luts.push((uid, xml));
+        }
+        return;
+    }
+    xml_blocks.push(xml);
 }
 
 /// Extract the trimmed text content of the first element whose (possibly
@@ -13419,6 +13473,7 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
 
     let mut pixel_blocks: Vec<(String, OirPixelBlock)> = Vec::new();
     let mut xml_blocks: Vec<String> = Vec::new();
+    let mut luts: Vec<(String, String)> = Vec::new();
     let mut blocks_per_plane: i32 = 0;
     let mut channel_ids: Vec<String> = Vec::new();
 
@@ -13435,11 +13490,12 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
             i == 0,
             &mut pixel_blocks,
             &mut xml_blocks,
+            &mut luts,
             &mut blocks_per_plane,
         );
     }
 
-    let (instrument, objective_settings_refractive_index, detector_channel_ids) =
+    let (instrument, objective_settings_refractive_index, detector_channel_ids, laser_data_ids) =
         oir_instrument_from_xml(&xml_blocks);
 
     // Parse XML metadata for dimensions and channels.
@@ -13500,7 +13556,70 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
             );
         }
     }
-    meta.is_indexed = xml_blocks.iter().any(|xml| xml.contains("<lut:LUT"));
+    // initFile -> parseImageProperties -> parseChannel(channel, appendChannels):
+    // link each channel to the laser whose dataId matches its laserDataId.
+    let append_channels = channel_ids.is_empty();
+    let mut channel_light_source_refs: Vec<Option<String>> = vec![None; channel_ids.len()];
+    for xml in &xml_blocks {
+        for (id, laser_ids) in oir_channel_linkages(xml) {
+            // do not link the laser to the channel if multiple linkages are
+            // present (e.g. lambda)
+            if laser_ids.len() > 1 && !append_channels {
+                continue;
+            }
+            let Some(laser_id) = laser_ids.first() else {
+                continue;
+            };
+            for (c, channel_id) in channel_ids.iter().enumerate() {
+                if channel_id == &id {
+                    if let Some(l) = laser_data_ids
+                        .iter()
+                        .position(|data_id| data_id.as_deref() == Some(laser_id.as_str()))
+                    {
+                        channel_light_source_refs[c] =
+                            Some(crate::common::ome_metadata::create_lsid("LightSource", &[0, l]));
+                    }
+                }
+            }
+        }
+    }
+
+    // OIRReader.parseLUT, then `m.indexed` = any channel has a LUT.
+    let mut channel_has_lut = vec![false; channel_ids.len()];
+    let mut channel_colors: Vec<Option<i32>> = vec![None; channel_ids.len()];
+    'luts: for (uid, xml) in &luts {
+        let is_linear = oir_xml_text_fragment(xml, "lut:linear")
+            .is_some_and(|linear| linear.eq_ignore_ascii_case("true"));
+        let Some(lut_content) = oir_xml_text_fragment(xml, "lut:data") else {
+            continue;
+        };
+        for i in 0..channel_ids.len() {
+            if !channel_has_lut[i] && &channel_ids[i] == uid {
+                let entries = lut_content.len() / 8;
+                if !((meta.pixel_type == PixelType::Uint8 && entries == 256)
+                    || (meta.pixel_type == PixelType::Uint16 && entries == 65536))
+                {
+                    // LOGGER.warn("Skipping LUTs for pixel type ...")
+                    continue 'luts;
+                }
+                channel_has_lut[i] = true;
+                let q = lut_content.len() - 8;
+                if is_linear && lut_content.len() % 8 == 0 && lut_content.is_char_boundary(q) {
+                    let component =
+                        |at: usize| lut_content.get(q + at..q + at + 2).and_then(|hex| {
+                            i32::from_str_radix(hex, 16).ok()
+                        });
+                    if let (Some(r), Some(g), Some(b)) = (component(0), component(2), component(4))
+                    {
+                        // channels.get(i).color = new Color(r, g, b, 255)
+                        channel_colors[i] = Some((r << 24) | (g << 16) | (b << 8) | 255);
+                    }
+                }
+                break;
+            }
+        }
+    }
+    meta.is_indexed = channel_has_lut.iter().any(|&has_lut| has_lut);
     if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
         meta.series_metadata.insert(
             "image_name".to_string(),
@@ -13612,6 +13731,8 @@ fn parse_oir_native(path: &Path) -> Result<OirNative> {
         objective_settings_refractive_index,
         channel_pinholes,
         channel_detector_refs,
+        channel_light_source_refs,
+        channel_colors,
         timing,
     })
 }
@@ -13672,6 +13793,7 @@ fn oir_instrument_from_xml(
 ) -> (
     crate::common::ome_metadata::OmeInstrument,
     Option<f64>,
+    Vec<Option<String>>,
     Vec<Option<String>>,
 ) {
     let mut objective_settings_refractive_index = None;
@@ -13743,6 +13865,8 @@ fn oir_instrument_from_xml(
                 ..Default::default()
             });
     }
+    // lasers.get(l).dataId, for the parseChannel laser linkage.
+    let laser_data_ids: Vec<Option<String>> = lasers.iter().map(|l| l.data_id.clone()).collect();
     for (i, laser) in lasers.into_iter().enumerate() {
         instrument
             .light_sources
@@ -13753,10 +13877,17 @@ fn oir_instrument_from_xml(
                 )),
                 model: laser.id.or(laser.name),
                 light_source_type: Some("Laser".to_string()),
+                // store.setLaserWavelength(FormatTools.getWavelength(l.wavelength, null))
+                wavelength: laser.wavelength,
                 ..Default::default()
             });
     }
-    (instrument, objective_settings_refractive_index, detector_channel_ids)
+    (
+        instrument,
+        objective_settings_refractive_index,
+        detector_channel_ids,
+        laser_data_ids,
+    )
 }
 
 #[cfg(feature = "gpl")]
@@ -13774,6 +13905,14 @@ fn oir_collect_instrument_xml(
     let mut current_objective: Option<OirObjective> = None;
     let mut active_text_for: Option<&'static str> = None;
     let mut active_text = String::new();
+    // parseImageProperties: imagingParam lsmparam:mainLaser laserDataId values,
+    // and acquisition lsmimage:imagingMainLaser (id, enable, wavelength).
+    // Java handles all mainLasers before any imagingMainLaser, so both are
+    // applied after the document has been read.
+    let mut imaging_param_depth = 0i32;
+    let mut main_laser_ids: Vec<String> = Vec::new();
+    let mut current_imaging_main_laser: Option<(String, String, Option<String>)> = None;
+    let mut imaging_main_lasers: Vec<(String, String, Option<String>)> = Vec::new();
 
     loop {
         match reader.read_event() {
@@ -13844,6 +13983,34 @@ fn oir_collect_instrument_xml(
                         active_text_for = Some("objective_ri");
                         active_text.clear();
                     }
+                    b"commonimage:imagingParam" | b"lsmimage:imagingParam" => {
+                        imaging_param_depth += 1;
+                        active_text_for = None;
+                        active_text.clear();
+                    }
+                    b"lsmparam:mainLaser" if imaging_param_depth > 0 => {
+                        main_laser_ids
+                            .push(oir_xml_attr_value(&e, b"laserDataId").unwrap_or_default());
+                        active_text_for = None;
+                        active_text.clear();
+                    }
+                    b"lsmimage:imagingMainLaser" => {
+                        current_imaging_main_laser = Some((
+                            oir_xml_attr_value(&e, b"id").unwrap_or_default(),
+                            oir_xml_attr_value(&e, b"enable").unwrap_or_default(),
+                            None,
+                        ));
+                        active_text_for = None;
+                        active_text.clear();
+                    }
+                    b"commonimage:wavelength"
+                        if current_imaging_main_laser
+                            .as_ref()
+                            .is_some_and(|(_, _, wavelength)| wavelength.is_none()) =>
+                    {
+                        active_text_for = Some("imaging_main_laser_wavelength");
+                        active_text.clear();
+                    }
                     _ => {
                         active_text_for = None;
                         active_text.clear();
@@ -13851,6 +14018,9 @@ fn oir_collect_instrument_xml(
                 }
             }
             Ok(Event::Empty(e)) => {
+                if e.name().as_ref() == b"lsmparam:mainLaser" && imaging_param_depth > 0 {
+                    main_laser_ids.push(oir_xml_attr_value(&e, b"laserDataId").unwrap_or_default());
+                }
                 if e.name().as_ref() == b"lsmparam:pmt" {
                     oir_push_unique_detector(
                         detectors,
@@ -13941,6 +14111,11 @@ fn oir_collect_instrument_xml(
                             objective.immersion = (!text.is_empty()).then(|| text.to_string());
                         }
                     }
+                    (b"commonimage:wavelength", Some("imaging_main_laser_wavelength")) => {
+                        if let Some((_, _, wavelength)) = current_imaging_main_laser.as_mut() {
+                            *wavelength = Some(text.to_string());
+                        }
+                    }
                     _ => {}
                 }
 
@@ -13960,6 +14135,14 @@ fn oir_collect_instrument_xml(
                             oir_push_unique_objective(objectives, objective);
                         }
                     }
+                    b"commonimage:imagingParam" | b"lsmimage:imagingParam" => {
+                        imaging_param_depth -= 1;
+                    }
+                    b"lsmimage:imagingMainLaser" => {
+                        if let Some(main_laser) = current_imaging_main_laser.take() {
+                            imaging_main_lasers.push(main_laser);
+                        }
+                    }
                     _ => {
                         if active_text_for.is_some() {
                             active_text_for = None;
@@ -13973,6 +14156,144 @@ fn oir_collect_instrument_xml(
             _ => {}
         }
     }
+
+    for id in main_laser_ids {
+        // currentLaser = first laser whose id prefixes laserDataId
+        let Some(current_laser) = lasers
+            .iter_mut()
+            .find(|laser| laser.id.as_deref().is_some_and(|laser_id| id.starts_with(laser_id)))
+        else {
+            continue;
+        };
+        current_laser.data_id = Some(id);
+    }
+    for (id, enable, wavelength) in imaging_main_lasers {
+        if enable == "true" {
+            if let Some(wavelength) = wavelength {
+                for laser in lasers.iter_mut() {
+                    if laser.data_id.as_deref() == Some(id.as_str()) {
+                        // l.wavelength = DataTools.parseDouble(wavelength.getTextContent())
+                        laser.wavelength = wavelength.trim().parse::<f64>().ok();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Port of the `parseImageProperties` channel-linkage scan feeding
+/// `OIRReader.parseChannel`: every acquisition `commonphase:channel` (or, when
+/// there is none, `lsmimage:channel`) that is enabled and whose `xsi:type`
+/// ends with `NormalChannel`, with its `lsmimage:laserDataId` texts.
+#[cfg(feature = "gpl")]
+fn oir_channel_linkages(xml: &str) -> Vec<(String, Vec<String>)> {
+    use quick_xml::events::Event;
+
+    // (element name, id, enable, xsi:type, laserDataIds)
+    type Linkage = (Vec<u8>, String, Option<String>, String, Vec<String>);
+    let mut reader = quick_xml::Reader::from_str(xml);
+    let mut depth = 0i32;
+    let mut acquisition_depth: Option<i32> = None;
+    let mut open: Vec<(i32, Linkage)> = Vec::new();
+    let mut found: Vec<Linkage> = Vec::new();
+    let mut laser_text: Option<String> = None;
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) => {
+                depth += 1;
+                let name = e.name().as_ref().to_vec();
+                if depth == 2
+                    && acquisition_depth.is_none()
+                    && (name == b"commonimage:acquisition" || name == b"lsmimage:acquisition")
+                {
+                    acquisition_depth = Some(depth);
+                } else if acquisition_depth.is_some()
+                    && (name == b"commonphase:channel" || name == b"lsmimage:channel")
+                {
+                    open.push((
+                        depth,
+                        (
+                            name,
+                            oir_xml_attr_value(&e, b"id").unwrap_or_default(),
+                            oir_xml_attr_value(&e, b"enable"),
+                            oir_xml_attr_value(&e, b"xsi:type").unwrap_or_default(),
+                            Vec::new(),
+                        ),
+                    ));
+                } else if name == b"lsmimage:laserDataId" && !open.is_empty() {
+                    laser_text = Some(String::new());
+                }
+            }
+            Ok(Event::Empty(e)) => {
+                let name = e.name().as_ref().to_vec();
+                if acquisition_depth.is_some()
+                    && (name == b"commonphase:channel" || name == b"lsmimage:channel")
+                {
+                    found.push((
+                        name,
+                        oir_xml_attr_value(&e, b"id").unwrap_or_default(),
+                        oir_xml_attr_value(&e, b"enable"),
+                        oir_xml_attr_value(&e, b"xsi:type").unwrap_or_default(),
+                        Vec::new(),
+                    ));
+                } else if name == b"lsmimage:laserDataId" {
+                    for (_, linkage) in open.iter_mut() {
+                        linkage.4.push(String::new());
+                    }
+                }
+            }
+            Ok(Event::Text(t)) => {
+                if let (Some(text), Some(s)) =
+                    (laser_text.as_mut(), crate::common::xml::decode_xml_text(&t))
+                {
+                    text.push_str(&s);
+                }
+            }
+            Ok(Event::GeneralRef(r)) => {
+                if let (Some(text), Some(s)) =
+                    (laser_text.as_mut(), crate::common::xml::decode_xml_ref(&r))
+                {
+                    text.push_str(&s);
+                }
+            }
+            Ok(Event::End(e)) => {
+                if e.name().as_ref() == b"lsmimage:laserDataId" {
+                    if let Some(text) = laser_text.take() {
+                        // getElementsByTagName collects every descendant.
+                        for (_, linkage) in open.iter_mut() {
+                            linkage.4.push(text.clone());
+                        }
+                    }
+                }
+                if open.last().is_some_and(|(d, _)| *d == depth) {
+                    if let Some((_, linkage)) = open.pop() {
+                        found.push(linkage);
+                    }
+                }
+                if acquisition_depth == Some(depth) {
+                    acquisition_depth = None;
+                }
+                depth -= 1;
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    // acquisition.getElementsByTagName("commonphase:channel"), falling back to
+    // "lsmimage:channel" when there are none (document order of start tags).
+    let has_common = found.iter().any(|l| l.0 == b"commonphase:channel");
+    let wanted: &[u8] = if has_common {
+        b"commonphase:channel"
+    } else {
+        b"lsmimage:channel"
+    };
+    found
+        .into_iter()
+        .filter(|l| l.0 == wanted)
+        .filter(|l| l.2.as_deref().is_none_or(|enable| enable == "true"))
+        .filter(|l| l.3.ends_with("NormalChannel"))
+        .map(|(_, id, _, _, laser_ids)| (id, laser_ids))
+        .collect()
 }
 
 /// Apply parsed OIR XML blocks to metadata (dimensions, pixel type, channels).
@@ -14043,7 +14364,7 @@ fn oir_apply_xml(
             if let Some(date) = oir_xml_text_fragment(xml, "commonimage:general")
                 .and_then(|general| oir_xml_text_fragment(&general, "base:creationDateTime"))
             {
-                if let Some(date) = crate::formats::gpl::hcs2::java_timestamp(&date) {
+                if let Some(date) = crate::common::date_tools::java_timestamp(&date) {
                     timing.acquisition_date = Some(date);
                 }
             }
@@ -14346,6 +14667,18 @@ fn oir_apply_one_axis(
         }
         "LAMBDA" => {
             meta.size_c = size.max(1);
+            // m.moduloC.type = FormatTools.SPECTRA; start/step from the axis;
+            // end = start + step * (sizeC - 1), as the stored value may be too large.
+            if let (Some(start), Some(step)) = (start, step) {
+                meta.modulo_c = Some(crate::common::metadata::ModuloAnnotation {
+                    parent_dimension: "C".to_string(),
+                    modulo_type: "spectra".to_string(),
+                    start,
+                    step,
+                    end: start + step * (meta.size_c as f64 - 1.0),
+                    ..Default::default()
+                });
+            }
         }
         _ => {}
     }
@@ -14804,6 +15137,14 @@ impl FormatReader for OirReader {
                     }
                     if let Some(Some(detector)) = n.channel_detector_refs.get(c) {
                         channel.detector_ref = Some(detector.clone());
+                    }
+                    if let Some(Some(color)) = n.channel_colors.get(c) {
+                        // store.setChannelColor(ch.color, 0, c)
+                        channel.color = Some(*color);
+                    }
+                    if let Some(Some(laser_id)) = n.channel_light_source_refs.get(c) {
+                        // store.setChannelLightSourceSettingsID(laserId, 0, c)
+                        channel.light_source_settings_id = Some(laser_id.clone());
                     }
                 }
             }
@@ -17983,6 +18324,13 @@ impl CellSensReader {
         // `decompress_jpeg` mirrors.
         if photometric != 6 {
             return Ok(Some(crate::common::codec::decompress_jpeg(&combined)?));
+        }
+        // PhotometricInterpretation YCbCr: convert whatever the markers say,
+        // as the TIFF reader's JpegColor::YCbCr path does, with libjpeg's
+        // samples; the crate decodes only what that rejects.
+        let payload = crate::common::codec::jpeg_payload(&combined);
+        if let Some(pixels) = crate::common::codec::decompress_jpeg_libjpeg(payload, true) {
+            return Ok(Some(pixels));
         }
         let mut decoder = jpeg_decoder::Decoder::new(combined.as_slice());
         let pixels = decoder
@@ -21438,7 +21786,7 @@ mod tests {
     </lsmimage:imagingParam>
   </commonimage:acquisition>
 </root>"#;
-        let (instrument, refractive_index, detector_channel_ids) =
+        let (instrument, refractive_index, detector_channel_ids, _) =
             oir_instrument_from_xml(&[xml.to_string(), xml.to_string()]);
         assert_eq!(
             detector_channel_ids,
@@ -21465,6 +21813,81 @@ mod tests {
         assert_eq!(instrument.objectives[0].working_distance, Some(600.0));
         assert_eq!(instrument.objectives[0].immersion.as_deref(), Some("Air"));
         assert_eq!(refractive_index, Some(1.0));
+    }
+
+    /// OIRReader.parseImageProperties: every imagingParam `lsmparam:mainLaser`
+    /// assigns `laserDataId` to the laser whose id prefixes it (last wins),
+    /// then enabled `lsmimage:imagingMainLaser` entries set the wavelength,
+    /// even when they precede imagingParam in document order. parseChannel only
+    /// links enabled `*NormalChannel` acquisition channels.
+    #[cfg(feature = "gpl")]
+    #[test]
+    fn oir_main_laser_data_id_wavelength_and_channel_linkage_like_java() {
+        let xml = r#"<?xml version="1.0"?>
+<lsmimage:imageProperties>
+  <commonimage:lsm>
+    <commonimage:laser><commonimage:id>LD405_1</commonimage:id></commonimage:laser>
+    <commonimage:laser><commonimage:id>LD561_2</commonimage:id></commonimage:laser>
+  </commonimage:lsm>
+  <commonimage:imageInfo>
+    <commonphase:channel id="c0" order="1"><commonphase:name>CH1</commonphase:name></commonphase:channel>
+  </commonimage:imageInfo>
+  <commonimage:acquisition>
+    <root:productData>
+      <fvLsmimage:backupPhase>
+        <commonphase:channel xsi:type="fvLsmimage:LambdaChannel" id="c0" order="1" enable="true">
+          <lsmimage:laserDataId>LD405_1phase_Lambda</lsmimage:laserDataId>
+        </commonphase:channel>
+        <lsmimage:imagingMainLaser enable="true" id="LD405_1phase_Lambda">
+          <commonimage:wavelength>999</commonimage:wavelength>
+        </lsmimage:imagingMainLaser>
+      </fvLsmimage:backupPhase>
+    </root:productData>
+    <commonimage:imagingParam>
+      <lsmparam:mainLaser laserDataId="LD405_1phase_Lambda"/>
+      <lsmparam:mainLaser laserDataId="LD561_2phase_Lambda"/>
+      <lsmparam:mainLaser laserDataId="LD405_1phase_1"/>
+      <lsmparam:mainLaser laserDataId="LD561_2phase_1"/>
+    </commonimage:imagingParam>
+    <commonimage:phase>
+      <commonphase:group>
+        <commonphase:channel xsi:type="lsmimage:NormalChannel" id="c0" order="1" enable="true">
+          <lsmimage:laserDataId>LD561_2phase_1</lsmimage:laserDataId>
+        </commonphase:channel>
+        <commonphase:channel xsi:type="lsmimage:NormalChannel" id="c1" order="2" enable="false">
+          <lsmimage:laserDataId>LD405_1phase_1</lsmimage:laserDataId>
+        </commonphase:channel>
+      </commonphase:group>
+      <lsmimage:imagingMainLaser enable="true" id="LD405_1phase_1">
+        <commonimage:wavelength>405</commonimage:wavelength>
+      </lsmimage:imagingMainLaser>
+      <lsmimage:imagingMainLaser enable="false" id="LD561_2phase_1">
+        <commonimage:wavelength>561</commonimage:wavelength>
+      </lsmimage:imagingMainLaser>
+    </commonimage:phase>
+  </commonimage:acquisition>
+</lsmimage:imageProperties>"#;
+        let (instrument, _, _, laser_data_ids) = oir_instrument_from_xml(&[xml.to_string()]);
+        assert_eq!(
+            laser_data_ids,
+            vec![
+                Some("LD405_1phase_1".to_string()),
+                Some("LD561_2phase_1".to_string())
+            ]
+        );
+        let wavelengths: Vec<Option<f64>> = instrument
+            .light_sources
+            .iter()
+            .map(|laser| laser.wavelength)
+            .collect();
+        assert_eq!(wavelengths, vec![Some(405.0), None]);
+
+        // The imageInfo channel and the LambdaChannel / disabled channel are
+        // not channel linkages.
+        assert_eq!(
+            oir_channel_linkages(xml),
+            vec![("c0".to_string(), vec!["LD561_2phase_1".to_string()])]
+        );
     }
 
     /// OIRReader.parseImageProperties/parseAxis: creationDateTime becomes the
@@ -25409,13 +25832,13 @@ theUnknownAnnotation70ListSize: 0
     #[cfg(feature = "gpl")]
     fn build_xlef_test_lof(width: u32, height: u32, pixels: &[u8]) -> Vec<u8> {
         let xml = format!(
-            "<Image><ImageDescription>\
+            "<LMSDataContainerHeader Version=\"2\"><Image><ImageDescription>\
 <Channels><ChannelDescription Resolution=\"8\" BytesInc=\"1\"/></Channels>\
 <Dimensions>\
 <DimensionDescription DimID=\"1\" NumberOfElements=\"{width}\" BytesInc=\"1\"/>\
 <DimensionDescription DimID=\"2\" NumberOfElements=\"{height}\" BytesInc=\"{width}\"/>\
 </Dimensions>\
-</ImageDescription></Image>"
+</ImageDescription></Image></LMSDataContainerHeader>"
         );
         let xml_units = xml.encode_utf16().count() as i32;
 

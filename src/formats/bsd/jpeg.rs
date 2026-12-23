@@ -30,26 +30,54 @@ impl Default for JpegReader {
 
 fn load_jpeg(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
     use image::GenericImageView;
-    // Java decodes through ImageIO with no fixed allocation cap (and switches
-    // to TileJPEGReader above 8192x8192). The image crate's default 512 MiB
-    // decode limit would otherwise reject large but valid JPEGs.
-    let file = std::io::BufReader::new(std::fs::File::open(path).map_err(BioFormatsError::Io)?);
-    let mut decoder = image::ImageReader::with_format(file, image::ImageFormat::Jpeg);
-    decoder.no_limits();
-    let img = decoder
-        .decode()
-        .map_err(|e| BioFormatsError::Format(e.to_string()))?;
-    let (w, h) = img.dimensions();
-    let is_rgb = img.color().channel_count() > 1;
-    let (size_c, planar) = if is_rgb {
-        let interleaved = match img {
-            image::DynamicImage::ImageRgb8(rgb) => rgb.into_raw(),
-            other => other.to_rgb8().into_raw(),
-        };
-        // Java's JPEGReader reports isInterleaved() == false: openBytes returns
-        // the plane with channels separated (all R, then all G, then all B).
-        // Convert the interleaved RGBRGB buffer from the `image` crate into
-        // that planar layout so pixel bytes match Java's ImageIOReader.
+    // Java decodes through ImageIO (libjpeg 6b), which `decompress_jpeg`
+    // matches sample for sample for 1- and 3-component frames; anything else
+    // it leaves to the `image` crate below.
+    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let mut fast: Option<(u32, u32, u32, Vec<u8>)> = None;
+    let mut header = jpeg_decoder::Decoder::new(bytes.as_slice());
+    if header.read_info().is_ok() {
+        if let (Some(info), Ok(decoded)) =
+            (header.info(), crate::common::codec::decompress_jpeg(&bytes))
+        {
+            let (w, h) = (info.width as u32, info.height as u32);
+            let plane = w as usize * h as usize;
+            if decoded.len() == plane || decoded.len() == 3 * plane {
+                let size_c = (decoded.len() / plane.max(1)) as u32;
+                fast = Some((w, h, size_c, decoded));
+            }
+        }
+    }
+    let (w, h, size_c, interleaved) = match fast {
+        Some(v) => v,
+        None => {
+            // Java decodes through ImageIO with no fixed allocation cap (and
+            // switches to TileJPEGReader above 8192x8192). The image crate's
+            // default 512 MiB decode limit would otherwise reject large but
+            // valid JPEGs.
+            let file = std::io::BufReader::new(
+                std::fs::File::open(path).map_err(BioFormatsError::Io)?,
+            );
+            let mut decoder = image::ImageReader::with_format(file, image::ImageFormat::Jpeg);
+            decoder.no_limits();
+            let img = decoder
+                .decode()
+                .map_err(|e| BioFormatsError::Format(e.to_string()))?;
+            let (w, h) = img.dimensions();
+            if img.color().channel_count() > 1 {
+                let raw = match img {
+                    image::DynamicImage::ImageRgb8(rgb) => rgb.into_raw(),
+                    other => other.to_rgb8().into_raw(),
+                };
+                (w, h, 3, raw)
+            } else {
+                (w, h, 1, img.to_luma8().into_raw())
+            }
+        }
+    };
+    // Java's JPEGReader reports isInterleaved() == false: openBytes returns
+    // the plane with channels separated (all R, then all G, then all B).
+    let planar = if size_c == 3 {
         let plane = (w as usize) * (h as usize);
         let mut planar = vec![0u8; interleaved.len()];
         for (i, px) in interleaved.as_chunks::<3>().0.iter().enumerate() {
@@ -57,9 +85,9 @@ fn load_jpeg(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             planar[plane + i] = px[1];
             planar[2 * plane + i] = px[2];
         }
-        (3, planar)
+        planar
     } else {
-        (1, img.to_luma8().into_raw())
+        interleaved
     };
     let meta = ImageMetadata {
         size_x: w,
@@ -71,7 +99,7 @@ fn load_jpeg(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
         bits_per_pixel: 8,
         image_count: 1,
         dimension_order: DimensionOrder::XYCZT,
-        is_rgb,
+        is_rgb: size_c > 1,
         is_interleaved: false,
         is_indexed: false,
         // Java's DelegateReader (ImageIO path) reports little-endian == false.

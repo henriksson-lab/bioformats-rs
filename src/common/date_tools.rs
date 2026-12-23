@@ -942,6 +942,56 @@ fn joda_print(pattern: &str, millis: i64) -> Option<String> {
     Some(out)
 }
 
+/// Adapter for Java `new ome.xml.model.primitives.Timestamp(String)` (Joda
+/// `ISODateTimeFormat.dateTimeParser`, printed in UTC with milliseconds only
+/// when non-zero). Joda keeps millisecond precision, so longer fractions
+/// (Harmony writes 7 digits) are truncated before parsing. Java throws on an
+/// unparseable value; `None` here.
+pub fn java_timestamp(value: &str) -> Option<String> {
+    let ms = java_timestamp_millis(value)?;
+    let format = if ms % 1000 != 0 {
+        ISO8601_FORMAT_MS
+    } else {
+        ISO8601_FORMAT
+    };
+    Some(convert_date(ms, UNIX, format))
+}
+
+/// Java `new Timestamp(value).asInstant().getMillis()`; see `java_timestamp`.
+pub fn java_timestamp_millis(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let mut normalized = String::with_capacity(value.len());
+    let mut chars = value.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        normalized.push(ch);
+        if ch == '.' && i > 10 {
+            let mut digits = 0;
+            while let Some(&(_, d)) = chars.peek() {
+                if !d.is_ascii_digit() {
+                    break;
+                }
+                if digits < 3 {
+                    normalized.push(d);
+                }
+                digits += 1;
+                chars.next();
+            }
+            for _ in digits..3 {
+                normalized.push('0');
+            }
+        }
+    }
+    [
+        "yyyy-MM-dd'T'HH:mm:ss.SSSZ",
+        "yyyy-MM-dd'T'HH:mm:ssZ",
+        "yyyy-MM-dd'T'HH:mm:ss.SSS",
+        "yyyy-MM-dd'T'HH:mm:ss",
+    ]
+    .iter()
+    .map(|format| get_time(&normalized, format, None))
+    .find(|&ms| ms != -1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1211,5 +1261,25 @@ mod tests {
         let dm2 = ["M/d/yy h:mm:ss a", "d/M/yy h:mm:ss a", "M/d/yy H:mm:ss", "d/M/yy H:mm:ss"];
         assert_eq!(format_date_formats("5/14/7 1:02:03 PM", &dm2, None).as_deref(), Some("0007-05-14T13:02:03"));
         assert_eq!(format_date_formats("5/14/07 1:02:03 PM", &dm2, None).as_deref(), Some("2007-05-14T13:02:03"));
+    }
+
+    /// Expected values from the Java oracle: `new ome.xml.model.primitives
+    /// .Timestamp(s)` `getValue()` / `asInstant().getMillis()` in bf9.jar.
+    #[test]
+    fn java_timestamp_matches_ome_timestamp() {
+        let cases = [
+            ("2019-03-20T10:44:43.297+01:00", "2019-03-20T09:44:43.297", 1553075083297),
+            ("2021-02-15T14:13:42.1234567Z", "2021-02-15T14:13:42.123", 1613398422123),
+            ("2017-06-01T12:00:00", "2017-06-01T12:00:00", 1496318400000),
+            ("2017-06-01T12:00:00.500", "2017-06-01T12:00:00.500", 1496318400500),
+            ("2016-08-04T13:11:52+09:00", "2016-08-04T04:11:52", 1470283912000),
+        ];
+        for (input, value, millis) in cases {
+            assert_eq!(java_timestamp(input).as_deref(), Some(value), "{input}");
+            assert_eq!(java_timestamp_millis(input), Some(millis), "{input}");
+        }
+        // Java throws IllegalArgumentException.
+        assert_eq!(java_timestamp("garbage"), None);
+        assert_eq!(java_timestamp_millis("garbage"), None);
     }
 }

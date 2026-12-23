@@ -1745,7 +1745,7 @@ fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
 // Keep Java's date, time and specimen rules. Prefer study and series UIDs
 // over SOP prefixes and keep incompatible pixel layouts in distinct series.
 
-#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 struct DicomLayout {
     width: u32,
     height: u32,
@@ -1759,6 +1759,7 @@ struct DicomLayout {
     photometric: String,
 }
 
+#[derive(Clone)]
 struct FilePlanes {
     count: u32,
     positions: [Vec<Option<f64>>; 3],
@@ -1796,7 +1797,31 @@ struct DicomGroupKey {
     /// DicomFileInfo.compareTo sorts by the first zOffset: SliceLocation for
     /// a single-frame file, otherwise zero.
     z_offset: f64,
+    /// DicomFileInfo.imageType / edf, the leading DicomFileInfo.compareTo keys.
+    image_type: String,
+    edf: bool,
     layout: DicomLayout,
+}
+
+/// DicomFileInfo.compareTo on the keys that separate image layouts: EDF images
+/// last, ImageType tokens 2..n-2 in descending order (VOLUME before THUMBNAIL,
+/// OVERVIEW, LABEL), then larger images first.
+fn dicom_file_info_compare(
+    (a_edf, a_type, a_layout): (bool, &str, &DicomLayout),
+    (b_edf, b_type, b_layout): (bool, &str, &DicomLayout),
+) -> std::cmp::Ordering {
+    let at: Vec<&str> = a_type.split('\\').collect();
+    let bt: Vec<&str> = b_type.split('\\').collect();
+    let end = at.len().min(bt.len()).saturating_sub(1);
+    a_edf
+        .cmp(&b_edf)
+        .then_with(|| {
+            (2..end)
+                .find(|&i| at[i] != bt[i])
+                .map_or(std::cmp::Ordering::Equal, |i| bt[i].cmp(at[i]))
+        })
+        .then_with(|| b_layout.width.cmp(&a_layout.width))
+        .then_with(|| b_layout.height.cmp(&a_layout.height))
 }
 
 fn first_value(s: &str) -> String {
@@ -1841,6 +1866,12 @@ fn group_key_from_attrs(a: &DicomAttrs) -> DicomGroupKey {
             .filter(|_| a.number_of_frames == 1)
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0),
+        image_type: a.image_type.clone().unwrap_or_default(),
+        // DicomReader: edf = ExtendedDepthOfField (0048,0012) is "yes".
+        edf: a
+            .extra
+            .get("(0048,0012)")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes")),
         layout: DicomLayout {
             width: if is_slide_matrix(a) {
                 a.total_pixel_matrix_columns
@@ -1970,6 +2001,12 @@ fn build_dicom_file_list(
     }
     // Concatenation parts share an instance number and follow frame offsets.
     let mut groups = BTreeMap::<(bool, DicomLayout), Vec<(f64, i64, u32, PathBuf)>>::new();
+    // (edf, ImageType) of the first file seen with each layout.
+    let mut group_types = HashMap::<DicomLayout, (bool, String)>::new();
+    group_types.insert(
+        original.layout.clone(),
+        (original.edf, original.image_type.clone()),
+    );
     groups
         .entry((false, original.layout.clone()))
         .or_default()
@@ -2007,6 +2044,9 @@ fn build_dicom_file_list(
                 continue;
             }
             file_planes.insert(file_abs.clone(), attrs.into());
+            group_types
+                .entry(candidate.layout.clone())
+                .or_insert_with(|| (candidate.edf, candidate.image_type.clone()));
             groups
                 .entry((candidate.layout != original.layout, candidate.layout))
                 .or_default()
@@ -2018,11 +2058,20 @@ fn build_dicom_file_list(
                 ));
         }
     }
-    // Java keeps non-WSI layouts under one series key, so initFile sorts
-    // them by DicomFileInfo.compareTo: zOffset first, after instance order.
+    // Java keeps every grouped file under one series key (tilePositions is
+    // already set when makeFileList runs, so addFileToList never bumps
+    // fileSeries), so initFile sorts them all by DicomFileInfo.compareTo:
+    // layouts in compareTo order (the selected file need not come first),
+    // then zOffset, after instance order, within a layout.
+    let mut groups: Vec<_> = groups.into_iter().collect();
+    groups.sort_by(|((_, a), _), ((_, b), _)| {
+        let (a_edf, a_type) = &group_types[a];
+        let (b_edf, b_type) = &group_types[b];
+        dicom_file_info_compare((*a_edf, a_type, a), (*b_edf, b_type, b))
+    });
     groups
-        .into_values()
-        .map(|mut files| {
+        .into_iter()
+        .map(|(_, mut files)| {
             files.sort_unstable_by(|a, b| {
                 a.0.total_cmp(&b.0)
                     .then_with(|| (a.1, a.2, &a.3).cmp(&(b.1, b.2, &b.3)))
@@ -3890,17 +3939,7 @@ impl FormatReader for DicomReader {
                 // first, then zOffset. Each image layout then becomes a series
                 // (Java: a series or a flattened resolution) in that order.
                 groups.sort_by(|a, b| {
-                    let at: Vec<&str> = a.1.split('\\').collect();
-                    let bt: Vec<&str> = b.1.split('\\').collect();
-                    let end = at.len().min(bt.len()).saturating_sub(1);
-                    a.0.cmp(&b.0)
-                        .then_with(|| {
-                            (2..end)
-                                .find(|&i| at[i] != bt[i])
-                                .map_or(std::cmp::Ordering::Equal, |i| bt[i].cmp(at[i]))
-                        })
-                        .then_with(|| b.2.width.cmp(&a.2.width))
-                        .then_with(|| b.2.height.cmp(&a.2.height))
+                    dicom_file_info_compare((a.0, &a.1, &a.2), (b.0, &b.1, &b.2))
                 });
                 for (.., files) in &mut groups {
                     files.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -4471,6 +4510,36 @@ impl FormatReader for DicomReader {
                     start = end;
                 }
             }
+        }
+        // DicomReader.initFile fills every series' Image from its own
+        // DicomFileInfo (metadataInfo.get(seriesToCoreIndex(i))), not only the
+        // series currently selected here: describe each other series from its
+        // own representative file.
+        if self.series_files.len() > 1 {
+            let mut images = Vec::with_capacity(self.series_files.len());
+            for (s, files) in self.series_files.iter().enumerate() {
+                if s == self.current_series {
+                    images.push(ome.images[0].clone());
+                    continue;
+                }
+                let mut other = DicomReader::new();
+                other.path = files.first().cloned();
+                other.series_files = vec![files.clone()];
+                other.file_planes = files
+                    .iter()
+                    .filter_map(|f| self.file_planes.get(f).map(|p| (f.clone(), p.clone())))
+                    .collect();
+                let image = other
+                    .load_series(0, None)
+                    .ok()
+                    .and_then(|_| other.ome_metadata())
+                    .and_then(|o| o.images.into_iter().next());
+                let Some(image) = image else {
+                    return Some(ome);
+                };
+                images.push(image);
+            }
+            ome.images = images;
         }
         Some(ome)
     }
@@ -5309,9 +5378,18 @@ mod tests {
         let mut reader = DicomReader::new();
         reader.set_id(&paths[1]).unwrap();
         assert_eq!(reader.series_count(), 4);
-        assert_eq!(reader.metadata().image_count, 2);
+        // DicomFileInfo.compareTo orders layouts by descending width, so the
+        // opened 2x6 8-bit pair is the third series, not the first.
+        let widths: Vec<_> = (0..4)
+            .map(|s| {
+                reader.set_series(s).unwrap();
+                (reader.metadata().size_x, reader.metadata().image_count)
+            })
+            .collect();
+        assert_eq!(widths, [(6, 1), (4, 1), (2, 2), (2, 1)]);
+        reader.set_series(2).unwrap();
         let ome = reader.ome_metadata().unwrap();
-        let planes = &ome.images[0].planes;
+        let planes = &ome.images[2].planes;
         for i in 0..2 {
             let plane = &planes[i as usize];
             assert_eq!(
@@ -6539,7 +6617,7 @@ mod tests {
         // Java DicomFileInfo.compareTo sorts single-frame files by
         // SliceLocation (zero when absent) before instance order. Java read
         // equivalent 32 x 32 files as 3, 1, 2, 4. The 3-wide file keeps its
-        // own series after the selected layout.
+        // own series, first because compareTo sorts wider images first.
         let dir = std::env::temp_dir().join(format!("bf_dicom_sliceloc_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -6564,6 +6642,8 @@ mod tests {
         let mut reader = DicomReader::new();
         reader.set_id(&dir.join("0.dcm")).unwrap();
         assert_eq!(reader.series_count(), 2);
+        assert_eq!(reader.metadata().size_x, 3);
+        reader.set_series(1).unwrap();
         let planes = (0..4)
             .map(|p| reader.open_bytes(p).unwrap()[0])
             .collect::<Vec<_>>();

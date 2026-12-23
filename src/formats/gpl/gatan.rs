@@ -14,6 +14,7 @@ use crate::common::metadata::{
     DimensionOrder, ImageMetadata, MetadataLevel, MetadataOptions, MetadataValue,
 };
 use crate::common::pixel_type::PixelType;
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use crate::common::reader::FormatReader;
 use crate::common::region::validate_region;
 
@@ -1952,236 +1953,123 @@ fn dm2_pixel_type_from_bytes(bpp: i32, signed: bool) -> Result<PixelType> {
     }
 }
 
-/// Cursor over a big-endian byte slice mirroring the subset of
-/// RandomAccessInputStream operations used by GatanDM2Reader.
-struct Be<'a> {
-    data: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> Be<'a> {
-    fn new(data: &'a [u8], pos: usize) -> Self {
-        Be { data, pos }
-    }
-    fn len(&self) -> usize {
-        self.data.len()
-    }
-    fn pointer(&self) -> usize {
-        self.pos
-    }
-    fn seek(&mut self, p: usize) {
-        self.pos = p.min(self.data.len());
-    }
-    fn skip(&mut self, n: usize) {
-        self.pos = (self.pos + n).min(self.data.len());
-    }
-    fn read_u8(&mut self) -> i32 {
-        if self.pos >= self.data.len() {
-            return -1;
-        }
-        let v = self.data[self.pos] as i32;
-        self.pos += 1;
-        v
-    }
-    fn read_short(&mut self) -> i32 {
-        if self.pos + 2 > self.data.len() {
-            self.pos = self.data.len();
-            return 0;
-        }
-        let v = i16::from_be_bytes([self.data[self.pos], self.data[self.pos + 1]]) as i32;
-        self.pos += 2;
-        v
-    }
-    fn read_int(&mut self) -> i32 {
-        if self.pos + 4 > self.data.len() {
-            self.pos = self.data.len();
-            return 0;
-        }
-        let v = i32::from_be_bytes([
-            self.data[self.pos],
-            self.data[self.pos + 1],
-            self.data[self.pos + 2],
-            self.data[self.pos + 3],
-        ]);
-        self.pos += 4;
-        v
-    }
-    /// Read `len` bytes as an ISO-8859-1 string.
-    fn read_string(&mut self, len: usize) -> String {
-        let end = (self.pos + len).min(self.data.len());
-        let s: String = self.data[self.pos..end]
-            .iter()
-            .map(|&b| b as char)
-            .collect();
-        self.pos = end;
-        s
-    }
-}
-
+/// Port of the GatanDM2Reader.initFile label/value scan, from the file pointer
+/// just past the pixel data (`in.skipBytes(planeSize + 35)`) to the end of the
+/// file. With `minimal` (MetadataLevel.MINIMUM) the scan stops once the
+/// acquisition date, time and name have been read.
 fn read_dm2_metadata(
-    mut input: impl Read,
-    minimal: bool,
-) -> std::io::Result<HashMap<String, MetadataValue>> {
-    let mut meta = HashMap::new();
-    let mut footer = Vec::new();
-    if minimal {
-        // The name and timestamp usually precede the numeric tag list.
-        // Probe one buffer, retrying from the same bytes if a tag spans it.
-        const PREFIX: u64 = 8192;
-        input.by_ref().take(PREFIX).read_to_end(&mut footer)?;
-        if parse_dm2_metadata(&footer, true, &mut meta) || footer.len() < PREFIX as usize {
-            return Ok(meta);
-        }
-        meta.clear();
-    }
-    input.read_to_end(&mut footer)?;
-    parse_dm2_metadata(&footer, minimal, &mut meta);
-    Ok(meta)
-}
-
-/// Port of the GatanDM2Reader.initFile label/value scan plus parseExtraTags.
-/// Return true only if the minimal fields are complete independently of EOF.
-fn parse_dm2_metadata(
-    bytes: &[u8],
+    in_: &mut RandomAccessInputStream,
     minimal: bool,
     meta: &mut HashMap<String, MetadataValue>,
-) -> bool {
-    let mut s = Be::new(bytes, 0);
-    let mut depends_on_eof = false;
-    while s.pointer() < s.len() {
+) -> Result<()> {
+    while in_.get_file_pointer() < in_.length() {
         if minimal
             && meta.contains_key("Acquisition Date")
             && meta.contains_key("Acquisition Time")
             && meta.contains_key("Name")
         {
-            return !depends_on_eof;
-        }
-        let mut strlen = s.read_short();
-        if strlen == 0 || strlen > 255 {
-            // The alternate label starts after the gap. A clamped skip
-            // followed by the ten-byte retry can revisit this same tag.
-            if s.len() - s.pointer() < 35 + 2 {
-                break;
-            }
-            s.skip(35);
-            strlen = s.read_short();
-            if strlen < 0 || (strlen as usize) + s.pointer() >= s.len() {
-                // A longer footer could make this first label valid.
-                depends_on_eof |= strlen >= 0;
-                let back = s.pointer().saturating_sub(10);
-                s.seek(back);
-                strlen = s.read_short();
-            }
-        }
-        if strlen < 0 || (strlen as usize) + s.pointer() >= s.len() {
             break;
         }
-        let mut label = s.read_string(strlen as usize);
+
+        let mut strlen = in_.read_short()? as i32;
+        if strlen == 0 || strlen > 255 {
+            in_.skip_bytes(35);
+            strlen = in_.read_short()? as i32;
+
+            if strlen < 0 || strlen as i64 + in_.get_file_pointer() >= in_.length() {
+                in_.seek(in_.get_file_pointer() - 10)?;
+                strlen = in_.read_short()? as i32;
+            }
+        }
+        if strlen < 0 || strlen as i64 + in_.get_file_pointer() >= in_.length() {
+            break;
+        }
+        let mut label = in_.read_string(strlen as i64)?;
         let mut value = String::new();
 
-        let mut block = s.read_int();
+        let mut block = in_.read_int()?;
         if block == 5 {
-            s.skip(33);
-            if s.read_short() == 0 {
-                if s.read_short() == 39 {
-                    s.skip(1);
+            in_.skip_bytes(33);
+            if in_.read_short()? == 0 {
+                if in_.read_short()? == 39 {
+                    in_.skip_bytes(1);
                 } else {
-                    s.skip(2);
+                    in_.skip_bytes(2);
                 }
             } else {
-                let back = s.pointer().saturating_sub(2);
-                s.seek(back);
+                in_.seek(in_.get_file_pointer() - 2)?;
                 continue;
             }
-        } else if block == 0 || (block as i64 > 0xffff && block < 0x0100_0000) {
+        } else if block == 0 || (block > 0xffff && block < 0x0100_0000) {
             if block != 0 && strlen > 0 {
-                let back = s.pointer().saturating_sub(4);
-                s.seek(back);
+                in_.seek(in_.get_file_pointer() - 4)?;
                 value.push_str(&label);
                 label = "Description".to_string();
                 meta.insert(label.clone(), MetadataValue::String(value.clone()));
             } else if block != 0 {
-                s.skip(15);
+                in_.skip_bytes(15);
             }
-            // The numeric tag list is the final section. Its trailing
-            // padding or incomplete header is never a new text label.
-            parse_dm2_extra_tags(&mut s, meta);
-            break;
+            parse_dm2_extra_tags(in_, meta)?;
+            continue;
         } else if block >= 0x0100_0000 {
-            s.skip(34);
-            strlen = s.read_short();
-            if strlen < 0 || (strlen as usize) + s.pointer() >= s.len() {
+            in_.skip_bytes(34);
+            strlen = in_.read_short()? as i32;
+
+            if strlen as i64 + in_.get_file_pointer() >= in_.length() {
                 break;
             }
-            label = s.read_string(strlen as usize);
-            block = s.read_int();
+
+            label = in_.read_string(strlen as i64)?;
+            block = in_.read_int()?;
+
             if block == 5 {
-                s.skip(33);
+                in_.skip_bytes(33);
                 continue;
             }
         }
-
-        let len = s.read_int();
-        if len < 0 || (len as usize) + s.pointer() >= s.len() {
+        let len = in_.read_int()?;
+        if len as i64 + in_.get_file_pointer() >= in_.length() || len < 0 {
             break;
         }
-        let type_str = s.read_string(len as usize);
-        s.skip(4); // unused extra field
-        let mut count = s.read_int();
-        // Count is the payload size in bytes for every DM2 value type.
-        // Never synthesize bool/short values from the EOF sentinel.
-        if count < 0 || count as usize > s.len() - s.pointer() {
-            break;
-        }
+        let type_str = in_.read_string(len as i64)?;
+        let _extra = in_.read_int()?.wrapping_sub(2);
+        let mut count = in_.read_int()?;
 
         match type_str.as_str() {
             "TEXT" => {
-                value.push_str(&s.read_string(count.max(0) as usize));
+                value.push_str(&in_.read_string(count as i64)?);
                 if block == 5 {
-                    s.skip(22);
-                    if s.read_int() == 4 {
-                        if s.read_string(4) == "TEXT" {
-                            s.skip(4);
-                            count = s.read_int();
+                    in_.skip_bytes(22);
+
+                    if in_.read_int()? == 4 {
+                        if in_.read_string(4)? == "TEXT" {
+                            in_.skip_bytes(4);
+                            count = in_.read_int()?;
                             value.push_str(", ");
-                            value.push_str(&s.read_string(count.max(0) as usize));
-                            s.skip(37);
+                            value.push_str(&in_.read_string(count as i64)?);
+
+                            in_.skip_bytes(37);
                         } else {
-                            s.skip(7);
+                            in_.skip_bytes(7);
                         }
                     } else {
-                        s.skip(11);
+                        in_.skip_bytes(11);
                     }
                 }
             }
             "long" => {
                 count /= 8;
                 for i in 0..count {
-                    if s.pointer() + 8 > s.len() {
-                        break;
-                    }
-                    let v = i64::from_be_bytes([
-                        bytes[s.pointer()],
-                        bytes[s.pointer() + 1],
-                        bytes[s.pointer() + 2],
-                        bytes[s.pointer() + 3],
-                        bytes[s.pointer() + 4],
-                        bytes[s.pointer() + 5],
-                        bytes[s.pointer() + 6],
-                        bytes[s.pointer() + 7],
-                    ]);
-                    s.skip(8);
-                    value.push_str(&v.to_string());
+                    value.push_str(&in_.read_long()?.to_string());
                     if i < count - 1 {
                         value.push_str(", ");
                     }
                 }
-                s.skip(4);
+                in_.skip_bytes(4);
             }
             "bool" => {
                 for i in 0..count {
-                    let v = s.read_u8() == 1;
-                    value.push_str(&v.to_string());
+                    value.push_str(&(in_.read()? == 1).to_string());
                     if i < count - 1 {
                         value.push_str(", ");
                     }
@@ -2190,7 +2078,7 @@ fn parse_dm2_metadata(
             "shor" => {
                 count /= 2;
                 for i in 0..count {
-                    value.push_str(&s.read_short().to_string());
+                    value.push_str(&in_.read_short()?.to_string());
                     if i < count - 1 {
                         value.push_str(", ");
                     }
@@ -2199,68 +2087,62 @@ fn parse_dm2_metadata(
             "sing" => {
                 count /= 4;
                 for i in 0..count {
-                    if s.pointer() + 4 > s.len() {
-                        break;
-                    }
-                    let v = f32::from_be_bytes([
-                        bytes[s.pointer()],
-                        bytes[s.pointer() + 1],
-                        bytes[s.pointer() + 2],
-                        bytes[s.pointer() + 3],
-                    ]);
-                    s.skip(4);
-                    value.push_str(&v.to_string());
+                    value.push_str(&in_.read_float()?.to_string());
                     if i < count - 1 {
                         value.push_str(", ");
                     }
                 }
             }
-            _ => s.skip(count as usize),
+            _ => {
+                if count < 0 || count as i64 + in_.get_file_pointer() > in_.length() {
+                    break;
+                }
+                in_.skip_bytes(count as i64);
+            }
         }
 
-        s.skip(16);
+        in_.skip_bytes(16);
+
         meta.insert(label, MetadataValue::String(value));
     }
-    false
+    Ok(())
 }
 
 /// Port of GatanDM2Reader.parseExtraTags (reads to EOF).
-fn parse_dm2_extra_tags(s: &mut Be<'_>, meta: &mut HashMap<String, MetadataValue>) {
-    while s.len() - s.pointer() >= 6 {
-        let tag = s.read_short();
-        let length = s.read_int();
-        if length < 0 || length as usize > s.len() - s.pointer() {
-            break;
-        }
-        // Tag 53 is text even when the unit fits in a numeric field (e.g. "nm").
+fn parse_dm2_extra_tags(
+    in_: &mut RandomAccessInputStream,
+    meta: &mut HashMap<String, MetadataValue>,
+) -> Result<()> {
+    while in_.get_file_pointer() < in_.length() {
+        let tag = in_.read_short()? as i32;
+        let length = in_.read_int()?;
+
+        // Deliberate difference from Java: tag 53 (physical size units) is
+        // always read as text. Java's length switch reads a 2-byte unit such
+        // as "nm" with readShort() ("28269"), losing the unit.
         let value = if tag == 53 {
-            let start = s.pointer();
-            s.skip(length as usize);
-            let bytes = &s.data[start..s.pointer()];
+            let n = (length as i64).clamp(0, in_.available().max(0) as i64) as usize;
+            let mut bytes = vec![0u8; n];
+            in_.read_fully(&mut bytes)?;
             let raw = bytes.split(|&b| b == 0).next().unwrap_or_default();
             std::str::from_utf8(raw)
                 .map(str::to_owned)
                 .unwrap_or_else(|_| raw.iter().copied().map(char::from).collect())
         } else if length == 4 {
-            let p = s.pointer();
-            if p + 4 > s.len() {
-                break;
-            }
-            let v = f32::from_be_bytes([s.data[p], s.data[p + 1], s.data[p + 2], s.data[p + 3]]);
-            s.skip(4);
-            v.to_string()
+            in_.read_float()?.to_string()
         } else if length == 2 {
-            s.read_short().to_string()
+            in_.read_short()?.to_string()
         } else if length == 1 {
-            s.read_u8().to_string()
+            in_.read()?.to_string()
         } else {
-            let raw = s.read_string(length as usize);
-            match raw.find('\0') {
-                Some(i) => raw[..i].to_string(),
-                None => raw,
+            let value = in_.read_string(length as i64)?;
+            match value.find('\0') {
+                Some(null_index) => value[..null_index].to_string(),
+                None => value,
             }
         };
-        let value = value.trim().to_string();
+        // Java String.trim(): strip chars <= ' '.
+        let value = value.trim_matches(|c: char| c <= ' ').to_string();
 
         let label = match tag {
             17 => "BlackContrastLimit".to_string(),
@@ -2278,6 +2160,7 @@ fn parse_dm2_extra_tags(s: &mut Be<'_>, meta: &mut HashMap<String, MetadataValue
         };
         meta.insert(label, MetadataValue::String(value));
     }
+    Ok(())
 }
 
 /// Java GatanDM2Reader: `DateTools.formatDate(date + " " + time, format)`.
@@ -2375,8 +2258,23 @@ impl FormatReader for GatanDm2Reader {
                 "DM2 pixel payload is shorter than declared ({file_len} < {required_len})"
             )));
         }
-        file.seek(SeekFrom::Start(required_len as u64 + 35))?;
-        let meta_map = read_dm2_metadata(&mut file, self.level == MetadataLevel::Minimal)?;
+        // Java: in = new RandomAccessInputStream(id); in.setEncoding("ISO-8859-1");
+        // ... in.skipBytes(FormatTools.getPlaneSize(this) + 35) after the
+        // 24-byte header.
+        let mut in_ = RandomAccessInputStream::new(path)?;
+        in_.set_encoding("ISO-8859-1");
+        in_.seek(DM2_HEADER_SIZE as i64)?;
+        in_.skip_bytes(plane_size as i64 + 35);
+        let mut meta_map = HashMap::new();
+        // Deliberate difference from Java: an EOF (or other read failure) in
+        // the footer/extra tags, e.g. short trailing padding, ends the scan
+        // and keeps what was parsed instead of failing initFile; the pixels
+        // are still readable.
+        let _ = read_dm2_metadata(
+            &mut in_,
+            self.level == MetadataLevel::Minimal,
+            &mut meta_map,
+        );
 
         let meta = ImageMetadata {
             size_x: width,
@@ -3350,8 +3248,16 @@ mod tests {
         }
     }
 
+    /// Runs the footer scan like `set_id`: failures end the scan.
+    fn scan_dm2(bytes: Vec<u8>, minimal: bool) -> (HashMap<String, MetadataValue>, bool) {
+        let mut input = RandomAccessInputStream::from_bytes(bytes);
+        let mut meta = HashMap::new();
+        let ok = read_dm2_metadata(&mut input, minimal, &mut meta).is_ok();
+        (meta, ok)
+    }
+
     #[test]
-    fn minimal_dm2_skips_trailing_metadata_and_retries_split_records() {
+    fn minimal_dm2_stops_after_date_time_and_name() {
         for name_len in [8, 8200] {
             let name = "N".repeat(name_len);
             let mut bytes = Vec::new();
@@ -3372,21 +3278,19 @@ mod tests {
                 bytes.extend([0; 16]);
             }
             bytes.resize(32768, 0);
-            let mut input = bytes.as_slice();
-            let meta = read_dm2_metadata(&mut input, true).unwrap();
+            let (meta, _) = scan_dm2(bytes.clone(), true);
             assert!(matches!(meta.get("Name"), Some(MetadataValue::String(s)) if s == &name));
             assert!(!meta.contains_key("Operator"));
-            if name_len == 8 {
-                assert_eq!(input.len(), bytes.len() - 8192);
-            }
+            let (meta, _) = scan_dm2(bytes, false);
+            assert!(matches!(meta.get("Name"), Some(MetadataValue::String(s)) if s == &name));
+            assert!(meta.contains_key("Operator"));
         }
     }
 
     #[test]
     fn dm2_footer_terminates_on_short_padding_after_extra_tags() {
-        let mut meta = HashMap::new();
-        // A short zero tail formerly rewound to the same offset forever.
-        parse_dm2_metadata(&[0; 10], false, &mut meta);
+        // A short zero tail ends the scan (Java would throw EOFException).
+        let (meta, _) = scan_dm2(vec![0; 10], false);
         assert!(meta.is_empty());
 
         let mut bytes = vec![0, 1, b'X', 0, 0, 0, 0];
@@ -3394,8 +3298,9 @@ mod tests {
         bytes.extend(2i32.to_be_bytes());
         bytes.extend(b"nm");
         bytes.extend([0; 4]);
-        parse_dm2_metadata(&bytes, false, &mut meta);
+        let (meta, _) = scan_dm2(bytes, false);
         assert_eq!(meta.len(), 1);
+        // Tag 53 stays text (Java's readShort would give "28269").
         assert!(
             matches!(meta.get("Physical size units"), Some(MetadataValue::String(unit)) if unit == "nm")
         );
@@ -3409,11 +3314,11 @@ mod tests {
             bytes.extend(i32::MIN.to_be_bytes()); // unused extra
             bytes.extend(4i32.to_be_bytes());
             bytes.extend([0, 1]);
-            let mut meta = HashMap::new();
-            parse_dm2_metadata(&bytes, false, &mut meta);
+            let (meta, ok) = scan_dm2(bytes.clone(), false);
+            assert!(!ok);
             assert!(meta.is_empty());
             bytes.extend([0, 1]);
-            parse_dm2_metadata(&bytes, false, &mut meta);
+            let (meta, _) = scan_dm2(bytes, false);
             assert!(meta.contains_key("X"));
         }
     }
@@ -3692,10 +3597,11 @@ mod tests {
             bytes.extend(53i16.to_be_bytes());
             bytes.extend((unit.len() as i32).to_be_bytes());
             bytes.extend(unit);
-            // A partial trailing tag header must not erase the valid width.
+            // A partial trailing tag header must not erase the valid width
+            // (deliberate difference: Java fails initFile with EOFException).
             bytes.extend(31i16.to_be_bytes());
             let file = tempfile::NamedTempFile::new().unwrap();
-            std::fs::write(file.path(), bytes).unwrap();
+            std::fs::write(file.path(), &bytes).unwrap();
             let mut reader = GatanDm2Reader::new();
             reader.set_id(file.path()).unwrap();
             let ome = reader.ome_metadata().unwrap();

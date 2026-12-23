@@ -681,6 +681,8 @@ impl FormatReader for BrukerReader {
                 OmeImage {
                     name: Some(format!("{} #{}", base, i + 1)),
                     acquisition_date,
+                    // BrukerReader.java:420,425: setImageExperimenterRef(expID, series)
+                    experimenter_ref: Some(format!("Experimenter:{i}")),
                     ..Default::default()
                 }
             })
@@ -1312,6 +1314,8 @@ mod tests {
             Some("My Institute")
         );
         assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Jane Doe"));
+        // BrukerReader.java:425: setImageExperimenterRef(expID, series)
+        assert_eq!(ome.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
 
         let _ = fs::remove_dir_all(&root);
     }

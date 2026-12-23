@@ -1,4 +1,5 @@
 use crate::common::error::{BioFormatsError, Result};
+use crate::common::random_access_input_stream::RandomAccessInputStream;
 use std::io::{Cursor as IoCursor, Read, Seek};
 
 use super::ifd::{Ifd, IfdValue};
@@ -51,31 +52,40 @@ pub(crate) fn parse_maker_note_compression_options(
     bits_per_sample: u16,
     little_endian: bool,
 ) -> Result<NikonCompressionOptions> {
-    let mut cursor = Cursor::new(data, little_endian);
-    let check1 = cursor.read_u8()?;
-    let check2 = cursor.read_u8()?;
+    // Java NikonReader: new RandomAccessInputStream(b) over the tag-150 bytes,
+    // in the byte order of the enclosing TIFF.
+    let mut s = RandomAccessInputStream::from_bytes(data.to_vec());
+    s.order(little_endian);
+    let check1 = s.read_byte()?;
+    let check2 = s.read_byte()?;
+
     let lossless = check1 == 0x46;
 
     let mut v_predictor = [0i32; 4];
     for predictor in &mut v_predictor {
-        *predictor = cursor.read_u16()? as i32;
+        *predictor = s.read_short()? as i32;
     }
 
     let mut curve = vec![0i32; 16_385];
-    let max = (1usize)
-        .checked_shl(bits_per_sample as u32)
-        .unwrap_or(0)
-        .min(0x7fff);
-    let csize = cursor.read_u16()? as usize;
-    let step = if csize > 1 { max / (csize - 1) } else { 0 };
+
+    let bps = bits_per_sample as i32;
+    // Deliberate difference from Java: Java's `1 << bps & 0x7fff` masks
+    // (shift binds tighter than `&`), which is 0 for bps 15/16 and would drop
+    // the lossy curve; clamp to 0x7fff instead. Identical for 12/14-bit NEFs.
+    let max = (1usize).checked_shl(bps as u32).unwrap_or(0).min(0x7fff);
+    let mut step = 0usize;
+    let csize = s.read_short()? as i32;
+    if csize > 1 {
+        step = max / (csize - 1) as usize;
+    }
 
     if check1 == 0x44 && check2 == 0x20 && step > 0 {
-        for i in 0..csize {
+        for i in 0..csize.max(0) as usize {
             let index = i * step;
             if index < curve.len() {
-                curve[index] = cursor.read_u16()? as i32;
+                curve[index] = s.read_short()? as i32;
             } else {
-                let _ = cursor.read_u16()?;
+                let _ = s.read_short()?;
             }
         }
         for i in 0..max.min(curve.len()) {
@@ -84,8 +94,8 @@ pub(crate) fn parse_maker_note_compression_options(
             let right = (left + step).min(curve.len() - 1);
             curve[i] = (curve[left] * (step - n) as i32 + curve[right] * n as i32) / step as i32;
         }
-        cursor.seek(562)?;
-        let split = cursor.read_u16()? as i32;
+        s.seek(562)?;
+        let split = s.read_short()? as i32;
         return Ok(NikonCompressionOptions {
             lossless,
             v_predictor,
@@ -94,19 +104,19 @@ pub(crate) fn parse_maker_note_compression_options(
         });
     }
 
-    let max_value = (1i32)
-        .checked_shl(bits_per_sample as u32)
-        .map(|value| value - 1)
-        .unwrap_or(i32::MAX);
+    let max_value = 2f64.powi(bps) as i32 - 1;
     curve.fill(max_value);
-    let n_elements = cursor.remaining() / 2;
+    let n_elements = ((s.length() - s.get_file_pointer()) / 2) as i32;
     if n_elements < 100 {
         for (i, value) in curve.iter_mut().enumerate() {
-            *value = i as i32;
+            *value = i as i16 as i32;
         }
     } else {
-        for value in curve.iter_mut().take(n_elements) {
-            *value = cursor.read_u16()? as i32;
+        for q in 0..n_elements as usize {
+            let v = s.read_short()? as i32;
+            if let Some(slot) = curve.get_mut(q) {
+                *slot = v;
+            }
         }
     }
 
@@ -414,62 +424,6 @@ impl BitWriter {
     }
 }
 
-struct Cursor<'a> {
-    data: &'a [u8],
-    offset: usize,
-    little_endian: bool,
-}
-
-impl<'a> Cursor<'a> {
-    fn new(data: &'a [u8], little_endian: bool) -> Self {
-        Self {
-            data,
-            offset: 0,
-            little_endian,
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        self.data.len().saturating_sub(self.offset)
-    }
-
-    fn seek(&mut self, offset: usize) -> Result<()> {
-        if offset > self.data.len() {
-            return Err(BioFormatsError::Format(format!(
-                "Nikon maker-note tag {MAKER_NOTE_COMPRESSION_TAG} is too short for split offset"
-            )));
-        }
-        self.offset = offset;
-        Ok(())
-    }
-
-    fn read_u8(&mut self) -> Result<u8> {
-        if self.offset >= self.data.len() {
-            return Err(BioFormatsError::Format(format!(
-                "Nikon maker-note tag {MAKER_NOTE_COMPRESSION_TAG} is truncated"
-            )));
-        }
-        let value = self.data[self.offset];
-        self.offset += 1;
-        Ok(value)
-    }
-
-    fn read_u16(&mut self) -> Result<u16> {
-        if self.remaining() < 2 {
-            return Err(BioFormatsError::Format(format!(
-                "Nikon maker-note tag {MAKER_NOTE_COMPRESSION_TAG} has a truncated short value"
-            )));
-        }
-        let bytes = [self.data[self.offset], self.data[self.offset + 1]];
-        self.offset += 2;
-        Ok(if self.little_endian {
-            u16::from_le_bytes(bytes)
-        } else {
-            u16::from_be_bytes(bytes)
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -586,11 +540,58 @@ mod tests {
         let err = parse_maker_note_compression_options(&[0x46], 12, true)
             .expect_err("truncated tag 150 should fail");
 
+        // Java ByteArrayHandle.readShort: EOFException.
         assert!(matches!(
             err,
-            BioFormatsError::Format(message)
-                if message.contains("Nikon maker-note tag 150 is truncated")
+            BioFormatsError::Io(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof
         ));
+    }
+
+    #[test]
+    fn short_lossy_tag_150_fails_reading_split_like_java() {
+        // Java's seek(562) on a ByteArrayHandle grows the array to 562 bytes,
+        // so the following readShort() still throws EOFException.
+        let mut data = vec![0x44, 0x20];
+        for value in [1, 2, 3, 4] {
+            push_u16_be(&mut data, value);
+        }
+        push_u16_be(&mut data, 2);
+        for value in [0, 100] {
+            push_u16_be(&mut data, value);
+        }
+        assert!(parse_maker_note_compression_options(&data, 12, false).is_err());
+        data.resize(564, 0);
+        let options = parse_maker_note_compression_options(&data, 12, false).unwrap();
+        assert_eq!(options.split, 0);
+    }
+
+    #[test]
+    fn sixteen_bit_lossy_curve_keeps_clamped_max() {
+        // Java's `1 << 16 & 0x7fff` is 0 (no interpolated curve); we clamp
+        // to 0x7fff so the lossy curve branch still runs.
+        let mut data = vec![0x44, 0x20];
+        for value in [1, 2, 3, 4] {
+            push_u16_be(&mut data, value);
+        }
+        push_u16_be(&mut data, 2);
+        for value in [0, 100] {
+            push_u16_be(&mut data, value);
+        }
+        data.resize(564, 0);
+        let options = parse_maker_note_compression_options(&data, 16, false).unwrap();
+        // The lossy branch read the split at 562 (the other branch gives -1).
+        assert_eq!(options.split, 0);
+    }
+
+    #[test]
+    fn v_predictor_is_signed_like_java_read_short() {
+        let mut data = vec![0x46, 0x00];
+        for value in [0xffff, 1, 2, 3] {
+            push_u16_be(&mut data, value);
+        }
+        push_u16_be(&mut data, 0);
+        let options = parse_maker_note_compression_options(&data, 12, false).unwrap();
+        assert_eq!(options.v_predictor, [-1, 1, 2, 3]);
     }
 
     #[test]
