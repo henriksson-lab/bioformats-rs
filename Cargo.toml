@@ -41,7 +41,7 @@ thiserror    = "2"
 tempfile     = { version = "3", default-features = false }
 log          = "0.4"
 hdf5-pure-rust = { version = "0.3.11", git = "https://github.com/henriksson-lab/hdf5-pure-rs.git", rev = "6808710078ae74b7a804b82c30f27f1de379f111", features = ["lz4"] }
-zip          = { version = "2", default-features = false, features = ["deflate", "deflate64", "lzma", "aes-crypto", "time"] }
+zip          = { version = "9", default-features = false, features = ["deflate", "deflate64", "lzma", "aes-crypto", "time"] }
 flate2       = "1"
 weezl        = "0.2"
 jpeg-decoder = "0.3"
@@ -50,7 +50,7 @@ zune-core    = "0.5"
 zstd-pure-rs = "0.1"
 quick-xml    = "0.40"
 encoding_rs  = "0.8"
-cfb          = "0.14"
+cfb          = "0.17"
 byteorder    = "1"
 image        = { version = "0.25", default-features = false, features = ["png", "bmp", "jpeg", "gif", "tga", "webp", "pnm", "hdr", "exr", "dds", "ff"] }
 openjp2      = { package = "openjpeg2-pure-rs", git = "https://github.com/henriksson-lab/openjpeg2-pure-rs", rev = "c936b5292f9bb59c35241cb0572a88ea8cdf3742" }
@@ -61,7 +61,7 @@ openslide-pure-rs = { git = "https://github.com/henriksson-lab/openslide-pure-rs
 mdbtools      = { package = "mdbtools-pure-rs", version = "0.1" }
 bzip2 = "0.6"
 serde_json    = { version = "1", features = ["preserve_order"] }
-rusqlite      = { version = "0.40", features = ["bundled"], optional = true }
+rusqlite      = { version = "0.44", features = ["bundled"], optional = true }
 
 # Clippy lints that fight the translation parity rule in CLAUDE.md: the code is
 # deliberately shaped like the upstream Java Bio-Formats source so it can be

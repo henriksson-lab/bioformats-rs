@@ -4842,7 +4842,10 @@ impl SlideBook7Reader {
                         "SlideBook 7 compressed .sldyz archive entry error: {e}"
                     ))
                 })?;
-                let name = entry.name().to_string();
+                let name = entry
+                    .name()
+                    .map_err(|e| BioFormatsError::Format(e.to_string()))?
+                    .to_string();
                 let rel_path = slidebook7_safe_archive_entry(&name).ok_or_else(|| {
                     BioFormatsError::UnsupportedFormat(format!(
                         "SlideBook 7 compressed .sldyz archive has unsafe entry path: {name}"
