@@ -5570,7 +5570,7 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         let xml = ome.to_ome_xml(&ImageMetadata::default());
         let ns = r#"<Modulo namespace="http://www.openmicroscopy.org/Schemas/Additions/2011-09">"#;
         for expected in [
-            format!(r#"<AnnotationRef ID="Annotation:Modulo:0:Z"/><AnnotationRef ID="Annotation:Modulo:0:C"/><AnnotationRef ID="Annotation:Modulo:0:T"/></Image>"#),
+            r#"<AnnotationRef ID="Annotation:Modulo:0:Z"/><AnnotationRef ID="Annotation:Modulo:0:C"/><AnnotationRef ID="Annotation:Modulo:0:T"/></Image>"#.to_string(),
             format!(r#"<XMLAnnotation ID="Annotation:Modulo:0:Z" Namespace="openmicroscopy.org/omero/dimension/modulo"><Value>{ns}<ModuloAlongZ End="2.0" Start="0.0" Step="1.0" Type="angle" TypeDescription=""/></Modulo></Value></XMLAnnotation>"#),
             format!(r#"{ns}<ModuloAlongC End="2.0" Start="0.0" Step="1.0" Type="other" TypeDescription="spectra" Unit="nm"/></Modulo>"#),
             format!(r#"{ns}<ModuloAlongT Type="lambda" TypeDescription=""><Label>a&amp;b</Label><Label>c</Label></ModuloAlongT></Modulo>"#),

@@ -107,10 +107,7 @@ pub fn format_date_formats(date: &str, formats: &[&str], separator: Option<&str>
 /// Java `DateTools.getTime(String date, String format[, String separator])`:
 /// epoch milliseconds (UTC), or -1 when the date cannot be parsed.
 pub fn get_time(date: &str, format: &str, separator: Option<&str>) -> i64 {
-    match parse_date(date, format, separator) {
-        None => -1,
-        Some(instant) => instant,
-    }
+    parse_date(date, format, separator).unwrap_or(-1)
 }
 
 /// Java `DateTools.parseDate(String date, String format, String separator)`.
@@ -673,7 +670,7 @@ fn joda_parse(text: &str, pattern: &str) -> Option<i64> {
 fn compute_millis(bucket: &mut Bucket) -> Option<i64> {
     let mut saved = bucket.saved.clone();
     // Stable sort, largest range (then duration) first.
-    saved.sort_by(|a, b| b.0.ranks().cmp(&a.0.ranks()));
+    saved.sort_by_key(|field| std::cmp::Reverse(field.0.ranks()));
     if let Some(first) = saved.first() {
         // "alter base year for parsing if first field is month or day"
         let duration = first.0.ranks().1;

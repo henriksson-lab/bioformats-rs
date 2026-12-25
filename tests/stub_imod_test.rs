@@ -5,6 +5,8 @@
 //! model headers in memory and exercise detection, header parsing, and the
 //! (blank) plane production that mirrors Java Bio-Formats' `IMODReader`.
 
+#![cfg(feature = "gpl")]
+
 use bioformats::common::error::BioFormatsError;
 use bioformats::common::metadata::MetadataValue;
 use bioformats::common::pixel_type::PixelType;

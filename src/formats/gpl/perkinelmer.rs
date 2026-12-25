@@ -1121,7 +1121,6 @@ impl FormatReader for PerkinElmerReader {
                     position_x_unit: position.map(|_| "reference frame".to_string()),
                     position_y_unit: position.map(|_| "reference frame".to_string()),
                     position_z_unit: position.map(|_| "reference frame".to_string()),
-                    ..Default::default()
                 }
             })
             .collect();

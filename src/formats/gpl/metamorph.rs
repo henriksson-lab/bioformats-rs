@@ -2415,7 +2415,6 @@ impl FormatReader for MetamorphReader {
                         position_x_unit: plane_position_x.map(|_| "reference frame".into()),
                         position_y_unit: plane_position_y.map(|_| "reference frame".into()),
                         position_z_unit: plane_position_z.map(|_| "reference frame".into()),
-                        ..Default::default()
                     });
                 }
                 ome.images.extend(image_ome.images);

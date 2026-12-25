@@ -415,7 +415,9 @@ impl RandomAccessInputStream {
         let name = self.encoding.to_ascii_uppercase().replace('_', "-");
         let utf16 = |little: bool| {
             let units: Vec<u16> = b
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|c| {
                     if little {
                         u16::from_le_bytes([c[0], c[1]])

@@ -284,7 +284,7 @@ fn klb_fixture_bytes(compression_type: u8, offset_override: Option<Vec<u64>>) ->
     }
     bytes.push(1); // UINT16
     bytes.push(compression_type);
-    bytes.extend(std::iter::repeat(0u8).take(256));
+    bytes.extend(std::iter::repeat_n(0u8, 256));
     for block in block_size {
         bytes.extend_from_slice(&block.to_le_bytes());
     }

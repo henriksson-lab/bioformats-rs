@@ -72,7 +72,9 @@ fn klb_real_sample() {
     // Spot-check the largest 16-bit value is sane (< 65536, obviously, but also
     // confirms little-endian decode produced plausible microscopy intensities).
     let max = p14
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .max()
         .unwrap();
@@ -143,16 +145,20 @@ fn hrdgdf_synthetic_roundtrip() {
     // Channel 0 = east-west: pixels in row-major order are 1,3,5,7.
     let ch0 = r.open_bytes(0).expect("plane 0");
     let ch0_vals: Vec<f64> = ch0
-        .chunks_exact(8)
-        .map(|c| f64::from_be_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_be_bytes(*c))
         .collect();
     assert_eq!(ch0_vals, vec![1.0, 3.0, 5.0, 7.0]);
 
     // Channel 1 = north-south: 2,4,6,8.
     let ch1 = r.open_bytes(1).expect("plane 1");
     let ch1_vals: Vec<f64> = ch1
-        .chunks_exact(8)
-        .map(|c| f64::from_be_bytes(c.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|c| f64::from_be_bytes(*c))
         .collect();
     assert_eq!(ch1_vals, vec![2.0, 4.0, 6.0, 8.0]);
 

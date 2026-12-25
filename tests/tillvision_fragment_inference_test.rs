@@ -1,4 +1,6 @@
-use bioformats::{BioFormatsError, FormatReader, ImageReader, MetadataValue, PixelType};
+#[cfg(feature = "gpl")]
+use bioformats::{BioFormatsError, FormatReader};
+use bioformats::{ImageReader, MetadataValue, PixelType};
 use std::path::{Path, PathBuf};
 
 fn isolated_tmp_dir(name: &str) -> PathBuf {
@@ -142,6 +144,7 @@ fn write_tillvision_vws_with_contents(path: &Path, contents: &[u8]) {
         .unwrap();
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_inf_entry_point_reads_bands_as_separate_channel_planes() {
     let dir = isolated_tmp_dir("inf_entry_point_channel_planes");
@@ -198,6 +201,7 @@ fn tillvision_vws_reads_class_name_fixed_offset_cimage_layout() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_reports_truncated_class_name_fixed_offset_cimage_layout() {
     let dir = isolated_tmp_dir("class_name_fixed_offset_truncated");
@@ -376,6 +380,7 @@ fn tillvision_vws_reads_fragment_table_declared_as_offsets_and_ends() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_rejects_fragment_end_before_offset() {
     let dir = isolated_tmp_dir("fragment_end_before_offset");
@@ -567,6 +572,7 @@ fn tillvision_vws_reads_gzip_compressed_native_cimage_payload() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_rejects_native_compressed_flag_without_algorithm() {
     let dir = isolated_tmp_dir("compressed_flag_without_algorithm");
@@ -621,6 +627,7 @@ fn tillvision_vws_infers_fragmented_native_cimage_payload_without_description() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_rejects_ambiguous_implicit_fragment_payload_without_description() {
     let dir = isolated_tmp_dir("ambiguous_implicit_fragments");

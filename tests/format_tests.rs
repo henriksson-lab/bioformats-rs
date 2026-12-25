@@ -1,13 +1,16 @@
 use bioformats::{
-    BioFormatsError, DimensionOrder, FormatReader, FormatWriter, ImageMetadata, ImageReader,
-    ImageWriter, MetadataValue, OmeAnnotation, OmeShape, PixelType,
+    BioFormatsError, DimensionOrder, FormatReader, ImageMetadata, ImageReader,
+    ImageWriter, MetadataValue, OmeAnnotation, PixelType,
 };
+#[cfg(feature = "gpl")]
+use bioformats::{FormatWriter, OmeShape};
 use std::path::Path;
 
 fn tmp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!("bioformats_fmt_{}", name))
 }
 
+#[cfg(feature = "gpl")]
 fn oxford_top_file(width: i32, height: i32, lut: &[u8], pixels: &[u8]) -> Vec<u8> {
     let mut top = vec![0u8; 1292 + lut.len()];
     top[..b"Oxford Instruments".len()].copy_from_slice(b"Oxford Instruments");
@@ -33,6 +36,7 @@ fn round_trip(path: &Path, meta: &ImageMetadata, plane: Vec<u8>) -> Vec<u8> {
 /// offset 32 (fields: imageType dataType lineType sizeX sizeY _ pageType),
 /// the X/Y axis records (whose field [1] is the scale) are at 64/96, and the
 /// description sits at 352. Pixels begin at offset 512 (HEADER_SIZE).
+#[cfg(feature = "gpl")]
 fn rhk_text_header(width: u32, height: u32, x_scale: &str, y_scale: &str) -> [u8; 512] {
     let mut hdr = [0u8; 512];
     // first short stays 0 (!= 0xaa) → text layout.
@@ -53,18 +57,22 @@ fn write_i32_le(buf: &mut [u8], offset: usize, value: i32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn write_f32_le(buf: &mut [u8], offset: usize, value: f32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn write_i32_be(buf: &mut [u8], offset: usize, value: i32) {
     buf[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn write_i16_le(buf: &mut [u8], offset: usize, value: i16) {
     buf[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn fixed_ascii<const N: usize>(text: &str) -> [u8; N] {
     let mut out = [0u8; N];
     let bytes = text.as_bytes();
@@ -79,6 +87,7 @@ fn isolated_tmp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
+#[cfg(feature = "gpl")]
 fn write_dcimg_v1_fixture(
     path: &Path,
     header_size: usize,
@@ -104,6 +113,7 @@ fn write_dcimg_v1_fixture(
     std::fs::write(path, data).unwrap();
 }
 
+#[cfg(feature = "gpl")]
 fn al3d_tag(key: &str, value: &str) -> Vec<u8> {
     let mut tag = vec![b' '; 52];
     let key_bytes = key.as_bytes();
@@ -116,6 +126,7 @@ fn al3d_tag(key: &str, value: &str) -> Vec<u8> {
     tag
 }
 
+#[cfg(feature = "gpl")]
 fn al3d_file(mut tags: Vec<(&str, String)>, payload: &[u8]) -> Vec<u8> {
     let total_tags = tags.len() + 1;
     tags.insert(0, ("TagCount", (total_tags - 2).to_string()));
@@ -162,22 +173,27 @@ fn pack_his_12(values: &[u16]) -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_int_tag(out: &mut Vec<u8>, ident: &str, value: i64) {
     append_ptu_tag(out, ident, 0x1000_0008, value);
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_float_tag(out: &mut Vec<u8>, ident: &str, value: f64) {
     append_ptu_tag(out, ident, 0x2000_0008, value.to_bits() as i64);
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_indexed_int_tag(out: &mut Vec<u8>, ident: &str, index: i32, value: i64) {
     append_ptu_indexed_tag(out, ident, index, 0x1000_0008, value);
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_tag(out: &mut Vec<u8>, ident: &str, tag_type: u32, value: i64) {
     append_ptu_indexed_tag(out, ident, -1, tag_type, value);
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_indexed_tag(out: &mut Vec<u8>, ident: &str, index: i32, tag_type: u32, value: i64) {
     let mut tag = [0u8; 48];
     let ident_bytes = ident.as_bytes();
@@ -188,6 +204,7 @@ fn append_ptu_indexed_tag(out: &mut Vec<u8>, ident: &str, index: i32, tag_type: 
     out.extend_from_slice(&tag);
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_ansi_tag(out: &mut Vec<u8>, ident: &str, value: &str) {
     let mut payload = value.as_bytes().to_vec();
     payload.push(0);
@@ -195,6 +212,7 @@ fn append_ptu_ansi_tag(out: &mut Vec<u8>, ident: &str, value: &str) {
     out.extend_from_slice(&payload);
 }
 
+#[cfg(feature = "gpl")]
 fn minimal_ptu_header(tags: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     let mut data = Vec::new();
     data.extend_from_slice(b"PQTTTR\0\0");
@@ -204,26 +222,31 @@ fn minimal_ptu_header(tags: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
     data
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_t3_marker(out: &mut Vec<u8>, marker: u8, nsync: u16) {
     let record = 0x8000_0000u32 | ((marker as u32) << 25) | u32::from(nsync & 0x03ff);
     out.extend_from_slice(&record.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_t3_photon(out: &mut Vec<u8>, channel: u8, nsync: u16) {
     append_ptu_t3_photon_with_dtime(out, channel, 0, nsync);
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_t3_photon_with_dtime(out: &mut Vec<u8>, channel: u8, dtime: u16, nsync: u16) {
     let record =
         ((channel as u32) << 25) | (u32::from(dtime & 0x7fff) << 10) | u32::from(nsync & 0x03ff);
     out.extend_from_slice(&record.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_t2_marker(out: &mut Vec<u8>, marker: u8, timetag: u32) {
     let record = 0x8000_0000u32 | ((marker as u32) << 25) | (timetag & 0x01ff_ffff);
     out.extend_from_slice(&record.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn append_ptu_t2_photon(out: &mut Vec<u8>, channel: u8, timetag: u32) {
     let record = ((channel as u32) << 25) | (timetag & 0x01ff_ffff);
     out.extend_from_slice(&record.to_le_bytes());
@@ -379,6 +402,7 @@ fn write_tillvision_vws_with_contents(path: &Path, contents: &[u8]) {
         .unwrap();
 }
 
+#[cfg(feature = "gpl")]
 fn strict_spm_raw_bytes(
     magic: &[u8; 16],
     width: u32,
@@ -399,6 +423,7 @@ fn strict_spm_raw_bytes(
     data
 }
 
+#[cfg(feature = "gpl")]
 fn append_fei_ser_2d_element(
     out: &mut Vec<u8>,
     dtype: u16,
@@ -414,6 +439,7 @@ fn append_fei_ser_2d_element(
     out.extend_from_slice(pixels);
 }
 
+#[cfg(feature = "gpl")]
 fn synthetic_fei_ser_u8(width: u32, height: u32, frames: &[Vec<u8>]) -> Vec<u8> {
     let offset_array_offset = 28u32;
     let first_element_offset = offset_array_offset as usize + frames.len() * 4;
@@ -660,6 +686,7 @@ fn micromanager_rejects_invalid_dimensions_and_unknown_pixel_type() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn andor_sif_rejects_short_declared_payload_before_metadata() {
     let path = tmp("andor_short_payload.sif");
@@ -681,6 +708,7 @@ fn andor_sif_rejects_short_declared_payload_before_metadata() {
     assert!(uninit.set_series(0).is_err());
 }
 
+#[cfg(feature = "gpl")]
 fn synthetic_biorad_gel_with_bpp(bpp: i16) -> Vec<u8> {
     let mut data = vec![0u8; 420];
     data[0..2].copy_from_slice(&0xafafu16.to_be_bytes());
@@ -695,6 +723,7 @@ fn synthetic_biorad_gel_with_bpp(bpp: i16) -> Vec<u8> {
     data
 }
 
+#[cfg(feature = "gpl")]
 fn write_tiny_pcoraw(path: &Path, pixels: &[u8]) {
     let meta = ImageMetadata {
         size_x: 2,
@@ -726,6 +755,7 @@ fn write_tiny_pcoraw(path: &Path, pixels: &[u8]) {
     writer.close().unwrap();
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn biorad_gel_rejects_unknown_bytes_per_pixel() {
     let path = tmp("biorad_gel_bad_bpp.1sc");
@@ -739,6 +769,7 @@ fn biorad_gel_rejects_unknown_bytes_per_pixel() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn biorad_gel_uses_java_core_dimension_order() {
     let path = tmp("biorad_gel_dimension_order.1sc");
@@ -759,6 +790,7 @@ fn biorad_gel_uses_java_core_dimension_order() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn pcoraw_delegates_to_tiff_and_reads_rec_companion() {
     let image = tmp("pco_pair.pcoraw");
@@ -798,6 +830,7 @@ fn pcoraw_delegates_to_tiff_and_reads_rec_companion() {
     let _ = std::fs::remove_file(rec);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn camera2_stateful_readers_clear_failed_reopen_and_require_initialization() {
     let pco_good = tmp("good_pco.pcoraw");
@@ -839,6 +872,7 @@ fn camera2_stateful_readers_clear_failed_reopen_and_require_initialization() {
     let _ = std::fs::remove_file(gel_bad);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn sbig_reader_uses_sbig_magic_and_header_not_fits_extension() {
     let path = tmp("tiny_sbig.dat");
@@ -864,7 +898,7 @@ fn sbig_reader_uses_sbig_magic_and_header_not_fits_extension() {
     assert_eq!(meta.size_x, 2);
     assert_eq!(meta.size_y, 2);
     assert_eq!(meta.pixel_type, PixelType::Uint16);
-    assert_eq!(meta.is_little_endian, true);
+    assert!(meta.is_little_endian);
     assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
     assert_eq!(
         reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
@@ -874,6 +908,7 @@ fn sbig_reader_uses_sbig_magic_and_header_not_fits_extension() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 fn write_tiny_tiff_bytes(path: &Path) -> Vec<u8> {
     let mut meta = ImageMetadata::default();
     meta.size_x = 1;
@@ -889,6 +924,7 @@ fn write_tiny_tiff_bytes(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
+#[cfg(feature = "gpl")]
 fn write_tiny_rgb_tiff_bytes(path: &Path) -> Vec<u8> {
     let mut meta = ImageMetadata::default();
     meta.size_x = 1;
@@ -907,6 +943,7 @@ fn write_tiny_rgb_tiff_bytes(path: &Path) -> Vec<u8> {
     std::fs::read(path).unwrap()
 }
 
+#[cfg(feature = "gpl")]
 fn write_tiny_flex_tiff(path: &Path, xml: &str, pixel: u8) {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"II");
@@ -962,6 +999,7 @@ fn write_tiny_flex_tiff(path: &Path, xml: &str, pixel: u8) {
     std::fs::write(path, bytes).unwrap();
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn flex_tolerates_bad_xml_factor_counts_and_values_like_java() {
     let dir = isolated_tmp_dir("flex_validation");
@@ -1004,6 +1042,7 @@ fn flex_tolerates_bad_xml_factor_counts_and_values_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn flex_grouped_fields_follow_sorted_position_not_filename_field_digits() {
     let dir = isolated_tmp_dir("flex_sparse_field_digits");
@@ -1028,6 +1067,7 @@ fn flex_grouped_fields_follow_sorted_position_not_filename_field_digits() {
 }
 
 /// Multi-IFD 1x1 8-bit Flex TIFF; the FLEX XML is in the first IFD.
+#[cfg(feature = "gpl")]
 fn write_flex_planes(path: &Path, xml: &str, planes: &[u8]) {
     let mut out = b"II*\0\0\0\0\0".to_vec();
     let soft = b"PerkinElmer-QPI\0";
@@ -1074,6 +1114,7 @@ fn write_flex_planes(path: &Path, xml: &str, planes: &[u8]) {
     std::fs::write(path, out).unwrap();
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn flex_plate_external_identifier_and_acquisition_match_java() {
     // Java FlexReader.populateMetadataStore (oracle: bf9.jar ImageInfo -omexml):
@@ -1137,6 +1178,7 @@ fn flex_plate_external_identifier_and_acquisition_match_java() {
     let _ = std::fs::remove_dir_all(single_dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn flex_single_file_wells_with_in_file_fields_read_each_wells_fields() {
     // Two wells, one file each, two in-file fields of two channels. Java
@@ -1167,6 +1209,7 @@ fn flex_single_file_wells_with_in_file_fields_read_each_wells_fields() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn flex_plane_elements_set_size_z_like_java() {
     // FlexHandler bumps core sizeZ for each <Plane No> above it, so the image
@@ -1187,6 +1230,7 @@ fn flex_plane_elements_set_size_z_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn flex_grouping_rejects_mismatched_barcode_like_java() {
     let dir = isolated_tmp_dir("flex_mismatched_barcode");
@@ -1214,6 +1258,7 @@ fn flex_grouping_rejects_mismatched_barcode_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ipw_matches_ole_magic_bytes() {
     let reader = bioformats::formats::gpl::camera2::IpwReader::new();
@@ -1222,6 +1267,7 @@ fn ipw_matches_ole_magic_bytes() {
     assert!(!reader.is_this_type_by_bytes(&[0x49, 0x49, 42, 0]));
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ipw_normalizes_zero_imageinfo_axes_like_java() {
     use std::io::Write;
@@ -1256,6 +1302,7 @@ fn ipw_normalizes_zero_imageinfo_axes_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ipw_multiplies_imageinfo_channels_by_rgb_samples_like_java() {
     use std::io::Write;
@@ -1285,6 +1332,7 @@ fn ipw_multiplies_imageinfo_channels_by_rgb_samples_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ipw_preserves_imageinfo_metadata_lines_like_java() {
     use std::io::Write;
@@ -1333,6 +1381,7 @@ fn ipw_preserves_imageinfo_metadata_lines_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn aim_rejects_missing_magic_zero_dimensions_and_short_payload() {
     let mut uninit = bioformats::formats::gpl::aim::AimReader::new();
@@ -1398,6 +1447,7 @@ fn aim_rejects_missing_magic_zero_dimensions_and_short_payload() {
     let _ = std::fs::remove_file(&short_isq);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn aim_missing_aim_plane_returns_zero_buffer_like_java() {
     let path = tmp("aim_missing_plane.aim");
@@ -1418,6 +1468,7 @@ fn aim_missing_aim_plane_returns_zero_buffer_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn aim_processing_log_populates_java_derived_metadata() {
     let path = tmp("aim_processing_log_metadata.aim");
@@ -1459,6 +1510,7 @@ fn aim_processing_log_populates_java_derived_metadata() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn gatan_identification_matches_java_and_dm2_reader_handles_dm2() {
     let mut reader = bioformats::formats::gpl::gatan::GatanReader::new();
@@ -1508,6 +1560,7 @@ fn gatan_identification_matches_java_and_dm2_reader_handles_dm2() {
 
 // ---- AFM/SPM/SEM synthetic-pixel audit ------------------------------------
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_preserves_header_and_common_original_metadata_tags() {
     let path = tmp("metadata_tags_common.ipl");
@@ -1570,6 +1623,7 @@ fn iplab_preserves_header_and_common_original_metadata_tags() {
     ));
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_reads_java_core_header_and_channel_plane_layout() {
     let path = tmp("java_core_header.ipl");
@@ -1613,6 +1667,7 @@ fn iplab_reads_java_core_header_and_channel_plane_layout() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_java_unknown_pixel_types_keep_java_default_int8() {
     let path = tmp("java_unknown_pixel_type.ipl");
@@ -1639,6 +1694,7 @@ fn iplab_java_unknown_pixel_types_keep_java_default_int8() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_reads_java_big_endian_float_header() {
     let path = tmp("java_big_endian_float.ipl");
@@ -1668,6 +1724,7 @@ fn iplab_reads_java_big_endian_float_header() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_java_tags_start_at_header_declared_data_size() {
     let path = tmp("java_declared_data_size_tags.ipl");
@@ -1700,6 +1757,7 @@ fn iplab_java_tags_start_at_header_declared_data_size() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_java_big_endian_tags_use_file_byte_order() {
     let path = tmp("java_big_endian_tags.ipl");
@@ -1732,6 +1790,7 @@ fn iplab_java_big_endian_tags_use_file_byte_order() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_rejects_non_positive_dimensions_and_truncated_payload() {
     let zero = tmp("zero_dim.ipl");
@@ -1760,6 +1819,7 @@ fn iplab_rejects_non_positive_dimensions_and_truncated_payload() {
     let _ = std::fs::remove_file(truncated);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn iplab_rejects_unknown_data_type_and_requires_initialization_for_series() {
     let path = tmp("unknown_dtype.ipl");
@@ -1785,6 +1845,7 @@ fn iplab_rejects_unknown_data_type_and_requires_initialization_for_series() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn norpix_seq_rejects_clamped_dimensions_unknown_format_and_short_payload() {
     fn seq_header(frames: u32, width: u32, height: u32, desc_fmt: u32, true_size: u32) -> Vec<u8> {
@@ -1852,6 +1913,7 @@ fn norpix_seq_rejects_clamped_dimensions_unknown_format_and_short_payload() {
     let _ = std::fs::remove_file(unsupported_compression);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn norpix_seq_preserves_header_metadata_and_timestamps_in_ome() {
     let path = tmp("metadata.seq");
@@ -1918,6 +1980,7 @@ fn norpix_seq_preserves_header_metadata_and_timestamps_in_ome() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn biorad_rejects_non_positive_dimensions_and_truncated_payload() {
     let zero = tmp("zero_dim.pic");
@@ -1945,6 +2008,7 @@ fn biorad_rejects_non_positive_dimensions_and_truncated_payload() {
     let _ = std::fs::remove_file(truncated);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn biorad_requires_initialization_for_series_and_clears_after_failed_reopen() {
     let valid = tmp("valid_biorad.pic");
@@ -1975,6 +2039,7 @@ fn biorad_requires_initialization_for_series_and_clears_after_failed_reopen() {
     let _ = std::fs::remove_file(invalid);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn biorad_companion_entry_resolves_sibling_pic_like_java() {
     let dir = isolated_tmp_dir("biorad_companion");
@@ -2000,6 +2065,7 @@ fn biorad_companion_entry_resolves_sibling_pic_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imagic_does_not_claim_magicless_headers_by_bytes() {
     let mut header = vec![0u8; 1024];
@@ -2008,6 +2074,7 @@ fn imagic_does_not_claim_magicless_headers_by_bytes() {
     assert!(!reader.is_this_type_by_bytes(&header));
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imagic_img_name_requires_matching_header_like_java() {
     let dir = isolated_tmp_dir("imagic_img_companion");
@@ -2023,6 +2090,7 @@ fn imagic_img_name_requires_matching_header_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imagic_rejects_non_positive_dimensions() {
     let dir = isolated_tmp_dir("imagic_zero_dim");
@@ -2041,6 +2109,7 @@ fn imagic_rejects_non_positive_dimensions() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imagic_unknown_pixel_type_keeps_java_default_and_requires_initialization_for_series() {
     let dir = isolated_tmp_dir("imagic_unknown_type");
@@ -2067,6 +2136,7 @@ fn imagic_unknown_pixel_type_keeps_java_default_and_requires_initialization_for_
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imagic_rejects_java_unsupported_comp_pixel_type() {
     let dir = isolated_tmp_dir("imagic_comp_type");
@@ -2085,6 +2155,7 @@ fn imagic_rejects_java_unsupported_comp_pixel_type() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imagic_core_and_ome_metadata_use_last_header_record_like_java() {
     let dir = isolated_tmp_dir("imagic_last_record");
@@ -2146,6 +2217,7 @@ fn topometrix_fixture(version: &[u8; 4], size_x: i16, size_y: i16, pixels: &[u16
     data
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn topometrix_requires_declared_dimensions() {
     // A binary TopoMetrix header with a non-positive declared size cannot
@@ -2161,6 +2233,7 @@ fn topometrix_requires_declared_dimensions() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn topometrix_rejects_malformed_version_field() {
     // The version is a 4-byte ASCII numeric field (Java parses it as a double);
@@ -2192,6 +2265,7 @@ fn topometrix_region_crops_real_pixels() {
     assert_eq!(crop, vec![2, 0, 3, 0, 5, 0, 6, 0]);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reconstructs_hydraharp_t3_marker_raster() {
     let path = tmp("minimal.ptu");
@@ -2240,14 +2314,18 @@ fn picoquant_ptu_reconstructs_hydraharp_t3_marker_raster() {
 
     let plane = reader.open_bytes(0).unwrap();
     let counts: Vec<u32> = plane
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(counts, vec![1, 1, 2, 1]);
     let crop = reader.open_bytes_region(0, 1, 0, 1, 2).unwrap();
     let crop_counts: Vec<u32> = crop
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(crop_counts, vec![1, 1]);
     assert!(matches!(
@@ -2261,6 +2339,7 @@ fn picoquant_ptu_reconstructs_hydraharp_t3_marker_raster() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reconstructs_timeharp_t3_marker_raster() {
     let path = tmp("timeharp_t3_marker_raster.ptu");
@@ -2302,14 +2381,17 @@ fn picoquant_ptu_reconstructs_timeharp_t3_marker_raster() {
     let counts: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(counts, vec![1, 1]);
 
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reconstructs_timeharp_t2_marker_raster() {
     let path = tmp("timeharp_t2_marker_raster.ptu");
@@ -2349,14 +2431,18 @@ fn picoquant_ptu_reconstructs_timeharp_t2_marker_raster() {
     let channel_0: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let channel_1: Vec<u32> = reader
         .open_bytes(1)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(channel_0, vec![1, 0]);
     assert_eq!(channel_1, vec![0, 2]);
@@ -2364,6 +2450,7 @@ fn picoquant_ptu_reconstructs_timeharp_t2_marker_raster() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reconstructs_multiharp_t3_marker_raster() {
     let path = tmp("multiharp_t3_marker_raster.ptu");
@@ -2415,14 +2502,18 @@ fn picoquant_ptu_reconstructs_multiharp_t3_marker_raster() {
     let channel_0: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let channel_1: Vec<u32> = reader
         .open_bytes(1)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(channel_0, vec![1, 0]);
     assert_eq!(channel_1, vec![0, 2]);
@@ -2430,6 +2521,7 @@ fn picoquant_ptu_reconstructs_multiharp_t3_marker_raster() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reconstructs_multiharp_t2_marker_raster() {
     let path = tmp("multiharp_t2_marker_raster.ptu");
@@ -2471,14 +2563,18 @@ fn picoquant_ptu_reconstructs_multiharp_t2_marker_raster() {
     let channel_0: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let channel_1: Vec<u32> = reader
         .open_bytes(1)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(channel_0, vec![1, 0]);
     assert_eq!(channel_1, vec![0, 2]);
@@ -2486,6 +2582,7 @@ fn picoquant_ptu_reconstructs_multiharp_t2_marker_raster() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_splits_hydraharp_t3_detector_channels() {
     let path = tmp("minimal_detector_channels.ptu");
@@ -2524,14 +2621,18 @@ fn picoquant_ptu_splits_hydraharp_t3_detector_channels() {
     let channel_0: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let channel_1: Vec<u32> = reader
         .open_bytes(1)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(channel_0, vec![1, 0]);
     assert_eq!(channel_1, vec![0, 2]);
@@ -2542,6 +2643,7 @@ fn picoquant_ptu_splits_hydraharp_t3_detector_channels() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_splits_hydraharp_t3_lifetime_bins() {
     let path = tmp("minimal_lifetime_bins.ptu");
@@ -2612,20 +2714,26 @@ fn picoquant_ptu_splits_hydraharp_t3_lifetime_bins() {
     let bin_0: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let bin_1: Vec<u32> = reader
         .open_bytes(1)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let bin_2: Vec<u32> = reader
         .open_bytes(2)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(bin_0, vec![1, 0]);
     assert_eq!(bin_1, vec![1, 0]);
@@ -2637,6 +2745,7 @@ fn picoquant_ptu_splits_hydraharp_t3_lifetime_bins() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reconstructs_hydraharp_t2_marker_raster() {
     let path = tmp("minimal_t2.ptu");
@@ -2674,14 +2783,18 @@ fn picoquant_ptu_reconstructs_hydraharp_t2_marker_raster() {
     let channel_0: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let channel_1: Vec<u32> = reader
         .open_bytes(1)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(channel_0, vec![1, 1]);
     assert_eq!(channel_1, vec![0, 2]);
@@ -2692,6 +2805,7 @@ fn picoquant_ptu_reconstructs_hydraharp_t2_marker_raster() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_applies_bidirectional_scan_correction() {
     let path = tmp("minimal_bidirectional.ptu");
@@ -2728,14 +2842,17 @@ fn picoquant_ptu_applies_bidirectional_scan_correction() {
     let counts: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(counts, vec![0, 1, 0, 0, 0, 0, 1, 0]);
 
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_rejects_invalid_bidirectional_tag() {
     let path = tmp("bad_bidirectional.ptu");
@@ -2771,6 +2888,7 @@ fn picoquant_ptu_rejects_invalid_bidirectional_tag() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_rejects_t2_lifetime_binning() {
     let path = tmp("bad_t2_lifetime.ptu");
@@ -2806,6 +2924,7 @@ fn picoquant_ptu_rejects_t2_lifetime_binning() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_rejects_lifetime_bin_outside_declared_split() {
     let path = tmp("bad_lifetime_bin.ptu");
@@ -2842,6 +2961,7 @@ fn picoquant_ptu_rejects_lifetime_bin_outside_declared_split() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_rejects_detector_channel_outside_declared_split() {
     let path = tmp("bad_detector_channel.ptu");
@@ -2877,6 +2997,7 @@ fn picoquant_ptu_rejects_detector_channel_outside_declared_split() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reports_missing_timing_for_unmapped_tttr_stream() {
     let path = tmp("minimal_metadata_only.ptu");
@@ -2919,6 +3040,7 @@ fn picoquant_ptu_reports_missing_timing_for_unmapped_tttr_stream() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_histogram_acquisition_opens_metadata_only() {
     let path = tmp("histogram_metadata_only.ptu");
@@ -2986,6 +3108,7 @@ fn picoquant_ptu_histogram_acquisition_opens_metadata_only() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_decodes_exact_uint16_histogram_payload() {
     let path = tmp("histogram_uint16_payload.ptu");
@@ -3032,14 +3155,17 @@ fn picoquant_ptu_decodes_exact_uint16_histogram_payload() {
     let counts: Vec<u16> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(2)
-        .map(|px| u16::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|px| u16::from_le_bytes(*px))
         .collect();
     assert_eq!(counts, vec![1, 2, 3, 4]);
 
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_decodes_exact_uint8_histogram_payload() {
     let path = tmp("histogram_uint8_payload.ptu");
@@ -3069,6 +3195,7 @@ fn picoquant_ptu_decodes_exact_uint8_histogram_payload() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_reports_ambiguous_histogram_payload_size() {
     let path = tmp("histogram_ambiguous_payload.ptu");
@@ -3110,6 +3237,7 @@ fn picoquant_ptu_reports_ambiguous_histogram_payload_size() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_decodes_bounded_histogram_payload() {
     let path = tmp("histogram_payload.ptu");
@@ -3149,20 +3277,25 @@ fn picoquant_ptu_decodes_bounded_histogram_payload() {
     let counts: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(counts, vec![3, 0, 7, 11]);
     let crop = reader.open_bytes_region(0, 2, 0, 2, 1).unwrap();
     let crop_counts: Vec<u32> = crop
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(crop_counts, vec![7, 11]);
 
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_decodes_indexed_histogram_curves() {
     let path = tmp("histogram_indexed_curves.ptu");
@@ -3200,14 +3333,18 @@ fn picoquant_ptu_decodes_indexed_histogram_curves() {
     let curve_0: Vec<u32> = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     let curve_1: Vec<u32> = reader
         .open_bytes(1)
         .unwrap()
-        .chunks_exact(4)
-        .map(|px| u32::from_le_bytes(px.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|px| u32::from_le_bytes(*px))
         .collect();
     assert_eq!(curve_0, vec![1, 2, 3]);
     assert_eq!(curve_1, vec![4, 5, 6]);
@@ -3215,6 +3352,7 @@ fn picoquant_ptu_decodes_indexed_histogram_curves() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_rejects_missing_explicit_dimensions() {
     let path = tmp("no_dims.ptu");
@@ -3229,6 +3367,7 @@ fn picoquant_ptu_rejects_missing_explicit_dimensions() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_rejects_histogram_without_bins_or_dimensions() {
     let path = tmp("histogram_no_bins.ptu");
@@ -3250,6 +3389,7 @@ fn picoquant_ptu_rejects_histogram_without_bins_or_dimensions() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_rejects_truncated_tag_table_before_metadata() {
     let path = tmp("truncated.ptu");
@@ -3268,6 +3408,7 @@ fn picoquant_ptu_rejects_truncated_tag_table_before_metadata() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn picoquant_ptu_validates_regions_before_event_stream_boundary() {
     let path = tmp("picoquant_bad_region.ptu");
@@ -3293,6 +3434,7 @@ fn picoquant_ptu_validates_regions_before_event_stream_boundary() {
 /// Molecular Dynamics GEL files for the GelReader tests. `value` for SHORT/LONG
 /// is the inline value; for RATIONAL it is an out-of-line numerator/denominator
 /// pair written after the IFD.
+#[cfg(feature = "gpl")]
 fn build_gel_tiff(w: u16, h: u16, pixels_le: &[u8], extra: &[(u16, u16, u32)]) -> Vec<u8> {
     // type codes: 3 = SHORT, 4 = LONG, 5 = RATIONAL
     let mut entries: Vec<(u16, u16, u32, u32)> = vec![
@@ -3327,8 +3469,8 @@ fn build_gel_tiff(w: u16, h: u16, pixels_le: &[u8], extra: &[(u16, u16, u32)]) -
             let off = rational_start + rational_area.len() as u32;
             rational_offsets.insert(tag, off);
             // val encodes numerator in high 16 bits, denominator in low 16 bits.
-            let num = (val >> 16) as u32;
-            let den = (val & 0xffff) as u32;
+            let num = val >> 16;
+            let den = val & 0xffff;
             rational_area.extend_from_slice(&num.to_le_bytes());
             rational_area.extend_from_slice(&den.to_le_bytes());
         }
@@ -3358,6 +3500,7 @@ fn build_gel_tiff(w: u16, h: u16, pixels_le: &[u8], extra: &[(u16, u16, u32)]) -
     out
 }
 
+#[cfg(feature = "gpl")]
 fn build_two_ifd_gel_tiff(first_pixel_le: [u8; 2], second_pixel_le: [u8; 2]) -> Vec<u8> {
     fn write_ifd(out: &mut Vec<u8>, pixel_offset: u32, next_ifd: u32) {
         let mut entries: Vec<(u16, u16, u32, u32)> = vec![
@@ -3401,6 +3544,7 @@ fn build_two_ifd_gel_tiff(first_pixel_le: [u8; 2], second_pixel_le: [u8; 2]) -> 
     out
 }
 
+#[cfg(feature = "gpl")]
 fn build_three_ifd_gel_tiff() -> Vec<u8> {
     fn write_ifd(out: &mut Vec<u8>, pixel_offset: u32, next_ifd: u32) {
         let mut entries: Vec<(u16, u16, u32, u32)> = vec![
@@ -3448,6 +3592,7 @@ fn build_three_ifd_gel_tiff() -> Vec<u8> {
     out
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn qptiff_preserves_description_key_value_metadata_and_pixels() {
     let path = tmp("metadata_slice.qptiff");
@@ -3492,6 +3637,7 @@ fn qptiff_preserves_description_key_value_metadata_and_pixels() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn qptiff_rejects_tiff_without_perkinelmer_software_tag() {
     let pixels: Vec<u8> = vec![7, 0];
@@ -3509,6 +3655,7 @@ fn qptiff_rejects_tiff_without_perkinelmer_software_tag() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn qptiff_flattens_bounded_vendor_json_object_metadata() {
     let path = tmp("metadata_json_object.qptiff");
@@ -3618,6 +3765,7 @@ fn qptiff_flattens_bounded_vendor_json_object_metadata() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn gel_rejects_more_than_two_ifds_like_java_detection() {
     let path = tmp("gel_three_ifds.gel");
@@ -3633,6 +3781,7 @@ fn gel_rejects_more_than_two_ifds_like_java_detection() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn gel_linear_reads_tiff_pixels() {
     // A GEL is a TIFF carrying the MD_FILETAG (33445). With LINEAR format (128),
@@ -3663,6 +3812,7 @@ fn gel_linear_reads_tiff_pixels() {
     let _ = std::fs::remove_file(&path2);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn gel_square_root_squares_and_scales_to_float() {
     // SQUARE_ROOT format (2): each unsigned-short sample is squared and
@@ -3683,7 +3833,9 @@ fn gel_square_root_squares_and_scales_to_float() {
     assert_eq!(reader.metadata().pixel_type, PixelType::Float32);
     let bytes = reader.open_bytes(0).unwrap();
     let floats: Vec<f32> = bytes
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
     // value*value*scale: 1*1*2=2, 4*2=8, 9*2=18, 16*2=32
@@ -3691,6 +3843,7 @@ fn gel_square_root_squares_and_scales_to_float() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn gel_multi_ifd_uses_java_paired_ifd_plane_mapping() {
     let path = tmp("gel_two_ifds_java_pairing.gel");
@@ -3710,6 +3863,7 @@ fn gel_multi_ifd_uses_java_paired_ifd_plane_mapping() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn xml_and_index_readers_reject_missing_companion_images() {
     let prairie = tmp("no_file_pvscan.xml");
@@ -3760,6 +3914,7 @@ fn xml_and_index_readers_reject_missing_companion_images() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn olympus_prairie_leica_readers_require_initialization_for_series() {
     let mut oif = bioformats::formats::gpl::olympus::Fv1000Reader::new();
@@ -3837,6 +3992,7 @@ fn olympus_oif_entry_tiff_inside_oif_files_opens_dataset_like_java() {
     let _ = std::fs::remove_dir_all(&companion);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn olympus_oif_rejects_missing_planes_and_bad_pixel_depth() {
     let empty = tmp("empty_planes.oif");
@@ -3875,6 +4031,7 @@ fn olympus_oif_rejects_missing_planes_and_bad_pixel_depth() {
     let _ = std::fs::remove_dir(companion);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn prairie_and_leica_tcs_reject_fake_metadata_without_readable_tiff_dimensions() {
     let prairie = tmp("pvscan_missing_tiff_dims.xml");
@@ -3906,6 +4063,7 @@ fn prairie_and_leica_tcs_reject_fake_metadata_without_readable_tiff_dimensions()
     let _ = std::fs::remove_file(&leica);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn incell_rejects_missing_dimensions_for_im_and_clears_failed_reopen() {
     let dir = isolated_tmp_dir("incell_im_validation");
@@ -3955,6 +4113,7 @@ fn incell_rejects_missing_dimensions_for_im_and_clears_failed_reopen() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn incell_synthesizes_java_filter_named_tiffs_when_image_entries_are_absent() {
     let dir = isolated_tmp_dir("incell_synthesized_tiffs");
@@ -3987,6 +4146,7 @@ fn incell_synthesizes_java_filter_named_tiffs_when_image_entries_are_absent() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn incell_rejects_bad_indices_and_unreadable_tiff_before_metadata() {
     let dir = isolated_tmp_dir("incell_bad_indices");
@@ -4022,6 +4182,7 @@ fn incell_rejects_bad_indices_and_unreadable_tiff_before_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn hcs_index_readers_reject_fake_payloads_before_metadata() {
     let mut wrapper = bioformats::formats::gpl::hcs2::MetaxpressTiffReader::new();
@@ -4055,6 +4216,7 @@ fn hcs_index_readers_reject_fake_payloads_before_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn yokogawa_requires_initialization_and_clears_failed_reopen() {
     let dir = isolated_tmp_dir("yokogawa_validation");
@@ -4098,6 +4260,7 @@ fn yokogawa_requires_initialization_and_clears_failed_reopen() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn yokogawa_duplicates_missing_planes_like_java_default() {
     let dir = isolated_tmp_dir("yokogawa_missing_duplicate");
@@ -4129,6 +4292,7 @@ fn yokogawa_duplicates_missing_planes_like_java_default() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn visitech_rejects_invented_metadata_and_short_payload() {
     let dir = isolated_tmp_dir("visitech_validation");
@@ -4180,6 +4344,7 @@ fn visitech_rejects_invented_metadata_and_short_payload() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn visitech_ignores_script_and_style_metadata_like_java() {
     let dir = isolated_tmp_dir("visitech_ignored_blocks");
@@ -4221,6 +4386,7 @@ fn visitech_ignores_script_and_style_metadata_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn visitech_html_type_check_requires_matching_xys_sibling() {
     let dir = isolated_tmp_dir("visitech_html_type");
@@ -4241,6 +4407,7 @@ fn visitech_html_type_check_requires_matching_xys_sibling() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn visitech_pixel_offset_matches_java_header_marker_math() {
     let dir = isolated_tmp_dir("visitech_marker_offset");
@@ -4264,6 +4431,7 @@ fn visitech_pixel_offset_matches_java_header_marker_math() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn visitech_uses_pixels_count_for_time_fallback_like_java() {
     let dir = isolated_tmp_dir("visitech_pixels_time_fallback");
@@ -4297,6 +4465,7 @@ fn visitech_uses_pixels_count_for_time_fallback_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn visitech_32_bit_depth_is_unsigned_integer_like_java() {
     let dir = isolated_tmp_dir("visitech_uint32_depth");
@@ -4322,6 +4491,7 @@ fn visitech_32_bit_depth_is_unsigned_integer_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photon_dynamics_pds_is_explicit_unsupported() {
     let path = tmp("unsupported.pds");
@@ -4340,6 +4510,7 @@ fn photon_dynamics_pds_is_explicit_unsupported() {
 // synthetic tests therefore use the `.dib` (uncompressed) layout so the same
 // DIB header/cropping path is exercised without needing a zlib encoder in the
 // test crate. (CellomicsReader::set_id, src/formats/extended.rs.)
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_rejects_fake_dimensions_and_truncated_payloads() {
     let missing = tmp("missing_dims.dib");
@@ -4368,6 +4539,7 @@ fn cellomics_rejects_fake_dimensions_and_truncated_payloads() {
     let _ = std::fs::remove_file(&short);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_byte_type_check_matches_java_c01_magic() {
     let reader = bioformats::formats::extended::CellomicsReader::new();
@@ -4375,6 +4547,7 @@ fn cellomics_byte_type_check_matches_java_c01_magic() {
     assert!(!reader.is_this_type_by_bytes(&40u32.to_le_bytes()));
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_legacy_payload_crops_real_pixels() {
     let path = tmp("real_payload.dib");
@@ -4395,6 +4568,7 @@ fn cellomics_legacy_payload_crops_real_pixels() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_dib_records_safe_header_and_filename_metadata() {
     let dir = isolated_tmp_dir("cellomics_metadata");
@@ -4460,6 +4634,7 @@ fn cellomics_dib_records_safe_header_and_filename_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_dib_assembles_matching_sibling_channel_files() {
     let dir = isolated_tmp_dir("cellomics_assembly");
@@ -4508,6 +4683,7 @@ fn cellomics_dib_assembles_matching_sibling_channel_files() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_dib_assembles_java_o_channel_sibling_files() {
     let dir = isolated_tmp_dir("cellomics_o_assembly");
@@ -4556,6 +4732,7 @@ fn cellomics_dib_assembles_java_o_channel_sibling_files() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_groups_only_matching_java_channel_prefix_family() {
     let dir = isolated_tmp_dir("cellomics_prefix_family");
@@ -4586,6 +4763,7 @@ fn cellomics_groups_only_matching_java_channel_prefix_family() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn cellomics_dib_groups_same_plate_well_fields_as_series() {
     let dir = isolated_tmp_dir("cellomics_plate_series");
@@ -4659,6 +4837,7 @@ fn cellomics_dib_groups_same_plate_well_fields_as_series() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn perkinelmer_tolerates_truncated_trailing_tiff_metadata() {
     // PerkinElmer .htm layout: an .htm header plus a matching TIFF pixel file.
@@ -4695,6 +4874,7 @@ fn perkinelmer_tolerates_truncated_trailing_tiff_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn perkinelmer_raw_plane_starting_at_eof_returns_zero_buffer_like_java() {
     let dir = isolated_tmp_dir("perkin_raw_eof");
@@ -4809,6 +4989,7 @@ fn openlab_liff_preserves_non_image_tag_headers_as_original_metadata() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn openlab_rejects_short_payloads_instead_of_padding() {
     // Openlab .raw declares its dimensions in a fixed header; when the actual
@@ -4846,6 +5027,7 @@ fn openlab_rejects_short_payloads_instead_of_padding() {
     let _ = std::fs::remove_file(raw);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn openlab_raw_reads_java_olrw_header_and_inverts_8bit_pixels() {
     let raw = tmp("java_olrw_openlab.raw");
@@ -4903,6 +5085,7 @@ fn openlab_raw_reads_java_olrw_header_and_inverts_8bit_pixels() {
     let _ = std::fs::remove_file(raw);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn perkinelmer_and_openlab_crop_real_pixels() {
     // PerkinElmer .htm layout: an .htm header plus a matching single-plane TIFF
@@ -5003,6 +5186,7 @@ fn sm_camera_rejects_bad_magic_and_truncated_payload() {
     let _ = std::fs::remove_file(short);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn viff_zero_image_count_defaults_to_one_like_java() {
     let path = tmp("zero_image_count.viff");
@@ -5025,6 +5209,7 @@ fn viff_zero_image_count_defaults_to_one_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn viff_dependency_word_is_read_little_endian_like_java() {
     let path = tmp("little_dependency.viff");
@@ -5049,6 +5234,7 @@ fn viff_dependency_word_is_read_little_endian_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn viff_lut_channel_count_overrides_header_size_c_like_java() {
     let path = tmp("lut_overrides_size_c.viff");
@@ -5079,6 +5265,7 @@ fn viff_lut_channel_count_overrides_header_size_c_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn viff_zero_length_lut_is_still_indexed_like_java() {
     let path = tmp("zero_length_lut.viff");
@@ -5107,6 +5294,7 @@ fn viff_zero_length_lut_is_still_indexed_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn lim_requires_declared_header_and_crops_real_pixels() {
     let missing = tmp("missing_dims.lim");
@@ -5160,6 +5348,7 @@ fn lim_requires_declared_header_and_crops_real_pixels() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_pst_entrypoint_reads_sidecar_inf_pixels() {
     let pst = tmp("direct_tillvision.pst");
@@ -5237,6 +5426,7 @@ fn tillvision_pst_entrypoint_reads_sidecar_inf_pixels() {
     let _ = std::fs::remove_file(inf);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_rejects_zero_inf_dimensions_before_payload_math() {
     let pst = tmp("zero_tillvision.pst");
@@ -5510,6 +5700,7 @@ fn tillvision_vws_compressed_flag_does_not_mask_declared_zlib_algorithm() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_rejects_compressed_flag_without_algorithm() {
     let dir = isolated_tmp_dir("tillvision_vws_native_cimage_compressed_flag");
@@ -5688,6 +5879,7 @@ fn tillvision_two_digit_year_metadata_uses_fixed_century_pivot() {
     let _ = std::fs::remove_file(inf);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_native_ole_reports_precise_cimage_blockers() {
     let dir = isolated_tmp_dir("tillvision_vws_native_errors");
@@ -5790,6 +5982,7 @@ fn tillvision_vws_native_ole_reports_precise_cimage_blockers() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_rejects_malformed_embedded_or_nonmatching_payloads() {
     let dir = isolated_tmp_dir("tillvision_vws_embedded_errors");
@@ -5853,6 +6046,7 @@ fn tillvision_vws_rejects_malformed_embedded_or_nonmatching_payloads() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn tillvision_vws_without_pst_sidecar_stays_unsupported() {
     let dir = isolated_tmp_dir("tillvision_vws_no_sidecar");
@@ -5939,6 +6133,7 @@ fn simfcs_requires_whole_frames_and_crops_real_pixels() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn dcimg_rejects_out_of_bounds_regions() {
     let dir = isolated_tmp_dir("dcimg_region_bounds");
@@ -5966,6 +6161,7 @@ fn dcimg_rejects_out_of_bounds_regions() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn dcimg_v1_reads_header_beyond_initial_probe() {
     let dir = isolated_tmp_dir("dcimg_v1_large_header");
@@ -5982,6 +6178,7 @@ fn dcimg_v1_reads_header_beyond_initial_probe() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn dcimg_v1_ignores_bytes_per_row_field_like_java() {
     let dir = isolated_tmp_dir("dcimg_v1_ignored_row_stride");
@@ -5996,6 +6193,7 @@ fn dcimg_v1_ignores_bytes_per_row_field_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn dcimg_ome_metadata_preserves_original_header_metadata() {
     let dir = isolated_tmp_dir("dcimg_original_metadata");
@@ -6031,6 +6229,7 @@ fn dcimg_ome_metadata_preserves_original_header_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn dcimg_rejects_clamped_dimensions_unknown_depth_and_short_payload() {
     let dir = isolated_tmp_dir("dcimg_bad");
@@ -6065,6 +6264,7 @@ fn dcimg_rejects_clamped_dimensions_unknown_depth_and_short_payload() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn clinical_raw_readers_reject_out_of_bounds_regions() {
     let dir = isolated_tmp_dir("clinical_regions");
@@ -6100,6 +6300,7 @@ fn clinical_raw_readers_reject_out_of_bounds_regions() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn inveon_uses_java_header_marker_file_name_pointer_and_time_frames() {
     let dir = isolated_tmp_dir("inveon_java_fields");
@@ -6146,6 +6347,7 @@ fn inveon_uses_java_header_marker_file_name_pointer_and_time_frames() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn varian_fdf_records_header_metadata_and_physical_sizes() {
     let dir = isolated_tmp_dir("fdf_metadata");
@@ -6174,6 +6376,7 @@ fn varian_fdf_records_header_metadata_and_physical_sizes() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn varian_fdf_reads_pixels_from_file_tail_like_java() {
     let dir = isolated_tmp_dir("fdf_tail_pixels");
@@ -6194,6 +6397,7 @@ fn varian_fdf_reads_pixels_from_file_tail_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn varian_fdf_reads_multifile_slices_like_java() {
     let dir = isolated_tmp_dir("fdf_multifile");
@@ -6222,6 +6426,7 @@ fn varian_fdf_reads_multifile_slices_like_java() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ecat7_uses_java_t_coordinate_for_interleaved_frame_skip() {
     let dir = isolated_tmp_dir("ecat_tskip");
@@ -6258,6 +6463,7 @@ fn ecat7_uses_java_t_coordinate_for_interleaved_frame_skip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn clinical_readers_reject_fake_default_metadata() {
     let dir = isolated_tmp_dir("clinical_defaults");
@@ -6322,6 +6528,7 @@ fn clinical_readers_reject_fake_default_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn mias_placeholder_readers_reject_or_require_real_payloads() {
     let htd = tmp("cellworx.htd");
@@ -6481,6 +6688,7 @@ fn mias_placeholder_readers_reject_or_require_real_payloads() {
     let _ = std::fs::remove_file(bad_top);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn alicona_reads_java_tagged_depth_float_payload() {
     let path = tmp("alicona_depth_float.al3d");
@@ -6514,6 +6722,7 @@ fn alicona_reads_java_tagged_depth_float_payload() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn alicona_reads_java_texture_byte_planes_and_padded_rows() {
     let path = tmp("alicona_texture_u16.al3d");
@@ -6568,6 +6777,7 @@ fn alicona_reads_java_texture_byte_planes_and_padded_rows() {
 // MetaXpress/CellWorX HCS reader (HTD index + TIFF delegation), not the former
 // synthetic BF_CELLWORX_RAW_V1 stub. See tests/stub_cellworx_test.rs.
 
+#[cfg(feature = "gpl")]
 #[test]
 fn fei_ser_reads_synthetic_2d_image_elements() {
     let path = tmp("synthetic_2d.ser");
@@ -6600,6 +6810,7 @@ fn fei_ser_reads_synthetic_2d_image_elements() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn fei_ser_rejects_truncated_offset_array_and_payloads() {
     let short_offsets = tmp("short_offsets.ser");
@@ -6650,7 +6861,7 @@ fn zip_delegates_inner_image_and_has_no_placeholder_pixels() {
     meta.pixel_type = PixelType::Uint8;
     meta.image_count = 1;
     let pixels = vec![11u8, 22, 33, 44];
-    ImageWriter::save(&tiff_src, &meta, &[pixels.clone()]).unwrap();
+    ImageWriter::save(&tiff_src, &meta, std::slice::from_ref(&pixels)).unwrap();
     let tiff_bytes = std::fs::read(&tiff_src).unwrap();
 
     let zip_path = dir.join("inner.zip");
@@ -7052,7 +7263,7 @@ fn zip_rejects_when_java_primary_entry_is_not_recognized() {
     meta.pixel_type = PixelType::Uint8;
     meta.image_count = 1;
     let pixels = vec![7u8, 9];
-    ImageWriter::save(&tiff_src, &meta, &[pixels.clone()]).unwrap();
+    ImageWriter::save(&tiff_src, &meta, std::slice::from_ref(&pixels)).unwrap();
     let tiff_bytes = std::fs::read(&tiff_src).unwrap();
 
     let zip_path = dir.join("bundle.zip");
@@ -7075,6 +7286,7 @@ fn zip_rejects_when_java_primary_entry_is_not_recognized() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn metamorph_requires_initialization_for_series() {
     let mut reader = bioformats::formats::gpl::metamorph::MetamorphReader::new();
@@ -7132,6 +7344,7 @@ fn zip_failed_reopen_clears_previous_inner_reader() {
     ));
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn unisoku_rejects_short_companion_pixels() {
     let path = tmp("short_unisoku.hdr");
@@ -7147,6 +7360,7 @@ fn unisoku_rejects_short_companion_pixels() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn unisoku_rejects_zero_bit_depth() {
     let path = tmp("zero_bit_unisoku.hdr");
@@ -7208,6 +7422,7 @@ fn unisoku_dat_entrypoint_uses_companion_hdr() {
     assert_eq!(reader.open_bytes(0).unwrap(), vec![7, 8]);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn unisoku_name_detection_requires_java_magic() {
     let dir = isolated_tmp_dir("unisoku_detection_magic");
@@ -7243,6 +7458,7 @@ fn unisoku_ascii_data_type_float32_is_supported() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn unisoku_unsupported_ascii_data_type_names_boundary() {
     let dir = isolated_tmp_dir("unisoku_unsupported_ascii_type");
@@ -7263,6 +7479,7 @@ fn unisoku_unsupported_ascii_data_type_names_boundary() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spm_heuristic_only_readers_reject_raw_files() {
     let cases: Vec<(&str, Box<dyn FormatReader>)> = vec![(
@@ -7281,6 +7498,7 @@ fn spm_heuristic_only_readers_reject_raw_files() {
     }
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spm_remaining_placeholders_read_strict_raw_subsets() {
     let path = tmp("strict.afm");
@@ -7314,6 +7532,7 @@ fn spm_remaining_placeholders_read_strict_raw_subsets() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn quesant_reads_java_variable_table_native_pixels() {
     let path = tmp("native_quesant.afm");
@@ -7346,6 +7565,7 @@ fn quesant_reads_java_variable_table_native_pixels() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn quesant_concatenates_java_comments_and_accepts_38_byte_hard_block() {
     let path = tmp("native_quesant_metadata.afm");
@@ -7409,6 +7629,7 @@ fn quesant_concatenates_java_comments_and_accepts_38_byte_hard_block() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spm_strict_raw_rejects_malformed_or_nonmatching_inputs() {
     let magic = *b"BFQUESANTAFMRAW!";
@@ -7471,6 +7692,7 @@ fn spm_strict_raw_rejects_malformed_or_nonmatching_inputs() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spm_stateful_readers_clear_failed_reopen_and_require_initialization() {
     let magic = *b"BFQUESANTAFMRAW!";
@@ -7502,6 +7724,7 @@ fn spm_stateful_readers_clear_failed_reopen_and_require_initialization() {
     let _ = std::fs::remove_file(bad);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn jpk_regroups_tiff_ifds_like_java_reader() {
     fn push_short(out: &mut Vec<u8>, value: u16) {
@@ -7588,6 +7811,7 @@ fn jpk_regroups_tiff_ifds_like_java_reader() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn vgsam_reads_java_header_and_big_endian_pixels() {
     let path = tmp("vgsam.dti");
@@ -7612,6 +7836,7 @@ fn vgsam_reads_java_header_and_big_endian_pixels() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn vgsam_rejects_bad_magic_and_short_payloads() {
     let bad = tmp("bad_vgsam.dti");
@@ -7641,6 +7866,7 @@ fn vgsam_rejects_bad_magic_and_short_payloads() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn seiko_reads_java_header_and_raw_uint16_pixels() {
     let path = tmp("seiko.xqd");
@@ -7676,6 +7902,7 @@ fn seiko_reads_java_header_and_raw_uint16_pixels() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn seiko_rejects_java_signed_short_dimensions() {
     let path = tmp("negative_seiko.xqd");
@@ -7693,6 +7920,7 @@ fn seiko_rejects_java_signed_short_dimensions() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn seiko_rejects_short_payloads() {
     let path = tmp("short_seiko.xqd");
@@ -7711,6 +7939,7 @@ fn seiko_rejects_short_payloads() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn watop_reads_java_header_and_raw_int16_pixels() {
     let path = tmp("watop.wat");
@@ -7787,6 +8016,7 @@ fn watop_reads_java_header_and_raw_int16_pixels() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn watop_rejects_short_or_wrong_magic_files() {
     let path = tmp("bad_watop.wat");
@@ -7800,6 +8030,7 @@ fn watop_rejects_short_or_wrong_magic_files() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ubm_reads_java_header_uint32_pixels_and_row_padding() {
     let path = tmp("ubm.pr3");
@@ -7834,6 +8065,7 @@ fn ubm_reads_java_header_uint32_pixels_and_row_padding() {
     assert_eq!(reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(), crop);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ubm_rejects_short_payloads() {
     let path = tmp("short_ubm.pr3");
@@ -7852,6 +8084,7 @@ fn ubm_rejects_short_payloads() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn rhk_requires_header_dimensions_and_crops_real_pixels() {
     // A file shorter than the 512-byte page header must be rejected
@@ -7901,6 +8134,7 @@ fn rhk_requires_header_dimensions_and_crops_real_pixels() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn inr_rejects_missing_required_header_fields() {
     let path = tmp("missing_fields.inr");
@@ -7913,6 +8147,7 @@ fn inr_rejects_missing_required_header_fields() {
     assert!(matches!(err, BioFormatsError::UnsupportedFormat(message) if message.contains("XDIM")));
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn inr_region_crops_real_pixels() {
     let path = tmp("crop.inr");
@@ -7947,6 +8182,7 @@ fn inr_region_crops_real_pixels() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn veeco_hdf_reads_first_2d_dataset_like_java() {
     let path = tmp("veeco_java_hdf.hdf");
@@ -7973,6 +8209,7 @@ fn veeco_hdf_reads_first_2d_dataset_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn veeco_hdf_short_pixels_are_signed_and_use_java_unpack_heuristic() {
     let path = tmp("veeco_java_hdf_short.hdf");
@@ -7995,6 +8232,7 @@ fn veeco_hdf_short_pixels_are_signed_and_use_java_unpack_heuristic() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn sem_stateful_readers_clear_failed_reopen_and_require_initialization() {
     let inr_good = tmp("good_state.inr");
@@ -8046,6 +8284,7 @@ fn sem_stateful_readers_clear_failed_reopen_and_require_initialization() {
     let _ = std::fs::remove_file(jeol_bad);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn sem_heuristic_only_readers_reject_raw_files() {
     let cases: Vec<(&str, Box<dyn FormatReader>)> = vec![
@@ -8070,6 +8309,7 @@ fn sem_heuristic_only_readers_reject_raw_files() {
     }
 }
 
+#[cfg(feature = "gpl")]
 fn strict_sem_raw(
     width: u32,
     height: u32,
@@ -8086,6 +8326,7 @@ fn strict_sem_raw(
     data
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn sem_remaining_readers_open_strict_raw_subsets() {
     let pixels = vec![1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0];
@@ -8126,6 +8367,7 @@ fn sem_remaining_readers_open_strict_raw_subsets() {
     }
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn jeol_reads_java_mg_native_uint8_pixels() {
     let path = tmp("native_mg.dat");
@@ -8153,6 +8395,7 @@ fn jeol_reads_java_mg_native_uint8_pixels() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn jeol_par_resolves_companion_image_like_java() {
     let par = tmp("native_pair.PAR");
@@ -8178,6 +8421,7 @@ fn jeol_par_resolves_companion_image_like_java() {
     let _ = std::fs::remove_file(img);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn zeiss_lms_reads_java_markers_lut_and_thumbnail_series() {
     let path = tmp("native.lms");
@@ -8233,6 +8477,7 @@ fn zeiss_lms_reads_java_markers_lut_and_thumbnail_series() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn sem_strict_raw_rejects_invalid_headers() {
     let bad_payload = strict_sem_raw(
@@ -8295,6 +8540,7 @@ fn write_fei_philips_img(path: &Path, width: usize, height: usize, pixels: &[u8]
     std::fs::write(path, data).unwrap();
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn fei_philips_img_decodes_java_interlaced_pixels() {
     let path = tmp("fei_philips.img");
@@ -8332,6 +8578,7 @@ fn fei_philips_img_registry_opens_magic_detected_file() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn fei_philips_img_defers_short_payload_error_until_open_bytes_like_java() {
     let path = tmp("fei_philips_short_payload.img");
@@ -8351,6 +8598,7 @@ fn fei_philips_img_defers_short_payload_error_until_open_bytes_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn fei_philips_img_defers_odd_width_decode_error_until_open_bytes_like_java() {
     let path = tmp("fei_philips_odd_width.img");
@@ -8497,6 +8745,7 @@ fn misc4_raw_payload_readers_crop_real_pixels() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn hcs2_binary_and_text_readers_clear_failed_reopen() {
     let valid = tmp("valid.frm");
@@ -9058,6 +9307,7 @@ fn povray_df3_ignores_trailing_bytes_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn extended_hamamatsu_vms_validates_index_then_requires_tile_grid() {
     let path = tmp("native.vms");
@@ -9079,6 +9329,7 @@ fn extended_hamamatsu_vms_validates_index_then_requires_tile_grid() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 fn synthetic_biorad_scn(xml: &str, pixels: &[u8], declared_pixel_len: usize) -> Vec<u8> {
     let mut data = Vec::new();
     data.extend_from_slice(b"Generated by Image Lab\n");
@@ -9096,6 +9347,7 @@ fn synthetic_biorad_scn(xml: &str, pixels: &[u8], declared_pixel_len: usize) -> 
     data
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn biorad_scn_validates_dimensions_channels_and_payload() {
     let path = tmp("synthetic.scn");
@@ -9143,6 +9395,7 @@ fn biorad_scn_validates_dimensions_channels_and_payload() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 fn synthetic_ndpis_ndpi(
     pyramid: &[u8],
     subresolution: &[u8],
@@ -9222,6 +9475,7 @@ fn synthetic_ndpis_ndpi(
     data
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ndpis_rgb_macro_is_channel_separated_like_java() {
     // NDPISReader's readers are ChannelSeparator(NDPIReader), so an RGB macro
@@ -9267,6 +9521,7 @@ fn ndpis_rgb_macro_is_channel_separated_like_java() {
 /// switches the companion readers to that core, so a companion .ndpi without
 /// a macro IFD must not break set_series. Channel names from tag 65434 are
 /// set on image 0 with one sample per channel.
+#[cfg(feature = "gpl")]
 #[test]
 fn ndpis_macro_series_does_not_require_macro_in_companions() {
     let dir = isolated_tmp_dir("ndpis_no_companion_macro");
@@ -9306,6 +9561,7 @@ fn ndpis_macro_series_does_not_require_macro_in_companions() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn ndpis_merges_pyramid_channels_but_keeps_extras_from_first_ndpi() {
     let dir = isolated_tmp_dir("ndpis");
@@ -9419,6 +9675,7 @@ fn hitachi_region_crops_real_pixels_from_declared_header() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn hitachi_ome_matches_java_populate_ome_metadata() {
     // HitachiReader.initFile/populateOMEMetadata: ImageName = SampleName,
@@ -9478,7 +9735,7 @@ fn hitachi_reads_utf16_bom_ini_with_java_image_name() {
     meta.pixel_type = PixelType::Uint8;
     meta.image_count = 1;
     let pixels: Vec<u8> = vec![7, 8, 9, 10];
-    ImageWriter::save(&companion, &meta, &[pixels.clone()]).unwrap();
+    ImageWriter::save(&companion, &meta, std::slice::from_ref(&pixels)).unwrap();
 
     let ini = format!(
         "[SemImageFile]\r\nImageName={}\r\nSampleName=utf16 sample\r\n",
@@ -9502,6 +9759,7 @@ fn hitachi_reads_utf16_bom_ini_with_java_image_name() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn hitachi_direct_reader_redirects_companion_pixels_to_txt_like_java() {
     let dir = isolated_tmp_dir("hitachi_pixels_entry");
@@ -9514,7 +9772,7 @@ fn hitachi_direct_reader_redirects_companion_pixels_to_txt_like_java() {
     meta.pixel_type = PixelType::Uint8;
     meta.image_count = 1;
     let pixels: Vec<u8> = vec![11, 12];
-    ImageWriter::save(&companion, &meta, &[pixels.clone()]).unwrap();
+    ImageWriter::save(&companion, &meta, std::slice::from_ref(&pixels)).unwrap();
 
     let ini = format!(
         "[SemImageFile]\r\nImageName={}\r\n",
@@ -9938,6 +10196,7 @@ fn nifti_rejects_invalid_or_non_positive_dimensions() {
     }
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn viff_rejects_non_positive_counts_and_short_payload() {
     let mut uninit = bioformats::formats::gpl::khoros::KhorosReader::new();
@@ -9993,7 +10252,7 @@ fn mrc_round_trip_gray8() {
     meta.image_count = 1;
 
     let data: Vec<u8> = (0..64).collect();
-    ImageWriter::save(&tmp("test.mrc"), &meta, &[data.clone()]).unwrap();
+    ImageWriter::save(&tmp("test.mrc"), &meta, std::slice::from_ref(&data)).unwrap();
     let mut r = ImageReader::open(&tmp("test.mrc")).unwrap();
     let rb = r.open_bytes(0).unwrap();
     // MRC flips rows; after double-flip (write+read) data should be identical
@@ -10010,7 +10269,7 @@ fn mrc_round_trip_float32() {
     meta.image_count = 1;
 
     let data: Vec<u8> = (0u32..16).flat_map(|v| (v as f32).to_le_bytes()).collect();
-    ImageWriter::save(&tmp("float.mrc"), &meta, &[data.clone()]).unwrap();
+    ImageWriter::save(&tmp("float.mrc"), &meta, std::slice::from_ref(&data)).unwrap();
     let mut r = ImageReader::open(&tmp("float.mrc")).unwrap();
     let rb = r.open_bytes(0).unwrap();
     assert_eq!(rb, data);
@@ -10078,10 +10337,10 @@ fn write_fits(path: &Path, hdus: Vec<(Vec<[u8; 80]>, Vec<u8>)>) {
             bytes.extend_from_slice(&rec);
         }
         let header_pad = (2880 - (bytes.len() % 2880)) % 2880;
-        bytes.extend(std::iter::repeat(b' ').take(header_pad));
+        bytes.extend(std::iter::repeat_n(b' ', header_pad));
         bytes.extend_from_slice(&data);
         let data_pad = (2880 - (data.len() % 2880)) % 2880;
-        bytes.extend(std::iter::repeat(0).take(data_pad));
+        bytes.extend(std::iter::repeat_n(0, data_pad));
     }
     std::fs::write(path, bytes).unwrap();
 }
@@ -10095,7 +10354,7 @@ fn fits_round_trip_gray8() {
     meta.image_count = 1;
 
     let data: Vec<u8> = (0..64).collect();
-    ImageWriter::save(&tmp("test.fits"), &meta, &[data.clone()]).unwrap();
+    ImageWriter::save(&tmp("test.fits"), &meta, std::slice::from_ref(&data)).unwrap();
     let mut r = ImageReader::open(&tmp("test.fits")).unwrap();
     let rb = r.open_bytes(0).unwrap();
     assert_eq!(rb, data);
@@ -10943,7 +11202,8 @@ fn dicom_series_requires_successful_initialization() {
 fn dicom_rejects_missing_required_pixel_attributes() {
     // Note: missing SamplesPerPixel (0028,0002) is NOT rejected — it defaults to
     // 1 per the DICOM standard (old ACR-NEMA / implicit-VR files omit it).
-    for (name, omit_samples, omit_bits) in [("bits_allocated", false, true)] {
+    {
+        let (name, omit_samples, omit_bits) = ("bits_allocated", false, true);
         let path = tmp(&format!("dicom_missing_required_{name}.dcm"));
         let mut bytes = Vec::new();
         if !omit_samples {
@@ -11014,7 +11274,8 @@ fn dicom_skips_undefined_length_explicit_sequence_before_image_tags() {
 
 #[test]
 fn dicom_rejects_invalid_number_of_frames() {
-    for (name, value) in [("invalid", b"abc".as_slice())] {
+    {
+        let (name, value) = ("invalid", b"abc".as_slice());
         let path = tmp(&format!("dicom_bad_number_of_frames_{name}.dcm"));
         let mut bytes = Vec::new();
 
@@ -11518,6 +11779,7 @@ fn bdv_requires_real_dimensions_and_initialized_series() {
     let _ = std::fs::remove_file(&xml_path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_derives_dimensions_from_dataset_shape_not_attributes() {
     // Real Imaris files can carry bogus DataSetInfo/Image X/Y/Z attributes
@@ -11556,6 +11818,7 @@ fn imaris_derives_dimensions_from_dataset_shape_not_attributes() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_signed_integer_datasets_report_unsigned_pixel_type_like_java() {
     let path = tmp("signed_int_ims.ims");
@@ -11597,6 +11860,7 @@ fn imaris_signed_integer_datasets_report_unsigned_pixel_type_like_java() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_float32_planes_preserve_ieee_bytes_like_java() {
     let path = tmp("float32_ims.ims");
@@ -11644,6 +11908,7 @@ fn imaris_float32_planes_preserve_ieee_bytes_like_java() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_float64_planes_preserve_ieee_bytes_like_java() {
     let path = tmp("float64_ims.ims");
@@ -11683,6 +11948,7 @@ fn imaris_float64_planes_preserve_ieee_bytes_like_java() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_reads_java_style_underscore_layout() {
     let path = tmp("underscore_layout_ims.ims");
@@ -11734,6 +12000,7 @@ fn imaris_reads_java_style_underscore_layout() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_preserves_recording_spacing_and_dataset_metadata() {
     let path = tmp("rich_metadata_ims.ims");
@@ -11969,6 +12236,7 @@ fn imaris_preserves_recording_spacing_and_dataset_metadata() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_preserves_surpass_object_graph_metadata_without_reading_large_payloads() {
     let path = tmp("surpass_metadata_ims.ims");
@@ -12153,6 +12421,7 @@ fn imaris_preserves_surpass_object_graph_metadata_without_reading_large_payloads
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_preserves_column_oriented_surpass_statistics_table() {
     let path = tmp("surpass_column_statistics_ims.ims");
@@ -12235,6 +12504,7 @@ fn imaris_preserves_column_oriented_surpass_statistics_table() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_reports_large_surpass_geometry_without_reading_payloads() {
     let path = tmp("surpass_large_geometry_ims.ims");
@@ -12324,6 +12594,7 @@ fn imaris_reports_large_surpass_geometry_without_reading_payloads() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_requires_pixel_dataset_and_initialized_series() {
     let path = tmp("weak_ims.ims");
@@ -12359,6 +12630,7 @@ fn imaris_requires_pixel_dataset_and_initialized_series() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn imaris_rejects_out_of_bounds_region() {
     let path = tmp("region_bounds_ims.ims");
@@ -12508,6 +12780,7 @@ fn cellh5_rejects_unsupported_dataset_dtype_and_clears_failed_reopen() {
     let _ = std::fs::remove_file(&bad);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spe_rejects_zero_dimensions_and_zero_fills_short_payload_like_java() {
     let zero = tmp("zero.spe");
@@ -12536,6 +12809,7 @@ fn spe_rejects_zero_dimensions_and_zero_fills_short_payload_like_java() {
     let _ = std::fs::remove_file(&short);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spe_rejects_unknown_pixel_type_and_requires_initialization_for_series() {
     let path = tmp("unknown_pixel_type.spe");
@@ -12558,6 +12832,7 @@ fn spe_rejects_unknown_pixel_type_and_requires_initialization_for_series() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 fn minimal_psd(version: u16, width: u32, height: u32, channels: u16, depth: u16) -> Vec<u8> {
     let mut data = Vec::new();
     data.extend_from_slice(b"8BPS");
@@ -12588,6 +12863,7 @@ fn minimal_psd(version: u16, width: u32, height: u32, channels: u16, depth: u16)
     data
 }
 
+#[cfg(feature = "gpl")]
 fn psd_with_text_resource(tag: u16, payload: &[u8]) -> Vec<u8> {
     let mut resource = Vec::new();
     resource.extend_from_slice(b"8BIM");
@@ -12618,6 +12894,7 @@ fn psd_with_text_resource(tag: u16, payload: &[u8]) -> Vec<u8> {
     data
 }
 
+#[cfg(feature = "gpl")]
 fn psd_utf16be_string(text: &str) -> Vec<u8> {
     let units = text.encode_utf16().collect::<Vec<_>>();
     let mut data = Vec::new();
@@ -12628,6 +12905,7 @@ fn psd_utf16be_string(text: &str) -> Vec<u8> {
     data
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_rejects_unknown_header_values_and_short_payload() {
     let version = tmp("bad_version.psd");
@@ -12677,6 +12955,7 @@ fn photoshop_rejects_unknown_header_values_and_short_payload() {
     let _ = std::fs::remove_file(short);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_palette_color_without_lut_is_still_indexed_like_java() {
     let path = tmp("palette_without_lut.psd");
@@ -12694,6 +12973,7 @@ fn photoshop_palette_color_without_lut_is_still_indexed_like_java() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_hdr_depth_mapping() {
     let depth32 = tmp("depth32.psd");
@@ -12713,6 +12993,7 @@ fn photoshop_hdr_depth_mapping() {
     let _ = std::fs::remove_file(depth64);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_preserves_header_and_image_resource_metadata() {
     let path = tmp("metadata_resource.psd");
@@ -12755,6 +13036,7 @@ fn photoshop_preserves_header_and_image_resource_metadata() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_pixel_aspect_ratio_image_resource() {
     let path = tmp("pixel_aspect_ratio_resource.psd");
@@ -12787,6 +13069,7 @@ fn photoshop_decodes_pixel_aspect_ratio_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_resolution_info_image_resource() {
     let path = tmp("resolution_info_resource.psd");
@@ -12839,6 +13122,7 @@ fn photoshop_decodes_resolution_info_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_display_info_image_resource() {
     let path = tmp("display_info_resource.psd");
@@ -12886,6 +13170,7 @@ fn photoshop_decodes_display_info_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_print_flags_image_resource() {
     let path = tmp("print_flags_resource.psd");
@@ -12932,6 +13217,7 @@ fn photoshop_decodes_print_flags_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_print_flags_information_image_resource() {
     let path = tmp("print_flags_information_resource.psd");
@@ -12976,6 +13262,7 @@ fn photoshop_decodes_print_flags_information_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_print_flags_information_records_malformed_payloads() {
     let short = tmp("short_print_flags_information_resource.psd");
@@ -13012,6 +13299,7 @@ fn photoshop_print_flags_information_records_malformed_payloads() {
     let _ = std::fs::remove_file(trailing);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_version_info_image_resource() {
     let path = tmp("version_info_resource.psd");
@@ -13055,6 +13343,7 @@ fn photoshop_decodes_version_info_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_copyright_flag_image_resource() {
     let path = tmp("copyright_flag_resource.psd");
@@ -13080,6 +13369,7 @@ fn photoshop_decodes_copyright_flag_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_global_angle_image_resource() {
     let path = tmp("global_angle_resource.psd");
@@ -13105,6 +13395,7 @@ fn photoshop_decodes_global_angle_image_resource() {
     let _ = std::fs::remove_file(path);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn photoshop_decodes_icc_profile_image_resource_metadata() {
     let path = tmp("icc_profile_resource.psd");
@@ -13484,7 +13775,9 @@ fn dicom_twelve_bit_stored_pixels_are_masked() {
     let values = reader
         .open_bytes(0)
         .unwrap()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
         .collect::<Vec<_>>();
 
@@ -14620,6 +14913,7 @@ fn push_jp2_box(bytes: &mut Vec<u8>, box_type: &[u8; 4], payload: &[u8]) {
     bytes.extend_from_slice(payload);
 }
 
+#[cfg(feature = "gpl")]
 fn push_tiff_entry(out: &mut Vec<u8>, tag: u16, ty: u16, count: u32, value: u32) {
     out.extend_from_slice(&tag.to_le_bytes());
     out.extend_from_slice(&ty.to_le_bytes());
@@ -14627,6 +14921,7 @@ fn push_tiff_entry(out: &mut Vec<u8>, tag: u16, ty: u16, count: u32, value: u32)
     out.extend_from_slice(&value.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 fn write_minimal_lsm(path: &Path, dim_z: i32, dim_c: i32, dim_t: i32, data_type: i32) {
     let entry_count = 10u16;
     let ifd_start = 8u32;
@@ -14664,6 +14959,7 @@ fn write_minimal_lsm(path: &Path, dim_z: i32, dim_c: i32, dim_t: i32, data_type:
     std::fs::write(path, bytes).unwrap();
 }
 
+#[cfg(feature = "gpl")]
 fn write_minimal_czi_directory(path: &Path, pixel_type: i32, include_entry: bool) {
     let dir_pos = 112u64;
     let entry_count = u32::from(include_entry);
@@ -14903,6 +15199,7 @@ fn zvi_preserves_tag_stream_ids_names_and_values() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn czi_lsm_xrm_zvi_reject_fake_metadata_before_initialization() {
     use std::io::Write;
@@ -15028,6 +15325,7 @@ fn czi_lsm_xrm_zvi_reject_fake_metadata_before_initialization() {
     assert_eq!(zvi.series_count(), 0);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn mias_metamorph_prairie_olympus_require_initialization_for_series() {
     let mut mias = bioformats::formats::gpl::mias::MiasReader::new();
@@ -15059,6 +15357,7 @@ fn mias_metamorph_prairie_olympus_require_initialization_for_series() {
     ));
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn mias_failed_reopen_clears_prior_series() {
     let dir = isolated_tmp_dir("mias_failed_reopen");
@@ -15087,6 +15386,7 @@ fn mias_failed_reopen_clears_prior_series() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn mias_accepts_java_alternate_numeric_channel_layout() {
     let dir = isolated_tmp_dir("mias_alternate_numeric");
@@ -15111,6 +15411,7 @@ fn mias_accepts_java_alternate_numeric_channel_layout() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn mias_alternate_numeric_opened_from_tiff_discovers_plate_wells() {
     let dir = isolated_tmp_dir("mias_alternate_numeric_plate_wells");
@@ -15142,6 +15443,7 @@ fn mias_alternate_numeric_opened_from_tiff_discovers_plate_wells() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn mias_normal_layout_dimension_order_matches_java_pattern_order() {
     let dir = isolated_tmp_dir("mias_normal_order");
@@ -15166,6 +15468,7 @@ fn mias_normal_layout_dimension_order_matches_java_pattern_order() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn mias_alternate_numeric_blocks_map_to_z_t_tile_col_tile_row() {
     let dir = isolated_tmp_dir("mias_alternate_numeric_axes");
@@ -15193,6 +15496,7 @@ fn mias_alternate_numeric_blocks_map_to_z_t_tile_col_tile_row() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn metamorph_failed_reopen_clears_prior_series() {
     let dir = isolated_tmp_dir("metamorph_failed_reopen");
@@ -15219,6 +15523,7 @@ fn metamorph_failed_reopen_clears_prior_series() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn prairie_rejects_unreadable_companion_before_fake_metadata() {
     let dir = isolated_tmp_dir("prairie_bad_companion");
@@ -15251,6 +15556,7 @@ fn prairie_rejects_unreadable_companion_before_fake_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn olympus_rejects_missing_pty_and_clears_prior_series() {
     let dir = isolated_tmp_dir("olympus_missing_pty");
@@ -16264,10 +16570,10 @@ fn animated_png_reads_all_frames_as_image_stack() {
     assert_eq!(&frame0[..4], &[255, 0, 0, 255]);
     assert_eq!(&frame1[..4], &[0, 255, 0, 255]);
     // Every pixel of each frame matches.
-    for px in frame0.chunks_exact(4) {
+    for px in frame0.as_chunks::<4>().0.iter() {
         assert_eq!(px, &[255, 0, 0, 255]);
     }
-    for px in frame1.chunks_exact(4) {
+    for px in frame1.as_chunks::<4>().0.iter() {
         assert_eq!(px, &[0, 255, 0, 255]);
     }
 }
@@ -16362,10 +16668,10 @@ fn png_reader_decodes_interlaced_apng_frames_like_java_apng_reader() {
 
     let frame0 = reader.open_bytes(0).unwrap();
     let frame1 = reader.open_bytes(1).unwrap();
-    for px in frame0.chunks_exact(4) {
+    for px in frame0.as_chunks::<4>().0.iter() {
         assert_eq!(px, &[255, 0, 0, 255]);
     }
-    for px in frame1.chunks_exact(4) {
+    for px in frame1.as_chunks::<4>().0.iter() {
         assert_eq!(px, &[0, 255, 0, 255]);
     }
 
@@ -16397,12 +16703,10 @@ fn animated_png_round_trip_two_frames() {
     };
 
     // Frame 0: blue; frame 1: white.
-    let blue: Vec<u8> = std::iter::repeat([0u8, 0, 255, 255])
-        .take(4)
+    let blue: Vec<u8> = std::iter::repeat_n([0u8, 0, 255, 255], 4)
         .flatten()
         .collect();
-    let white: Vec<u8> = std::iter::repeat([255u8, 255, 255, 255])
-        .take(4)
+    let white: Vec<u8> = std::iter::repeat_n([255u8, 255, 255, 255], 4)
         .flatten()
         .collect();
 
@@ -16420,6 +16724,7 @@ fn animated_png_round_trip_two_frames() {
     assert_eq!(f1, white);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn amira_ascii_rejects_malformed_or_short_planes() {
     let malformed = tmp("malformed_ascii.am");
@@ -16451,6 +16756,7 @@ fn amira_ascii_rejects_malformed_or_short_planes() {
     );
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn amira_rejects_invalid_lattice_dimensions() {
     let mut uninit = bioformats::formats::gpl::amira::AmiraReader::new();
@@ -16512,6 +16818,7 @@ fn amira_rejects_invalid_lattice_dimensions() {
     assert_eq!(reader.series_count(), 0);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn amira_name_suffixes_match_java_reader() {
     let reader = bioformats::formats::gpl::amira::AmiraReader::new();
@@ -16523,6 +16830,7 @@ fn amira_name_suffixes_match_java_reader() {
     }
 }
 
+#[cfg(feature = "gpl")]
 fn write_spider_header(
     path: &Path,
     nslice: f32,
@@ -16548,6 +16856,7 @@ fn write_spider_header(
     std::fs::write(path, data).unwrap();
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spider_rejects_invalid_dimensions_short_payload_and_accepts_unknown_iform_like_java() {
     let mut uninit = bioformats::formats::gpl::amira::SpiderReader::new();
@@ -16595,6 +16904,7 @@ fn spider_rejects_invalid_dimensions_short_payload_and_accepts_unknown_iform_lik
     assert_eq!(reader.series_count(), 0);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spider_uses_labrec_header_size_like_java() {
     let path = tmp("spider_labrec_header_size.spi");
@@ -16607,6 +16917,7 @@ fn spider_uses_labrec_header_size_like_java() {
     assert_eq!(reader.open_bytes(0).unwrap(), 1.25f32.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spider_registry_uses_full_stream_detection_like_java() {
     let path = tmp("spider_large_payload.fake");
@@ -16629,6 +16940,7 @@ fn spider_registry_uses_full_stream_detection_like_java() {
     assert_eq!(&reader.open_bytes(0).unwrap()[..4], &0.0f32.to_le_bytes());
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn spider_one_header_per_slice_predicate_matches_java() {
     let path = tmp("spider_one_header_per_slice.spi");
@@ -17910,6 +18222,7 @@ fn avi_uncompressed_rgb555_is_planar_uint16_and_matches_ffmpeg() {
     }
 }
 
+#[cfg(feature = "gpl")]
 fn write_u16_tiff_plane(path: &std::path::Path, value: u16) {
     let mut meta = ImageMetadata::default();
     meta.size_x = 4;
@@ -17926,6 +18239,7 @@ fn write_u16_tiff_plane(path: &std::path::Path, value: u16) {
     ImageWriter::save(path, &meta, &[plane]).unwrap();
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn perkinelmer_htm_paragraph_tokens_define_dimensions_and_plane_metadata() {
     // Java PerkinElmerReader splits the .htm on HTML_REGEX (<p>, <br>, ...),
@@ -17964,6 +18278,7 @@ fn perkinelmer_htm_paragraph_tokens_define_dimensions_and_plane_metadata() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[cfg(feature = "gpl")]
 #[test]
 fn prairie_odd_bit_depth_and_ome_plane_metadata() {
     // Java PrairieReader takes the pixel type from the TIFF (bitDepth 13 only

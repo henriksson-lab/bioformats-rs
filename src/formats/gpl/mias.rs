@@ -421,7 +421,7 @@ impl CellWorxReader {
             let image_count = self.series[s].image_count;
             let mut first_file: Option<PathBuf> = None;
             let mut plane = 0u32;
-            while first_file.as_ref().map_or(true, |f| !f.exists()) && plane < image_count {
+            while first_file.as_ref().is_none_or(|f| !f.exists()) && plane < image_count {
                 first_file = self.get_file(s, plane);
                 plane += 1;
             }
@@ -3771,8 +3771,7 @@ impl MiasReader {
         let result_file = self
             .analysis_files
             .iter()
-            .filter(|af| af.kind == MiasAnalysisKind::Result)
-            .last()
+            .rfind(|af| af.kind == MiasAnalysisKind::Result)
             .map(|af| af.filename.clone());
         if let Some(result_file) = result_file {
             let analysis_results = crate::common::io::read(&result_file)

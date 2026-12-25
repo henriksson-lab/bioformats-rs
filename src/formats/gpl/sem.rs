@@ -2509,7 +2509,7 @@ impl ZeissLmsReader {
         let mut red = Vec::with_capacity(256);
         let mut green = Vec::with_capacity(256);
         let mut blue = Vec::with_capacity(256);
-        for entry in lut.chunks_exact(4) {
+        for entry in lut.as_chunks::<4>().0 {
             red.push(entry[0] as u16);
             green.push(entry[1] as u16);
             blue.push(entry[2] as u16);

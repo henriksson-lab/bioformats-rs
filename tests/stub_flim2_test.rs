@@ -2,6 +2,8 @@
 //! Olympus OIR (`OirReader`) and Volocity Library Clipping
 //! (`VolocityClippingReader`).
 
+#![cfg(feature = "gpl")]
+
 use std::path::{Path, PathBuf};
 
 use bioformats::common::pixel_type::PixelType;

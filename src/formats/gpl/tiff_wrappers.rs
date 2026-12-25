@@ -3103,7 +3103,9 @@ impl VentanaReader {
                 )?;
                 &src_owned
             } else {
-                if !cached_tiles.contains_key(&(src_x, src_y)) {
+                if let std::collections::hash_map::Entry::Vacant(slot) =
+                    cached_tiles.entry((src_x, src_y))
+                {
                     let b = self.inner.open_bytes_region(
                         0,
                         src_x as u32,
@@ -3111,7 +3113,7 @@ impl VentanaReader {
                         src_w as u32,
                         src_h as u32,
                     )?;
-                    cached_tiles.insert((src_x, src_y), b);
+                    slot.insert(b);
                 }
                 &cached_tiles[&(src_x, src_y)]
             };
@@ -14013,7 +14015,7 @@ mod ndpi_offset64_tests {
             push_ifd_ascii(
                 &mut data,
                 NDPI_FILTER_SET_NAME,
-                filter_set_name.unwrap().len() as u32 + 1,
+                filter_set_name_len,
                 filter_set_name_offset,
             );
             push_ifd_short(&mut data, NDPI_WAVELENGTH, 461);

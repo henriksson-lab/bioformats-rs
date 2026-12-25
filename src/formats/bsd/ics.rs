@@ -633,9 +633,9 @@ impl IcsHeader {
                     text_block.push_str(&value);
                     text_block.push('\n');
                     hdr.extra.remove(&key);
-                } else if key.starts_with("history gain") {
+                } else if let Some(channel) = key.strip_prefix("history gain") {
                     let mut n = 0i64;
-                    if let Ok(v) = key[12..].trim().parse::<i64>() {
+                    if let Ok(v) = channel.trim().parse::<i64>() {
                         n = v - 1;
                     }
                     if let (Some(v), Ok(n)) = (double_value, usize::try_from(n)) {
@@ -3136,11 +3136,11 @@ impl FormatWriter for IcsWriter {
         write!(
             f,
             "representation\tbyte_order\t{}\r\n",
-            ics_writer_byte_order(&meta)
+            ics_writer_byte_order(meta)
         )
         .map_err(BioFormatsError::Io)?;
         write!(f, "representation\tcompression\tuncompressed\r\n").map_err(BioFormatsError::Io)?;
-        let (scale, units) = ics_parameter_scale_and_units(&meta);
+        let (scale, units) = ics_parameter_scale_and_units(meta);
         write!(f, "parameter\tscale\t{}\r\n", scale).map_err(BioFormatsError::Io)?;
         write!(f, "parameter\tunits\t{}\r\n", units).map_err(BioFormatsError::Io)?;
         // The ICS2 terminator MUST end in a bare LF, not CRLF. Java's ICSReader locates

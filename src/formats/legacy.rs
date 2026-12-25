@@ -962,10 +962,10 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
                 "Invalid PICT file: {ver_number2}"
             )));
         }
-        c.skip_bytes((6) as i64);
+        c.skip_bytes(6);
         let _pixels_per_inch_x = c.read_int()?;
         let _pixels_per_inch_y = c.read_int()?;
-        c.skip_bytes((4) as i64);
+        c.skip_bytes(4);
         let y = c.read_short()?;
         let x = c.read_short()?;
         if y > 0 {
@@ -974,7 +974,7 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
         if x > 0 {
             width = x as u32;
         }
-        c.skip_bytes((4) as i64);
+        c.skip_bytes(4);
         false
     } else {
         return Err(BioFormatsError::Format("Invalid PICT file".into()));
@@ -989,7 +989,7 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
             (c.read_unsigned_byte()? as u8) as u16
         } else {
             if c.get_file_pointer() & 1 != 0 {
-                c.skip_bytes((1) as i64);
+                c.skip_bytes(1);
             }
             if c.length() - c.get_file_pointer() < 2 {
                 break;
@@ -1027,7 +1027,7 @@ pub(crate) fn parse_pict_bytes(data: &[u8]) -> Result<PictDecoded> {
                 c.skip_bytes((len - 2) as i64);
             }
             PICT_LONGCOMMENT => {
-                c.skip_bytes((2) as i64);
+                c.skip_bytes(2);
                 let len = (c.read_unsigned_short()? as u16) as usize;
                 c.skip_bytes((len) as i64);
             }
@@ -1083,7 +1083,7 @@ fn parse_pict_image(
     let (width, height) = read_pict_image_rect(c, opcode, fallback_width, fallback_height)?;
     let pixel_size = c.read_unsigned_short()? as u16;
     let comp_count = (c.read_unsigned_short()? as u16) as usize;
-    c.skip_bytes((14) as i64);
+    c.skip_bytes(14);
 
     let lookup_table = if opcode == PICT_PIXMAP_9A {
         match pixel_size {
@@ -1099,25 +1099,25 @@ fn parse_pict_image(
         }
         None
     } else {
-        c.skip_bytes((4) as i64);
-        c.skip_bytes((2) as i64);
+        c.skip_bytes(4);
+        c.skip_bytes(2);
         let count = (c.read_unsigned_short()? as u16) as usize + 1;
         let mut red = Vec::with_capacity(count);
         let mut green = Vec::with_capacity(count);
         let mut blue = Vec::with_capacity(count);
         for _ in 0..count {
-            c.skip_bytes((2) as i64);
+            c.skip_bytes(2);
             red.push(((c.read_unsigned_byte()? as u8) as u16) << 8);
-            c.skip_bytes((1) as i64);
+            c.skip_bytes(1);
             green.push(((c.read_unsigned_byte()? as u8) as u16) << 8);
-            c.skip_bytes((1) as i64);
+            c.skip_bytes(1);
             blue.push(((c.read_unsigned_byte()? as u8) as u16) << 8);
-            c.skip_bytes((1) as i64);
+            c.skip_bytes(1);
         }
         Some(LookupTable { red, green, blue })
     };
 
-    c.skip_bytes((18) as i64);
+    c.skip_bytes(18);
     skip_pict_mask_region(c, opcode)?;
 
     let rows = read_pict_rows(
@@ -1158,7 +1158,7 @@ fn read_pict_image_rect(
     fallback_height: u32,
 ) -> Result<(u32, u32)> {
     if opcode == PICT_PIXMAP_9A {
-        c.skip_bytes((6) as i64);
+        c.skip_bytes(6);
     }
     let top = c.read_short()?;
     let left = c.read_short()?;
@@ -1174,7 +1174,7 @@ fn read_pict_image_rect(
     } else {
         fallback_height
     };
-    c.skip_bytes((18) as i64);
+    c.skip_bytes(18);
     if width == 0 || height == 0 {
         return Err(BioFormatsError::Format(
             "PICT: missing image dimensions".into(),

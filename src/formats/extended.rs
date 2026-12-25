@@ -11147,7 +11147,7 @@ mod yokogawa_tests {
         assert_eq!(reader.open_bytes(2).unwrap(), vec![31, 0]);
         reader.set_series(1).unwrap();
         assert_eq!(reader.open_bytes(2).unwrap(), vec![32, 0]);
-        assert!(reader.metadata().series_metadata.get("ImageDescription").is_none());
+        assert!(!reader.metadata().series_metadata.contains_key("ImageDescription"));
 
         let ome = reader.ome_metadata().unwrap();
         // Java: the duplicate is cloned before the ChannelList sets Target, so

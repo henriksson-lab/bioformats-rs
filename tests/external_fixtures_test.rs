@@ -1417,8 +1417,8 @@ fn external_mrc_emdb_small_and_feature_sets_record_axis_metadata() {
 
             let public_samples = [
                 (0u64, 0u64, 0u64, -1.801_309_1f32),
-                (9, 6, 13, 4.620_779_0),
-                (9, 6, 14, 5.037_393_1),
+                (9, 6, 13, 4.620_779),
+                (9, 6, 14, 5.037_393),
                 (19, 19, 19, 1.307_857_4),
             ];
             for (z, y, x, expected) in public_samples {
@@ -1720,7 +1720,7 @@ fn java_nikon_reader_oracle(path: &Path, jar: &Path) -> std::io::Result<NikonRea
     if !compile.status.success() {
         let message = String::from_utf8_lossy(&compile.stderr).into_owned();
         let _ = fs::remove_dir_all(&dir);
-        return Err(std::io::Error::new(std::io::ErrorKind::Other, message));
+        return Err(std::io::Error::other(message));
     }
 
     let classpath = format!("{}:{}", jar.display(), dir.display());
@@ -1733,11 +1733,11 @@ fn java_nikon_reader_oracle(path: &Path, jar: &Path) -> std::io::Result<NikonRea
     let _ = fs::remove_dir_all(&dir);
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).into_owned();
-        return Err(std::io::Error::new(std::io::ErrorKind::Other, message));
+        return Err(std::io::Error::other(message));
     }
 
     parse_nikon_reader_oracle_output(&String::from_utf8_lossy(&output.stdout))
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Other, "unparseable oracle output"))
+        .ok_or_else(|| std::io::Error::other("unparseable oracle output"))
 }
 
 fn parse_nikon_reader_oracle_output(output: &str) -> Option<NikonReaderOracle> {

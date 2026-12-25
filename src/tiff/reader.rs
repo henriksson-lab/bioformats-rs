@@ -1443,7 +1443,7 @@ impl TiffReader {
             }
             _ => String::new(),
         });
-        Self::put(meta, key, value.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(meta, key, value.map(crate::common::metadata::MetadataValue::String));
     }
 
     /// Java `BaseTiffReader.putDouble`: only scalar `Number` values.
@@ -2881,9 +2881,7 @@ impl TiffReader {
         // SVSReader `core.reorder()` (CoreMetadataList comparator): stable
         // sort by sizeZ, sizeY, sizeX descending. Aperio stores the strip
         // thumbnail as IFD 1, between the full and reduced resolutions.
-        levels.sort_by(|a, b| {
-            (b.5.len(), b.1, b.0).cmp(&(a.5.len(), a.1, a.0))
-        });
+        levels.sort_by_key(|level| std::cmp::Reverse((level.5.len(), level.1, level.0)));
 
         // Drop a "thumbnail" smallest resolution: SVSReader.removeThumbnail()
         // (SVSReader.java:612-630) removes the last pyramid level when it is
@@ -4758,10 +4756,7 @@ fn get_resolution_unit_from_comment(ifd: &Ifd) -> Option<&str> {
 }
 
 fn should_planarize_chunky_rgb(info: &IfdInfo, _path: Option<&Path>) -> bool {
-    if info.planar_config != 1 || info.samples_per_pixel <= 1 {
-        return false;
-    }
-    true
+    info.planar_config == 1 && info.samples_per_pixel > 1
 }
 
 fn finish_get_samples(
@@ -7638,7 +7633,7 @@ mod tests {
         assert!(matches!(meta.get("WhitePoint"), Some(MetadataValue::Int(0))));
         assert!(matches!(meta.get("XResolution"), Some(MetadataValue::Float(v)) if *v == 150.0));
         // BigTIFF offsets are an OnDemandLongArray in Java: not an int.
-        assert!(meta.get("TileOffsets").is_none());
+        assert!(!meta.contains_key("TileOffsets"));
 
         let xml = parse_xml_metadata(
             "<root>some <a x=\"1\" y=\"2\"><b>t</b><c><d>u</d></c></a></root>",
@@ -11669,8 +11664,8 @@ mod tests {
         assert_eq!(str_val(&out, "Color mode"), "color");
         // images= / slices= / frames= / channels= only set ZCT sizes in Java
         // (oracle: no such global keys).
-        assert!(out.get("images").is_none());
-        assert!(out.get("slices").is_none());
+        assert!(!out.contains_key("images"));
+        assert!(!out.contains_key("slices"));
         // parseCommentImageJ sets `description = ""` (Java oracle: <Description/>).
         assert_eq!(str_val(&out, "description"), "");
     }
