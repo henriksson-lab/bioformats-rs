@@ -1597,10 +1597,9 @@ impl FormatReader for InveonReader {
         self.physical_size_y = header.physical_size_y;
         self.physical_size_z = header.physical_size_z;
         // DateTools.formatDate(date, "EEE MMM dd HH:mm:ss yyyy")
-        self.acquisition_date = header
-            .date
-            .as_deref()
-            .and_then(|d| crate::common::date_tools::format_date(d, "EEE MMM dd HH:mm:ss yyyy", None));
+        self.acquisition_date = header.date.as_deref().and_then(|d| {
+            crate::common::date_tools::format_date(d, "EEE MMM dd HH:mm:ss yyyy", None)
+        });
         self.description = header.description;
         self.institution = header.institution;
         self.investigator = header.investigator;
@@ -2373,7 +2372,10 @@ mod clinical_metadata_tests {
         assert_eq!(image.planes[0].position_x, Some(-1500.0));
         assert_eq!(image.planes[0].position_y, Some(250.0));
         assert_eq!(image.planes[0].position_z, None);
-        assert_eq!(image.planes[0].position_x_unit.as_deref(), Some("reference frame"));
+        assert_eq!(
+            image.planes[0].position_x_unit.as_deref(),
+            Some("reference frame")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2670,12 +2672,18 @@ mod clinical_metadata_tests {
         let ome = reader.ome_metadata().unwrap();
         assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
         assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("Dr Smith"));
-        assert_eq!(ome.experimenters[0].institution.as_deref(), Some("Acme Labs"));
+        assert_eq!(
+            ome.experimenters[0].institution.as_deref(),
+            Some("Acme Labs")
+        );
         assert_eq!(
             ome.instruments[0].microscope_model.as_deref(),
             Some("Inveon_Dedicated_PET")
         );
-        assert_eq!(ome.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
+        assert_eq!(
+            ome.images[0].experimenter_ref.as_deref(),
+            Some("Experimenter:0")
+        );
         assert_eq!(ome.images[0].instrument_ref, Some(0));
         let xml = ome.to_ome_xml(meta);
         assert!(xml.contains(r#"<ExperimenterRef ID="Experimenter:0"/>"#));
@@ -2700,7 +2708,10 @@ mod clinical_metadata_tests {
         reader.set_id(&hdr).expect("inveon set_id");
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
-        assert_eq!(image.acquisition_date.as_deref(), Some("2008-02-07T14:21:33"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2008-02-07T14:21:33")
+        );
         assert_eq!(image.description.as_deref(), Some("My Study"));
         assert_eq!(image.physical_size_x, Some(500.0));
         let _ = std::fs::remove_file(&hdr);

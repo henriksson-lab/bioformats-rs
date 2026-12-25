@@ -9,8 +9,8 @@
 //!
 //! The number of planes is encoded in UIC1Tag's rational numerator.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
@@ -72,14 +72,21 @@ fn read_uic_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
                     Some(IfdValue::Long(v)) => v.len() as u64,
                     _ => 0,
                 };
-                if i == 0 && ifd_count == 1 && uic2_planes > 1 && ifd.get_u32(tag::COMPRESSION).unwrap_or(1) == 1 {
+                if i == 0
+                    && ifd_count == 1
+                    && uic2_planes > 1
+                    && ifd.get_u32(tag::COMPRESSION).unwrap_or(1) == 1
+                {
                     if let Some(&first) = offsets.first() {
                         let height = u64::from(ifd.get_u32(tag::IMAGE_LENGTH).unwrap_or(0));
                         let rows_per_strip =
                             u64::from(ifd.get_u32(tag::ROWS_PER_STRIP).unwrap_or(0)).max(1);
                         let strips_per_image = height.div_ceil(rows_per_strip).max(1) as usize;
                         let plane: u64 = counts.iter().take(strips_per_image).sum();
-                        pixels.push((first, first.saturating_add(plane.saturating_mul(uic2_planes))));
+                        pixels.push((
+                            first,
+                            first.saturating_add(plane.saturating_mul(uic2_planes)),
+                        ));
                     }
                 }
             }
@@ -685,7 +692,8 @@ fn parse_uic1_data_fields(
                                 if key == "_IllumSetting_" {
                                     out.wave_names.push(value.clone());
                                 }
-                                out.plane_properties.push((key, MetadataValue::String(value)));
+                                out.plane_properties
+                                    .push((key, MetadataValue::String(value)));
                             }
                         }
                         _ => {}
@@ -928,7 +936,10 @@ fn get_well_coords(label: &str) -> Option<(u32, u32)> {
         if !chars[i].is_ascii_alphabetic() || (i > 0 && is_word(chars[i - 1])) {
             continue;
         }
-        let digits: String = chars[i + 1..].iter().take_while(|c| c.is_ascii_digit()).collect();
+        let digits: String = chars[i + 1..]
+            .iter()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
         if digits.is_empty() {
             continue;
         }
@@ -1208,18 +1219,18 @@ const NDINFOFILE_VER2: &str = "Version 2.0";
 #[derive(Default)]
 struct NdInfo {
     version: String,
-    z_steps: Option<i32>,       // NZSteps
-    n_wavelengths: Option<i32>, // NWavelengths
-    n_time_points: Option<i32>, // NTimePoints
-    do_timelapse: bool,         // DoTimelapse
-    do_z_series: bool,          // DoZSeries (globalDoZ)
-    do_wave: bool,              // DoWave
-    n_stage_positions: i32,     // NStagePositions
-    stage_names: Vec<String>,   // Stage<n>
-    use_wave_names: bool,       // WaveInFileName
-    wave_names: Vec<String>,    // WaveName<n>
-    wave_do_z: Vec<bool>,       // WaveDoZ<n>
-    bizarre_multichannel: bool, // "Both lasers" / "DUAL" wave name
+    z_steps: Option<i32>,          // NZSteps
+    n_wavelengths: Option<i32>,    // NWavelengths
+    n_time_points: Option<i32>,    // NTimePoints
+    do_timelapse: bool,            // DoTimelapse
+    do_z_series: bool,             // DoZSeries (globalDoZ)
+    do_wave: bool,                 // DoWave
+    n_stage_positions: i32,        // NStagePositions
+    stage_names: Vec<String>,      // Stage<n>
+    use_wave_names: bool,          // WaveInFileName
+    wave_names: Vec<String>,       // WaveName<n>
+    wave_do_z: Vec<bool>,          // WaveDoZ<n>
+    bizarre_multichannel: bool,    // "Both lasers" / "DUAL" wave name
     creation_time: Option<String>, // StartTime<n>
     z_step_size: Option<f64>,      // ZStepSize
 }
@@ -2036,12 +2047,20 @@ impl FormatReader for MetamorphReader {
         // Java initFile's MetadataStore loop. The single-file HCS split
         // (seriesToIFD, one series per well) keeps its own projection below.
         if self.stks.is_some() || self.wells.is_empty() {
-            use crate::common::ome_metadata::{create_lsid, OmeLightSource, OmeObjective, OmePlane};
+            use crate::common::ome_metadata::{
+                create_lsid, OmeLightSource, OmeObjective, OmePlane,
+            };
             let stks = self.stks.as_ref();
             // Java waveNames: the .nd WaveName list, else readPlaneData's
             // `_IllumSetting_` values.
-            let wave_names = if stks.is_some() { &self.nd_wave_names } else { &self.data.wave_names };
-            use crate::formats::gpl::metamorph_handler::{parse_xml, sanitize_xml, MetamorphHandler};
+            let wave_names = if stks.is_some() {
+                &self.nd_wave_names
+            } else {
+                &self.data.wave_names
+            };
+            use crate::formats::gpl::metamorph_handler::{
+                parse_xml, sanitize_xml, MetamorphHandler,
+            };
             // Java initFile, from `MetadataStore store = makeFilterMetadata()`.
             let instrument_id = create_lsid("Instrument", &[0]);
             let detector_id = create_lsid("Detector", &[0, 0]);
@@ -2067,8 +2086,8 @@ impl FormatReader for MetamorphReader {
             let mut step_size = self.nd_step_size.unwrap_or(0.0);
             let mut binning = self.data.binning.clone();
             let mut gain = self.data.gain;
-            let mut wave: Option<Vec<f64>> = (!self.data.em_wavelength.is_empty())
-                .then(|| self.data.em_wavelength.clone());
+            let mut wave: Option<Vec<f64>> =
+                (!self.data.em_wavelength.is_empty()).then(|| self.data.em_wavelength.clone());
             let exposure_time = self.data.exposure_time;
             let mut next_objective = 0usize;
             let mut handler = MetamorphHandler::new();
@@ -2076,7 +2095,8 @@ impl FormatReader for MetamorphReader {
             for (i, series_meta) in self.metas.iter().enumerate() {
                 // do not reparse the same XML for every well
                 if i == 0 || !is_hcs {
-                    handler = MetamorphHandler::with_metadata(Some(series_meta.series_metadata.clone()));
+                    handler =
+                        MetamorphHandler::with_metadata(Some(series_meta.series_metadata.clone()));
                 }
 
                 let mut comment = self.get_first_comment(i);
@@ -2131,7 +2151,9 @@ impl FormatReader for MetamorphReader {
                 image.acquisition_date = if i == 0 {
                     self.nd_creation_time
                         .as_deref()
-                        .and_then(|t| date_tools::format_date(t, Self::SHORT_DATE_FORMAT, Some(".")))
+                        .and_then(|t| {
+                            date_tools::format_date(t, Self::SHORT_DATE_FORMAT, Some("."))
+                        })
                         .or_else(|| image.acquisition_date.take())
                 } else {
                     None
@@ -2214,7 +2236,8 @@ impl FormatReader for MetamorphReader {
                     if handler.binning.is_some() {
                         binning = handler.binning.clone();
                     }
-                    channel.detector_settings_binning = binning.as_deref().map(|b| get_binning(b).to_string());
+                    channel.detector_settings_binning =
+                        binning.as_deref().map(|b| get_binning(b).to_string());
                     if handler.read_out_rate != 0.0 {
                         channel.detector_settings_read_out_rate = Some(handler.read_out_rate);
                         channel.detector_settings_read_out_rate_unit = Some("Hz".to_string());
@@ -2255,7 +2278,8 @@ impl FormatReader for MetamorphReader {
                 let mut timestamps = handler.timestamps.clone();
                 let mut start_date = 0i64;
                 if !timestamps.is_empty() {
-                    start_date = date_tools::get_time(&timestamps[0], Self::SHORT_DATE_FORMAT, Some("."));
+                    start_date =
+                        date_tools::get_time(&timestamps[0], Self::SHORT_DATE_FORMAT, Some("."));
                 }
 
                 let position_x = handler.position_x;
@@ -2269,7 +2293,10 @@ impl FormatReader for MetamorphReader {
                     for c in 1..effective_c {
                         let mut channel_handler = MetamorphHandler::new();
                         let channel_comment = self.get_comment(i, c);
-                        if let Some(cc) = channel_comment.as_deref().filter(|c| c.starts_with("<MetaData>")) {
+                        if let Some(cc) = channel_comment
+                            .as_deref()
+                            .filter(|c| c.starts_with("<MetaData>"))
+                        {
                             parse_xml(&sanitize_xml(cc), &mut channel_handler);
                         }
                         handler
@@ -2291,7 +2318,11 @@ impl FormatReader for MetamorphReader {
                 image.planes.clear();
                 for p in 0..series_meta.image_count as usize {
                     // getZCTCoords(p) for XYZCT
-                    let coords = [p % size_z, (p / size_z) % effective_c, p / (size_z * effective_c)];
+                    let coords = [
+                        p % size_z,
+                        (p / size_z) % effective_c,
+                        p / (size_z * effective_c),
+                    ];
                     let mut delta_t = 0f64;
                     let mut exp_time = exposure_time;
                     let mut xml_z_position: Option<f64> = None;
@@ -2299,7 +2330,11 @@ impl FormatReader for MetamorphReader {
                     // getIndex(0, c, t) / getSizeZ()
                     let file_index = coords[1] + coords[2] * effective_c;
                     let mut file = match stks {
-                        Some(stks) => stks.get(i).and_then(|f| f.get(file_index)).cloned().flatten(),
+                        Some(stks) => stks
+                            .get(i)
+                            .and_then(|f| f.get(file_index))
+                            .cloned()
+                            .flatten(),
                         None => self.path.clone(),
                     };
                     if let Some(f) = file.as_ref() {
@@ -2319,13 +2354,16 @@ impl FormatReader for MetamorphReader {
                     }
                     if file.is_some() {
                         let last_ifd = &last_ifds[p % last_ifds.len()];
-                        if let Some(entry) = last_ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION) {
+                        if let Some(entry) =
+                            last_ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
+                        {
                             comment = Some(entry.to_string());
                         }
                         if let Some(c) = comment.as_mut() {
                             *c = c.trim().to_string();
                         }
-                        if let Some(c) = comment.as_deref().filter(|c| c.starts_with("<MetaData>")) {
+                        if let Some(c) = comment.as_deref().filter(|c| c.starts_with("<MetaData>"))
+                        {
                             timestamps = Vec::new();
                             for line in c.split('\n') {
                                 let line = line.trim();
@@ -2338,11 +2376,14 @@ impl FormatReader for MetamorphReader {
                                 let Some(last_quote) = line.rfind('"') else {
                                     continue;
                                 };
-                                let Some(key_end) = line[first_quote..].find('"').map(|q| q + first_quote) else {
+                                let Some(key_end) =
+                                    line[first_quote..].find('"').map(|q| q + first_quote)
+                                else {
                                     continue;
                                 };
                                 let key = &line[first_quote..key_end];
-                                let value_start = line[..last_quote].rfind('"').map(|q| q + 1).unwrap_or(0);
+                                let value_start =
+                                    line[..last_quote].rfind('"').map(|q| q + 1).unwrap_or(0);
                                 let value = &line[value_start..last_quote];
                                 if key == "z-position" {
                                     xml_z_position = value.trim().parse::<f64>().ok();
@@ -2358,7 +2399,11 @@ impl FormatReader for MetamorphReader {
                         if coords[2] < timestamps.len() {
                             index = coords[2];
                         }
-                        let ms = date_tools::get_time(&timestamps[index], Self::SHORT_DATE_FORMAT, Some("."));
+                        let ms = date_tools::get_time(
+                            &timestamps[index],
+                            Self::SHORT_DATE_FORMAT,
+                            Some("."),
+                        );
                         delta_t = (ms - start_date) as f64 / 1000.0;
                     } else if p < stamps.len() {
                         let delta = stamps[p] - stamps[0];
@@ -2431,8 +2476,8 @@ impl FormatReader for MetamorphReader {
                         .wells
                         .iter()
                         .enumerate()
-                        .map(|(series_index, (row, column))| {
-                            crate::common::ome_metadata::OmeWell {
+                        .map(
+                            |(series_index, (row, column))| crate::common::ome_metadata::OmeWell {
                                 id: Some(create_lsid("Well", &[0, series_index])),
                                 row: *row,
                                 column: *column,
@@ -2444,8 +2489,8 @@ impl FormatReader for MetamorphReader {
                                     position_y: None,
                                     ..Default::default()
                                 }],
-                            }
-                        })
+                            },
+                        )
                         .collect(),
                     ..Default::default()
                 });
@@ -2515,7 +2560,8 @@ impl FormatReader for MetamorphReader {
                         let mut image = first.clone();
                         let position_x = self.data.stage_x.get(s).copied();
                         let position_y = self.data.stage_y.get(s).copied();
-                        let position_z = (!self.data.z_distances.is_empty()).then_some(self.data.z_start);
+                        let position_z =
+                            (!self.data.z_distances.is_empty()).then_some(self.data.z_start);
                         image.planes = vec![crate::common::ome_metadata::OmePlane {
                             delta_t: Some(0.0),
                             exposure_time: self.data.exposure_time,
@@ -2763,7 +2809,11 @@ impl MetamorphReader {
         }
 
         self.bizarre_multichannel = grid.bizarre_multichannel;
-        self.stk_readers = grid.stks.iter().map(|row| (0..row.len()).map(|_| None).collect()).collect();
+        self.stk_readers = grid
+            .stks
+            .iter()
+            .map(|row| (0..row.len()).map(|_| None).collect())
+            .collect();
         self.open_files = 0;
         self.stks = Some(grid.stks);
         self.metas = metas;
@@ -3470,7 +3520,9 @@ mod tests {
             }
         }
         let uic2_off = add(&mut blobs, &uic2);
-        let uic3: Vec<u8> = (0..planes).flat_map(|_| [0u8, 0, 0, 0, 1, 0, 0, 0]).collect();
+        let uic3: Vec<u8> = (0..planes)
+            .flat_map(|_| [0u8, 0, 0, 0, 1, 0, 0, 0])
+            .collect();
         let uic3_off = add(&mut blobs, &uic3);
         let mut uic4 = Vec::new();
         if let Some(labels) = labels {
@@ -3560,8 +3612,20 @@ mod tests {
         // "Exposure: 150 ms" in the comment -> exposure 0.15 s on each plane.
         let dir = stk_test_dir("deltat");
         let path = dir.join("b.stk");
-        let stamps = [(2456000, 1000), (2456000, 2500), (2456000, 4000), (2456001, 100)];
-        build_stk(&path, 4, None, None, Some(&stamps), Some("Exposure: 150 ms\r\nsome text"));
+        let stamps = [
+            (2456000, 1000),
+            (2456000, 2500),
+            (2456000, 4000),
+            (2456001, 100),
+        ];
+        build_stk(
+            &path,
+            4,
+            None,
+            None,
+            Some(&stamps),
+            Some("Exposure: 150 ms\r\nsome text"),
+        );
         let mut r = MetamorphReader::new();
         r.set_id(&path).unwrap();
         let ome = r.ome_metadata().unwrap();
@@ -3593,7 +3657,12 @@ mod tests {
         // plane/well, plus a Plate with real rows/columns.
         let dir = stk_test_dir("hcs");
         let path = dir.join("g.stk");
-        let labels = ["Scan 1: A1, Site 1", "Scan 1: A2, Site 1", "Scan 1: B1, Site 1", "Scan 1: B2, Site 1"];
+        let labels = [
+            "Scan 1: A1, Site 1",
+            "Scan 1: A2, Site 1",
+            "Scan 1: B1, Site 1",
+            "Scan 1: B2, Site 1",
+        ];
         build_stk(&path, 4, None, Some(&labels), None, None);
         let mut r = MetamorphReader::new();
         r.set_id(&path).unwrap();
@@ -3601,14 +3670,25 @@ mod tests {
         assert_eq!(r.metadata().image_count, 1);
         r.set_series(3).unwrap();
         let px = r.open_bytes(0).unwrap();
-        assert_eq!(px, (36..48).map(|i: usize| (i * 7 + 3) as u8).collect::<Vec<_>>());
+        assert_eq!(
+            px,
+            (36..48)
+                .map(|i: usize| (i * 7 + 3) as u8)
+                .collect::<Vec<_>>()
+        );
         let ome = r.ome_metadata().unwrap();
         assert_eq!(ome.plates.len(), 1);
         assert_eq!(ome.plates[0].rows, 2);
         assert_eq!(ome.plates[0].columns, 2);
         // MetamorphReader.java:923-924: NamingConvention.LETTER / NUMBER
-        assert_eq!(ome.plates[0].row_naming_convention.as_deref(), Some("letter"));
-        assert_eq!(ome.plates[0].column_naming_convention.as_deref(), Some("number"));
+        assert_eq!(
+            ome.plates[0].row_naming_convention.as_deref(),
+            Some("letter")
+        );
+        assert_eq!(
+            ome.plates[0].column_naming_convention.as_deref(),
+            Some("number")
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -3627,7 +3707,14 @@ mod tests {
         for t in 1..=2 {
             for s in 1..=2 {
                 for (w, wn) in [(1, "GFP"), (2, "RFP")] {
-                    build_stk(&dir.join(format!("exp_w{w}{wn}_s{s}_t{t}.STK")), 3, None, None, None, None);
+                    build_stk(
+                        &dir.join(format!("exp_w{w}{wn}_s{s}_t{t}.STK")),
+                        3,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
                 }
             }
         }
@@ -3639,7 +3726,10 @@ mod tests {
         for p in 0..m.image_count {
             r.open_bytes(p).unwrap();
         }
-        assert!(r.open_files <= 1, "constituent readers must be cached/closed");
+        assert!(
+            r.open_files <= 1,
+            "constituent readers must be cached/closed"
+        );
         let ome = r.ome_metadata().unwrap();
         let img = &ome.images[0];
         assert_eq!(img.physical_size_x, None);
@@ -3687,7 +3777,14 @@ mod tests {
             for t in 1..=2 {
                 let time = format!("20240816 09:49:{:02}.250", 10 * t + s);
                 let desc = metamorph_xml_comment(100.0 * s as f64, -2.0 * t as f64, &time);
-                build_stk(&dir.join(format!("exp_s{s}_t{t}.TIF")), 1, None, None, None, Some(&desc));
+                build_stk(
+                    &dir.join(format!("exp_s{s}_t{t}.TIF")),
+                    1,
+                    None,
+                    None,
+                    None,
+                    Some(&desc),
+                );
             }
         }
         let mut r = MetamorphReader::new();
@@ -3701,7 +3798,10 @@ mod tests {
         assert_eq!(img.description.as_deref(), Some(""));
         assert_eq!(img.objective_settings_refractive_index, Some(1.0));
         assert_eq!(ome.instruments[0].objectives[0].lens_na, Some(0.5));
-        assert_eq!(img.channels[0].detector_settings_binning.as_deref(), Some("2x2"));
+        assert_eq!(
+            img.channels[0].detector_settings_binning.as_deref(),
+            Some("2x2")
+        );
         assert_eq!(img.planes.len(), 2);
         assert_eq!(img.planes[0].exposure_time, Some(0.05));
         assert_eq!(img.planes[0].position_x, Some(100.0));
@@ -3766,7 +3866,10 @@ mod tests {
         let ome = r.ome_metadata().unwrap();
         let img = &ome.images[0];
         assert_eq!(img.physical_size_x, Some(0.65));
-        assert_eq!(img.channels[0].detector_settings_binning.as_deref(), Some("2x2"));
+        assert_eq!(
+            img.channels[0].detector_settings_binning.as_deref(),
+            Some("2x2")
+        );
         let p0 = &img.planes[0];
         assert_eq!(p0.exposure_time, Some(0.05));
         assert_eq!(p0.position_x, Some(30108.4));
@@ -3792,7 +3895,10 @@ mod tests {
         assert_eq!(img.planes.len(), 7);
         assert_eq!(img.planes[1].delta_t, Some(0.094));
         assert_eq!(img.planes[1].position_z, Some(0.6));
-        assert_eq!(img.channels[0].detector_settings_binning.as_deref(), Some("1x1"));
+        assert_eq!(
+            img.channels[0].detector_settings_binning.as_deref(),
+            Some("1x1")
+        );
     }
 
     #[test]

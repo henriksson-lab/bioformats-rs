@@ -94,7 +94,11 @@ pub fn format_date(date: &str, format: &str, separator: Option<&str>) -> Option<
 
 /// Java `DateTools.formatDate(String date, String[] formats[, String separator])`:
 /// the first format that parses wins.
-pub fn format_date_formats(date: &str, formats: &[&str], separator: Option<&str>) -> Option<String> {
+pub fn format_date_formats(
+    date: &str,
+    formats: &[&str],
+    separator: Option<&str>,
+) -> Option<String> {
     for format in formats {
         let result = format_date(date, format, separator);
         if result.is_some() {
@@ -160,11 +164,27 @@ const MILLIS_PER_DAY: i64 = 86_400_000;
 const MILLIS_PER_HOUR: i64 = 3_600_000;
 
 const MONTHS: [&str; 12] = [
-    "January", "February", "March", "April", "May", "June", "July", "August", "September",
-    "October", "November", "December",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
 ];
 const DAYS: [&str; 7] = [
-    "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
 ];
 const HALFDAYS: [&str; 2] = ["AM", "PM"];
 
@@ -271,8 +291,10 @@ fn parse_token(pattern: &[char], i: &mut usize) -> Vec<char> {
 /// Joda `DateTimeFormat.isNumericToken`.
 fn is_numeric_token(token: &[char]) -> bool {
     match token.first() {
-        Some('c' | 'C' | 'x' | 'y' | 'Y' | 'd' | 'h' | 'H' | 'm' | 's' | 'S' | 'e' | 'D' | 'F'
-        | 'k' | 'K' | 'w' | 'W') => true,
+        Some(
+            'c' | 'C' | 'x' | 'y' | 'Y' | 'd' | 'h' | 'H' | 'm' | 's' | 'S' | 'e' | 'D' | 'F' | 'k'
+            | 'K' | 'w' | 'W',
+        ) => true,
         Some('M') => token.len() <= 2,
         _ => false,
     }
@@ -387,7 +409,12 @@ fn two_digits(text: &[char], position: usize) -> i64 {
 }
 
 /// The token's Joda `DateTimeParser.parseInto`; returns the new position.
-fn parse_into(token: &Token, bucket: &mut Bucket, text: &[char], mut position: usize) -> Option<usize> {
+fn parse_into(
+    token: &Token,
+    bucket: &mut Bucket,
+    text: &[char],
+    mut position: usize,
+) -> Option<usize> {
     let remaining = text.len() - position;
     match *token {
         Token::Literal(ref literal) => {
@@ -490,7 +517,11 @@ fn parse_into(token: &Token, bucket: &mut Bucket, text: &[char], mut position: u
             let mut year = two_digits(text, position);
             let pivot = current_year() - 30;
             let low = pivot - 50;
-            let t = if low >= 0 { low % 100 } else { 99 + ((low + 1) % 100) };
+            let t = if low >= 0 {
+                low % 100
+            } else {
+                99 + ((low + 1) % 100)
+            };
             year += low + if year < t { 100 } else { 0 } - t;
             bucket.saved.push((Field::Year, year));
             Some(position + 2)
@@ -521,7 +552,11 @@ fn parse_into(token: &Token, bucket: &mut Bucket, text: &[char], mut position: u
             // TextField.parseInto: longest match among short/full names in
             // exact, lower and upper case.
             let values = text_values(field);
-            let max_length = values.iter().map(|(t, _)| t.chars().count()).max().unwrap_or(0);
+            let max_length = values
+                .iter()
+                .map(|(t, _)| t.chars().count())
+                .max()
+                .unwrap_or(0);
             let limit = text.len().min(position + max_length);
             for end in (position + 1..=limit).rev() {
                 let candidate: String = text[position..end].iter().collect();
@@ -1187,7 +1222,9 @@ pub fn java_timestamp_millis(value: &str) -> Option<i64> {
         } {
             let two = |p: usize| -> Option<i64> {
                 let s = value.get(p..p + 2)?;
-                s.bytes().all(|c| c.is_ascii_digit()).then(|| s.parse().ok())?
+                s.bytes()
+                    .all(|c| c.is_ascii_digit())
+                    .then(|| s.parse().ok())?
             };
             let h = two(pos + 1)?;
             if h > 23 {
@@ -1381,7 +1418,9 @@ mod tests {
         let low = now - 80;
         let year_for = |yy: i64| {
             let text = format!("03/05/{yy:02} 02:07:33");
-            format_date(&text, "MM/dd/yy HH:mm:ss", None).unwrap()[..4].parse::<i64>().unwrap()
+            format_date(&text, "MM/dd/yy HH:mm:ss", None).unwrap()[..4]
+                .parse::<i64>()
+                .unwrap()
         };
         assert_eq!(year_for(low % 100), low);
         assert_eq!(year_for((low - 1).rem_euclid(100)), low + 99);
@@ -1389,7 +1428,11 @@ mod tests {
 
     #[test]
     fn format_date_formats_uses_first_match() {
-        let formats = ["yyyy:MM:dd HH:mm:ss", "dd/MM/yyyy HH:mm:ss", "MM/dd/yyyy hh:mm:ss aa"];
+        let formats = [
+            "yyyy:MM:dd HH:mm:ss",
+            "dd/MM/yyyy HH:mm:ss",
+            "MM/dd/yyyy hh:mm:ss aa",
+        ];
         assert_eq!(
             format_date_formats("03/05/2009 02:07:33 PM", &formats, Some(".")).as_deref(),
             Some("2009-03-05T14:07:33")
@@ -1410,15 +1453,33 @@ mod tests {
         // Harness .tmp/bs-date/C.java.
         let t = 1236262843250;
         assert_eq!(convert_date(t, UNIX, ISO8601_FORMAT), "2009-03-05T14:20:43");
-        assert_eq!(convert_date(t, UNIX, ISO8601_FORMAT_MS), "2009-03-05T14:20:43.250");
-        assert_eq!(convert_date(0, COBOL, ISO8601_FORMAT), "1601-01-01T00:00:00");
-        assert_eq!(convert_date(11644473600000, COBOL, ISO8601_FORMAT), "1970-01-01T00:00:00");
-        assert_eq!(convert_date(12219292800000, COBOL, ISO8601_FORMAT), "1988-03-20T00:00:00");
-        assert_eq!(convert_date(t, UNIX, "dd/MM/yyyy HH:mm:ss.SSS"), "05/03/2009 14:20:43.250");
+        assert_eq!(
+            convert_date(t, UNIX, ISO8601_FORMAT_MS),
+            "2009-03-05T14:20:43.250"
+        );
+        assert_eq!(
+            convert_date(0, COBOL, ISO8601_FORMAT),
+            "1601-01-01T00:00:00"
+        );
+        assert_eq!(
+            convert_date(11644473600000, COBOL, ISO8601_FORMAT),
+            "1970-01-01T00:00:00"
+        );
+        assert_eq!(
+            convert_date(12219292800000, COBOL, ISO8601_FORMAT),
+            "1988-03-20T00:00:00"
+        );
+        assert_eq!(
+            convert_date(t, UNIX, "dd/MM/yyyy HH:mm:ss.SSS"),
+            "05/03/2009 14:20:43.250"
+        );
         assert_eq!(convert_date(t, UNIX, "yyyyMMdd"), "20090305");
         assert_eq!(convert_date(t, UNIX, "HHmmss"), "142043");
         assert_eq!(convert_date(t, UNIX, "yyyyMMddHHmmss"), "20090305142043");
-        assert_eq!(convert_date(t, UNIX, "yyyy:MM:dd,HH:mm:ss:SSS"), "2009:03:05,14:20:43:250");
+        assert_eq!(
+            convert_date(t, UNIX, "yyyy:MM:dd,HH:mm:ss:SSS"),
+            "2009:03:05,14:20:43:250"
+        );
         assert_eq!(
             convert_date(t, UNIX, "EEE MMM d hh:mm:ss aa yy EEEE MMMM"),
             "Thu Mar 5 02:20:43 PM 09 Thursday March"
@@ -1427,8 +1488,14 @@ mod tests {
             convert_date(-62445765147000, UNIX, ISO8601_FORMAT_MS),
             "-0009-03-05T02:07:33.000"
         );
-        assert_eq!(convert_date(0, MICROSOFT, ISO8601_FORMAT), "1899-12-30T05:00:00");
-        assert_eq!(convert_date(0, ZVI, ISO8601_FORMAT), "-90596-07-03T02:44:01");
+        assert_eq!(
+            convert_date(0, MICROSOFT, ISO8601_FORMAT),
+            "1899-12-30T05:00:00"
+        );
+        assert_eq!(
+            convert_date(0, ZVI, ISO8601_FORMAT),
+            "-90596-07-03T02:44:01"
+        );
         assert_eq!(get_millis_from_ticks(0, 10_000), 1);
     }
 
@@ -1442,7 +1509,11 @@ mod tests {
             "HH:mm:ss aa",
             "HH:mm:ss aa",
         ];
-        for input in ["05/27/26 10:11:12 AM", "05/26/26 09:10:11 AM", "12/31/99 11:59:58 PM"] {
+        for input in [
+            "05/27/26 10:11:12 AM",
+            "05/26/26 09:10:11 AM",
+            "12/31/99 11:59:58 PM",
+        ] {
             let mut date = Some(input.to_string());
             for format in tillvision {
                 date = date.and_then(|d| format_date(&d, format, Some(".")));
@@ -1461,14 +1532,23 @@ mod tests {
             format_date("2018-04-12T09:08:07Z", "yyyy-MM-dd'T'HH:mm:ss'Z'", None).as_deref(),
             Some("2018-04-12T09:08:07")
         );
-        assert_eq!(format_date("2026-5-26 9:3", "yyyy-M-d H:m", None).as_deref(), Some("2026-05-26T09:03:00"));
+        assert_eq!(
+            format_date("2026-5-26 9:3", "yyyy-M-d H:m", None).as_deref(),
+            Some("2026-05-26T09:03:00")
+        );
         assert_eq!(format_date("2026-13-26 9:3", "yyyy-M-d H:m", None), None);
-        assert_eq!(convert_date(1234, UNIX, ISO8601_FORMAT), "1970-01-01T00:00:01");
+        assert_eq!(
+            convert_date(1234, UNIX, ISO8601_FORMAT),
+            "1970-01-01T00:00:01"
+        );
         assert_eq!(
             convert_date((40000.5 * 86_400_000.0) as i64, MICROSOFT, ISO8601_FORMAT),
             "2009-07-06T17:00:00"
         );
-        assert_eq!(convert_date(1_600_000_000_000, UNIX, ISO8601_FORMAT), "2020-09-13T12:26:40");
+        assert_eq!(
+            convert_date(1_600_000_000_000, UNIX, ISO8601_FORMAT),
+            "2020-09-13T12:26:40"
+        );
         let ics = [
             "EEEE, MMMM dd, yyyy HH:mm:ss",
             "EEE dd MMMM yyyy HH:mm:ss",
@@ -1476,14 +1556,23 @@ mod tests {
             "EE dd MMM yyyy HH:mm:ss z",
             "HH:mm:ss dd\\MM\\yy",
         ];
-        assert_eq!(format_date_formats("12:34:56 01\\02\\03", &ics, None).as_deref(), Some("2003-02-01T12:34:56"));
+        assert_eq!(
+            format_date_formats("12:34:56 01\\02\\03", &ics, None).as_deref(),
+            Some("2003-02-01T12:34:56")
+        );
         assert_eq!(
             format_date_formats("Tue 05 Mar 2019 10:11:12 GMT", &ics, None).as_deref(),
             Some("2019-03-05T10:11:12")
         );
-        assert_eq!(format_date("2020-01-02_03-04-05", FILENAME_FORMAT, None).as_deref(), Some("2020-01-02T03:04:05"));
+        assert_eq!(
+            format_date("2020-01-02_03-04-05", FILENAME_FORMAT, None).as_deref(),
+            Some("2020-01-02T03:04:05")
+        );
         assert_eq!(get_time("bogus", FILENAME_FORMAT, None), -1);
-        assert_eq!(format_date("null 12:00:00", "dd/MM/yyyy HH:mm:ss", None), None);
+        assert_eq!(
+            format_date("null 12:00:00", "dd/MM/yyyy HH:mm:ss", None),
+            None
+        );
         assert_eq!(
             format_date("26/05/2026 12:00:00", "dd/MM/yyyy HH:mm:ss", None).as_deref(),
             Some("2026-05-26T12:00:00")
@@ -1491,7 +1580,11 @@ mod tests {
         assert_eq!(
             format_date_formats(
                 "26/05/2026 01:02:03 PM",
-                &["dd/MM/yyyy hh:mm:ss a", "MM-dd-yyyy hh:mm:ss", "dd/MM/yyyy H:mm:ss"],
+                &[
+                    "dd/MM/yyyy hh:mm:ss a",
+                    "MM-dd-yyyy hh:mm:ss",
+                    "dd/MM/yyyy H:mm:ss"
+                ],
                 None
             )
             .as_deref(),
@@ -1501,9 +1594,20 @@ mod tests {
             convert_date((13_000_000_000.5 * 1000.0) as i64, COBOL, ISO8601_FORMAT),
             "2012-12-14T23:06:40"
         );
-        let dm2 = ["M/d/yy h:mm:ss a", "d/M/yy h:mm:ss a", "M/d/yy H:mm:ss", "d/M/yy H:mm:ss"];
-        assert_eq!(format_date_formats("5/14/7 1:02:03 PM", &dm2, None).as_deref(), Some("0007-05-14T13:02:03"));
-        assert_eq!(format_date_formats("5/14/07 1:02:03 PM", &dm2, None).as_deref(), Some("2007-05-14T13:02:03"));
+        let dm2 = [
+            "M/d/yy h:mm:ss a",
+            "d/M/yy h:mm:ss a",
+            "M/d/yy H:mm:ss",
+            "d/M/yy H:mm:ss",
+        ];
+        assert_eq!(
+            format_date_formats("5/14/7 1:02:03 PM", &dm2, None).as_deref(),
+            Some("0007-05-14T13:02:03")
+        );
+        assert_eq!(
+            format_date_formats("5/14/07 1:02:03 PM", &dm2, None).as_deref(),
+            Some("2007-05-14T13:02:03")
+        );
     }
 
     /// Expected values from the Java oracle: `new ome.xml.model.primitives
@@ -1511,11 +1615,27 @@ mod tests {
     #[test]
     fn java_timestamp_matches_ome_timestamp() {
         let cases = [
-            ("2019-03-20T10:44:43.297+01:00", "2019-03-20T09:44:43.297", 1553075083297),
-            ("2021-02-15T14:13:42.1234567Z", "2021-02-15T14:13:42.123", 1613398422123),
+            (
+                "2019-03-20T10:44:43.297+01:00",
+                "2019-03-20T09:44:43.297",
+                1553075083297,
+            ),
+            (
+                "2021-02-15T14:13:42.1234567Z",
+                "2021-02-15T14:13:42.123",
+                1613398422123,
+            ),
             ("2017-06-01T12:00:00", "2017-06-01T12:00:00", 1496318400000),
-            ("2017-06-01T12:00:00.500", "2017-06-01T12:00:00.500", 1496318400500),
-            ("2016-08-04T13:11:52+09:00", "2016-08-04T04:11:52", 1470283912000),
+            (
+                "2017-06-01T12:00:00.500",
+                "2017-06-01T12:00:00.500",
+                1496318400500,
+            ),
+            (
+                "2016-08-04T13:11:52+09:00",
+                "2016-08-04T04:11:52",
+                1470283912000,
+            ),
         ];
         for (input, value, millis) in cases {
             assert_eq!(java_timestamp(input).as_deref(), Some(value), "{input}");
@@ -1583,8 +1703,16 @@ mod tests {
             ("", None),
         ];
         for &(input, expected) in grammar {
-            assert_eq!(java_timestamp(input).as_deref(), expected.map(|e| e.0), "{input:?}");
-            assert_eq!(java_timestamp_millis(input), expected.map(|e| e.1), "{input:?}");
+            assert_eq!(
+                java_timestamp(input).as_deref(),
+                expected.map(|e| e.0),
+                "{input:?}"
+            );
+            assert_eq!(
+                java_timestamp_millis(input),
+                expected.map(|e| e.1),
+                "{input:?}"
+            );
         }
     }
 }

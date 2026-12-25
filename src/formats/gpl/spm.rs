@@ -3167,12 +3167,15 @@ impl FormatReader for QuesantReader {
             // "MMM dd yyyy HH:mm:ss", "."). An unparseable date is dropped.
             let mut date = date.clone();
             if let Some(separator) = date.rfind(':') {
-                if separator > 0 && date.len() > separator + 5 && date.is_char_boundary(separator + 3)
+                if separator > 0
+                    && date.len() > separator + 5
+                    && date.is_char_boundary(separator + 3)
                 {
                     date = format!("{}.{}", &date[..separator + 3], &date[separator + 3..]);
                 }
             }
-            image.acquisition_date = date_tools::format_date(&date, "MMM dd yyyy HH:mm:ss", Some("."));
+            image.acquisition_date =
+                date_tools::format_date(&date, "MMM dd yyyy HH:mm:ss", Some("."));
         }
         if let Some(MetadataValue::Float(scan_size)) = meta.series_metadata.get("Scan size") {
             if scan_size.is_finite() && *scan_size > 0.0 {
@@ -4761,9 +4764,7 @@ impl PqBinReader {
                 self.data_store = vec![0u8; bin_size * block_length];
             }
             let store_length = (time_bins - block * block_length).min(block_length);
-            let mut f = std::io::BufReader::new(
-                InputFile::open(path)?,
-            );
+            let mut f = std::io::BufReader::new(InputFile::open(path)?);
             f.seek(SeekFrom::Start(Self::HEADER_SIZE as u64))
                 .map_err(BioFormatsError::Io)?;
             let mut row_buf = vec![0u8; BPP * time_bins * size_x];
@@ -4899,7 +4900,8 @@ impl FormatReader for PqBinReader {
         let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
         let image = ome.images.get_mut(0)?;
         if let Some(MetadataValue::Float(v)) = meta.series_metadata.get("Physical Size X (in um)") {
-            let size = crate::common::ome_metadata::get_physical_size(*v, Some("µm")).map(|(v, _)| v);
+            let size =
+                crate::common::ome_metadata::get_physical_size(*v, Some("µm")).map(|(v, _)| v);
             image.physical_size_x = size;
             image.physical_size_y = size;
         }
@@ -5069,10 +5071,8 @@ mod pqbin_block_cache_tests {
                 }
             }
         }
-        let path = std::env::temp_dir().join(format!(
-            "bioformats_pqbin_block_{}.bin",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("bioformats_pqbin_block_{}.bin", std::process::id()));
         std::fs::write(&path, &data).unwrap();
         let mut reader = PqBinReader::new();
         reader.set_id(&path).unwrap();

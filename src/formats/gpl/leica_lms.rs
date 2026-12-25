@@ -3596,7 +3596,11 @@ mod tests {
             r#"<Image><TimeStampList NumberOfTimeStamps="1">{ticks:x}</TimeStampList></Image>"#
         );
         let node = parse_dom(&xml).unwrap();
-        let image = if node.name == "Image" { &node } else { get_nodes(&node, "Image")[0] };
+        let image = if node.name == "Image" {
+            &node
+        } else {
+            get_nodes(&node, "Image")[0]
+        };
         let mut extractor = LmsMetadataExtractor::new();
         extractor.core_size_c = 1;
         extractor.translate_timestamps(image);
@@ -3613,7 +3617,11 @@ mod tests {
     fn lms_tile_series_get_their_own_field_position_like_java() {
         let xml = r#"<Image><Attachment Name="TileScanInfo"><Tile PosX="0.001" PosY="0.002"/><Tile PosX="0.003" PosY="0.004"/><Tile PosX="0.005" PosY="0.006"/><Tile PosX="0.007" PosY="0.008"/></Attachment></Image>"#;
         let node = parse_dom(xml).unwrap();
-        let image = if node.name == "Image" { &node } else { get_nodes(&node, "Image")[0] };
+        let image = if node.name == "Image" {
+            &node
+        } else {
+            get_nodes(&node, "Image")[0]
+        };
         let mut extractor = LmsMetadataExtractor::new();
         extractor.core_size_c = 1;
         extractor.buffer.tile_count = 4;
@@ -3624,9 +3632,14 @@ mod tests {
             Some(MetadataValue::Float(v)) => *v,
             other => panic!("{key}: {other:?}"),
         };
-        for (tile, (x, y)) in [(0.001, 0.002), (0.003, 0.004), (0.005, 0.006), (0.007, 0.008)]
-            .into_iter()
-            .enumerate()
+        for (tile, (x, y)) in [
+            (0.001, 0.002),
+            (0.003, 0.004),
+            (0.005, 0.006),
+            (0.007, 0.008),
+        ]
+        .into_iter()
+        .enumerate()
         {
             assert_eq!(float(&format!("xlef.lms.tile.{tile}.position_x")), x);
             assert_eq!(float(&format!("xlef.lms.tile.{tile}.position_y")), y);

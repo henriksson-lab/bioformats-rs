@@ -81,7 +81,12 @@ fn java_fp_to_string(magnitude: f64, plain: String, sci: String) -> String {
         return "NaN".into();
     }
     if magnitude.is_infinite() {
-        return if magnitude < 0.0 { "-Infinity" } else { "Infinity" }.into();
+        return if magnitude < 0.0 {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .into();
     }
     if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude.abs()) {
         if plain.contains('.') {
@@ -1073,7 +1078,8 @@ impl VectraReader {
                     );
                 }
                 // store.setPlaneExposureTime(exposure, 0, c): image 0 only.
-                if let Some((_, Some(exposure), _, _, _)) = channel_metadata.filter(|_| core_index == 0)
+                if let Some((_, Some(exposure), _, _, _)) =
+                    channel_metadata.filter(|_| core_index == 0)
                 {
                     meta.series_metadata.insert(
                         format!("channel.{channel}.exposure_time"),
@@ -1328,13 +1334,13 @@ mod qptiff_tests {
             "<Root><Biomarker>C1</Biomarker><ExposureTime>0</ExposureTime>\
              <OperatorName>operator1</OperatorName></Root>",
         ]
-            .into_iter()
-            .map(|s| {
-                let mut v = s.as_bytes().to_vec();
-                v.push(0);
-                v
-            })
-            .collect();
+        .into_iter()
+        .map(|s| {
+            let mut v = s.as_bytes().to_vec();
+            v.push(0);
+            v
+        })
+        .collect();
 
         let date_time = b"2017:10:05 09:23:03\0".to_vec();
         let ifd_count = 5usize;
@@ -1463,7 +1469,10 @@ mod qptiff_tests {
         );
         let ifd = Ifd { entries };
 
-        assert_eq!(qptiff_channel_metadata(&ifd).unwrap().0.as_deref(), Some("CD3"));
+        assert_eq!(
+            qptiff_channel_metadata(&ifd).unwrap().0.as_deref(),
+            Some("CD3")
+        );
     }
 
     #[test]
@@ -1475,7 +1484,10 @@ mod qptiff_tests {
         );
         let ifd = Ifd { entries };
 
-        assert_eq!(qptiff_channel_metadata(&ifd).unwrap().0.as_deref(), Some("Opal 520"));
+        assert_eq!(
+            qptiff_channel_metadata(&ifd).unwrap().0.as_deref(),
+            Some("Opal 520")
+        );
     }
 
     /// Java reads only the root's direct children: the brightfield <Name>
@@ -1588,7 +1600,11 @@ mod qptiff_tests {
         assert_eq!(ome.experimenters.len(), 1);
         assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
         assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("operator1"));
-        let refs: Vec<_> = ome.images.iter().map(|i| i.experimenter_ref.clone()).collect();
+        let refs: Vec<_> = ome
+            .images
+            .iter()
+            .map(|i| i.experimenter_ref.clone())
+            .collect();
         assert_eq!(refs, [Some("Experimenter:0".to_string()), None, None]);
 
         let mut nested = VectraReader::new();
@@ -1628,7 +1644,10 @@ mod qptiff_tests {
         // LuCa-7color_Scan1.qptiff: 2017-10-05T09:23:03, 1592.0 µs).
         assert_eq!(image.planes[0].exposure_time, Some(1592.0 / 1_000_000.0));
         assert_eq!(image.planes[1].exposure_time, Some(0.0));
-        assert_eq!(image.acquisition_date.as_deref(), Some("2017-10-05T09:23:03"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2017-10-05T09:23:03")
+        );
         assert_eq!(ome.images[1].planes[0].exposure_time, None);
         assert_eq!(ome.images[1].acquisition_date, None);
         // <Color>0,0,255</Color> -> new Color(0, 0, 255, 255) = 65535 (oracle:
@@ -2397,14 +2416,15 @@ impl FormatReader for VectraReader {
             .filter_map(|(_, _, _, _, operator)| operator)
             .last();
         if let Some(user_name) = operator_name {
-            ome.experimenters.push(crate::common::ome_metadata::OmeExperimenter {
-                id: Some(create_lsid("Experimenter", &[0])),
-                user_name: Some(user_name),
-                first_name: None,
-                last_name: None,
-                email: None,
-                institution: None,
-            });
+            ome.experimenters
+                .push(crate::common::ome_metadata::OmeExperimenter {
+                    id: Some(create_lsid("Experimenter", &[0])),
+                    user_name: Some(user_name),
+                    first_name: None,
+                    last_name: None,
+                    email: None,
+                    institution: None,
+                });
         }
 
         for (image_index, series) in self.inner.series_list().iter().enumerate() {
@@ -2431,13 +2451,14 @@ impl FormatReader for VectraReader {
                 // BaseTiffReader.initMetadataStore (super): getImageCreationDate()
                 // formatted with DATE_FORMATS becomes image 0's AcquisitionDate.
                 if image_index == 0 {
-                    image.acquisition_date = self.inner.get_image_creation_date().and_then(|date| {
-                        crate::common::date_tools::format_date_formats(
-                            date,
-                            &crate::tiff::DATE_FORMATS,
-                            Some("."),
-                        )
-                    });
+                    image.acquisition_date =
+                        self.inner.get_image_creation_date().and_then(|date| {
+                            crate::common::date_tools::format_date_formats(
+                                date,
+                                &crate::tiff::DATE_FORMATS,
+                                Some("."),
+                            )
+                        });
                 }
                 for (channel_index, channel) in image.channels.iter_mut().enumerate() {
                     if let Some(MetadataValue::String(name)) = meta
@@ -3141,9 +3162,7 @@ impl ImspectorReader {
 
                 self.add_global_meta(&key, value.clone());
 
-                if key == "TCSPC  Z Length"
-                    || key == "TDC  Z Length"
-                    || key == "DC-TCSPC T Length"
+                if key == "TCSPC  Z Length" || key == "TDC  Z Length" || key == "DC-TCSPC T Length"
                 {
                     if time_base.is_none() {
                         if let Ok(v) = value.trim().parse::<f64>() {
@@ -3206,7 +3225,9 @@ impl ImspectorReader {
             // Java throws ArithmeticException on a zero divisor.
             size_c = image_count
                 .checked_div(size_z.wrapping_mul(size_t))
-                .ok_or_else(|| BioFormatsError::Format("Imspector: / by zero in core sizes".into()))?;
+                .ok_or_else(|| {
+                    BioFormatsError::Format("Imspector: / by zero in core sizes".into())
+                })?;
             dimension_order = if size_z > 1 && size_t > 1 {
                 DimensionOrder::XYTZC
             } else {
@@ -3545,22 +3566,21 @@ impl FormatReader for ImspectorReader {
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
         let (w, h) = {
-            let m = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+            let m = self
+                .core
+                .get(self.series)
+                .ok_or(BioFormatsError::NotInitialized)?;
             (m.size_x, m.size_y)
         };
         self.open_bytes_region(plane_index, 0, 0, w, h)
     }
 
     /// `openBytes(int no, byte[] buf, int x, int y, int w, int h)`.
-    fn open_bytes_region(
-        &mut self,
-        no: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<Vec<u8>> {
-        let m = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+    fn open_bytes_region(&mut self, no: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
+        let m = self
+            .core
+            .get(self.series)
+            .ok_or(BioFormatsError::NotInitialized)?;
         // FormatTools.checkPlaneParameters
         if no >= m.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(no));
@@ -3599,9 +3619,10 @@ impl FormatReader for ImspectorReader {
         let plane = lengths[0].0 + lengths[0].1 * (lengths[1].0 + lengths[1].1 * lengths[2].0);
 
         // ArrayList.get throws IndexOutOfBoundsException for a missing block.
-        let planes_in_block = *self.planes_per_block.get(block).ok_or_else(|| {
-            BioFormatsError::Format(format!("Imspector: no pixel block {block}"))
-        })?;
+        let planes_in_block = *self
+            .planes_per_block
+            .get(block)
+            .ok_or_else(|| BioFormatsError::Format(format!("Imspector: no pixel block {block}")))?;
         if (plane as i64) < planes_in_block as i64 {
             let offset = *self.pixels_offsets.get(block).ok_or_else(|| {
                 BioFormatsError::Format(format!("Imspector: no pixel offset for block {block}"))
@@ -3669,7 +3690,10 @@ mod imspector_tests {
     use std::path::PathBuf;
 
     fn temp_path(name: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("bioformats_imspector_{}_{name}", std::process::id()))
+        std::env::temp_dir().join(format!(
+            "bioformats_imspector_{}_{name}",
+            std::process::id()
+        ))
     }
 
     const P8: [u8; 16] = [1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0, 7, 0, 8, 0];
@@ -3768,7 +3792,16 @@ mod imspector_tests {
         let mut reader = ImspectorReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
-        assert_eq!((meta.size_x, meta.size_y, meta.size_z, meta.size_c, meta.size_t), (2, 2, 2, 1, 1));
+        assert_eq!(
+            (
+                meta.size_x,
+                meta.size_y,
+                meta.size_z,
+                meta.size_c,
+                meta.size_t
+            ),
+            (2, 2, 2, 1, 1)
+        );
         assert_eq!(meta.image_count, 2);
         assert_eq!(meta.pixel_type, PixelType::Uint16);
         assert!(meta.is_little_endian);
@@ -3782,11 +3815,17 @@ mod imspector_tests {
             Some(MetadataValue::String(v)) if v == "1"
         ));
         let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
-        assert_eq!(reader.ome_metadata().unwrap().images[0].name, Some(file_name));
+        assert_eq!(
+            reader.ome_metadata().unwrap().images[0].name,
+            Some(file_name)
+        );
 
         assert_eq!(reader.open_bytes(0).unwrap(), vec![1, 0, 2, 0, 3, 0, 4, 0]);
         assert_eq!(reader.open_bytes(1).unwrap(), vec![5, 0, 6, 0, 7, 0, 8, 0]);
-        assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), vec![6, 0, 8, 0]);
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
+            vec![6, 0, 8, 0]
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -3795,17 +3834,32 @@ mod imspector_tests {
     fn second_pmt_block_is_second_channel_like_java() {
         let path = temp_path("multi.msr");
         let mut bytes = java_msr_stack(2, 2, 2, 1, &P8, FRAME_META);
-        append_block(&mut bytes, "PMT2", 2, 1, &[11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0]);
+        append_block(
+            &mut bytes,
+            "PMT2",
+            2,
+            1,
+            &[11, 0, 12, 0, 13, 0, 14, 0, 15, 0, 16, 0, 17, 0, 18, 0],
+        );
         std::fs::write(&path, bytes).unwrap();
 
         let mut reader = ImspectorReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
         assert_eq!(reader.series_count(), 1);
-        assert_eq!((meta.size_z, meta.size_c, meta.size_t, meta.image_count), (2, 2, 1, 4));
+        assert_eq!(
+            (meta.size_z, meta.size_c, meta.size_t, meta.image_count),
+            (2, 2, 1, 4)
+        );
         assert_eq!(meta.dimension_order, DimensionOrder::XYZCT);
-        assert_eq!(reader.open_bytes(2).unwrap(), vec![11, 0, 12, 0, 13, 0, 14, 0]);
-        assert_eq!(reader.open_bytes(3).unwrap(), vec![15, 0, 16, 0, 17, 0, 18, 0]);
+        assert_eq!(
+            reader.open_bytes(2).unwrap(),
+            vec![11, 0, 12, 0, 13, 0, 14, 0]
+        );
+        assert_eq!(
+            reader.open_bytes(3).unwrap(),
+            vec![15, 0, 16, 0, 17, 0, 18, 0]
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -3824,14 +3878,23 @@ mod imspector_tests {
             &P8,
             b"Instrument Mode::Frame Imaging::Stitching X::2::Stitching Y::1",
         );
-        append_block(&mut bytes, "PMT1", 2, 1, &[21, 0, 22, 0, 23, 0, 24, 0, 25, 0, 26, 0, 27, 0, 28, 0]);
+        append_block(
+            &mut bytes,
+            "PMT1",
+            2,
+            1,
+            &[21, 0, 22, 0, 23, 0, 24, 0, 25, 0, 26, 0, 27, 0, 28, 0],
+        );
         std::fs::write(&path, bytes).unwrap();
 
         let mut reader = ImspectorReader::new();
         reader.set_id(&path).unwrap();
         let meta = reader.metadata();
         assert_eq!(reader.series_count(), 1);
-        assert_eq!((meta.size_z, meta.size_c, meta.size_t, meta.image_count), (2, 1, 1, 2));
+        assert_eq!(
+            (meta.size_z, meta.size_c, meta.size_t, meta.image_count),
+            (2, 1, 1, 2)
+        );
         assert!(matches!(
             meta.series_metadata.get("Stitching X"),
             Some(MetadataValue::String(v)) if v == "2"
@@ -3847,7 +3910,9 @@ mod imspector_tests {
     fn planes_are_read_from_the_file_on_demand() {
         let path = temp_path("stream.msr");
         let plane_len = 256 * 256 * 2;
-        let pixels: Vec<u8> = (0..2 * plane_len).map(|i| (i / plane_len) as u8 + 1).collect();
+        let pixels: Vec<u8> = (0..2 * plane_len)
+            .map(|i| (i / plane_len) as u8 + 1)
+            .collect();
         let mut bytes = java_msr_stack(256, 256, 2, 1, &pixels, FRAME_META);
         std::fs::write(&path, &bytes).unwrap();
 
@@ -3860,7 +3925,10 @@ mod imspector_tests {
         bytes[plane1_start] = 99;
         std::fs::write(&path, &bytes).unwrap();
         assert_eq!(reader.open_bytes(1).unwrap()[0], 99);
-        assert_eq!(reader.open_bytes_region(1, 0, 0, 2, 1).unwrap(), vec![99, 2, 2, 2]);
+        assert_eq!(
+            reader.open_bytes_region(1, 0, 0, 2, 1).unwrap(),
+            vec![99, 2, 2, 2]
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -4695,12 +4763,11 @@ fn hamamatsu_vms_decode_jpeg_rows(
     if scale_denom == 1 && h > 0 {
         if initialized_file.as_ref().map(|(file, _)| file.as_path()) != Some(path) {
             // service.close(); new RandomAccessInputStream(file)
-            *initialized_file = Some((
-                path.to_path_buf(),
-                InputFile::open(path)?,
-            ));
+            *initialized_file = Some((path.to_path_buf(), InputFile::open(path)?));
         }
-        let (_, file) = initialized_file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let (_, file) = initialized_file
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
         if !restart_markers.contains_key(path) {
             // restartMarkers.put(file, service.getRestartMarkers())
             file.seek(SeekFrom::Start(0))?;
@@ -5780,7 +5847,12 @@ mod hamamatsu_vms_tests {
         for &value in strips {
             let mut bytes = Vec::new();
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 100)
-                .encode(&vec![value; width as usize * 8], width, 8, image::ColorType::L8.into())
+                .encode(
+                    &vec![value; width as usize * 8],
+                    width,
+                    8,
+                    image::ColorType::L8.into(),
+                )
                 .unwrap();
             // Walk the marker segments up to the end of SOS.
             let mut pos = 2;
@@ -5841,7 +5913,10 @@ mod hamamatsu_vms_tests {
 
         let mut reader = HamamatsuVMSReader::new();
         reader.set_id(&path).unwrap();
-        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (16, 24));
+        assert_eq!(
+            (reader.metadata().size_x, reader.metadata().size_y),
+            (16, 24)
+        );
         let full = reader.open_bytes(0).unwrap();
         let region = reader.open_bytes_region(0, 2, 9, 4, 3).unwrap();
         assert_eq!(region.len(), 4 * 3 * 3);
@@ -6791,10 +6866,7 @@ mod hamamatsu_vms_tests {
     #[test]
     fn hamamatsu_vms_reports_unsupported_jpeg_pixel_format_policy() {
         let path = temp_path("unsupported_l16_pixel_format.jpg");
-        let err = super::hamamatsu_vms_unsupported_jpeg_pixel_format_error(
-            "L16",
-            &path,
-        );
+        let err = super::hamamatsu_vms_unsupported_jpeg_pixel_format_error("L16", &path);
         assert!(
             matches!(
                 err,
@@ -8281,9 +8353,7 @@ fn cellomics_matching_channel_sources(
     candidates.sort_by_key(|(channel, _, _)| *channel);
     let mut sources = Vec::with_capacity(candidates.len());
     let mut planes = Vec::with_capacity(candidates.len());
-    for (source_index, (channel, source_path, pixel_offset)) in
-        candidates.into_iter().enumerate()
-    {
+    for (source_index, (channel, source_path, pixel_offset)) in candidates.into_iter().enumerate() {
         sources.push(CellomicsDecodedSource {
             path: source_path,
             pixel_offset,
@@ -8763,7 +8833,12 @@ mod cellomics_mdb_tests {
             c01.extend(enc.finish().unwrap());
             c01
         };
-        let names = ["P_A01f00d0.C01", "P_A01f00d1.C01", "P_B02f00d0.C01", "P_B02f00d1.C01"];
+        let names = [
+            "P_A01f00d0.C01",
+            "P_A01f00d1.C01",
+            "P_B02f00d0.C01",
+            "P_B02f00d1.C01",
+        ];
         for (i, name) in names.iter().enumerate() {
             let v = 10 * i as u8;
             std::fs::write(dir.join(name), dib([v, v + 1, v + 2, v + 3])).unwrap();
@@ -10082,7 +10157,10 @@ impl CV7000Reader {
         let mut unique_targets: std::collections::HashSet<Option<String>> = Default::default();
 
         for i in 0..self.plane_data.len() {
-            let (row, column) = (self.plane_data[i].field.row, self.plane_data[i].field.column);
+            let (row, column) = (
+                self.plane_data[i].field.row,
+                self.plane_data[i].field.column,
+            );
             if !self.is_well_acquired(row, column) {
                 continue;
             }
@@ -10207,7 +10285,8 @@ impl CV7000Reader {
             let p = &mut self.plane_data[i];
             p.series = series;
             // positionToRaster({C, Z, T}, {channel, z - minZ, t - minT})
-            p.no = p.channel_index + plane_c * ((p.z - m.min_z) + plane_z * (p.timepoint - m.min_t));
+            p.no =
+                p.channel_index + plane_c * ((p.z - m.min_z) + plane_z * (p.timepoint - m.min_t));
 
             let slot = &mut self.reverse_plane_lookup[p.series as usize][p.no as usize];
             if *slot < 0 {
@@ -10357,7 +10436,8 @@ impl CV7000Reader {
                     }
                 })
                 .collect();
-            image.channels = (0..(count / (self.core[i].size_z * self.core[i].size_t).max(1) as i32))
+            image.channels = (0..(count
+                / (self.core[i].size_z * self.core[i].size_t).max(1) as i32))
                 .map(|_| OmeChannel {
                     samples_per_pixel: reader_size_c,
                     ..Default::default()
@@ -10379,13 +10459,15 @@ impl CV7000Reader {
                 let mut next_light_source = 0usize;
                 for l in &light_sources {
                     if l.light_type.as_deref() == Some("Laser") {
-                        instrument.light_sources.push(crate::common::ome_metadata::OmeLightSource {
-                            id: Some(create_lsid("LightSource", &[0, next_light_source])),
-                            light_source_type: Some("Laser".into()),
-                            wavelength: l.wavelength,
-                            power: l.power,
-                            ..Default::default()
-                        });
+                        instrument.light_sources.push(
+                            crate::common::ome_metadata::OmeLightSource {
+                                id: Some(create_lsid("LightSource", &[0, next_light_source])),
+                                light_source_type: Some("Laser".into()),
+                                wavelength: l.wavelength,
+                                power: l.power,
+                                ..Default::default()
+                            },
+                        );
                         next_light_source += 1;
                     }
                 }
@@ -10551,7 +10633,10 @@ impl CV7000Reader {
 
     /// `lookupChannel(Plane)`.
     fn lookup_channel(&self, p: &CV7000Plane) -> Option<&CV7000Channel> {
-        self.channels.as_ref()?.iter().find(|ch| ch.index == p.channel)
+        self.channels
+            .as_ref()?
+            .iter()
+            .find(|ch| ch.index == p.channel)
     }
 
     /// `readSanitizedXML(String)`.
@@ -10582,7 +10667,10 @@ impl CV7000Reader {
 
     /// `lookupPlane(int, int)`.
     fn lookup_plane(&self, series: usize, no: i32) -> Option<&CV7000Plane> {
-        let index = *self.reverse_plane_lookup.get(series)?.get(usize::try_from(no).ok()?)?;
+        let index = *self
+            .reverse_plane_lookup
+            .get(series)?
+            .get(usize::try_from(no).ok()?)?;
         if index < 0 || index as usize >= self.plane_data.len() {
             return None;
         }
@@ -10742,10 +10830,14 @@ impl CV7000Handler for CV7000MeasurementDetailHandler<'_> {
                     .unwrap_or(1)
                     - 1,
                 x_size: cv7000_parse_double(
-                    attributes.get_value("bts:HorizontalPixelDimension").as_deref(),
+                    attributes
+                        .get_value("bts:HorizontalPixelDimension")
+                        .as_deref(),
                 ),
                 y_size: cv7000_parse_double(
-                    attributes.get_value("bts:VerticalPixelDimension").as_deref(),
+                    attributes
+                        .get_value("bts:VerticalPixelDimension")
+                        .as_deref(),
                 ),
                 camera_number: attributes
                     .get_value("bts:CameraNumber")
@@ -10814,7 +10906,10 @@ impl CV7000Handler for CV7000MeasurementSettingsHandler<'_> {
                 wavelength: cv7000_parse_double(attributes.get_value("bts:WaveLength").as_deref()),
                 power: cv7000_parse_double(attributes.get_value("bts:Power").as_deref()),
             };
-            self.reader.light_sources.get_or_insert_with(Vec::new).push(l);
+            self.reader
+                .light_sources
+                .get_or_insert_with(Vec::new)
+                .push(l);
         } else if q_name == "bts:Channel" {
             let Some(ch) = attributes.get_value("bts:Ch") else {
                 return Ok(());
@@ -10845,13 +10940,13 @@ impl CV7000Handler for CV7000MeasurementSettingsHandler<'_> {
                         let mut colors = Vec::with_capacity(color.len() / 2);
                         let mut i = 0;
                         while i + 2 <= color.len() {
-                            colors.push(
-                                i32::from_str_radix(&color[i..i + 2], 16).map_err(|_| {
+                            colors.push(i32::from_str_radix(&color[i..i + 2], 16).map_err(
+                                |_| {
                                     BioFormatsError::Format(format!(
                                         "CV7000: invalid bts:Color {color}"
                                     ))
-                                })?,
-                            );
+                                },
+                            )?);
                             i += 2;
                         }
                         let n = colors.len();
@@ -10896,15 +10991,18 @@ impl CV7000Handler for CV7000MeasurementSettingsHandler<'_> {
                     }
                 }
                 if let (Some(index), Some(channels)) = (index, self.reader.channels.as_ref()) {
-                    channels[current].light_source_refs.lock().unwrap().push(index);
+                    channels[current]
+                        .light_source_refs
+                        .lock()
+                        .unwrap()
+                        .push(index);
                 }
             }
         } else if q_name == "bts:Ch" {
-            let channel_index = value
-                .trim()
-                .parse::<i32>()
-                .map_err(|_| BioFormatsError::Format(format!("CV7000: invalid bts:Ch {value}")))?
-                - 1;
+            let channel_index =
+                value.trim().parse::<i32>().map_err(|_| {
+                    BioFormatsError::Format(format!("CV7000: invalid bts:Ch {value}"))
+                })? - 1;
             let channels = self.reader.channels.get_or_insert_with(Vec::new);
             if channel_index >= 0 && (channel_index as usize) < channels.len() {
                 // the same channel may be acquired multiple times
@@ -10993,7 +11091,10 @@ impl FormatReader for CV7000Reader {
 
     fn open_bytes(&mut self, no: u32) -> Result<Vec<u8>> {
         let (w, h) = {
-            let m = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+            let m = self
+                .core
+                .get(self.series)
+                .ok_or(BioFormatsError::NotInitialized)?;
             (m.size_x, m.size_y)
         };
         self.open_bytes_region(no, 0, 0, w, h)
@@ -11001,11 +11102,22 @@ impl FormatReader for CV7000Reader {
 
     /// `openBytes(int, byte[], int, int, int, int)`.
     fn open_bytes_region(&mut self, no: u32, x: u32, y: u32, w: u32, h: u32) -> Result<Vec<u8>> {
-        let meta = self.core.get(self.series).ok_or(BioFormatsError::NotInitialized)?;
+        let meta = self
+            .core
+            .get(self.series)
+            .ok_or(BioFormatsError::NotInitialized)?;
         if no >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(no));
         }
-        crate::common::region::validate_region("Yokogawa CV7000", meta.size_x, meta.size_y, x, y, w, h)?;
+        crate::common::region::validate_region(
+            "Yokogawa CV7000",
+            meta.size_x,
+            meta.size_y,
+            x,
+            y,
+            w,
+            h,
+        )?;
         let rgb = if meta.is_rgb {
             (meta.size_c / (meta.image_count / (meta.size_z * meta.size_t).max(1)).max(1)).max(1)
         } else {
@@ -11014,9 +11126,14 @@ impl FormatReader for CV7000Reader {
         let len = w as usize * h as usize * rgb as usize * meta.pixel_type.bytes_per_sample();
 
         let buf = vec![0u8; len];
-        let file = self.lookup_plane(self.series, no as i32).and_then(|p| p.file.clone());
+        let file = self
+            .lookup_plane(self.series, no as i32)
+            .and_then(|p| p.file.clone());
         if let Some(file) = file {
-            let reader = self.reader.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+            let reader = self
+                .reader
+                .as_mut()
+                .ok_or(BioFormatsError::NotInitialized)?;
             if self.reader_id.as_deref() != Some(file.as_path()) {
                 let _ = reader.close();
                 self.reader_id = None;
@@ -11129,11 +11246,16 @@ mod yokogawa_tests {
         for (row, col) in [(1, 1), (2, 2)] {
             for (action, ch, v) in [(1, 1, 10u8), (1, 2, 20), (2, 1, 30)] {
                 let name = format!("r{row}c{col}a{action}ch{ch}.tif");
-                crate::ImageWriter::save(&dir.join(&name), &meta, &[vec![v + row as u8, 0]]).unwrap();
+                crate::ImageWriter::save(&dir.join(&name), &meta, &[vec![v + row as u8, 0]])
+                    .unwrap();
                 records.push_str(&format!(r#"<bts:MeasurementRecord bts:Type="IMG" bts:Row="{row}" bts:Column="{col}" bts:FieldIndex="1" bts:ZIndex="1" bts:Ch="{ch}" bts:TimePoint="1" bts:ActionIndex="{action}" bts:TimelineIndex="1" bts:X="{x}" bts:Y="2.5" bts:Z="-8.5">{name}</bts:MeasurementRecord>"#, x = row * 100));
             }
         }
-        std::fs::write(dir.join("MeasurementData.mlf"), format!("<root>{records}</root>")).unwrap();
+        std::fs::write(
+            dir.join("MeasurementData.mlf"),
+            format!("<root>{records}</root>"),
+        )
+        .unwrap();
         std::fs::write(dir.join("MeasurementDetail.mrf"), r#"<bts:MeasurementDetail bts:TargetSystem="CV7000" bts:BeginTime="2017-08-08T10:51:39.113+09:00" bts:EndTime="2017-08-08T11:00:00+09:00" bts:MeasurementSettingFileName="S.mes"><bts:MeasurementChannel bts:Ch="1" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="1"/><bts:MeasurementChannel bts:Ch="2" bts:HorizontalPixelDimension="0.65" bts:VerticalPixelDimension="0.66" bts:CameraNumber="2"/></bts:MeasurementDetail>"#).unwrap();
         std::fs::write(dir.join("S.mes"), r##"<bts:MeasurementSetting><bts:LightSource bts:Name="405nm" bts:Type="Laser" bts:WaveLength="405" bts:Power="100"/><bts:Timeline><bts:ActionAcquire2D><bts:Ch>1</bts:Ch><bts:Ch>2</bts:Ch></bts:ActionAcquire2D><bts:ActionAcquire2D><bts:Ch>1</bts:Ch></bts:ActionAcquire2D></bts:Timeline><bts:Channel bts:Ch="1" bts:Target="DAPI" bts:ExposureTime="100" bts:Acquisition="BP445/45" bts:Color="#FF0000FF"><bts:LightSourceName>405nm</bts:LightSourceName></bts:Channel><bts:Channel bts:Ch="2" bts:Target="FITC" bts:ExposureTime="200"/></bts:MeasurementSetting>"##).unwrap();
 
@@ -11147,12 +11269,19 @@ mod yokogawa_tests {
         assert_eq!(reader.open_bytes(2).unwrap(), vec![31, 0]);
         reader.set_series(1).unwrap();
         assert_eq!(reader.open_bytes(2).unwrap(), vec![32, 0]);
-        assert!(!reader.metadata().series_metadata.contains_key("ImageDescription"));
+        assert!(!reader
+            .metadata()
+            .series_metadata
+            .contains_key("ImageDescription"));
 
         let ome = reader.ome_metadata().unwrap();
         // Java: the duplicate is cloned before the ChannelList sets Target, so
         // targets {DAPI, FITC, null} are as many as the channels.
-        let names: Vec<_> = ome.images[0].channels.iter().map(|c| c.name.clone().unwrap()).collect();
+        let names: Vec<_> = ome.images[0]
+            .channels
+            .iter()
+            .map(|c| c.name.clone().unwrap())
+            .collect();
         assert_eq!(names, ["DAPI", "FITC", "DAPI"]);
         assert_eq!(ome.images[0].physical_size_x, Some(0.65));
         assert_eq!(ome.images[0].channels[0].color, Some(65535));
@@ -11163,7 +11292,10 @@ mod yokogawa_tests {
         // Java creates a Well for every plate position: B2 is Well:0:4.
         assert_eq!(plate.wells.len(), 6);
         assert_eq!(plate.wells[4].id.as_deref(), Some("Well:0:4"));
-        assert_eq!(plate.wells[4].well_samples[0].id.as_deref(), Some("WellSample:0:4:0"));
+        assert_eq!(
+            plate.wells[4].well_samples[0].id.as_deref(),
+            Some("WellSample:0:4:0")
+        );
         assert_eq!(plate.wells[4].well_samples[0].position_x, Some(200.0));
         // Plate ExternalIdentifier and the PlateAcquisition, as Java sets them.
         assert_eq!(plate.external_identifier.as_deref(), Some("PROD-1"));
@@ -11171,9 +11303,15 @@ mod yokogawa_tests {
         let acquisition = &plate.plate_acquisitions[0];
         assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
         assert_eq!(acquisition.maximum_field_count, Some(1));
-        assert_eq!(acquisition.start_time.as_deref(), Some("2017-08-08T01:51:39.113"));
+        assert_eq!(
+            acquisition.start_time.as_deref(),
+            Some("2017-08-08T01:51:39.113")
+        );
         assert_eq!(acquisition.end_time.as_deref(), Some("2017-08-08T02:00:00"));
-        assert_eq!(acquisition.well_sample_refs, ["WellSample:0:0:0", "WellSample:0:4:0"]);
+        assert_eq!(
+            acquisition.well_sample_refs,
+            ["WellSample:0:0:0", "WellSample:0:4:0"]
+        );
         assert_eq!(ome.instruments[0].light_sources[0].wavelength, Some(405.0));
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -11656,8 +11794,7 @@ impl FormatReader for LOFReader {
         // int bpp = bytes * getRGBChannelCount(); getRGBChannelCount() is
         // sizeC / effectiveSizeC, i.e. sizeC / (imageCount / (sizeZ * sizeT)).
         let channels = if meta.is_rgb {
-            let effective_size_c =
-                (meta.image_count / (meta.size_z * meta.size_t).max(1)).max(1);
+            let effective_size_c = (meta.image_count / (meta.size_z * meta.size_t).max(1)).max(1);
             (meta.size_c / effective_size_c).max(1)
         } else {
             1
@@ -11710,7 +11847,9 @@ impl FormatReader for LOFReader {
     fn ome_metadata(&self) -> Option<OmeMetadata> {
         // LMSFileReader.translateMetadata -> MetadataStoreInitializer.initMetadataStore,
         // shared with the XLEF/XLIF path.
-        Some(crate::formats::flim2::xlef_lms_ome_metadata(self.meta.as_ref()?))
+        Some(crate::formats::flim2::xlef_lms_ome_metadata(
+            self.meta.as_ref()?,
+        ))
     }
 
     fn resolution_count(&self) -> usize {
@@ -13061,7 +13200,10 @@ mod povray_tests {
         let mut reader = PovrayReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.open_bytes(1).unwrap(), vec![6, 7, 8, 9, 10, 11]);
-        assert_eq!(reader.open_bytes_region(1, 1, 1, 2, 1).unwrap(), vec![10, 11]);
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 1, 2, 1).unwrap(),
+            vec![10, 11]
+        );
         // Overwrite the payload in place: an on-demand reader sees the change.
         df3[6 + 6] = 99;
         std::fs::write(&path, &df3).unwrap();
@@ -13896,4 +14038,3 @@ mod mrw_tests {
         std::fs::remove_file(&path).ok();
     }
 }
-

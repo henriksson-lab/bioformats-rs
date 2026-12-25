@@ -3,8 +3,8 @@
 //! 76-byte little-endian header followed by raw pixel data.
 //! Magic: int16 at offset 54 == 12345
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 

@@ -263,10 +263,7 @@ pub(crate) fn ndpi_has_hamamatsu_tags(path: &Path) -> bool {
     let Ok(file) = crate::common::io::InputFile::open(path) else {
         return false;
     };
-    let use_64bit = file
-        .len()
-        .map(|len| len >= (1u64 << 32))
-        .unwrap_or(false);
+    let use_64bit = file.len().map(|len| len >= (1u64 << 32)).unwrap_or(false);
     if use_64bit {
         ndpi_has_hamamatsu_tags_in_large_file(file)
     } else {
@@ -751,10 +748,14 @@ impl NdpiReader {
                 // NDPIReader.initMetadataStore: ifd.getIFDTextValue(FILTER_SET_NAME)
                 // is stored untrimmed (e.g. "DAPI 2 (387) "); getIFDTextValue
                 // only sanitizes line feeds.
-                if let Some(name) = ifd
-                    .get(NDPI_FILTER_SET_NAME)
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.trim_matches('\0').replace("\r\n", "\n").replace('\r', "\n"))
+                if let Some(name) =
+                    ifd.get(NDPI_FILTER_SET_NAME)
+                        .and_then(|v| v.as_str())
+                        .map(|s| {
+                            s.trim_matches('\0')
+                                .replace("\r\n", "\n")
+                                .replace('\r', "\n")
+                        })
                 {
                     channel.name = Some(name);
                 }
@@ -784,7 +785,11 @@ impl NdpiReader {
                 name: Some(format!("Series {}", i + 1)),
                 // BaseTiffReader stores the first IFD comment; NDPIReader
                 // then replaces image 0's with `serialNumber` (null included).
-                description: if i == 0 { self.serial_number.clone() } else { None },
+                description: if i == 0 {
+                    self.serial_number.clone()
+                } else {
+                    None
+                },
                 acquisition_date,
                 physical_size_x: px,
                 physical_size_y: py,
@@ -1927,10 +1932,7 @@ impl LeicaScnReader {
 
                 ome_images.push(OmeImage {
                     name: Some(name),
-                    description: Some(format!(
-                        "Collection {}",
-                        collection_name.unwrap_or("null")
-                    )),
+                    description: Some(format!("Collection {}", collection_name.unwrap_or("null"))),
                     acquisition_date,
                     physical_size_x: px,
                     physical_size_y: py,
@@ -7573,8 +7575,11 @@ impl MetamorphTiffReader {
         // Per-plane Z/C/T, deltaT, exposure, stage X/Y.
         let mut start_date = 0i64;
         if let Some(first) = handler.timestamps.first() {
-            start_date =
-                crate::common::date_tools::get_time(first, MetamorphTiffReader::DATE_FORMAT, Some("."));
+            start_date = crate::common::date_tools::get_time(
+                first,
+                MetamorphTiffReader::DATE_FORMAT,
+                Some("."),
+            );
         }
 
         let mut img_idx = 0usize;
@@ -8864,9 +8869,11 @@ impl FluoviewReader {
         self.ifds = (0..count)
             .filter(|&i| {
                 count <= 1
-                    || self.inner.ifd(i).and_then(|ifd| {
-                        ifd.get_u32(crate::tiff::ifd::tag::NEW_SUBFILE_TYPE)
-                    }) != Some(1)
+                    || self
+                        .inner
+                        .ifd(i)
+                        .and_then(|ifd| ifd.get_u32(crate::tiff::ifd::tag::NEW_SUBFILE_TYPE))
+                        != Some(1)
             })
             .collect();
         if self.ifds.is_empty() {
@@ -8888,7 +8895,10 @@ impl FluoviewReader {
         let little = self.inner.is_little_endian();
         let mmheader = s;
         let read_i16 = |o: usize| -> i16 {
-            let b = [mmheader.get(o).copied().unwrap_or(0), mmheader.get(o + 1).copied().unwrap_or(0)];
+            let b = [
+                mmheader.get(o).copied().unwrap_or(0),
+                mmheader.get(o + 1).copied().unwrap_or(0),
+            ];
             if little {
                 i16::from_le_bytes(b)
             } else {
@@ -8930,7 +8940,10 @@ impl FluoviewReader {
         let mut resolutions = [0f64; 10];
         if !self.minimal() {
             self.put("Header Flag", MetadataValue::Int(read_i16(0) as i64));
-            self.put("Image Type", MetadataValue::Int(mmheader.get(2).copied().unwrap_or(0) as i64));
+            self.put(
+                "Image Type",
+                MetadataValue::Int(mmheader.get(2).copied().unwrap_or(0) as i64),
+            );
             let name = read_string(3, 257);
             let name = name.split('\0').next().unwrap_or("").to_string();
             self.put("Image name", MetadataValue::String(name));
@@ -8946,11 +8959,26 @@ impl FluoviewReader {
             let origin = read_f64(o + 20);
             resolutions[i] = read_f64(o + 28);
             let units = read_string(o + 36, 64);
-            self.put(&format!("Dimension {} Name", i + 1), MetadataValue::String(names[i].clone()));
-            self.put(&format!("Dimension {} Size", i + 1), MetadataValue::Int(sizes[i] as i64));
-            self.put(&format!("Dimension {} Origin", i + 1), MetadataValue::Float(origin));
-            self.put(&format!("Dimension {} Resolution", i + 1), MetadataValue::Float(resolutions[i]));
-            self.put(&format!("Dimension {} Units", i + 1), MetadataValue::String(units));
+            self.put(
+                &format!("Dimension {} Name", i + 1),
+                MetadataValue::String(names[i].clone()),
+            );
+            self.put(
+                &format!("Dimension {} Size", i + 1),
+                MetadataValue::Int(sizes[i] as i64),
+            );
+            self.put(
+                &format!("Dimension {} Origin", i + 1),
+                MetadataValue::Float(origin),
+            );
+            self.put(
+                &format!("Dimension {} Resolution", i + 1),
+                MetadataValue::Float(resolutions[i]),
+            );
+            self.put(
+                &format!("Dimension {} Units", i + 1),
+                MetadataValue::String(units),
+            );
             o += 100;
         }
         if !self.minimal() {
@@ -8965,11 +8993,26 @@ impl FluoviewReader {
             self.put("Offset", MetadataValue::Float(read_f64(o + 8)));
             o += 16;
             // read gray channel data
-            self.put("Gray Channel Name", MetadataValue::String(read_string(o, 16)));
-            self.put("Gray Channel Size", MetadataValue::Int(read_i32(o + 16) as i64));
-            self.put("Gray Channel Origin", MetadataValue::Float(read_f64(o + 20)));
-            self.put("Gray Channel Resolution", MetadataValue::Float(read_f64(o + 28)));
-            self.put("Gray Channel Units", MetadataValue::String(read_string(o + 36, 64)));
+            self.put(
+                "Gray Channel Name",
+                MetadataValue::String(read_string(o, 16)),
+            );
+            self.put(
+                "Gray Channel Size",
+                MetadataValue::Int(read_i32(o + 16) as i64),
+            );
+            self.put(
+                "Gray Channel Origin",
+                MetadataValue::Float(read_f64(o + 20)),
+            );
+            self.put(
+                "Gray Channel Resolution",
+                MetadataValue::Float(read_f64(o + 28)),
+            );
+            self.put(
+                "Gray Channel Units",
+                MetadataValue::String(read_string(o + 36, 64)),
+            );
             o += 100 + 4; // skip pointer to thumbnail data
             self.put("Voice field", MetadataValue::Int(read_i32(o) as i64));
 
@@ -9175,7 +9218,10 @@ impl FluoviewReader {
             ("Temperature", self.temperature),
             ("Exposure time (in seconds)", self.exposure_time),
             ("Kinetic cycle time", float(Self::KINETIC_CYCLE_TIME)),
-            ("Acquisition cycle time", float(Self::ACQUISITION_CYCLE_TIME)),
+            (
+                "Acquisition cycle time",
+                float(Self::ACQUISITION_CYCLE_TIME),
+            ),
             ("Readout time", self.readout_time),
             ("Vertical shift speed", float(Self::VERTICAL_SHIFT_SPEED)),
             ("Pre-amp", float(Self::PRE_AMP_SETTING)),
@@ -9361,20 +9407,22 @@ impl FluoviewReader {
             return;
         };
         // this is an INI-style comment, with one key/value pair per line
-        let index_of = |key: &str, prefix: usize| key.get(prefix..).and_then(|s| s.trim().parse::<i64>().ok());
+        let index_of =
+            |key: &str, prefix: usize| key.get(prefix..).and_then(|s| s.trim().parse::<i64>().ok());
         for token in comment.split('\n') {
             let token = token.trim();
             if let Some(eq) = token.find('=') {
                 let key = &token[..eq];
                 let value = &token[eq + 1..];
                 self.put(key, MetadataValue::String(value.to_string()));
-                let set = |list: &mut Option<Vec<Option<String>>>, index: Option<i64>, value: String| {
-                    if let (Some(list), Some(index)) = (list.as_mut(), index) {
-                        if index > 0 && index as usize <= list.len() {
-                            list[index as usize - 1] = Some(value);
+                let set =
+                    |list: &mut Option<Vec<Option<String>>>, index: Option<i64>, value: String| {
+                        if let (Some(list), Some(index)) = (list.as_mut(), index) {
+                            if index > 0 && index as usize <= list.len() {
+                                list[index as usize - 1] = Some(value);
+                            }
                         }
-                    }
-                };
+                    };
                 if key.starts_with("Gain Ch") {
                     set(&mut self.gains, index_of(key, 7), value.to_string());
                 } else if key.starts_with("PMT Voltage Ch") {
@@ -9405,7 +9453,11 @@ impl FluoviewReader {
                 } else if key == "Date" {
                     self.date = Some(value.to_string());
                 } else if key == "Time" {
-                    self.date = Some(format!("{} {}", self.date.as_deref().unwrap_or("null"), value));
+                    self.date = Some(format!(
+                        "{} {}",
+                        self.date.as_deref().unwrap_or("null"),
+                        value
+                    ));
                 } else if key == "MontageOffsets" || key == "XYFields" {
                     let offsets: Vec<&str> = value.split('\t').collect();
                     let mut table = vec![vec![0f64; 3]; offsets.len().saturating_sub(1)];
@@ -9428,9 +9480,10 @@ impl FluoviewReader {
                 let z: String = z.chars().filter(|c| !c.is_ascii_alphabetic()).collect();
                 let z = z.trim();
                 if let Some(first_space) = z.find(' ') {
-                    if let (Ok(size), Ok(n_planes)) =
-                        (z[..first_space].parse::<f64>(), z[first_space..].trim().parse::<f64>())
-                    {
+                    if let (Ok(size), Ok(n_planes)) = (
+                        z[..first_space].parse::<f64>(),
+                        z[first_space..].trim().parse::<f64>(),
+                    ) {
                         self.voxel_z = size / n_planes;
                     }
                 }
@@ -9441,15 +9494,26 @@ impl FluoviewReader {
             // fail, 12 reads as 00); corrected to HH.
             self.date = crate::common::date_tools::format_date_formats(
                 date.trim(),
-                &["dd/MM/yyyy hh:mm:ss a", "MM-dd-yyyy HH:mm:ss", "dd/MM/yyyy H:mm:ss"],
+                &[
+                    "dd/MM/yyyy hh:mm:ss a",
+                    "MM-dd-yyyy HH:mm:ss",
+                    "dd/MM/yyyy H:mm:ss",
+                ],
                 None,
             );
             let ms = self
                 .date
                 .as_deref()
-                .map(|d| crate::common::date_tools::get_time(d, crate::common::date_tools::ISO8601_FORMAT, None))
+                .map(|d| {
+                    crate::common::date_tools::get_time(
+                        d,
+                        crate::common::date_tools::ISO8601_FORMAT,
+                        None,
+                    )
+                })
                 .filter(|&ms| ms != -1);
-            if let (Some(ms), true, Some(stamps)) = (ms, self.time_index >= 0, self.stamps.clone()) {
+            if let (Some(ms), true, Some(stamps)) = (ms, self.time_index >= 0, self.stamps.clone())
+            {
                 let m = self.core[0].clone();
                 for i in 0..m.image_count {
                     let zct = Self::get_zct_coords(&m, i);
@@ -9527,7 +9591,10 @@ impl FluoviewReader {
             }
         }
         // FormatTools.rasterToPosition
-        [series_index % lengths[0], series_index / lengths[0] % lengths[1]]
+        [
+            series_index % lengths[0],
+            series_index / lengths[0] % lengths[1],
+        ]
     }
 
     /// FluoviewReader.initMetadataStore (and initAlternateMetadataStore).
@@ -9592,7 +9659,12 @@ impl FluoviewReader {
             return Some(ome);
         }
         let first = self.ifds[0];
-        if self.inner.ifd(first).and_then(|ifd| ifd.get(Self::MMHEADER)).is_none() {
+        if self
+            .inner
+            .ifd(first)
+            .and_then(|ifd| ifd.get(Self::MMHEADER))
+            .is_none()
+        {
             // initAlternateMetadataStore
             let image = &mut ome.images[0];
             image.imaging_environment_temperature = self.temperature.map(|t| t as f64);
@@ -9666,10 +9738,11 @@ impl FluoviewReader {
             image.planes = (0..m.image_count)
                 .map(|p| {
                     let zct = Self::get_zct_coords(m, p);
-                    let (z, z_unit) = match self.z_positions.as_ref().and_then(|z| z.get(p as usize)) {
-                        Some(&z) => (z, "µm"),
-                        None => (pos_z, "reference frame"),
-                    };
+                    let (z, z_unit) =
+                        match self.z_positions.as_ref().and_then(|z| z.get(p as usize)) {
+                            Some(&z) => (z, "µm"),
+                            None => (pos_z, "reference frame"),
+                        };
                     // populate timing data
                     let delta_t = (self.time_index >= 0)
                         .then(|| {
@@ -9963,7 +10036,11 @@ impl FormatReader for FluoviewReader {
         crate::common::region::validate_region("Fluoview", m.size_x, m.size_y, x, y, w, h)?;
         let image = self.get_image_index(self.current_series, p);
         let first = self.ifds[0];
-        let first_height = self.inner.ifd(first).and_then(|ifd| ifd.image_length()).unwrap_or(0);
+        let first_height = self
+            .inner
+            .ifd(first)
+            .and_then(|ifd| ifd.image_length())
+            .unwrap_or(0);
         if m.size_y == first_height {
             let ifd = *self
                 .ifds
@@ -9972,7 +10049,8 @@ impl FormatReader for FluoviewReader {
             self.inner.read_physical_ifd_region(ifd, x, y, w, h)
         } else {
             // line scan: plane `image` is row `image` of the first IFD
-            self.inner.read_physical_ifd_region(first, x, image as u32, w, 1)
+            self.inner
+                .read_physical_ifd_region(first, x, image as u32, w, 1)
         }
     }
     fn open_thumb_bytes(&mut self, p: u32) -> Result<Vec<u8>> {
@@ -12180,7 +12258,10 @@ mod nikon_elements_tiff_tests {
         );
         // Java FEITiffReader stores the stage as StageLabelX/Y/Z.
         let stage = ome.images[0].stage_label.as_ref().unwrap();
-        assert_eq!((stage.x, stage.y, stage.z), (Some(1.5), Some(2.5), Some(3.5)));
+        assert_eq!(
+            (stage.x, stage.y, stage.z),
+            (Some(1.5), Some(2.5), Some(3.5))
+        );
         assert_eq!(stage.name.as_deref(), Some(""));
         assert_eq!(stage.x_unit.as_deref(), Some("reference frame"));
         assert_eq!(
@@ -14130,7 +14211,10 @@ mod ndpi_offset64_tests {
         );
         // NDPIReader stores getIFDTextValue(FILTER_SET_NAME) untrimmed, like
         // Bio-Formats 9.0.0 on test3-DAPI 2 (387) .ndpi: Name="DAPI 2 (387) ".
-        assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI 2 (387) "));
+        assert_eq!(
+            ome.images[0].channels[0].name.as_deref(),
+            Some("DAPI 2 (387) ")
+        );
         assert_eq!(ome.images[0].channels[0].emission_wavelength, Some(461.0));
         // NDPIReader sets channel names only for series 0, although every
         // real NDPI IFD carries the filter set name.
@@ -14755,7 +14839,12 @@ mod targeted_tiff_wrapper_parity_tests {
             ];
             if p == 0 {
                 entries.insert(5, (270, 2, comment.len() as u32, comment.clone()));
-                entries.push((FluoviewReader::MMHEADER, 1, header.len() as u32, header.clone()));
+                entries.push((
+                    FluoviewReader::MMHEADER,
+                    1,
+                    header.len() as u32,
+                    header.clone(),
+                ));
                 entries.sort_by_key(|e| e.0);
             }
             let start = out.len();
@@ -14795,19 +14884,26 @@ mod targeted_tiff_wrapper_parity_tests {
     #[test]
     fn fluoview_mmheader_axes_series_and_ome_match_java() {
         let dir = tempfile::tempdir().unwrap();
-        let comment = "[Acquisition Parameters]\nMagnification=20x\nObjective Lens=UPLAPO 60x Oil\n\
+        let comment =
+            "[Acquisition Parameters]\nMagnification=20x\nObjective Lens=UPLAPO 60x Oil\n\
             Gain Ch1=1.5\nPMT Voltage Ch1=500\nOffset Ch1=3\nChannel 1 Dye=GFP\n\
             Confocal Aperture-Ch1=100um\nDate=03/04/2019\nTime=05:06:07 PM\n\
             [Version Info]\nFlow=FLUOVIEW 1.0\n[Version Info End]\n";
 
         // Z(2) x Time(2): MMSTAMP dimension 3 holds Z (mm), dimension 4 time (ms).
         let zt = dir.path().join("zt.tif");
-        let stamps: Vec<Vec<f64>> =
-            (0..4).map(|p| vec![(p % 2) as f64 * 2.0, (p / 2) as f64 * 500.0]).collect();
+        let stamps: Vec<Vec<f64>> = (0..4)
+            .map(|p| vec![(p % 2) as f64 * 2.0, (p / 2) as f64 * 500.0])
+            .collect();
         write_fluoview_tiff(
             &zt,
             4,
-            &[("X", 4, 0.5), ("Y", 4, 0.25), ("Z", 2, 1.5), ("Time", 2, 3.0)],
+            &[
+                ("X", 4, 0.5),
+                ("Y", 4, 0.25),
+                ("Z", 2, 1.5),
+                ("Time", 2, 3.0),
+            ],
             &stamps,
             comment,
         );
@@ -14815,11 +14911,17 @@ mod targeted_tiff_wrapper_parity_tests {
         reader.set_id(&zt).unwrap();
         let m = reader.metadata();
         assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (2, 1, 2, 4));
-        assert_eq!(m.dimension_order, crate::common::metadata::DimensionOrder::XYZTC);
+        assert_eq!(
+            m.dimension_order,
+            crate::common::metadata::DimensionOrder::XYZTC
+        );
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
         assert_eq!(image.description.as_deref(), Some("FLUOVIEW 1.0"));
-        assert_eq!(image.acquisition_date.as_deref(), Some("2019-04-03T17:06:07"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2019-04-03T17:06:07")
+        );
         assert_eq!(image.physical_size_x, Some(0.5));
         assert_eq!(image.physical_size_y, Some(0.25));
         // |0.002 - 0| mm / (sizeZ - 1) in micrometres
@@ -14850,11 +14952,19 @@ mod targeted_tiff_wrapper_parity_tests {
         // Ch(2) x XY(2) x Time(2): the extra "XY" axis becomes two series and
         // the IFD index interleaves it between C and T.
         let multi = dir.path().join("multi.tif");
-        let stamps: Vec<Vec<f64>> = (0..8).map(|p| vec![0.0, 0.0, (p / 4) as f64 * 250.0]).collect();
+        let stamps: Vec<Vec<f64>> = (0..8)
+            .map(|p| vec![0.0, 0.0, (p / 4) as f64 * 250.0])
+            .collect();
         write_fluoview_tiff(
             &multi,
             8,
-            &[("X", 4, 0.5), ("Y", 4, 0.5), ("Ch", 2, 1.0), ("XY", 2, 0.0), ("Time", 2, 1.0)],
+            &[
+                ("X", 4, 0.5),
+                ("Y", 4, 0.5),
+                ("Ch", 2, 1.0),
+                ("XY", 2, 0.0),
+                ("Time", 2, 1.0),
+            ],
             &stamps,
             &format!("{comment}XYFields=x\t1,2\t3,4\n"),
         );
@@ -14863,7 +14973,10 @@ mod targeted_tiff_wrapper_parity_tests {
         assert_eq!(reader.series_count(), 2);
         let m = reader.metadata();
         assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (1, 2, 2, 4));
-        assert_eq!(m.dimension_order, crate::common::metadata::DimensionOrder::XYCTZ);
+        assert_eq!(
+            m.dimension_order,
+            crate::common::metadata::DimensionOrder::XYCTZ
+        );
         // XYCSTZ: series 1, C=1, T=1 -> IFD 1 + 2*1 + 4*1 = 7
         reader.set_series(1).unwrap();
         assert_eq!(reader.open_bytes(3).unwrap()[0], 7 * 16);
@@ -15430,7 +15543,10 @@ mod metamorph_tiff_tests {
         // image-name / acquisition-time-local.
         assert_eq!(image.name.as_deref(), Some("MyImage"));
         // Corrected DATE_FORMAT parse (Java's ISO8601_FORMAT parse gives null).
-        assert_eq!(image.acquisition_date.as_deref(), Some("2010-01-01T12:30:45"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2010-01-01T12:30:45")
+        );
 
         // spatial-calibration-{x,y} -> physical sizes.
         assert_eq!(image.physical_size_x, Some(0.32));
@@ -15518,7 +15634,10 @@ mod metamorph_tiff_tests {
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
         assert_eq!(image.imaging_environment_temperature, Some(-8.0));
-        assert_eq!(image.acquisition_date.as_deref(), Some("2024-07-23T13:32:16.543"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2024-07-23T13:32:16.543")
+        );
         assert_eq!(image.physical_size_x, Some(0.6415));
         assert_eq!(image.planes.len(), 1);
         assert_eq!(image.planes[0].exposure_time, Some(0.05));

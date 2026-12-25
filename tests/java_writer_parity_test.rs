@@ -683,38 +683,110 @@ fn extra_cases() -> Vec<Case> {
     let mut odd_rgb = rgb8_t(2);
     odd_rgb.size_x = 33;
     odd_rgb.size_y = 17;
-    let mut jpeg_gray = case("JPEG uint8 gray (lossy)", "jpeg_u8.jpg", gray_single(PixelType::Uint8));
+    let mut jpeg_gray = case(
+        "JPEG uint8 gray (lossy)",
+        "jpeg_u8.jpg",
+        gray_single(PixelType::Uint8),
+    );
     jpeg_gray.lossy = true;
-    let ch5_u8 = case("CellH5 uint8 Z2C2T2", "ch5_u8.ch5", tzc(PixelType::Uint8, 2, 2, 2));
-    let ch5_u16 = case("CellH5 uint16", "ch5_u16.ch5", tzc(PixelType::Uint16, 1, 1, 1));
+    let ch5_u8 = case(
+        "CellH5 uint8 Z2C2T2",
+        "ch5_u8.ch5",
+        tzc(PixelType::Uint8, 2, 2, 2),
+    );
+    let ch5_u16 = case(
+        "CellH5 uint16",
+        "ch5_u16.ch5",
+        tzc(PixelType::Uint16, 1, 1, 1),
+    );
     vec![
         // ICSWriter stores planes in its fixed XYZTC output order; pixels are
         // compared through Z/C/T coordinates, so dims are informational.
-        case("ICS uint16 Z2C2T2", "ics_u16_zct.ics", tzc(PixelType::Uint16, 2, 2, 2)),
-        case("ICS float32 C=2", "ics_f32_c2.ics", tzc(PixelType::Float32, 1, 2, 1)),
-        case("ICS int16 Z=2", "ics_i16.ics", tzc(PixelType::Int16, 2, 1, 1)),
+        case(
+            "ICS uint16 Z2C2T2",
+            "ics_u16_zct.ics",
+            tzc(PixelType::Uint16, 2, 2, 2),
+        ),
+        case(
+            "ICS float32 C=2",
+            "ics_f32_c2.ics",
+            tzc(PixelType::Float32, 1, 2, 1),
+        ),
+        case(
+            "ICS int16 Z=2",
+            "ics_i16.ics",
+            tzc(PixelType::Int16, 2, 1, 1),
+        ),
         case("ICS rgb8", "ics_rgb8.ics", rgb8()),
-        strict(case("OME-XML uint16 C2T2", "omexml_u16.ome", tzc(PixelType::Uint16, 1, 2, 2))),
-        strict(case("OME-XML float64", "omexml_f64.ome", tzc(PixelType::Float64, 1, 1, 1))),
-        case("AVI uint8 gray T=3", "avi_u8.avi", tzc(PixelType::Uint8, 1, 1, 3)),
+        strict(case(
+            "OME-XML uint16 C2T2",
+            "omexml_u16.ome",
+            tzc(PixelType::Uint16, 1, 2, 2),
+        )),
+        strict(case(
+            "OME-XML float64",
+            "omexml_f64.ome",
+            tzc(PixelType::Float64, 1, 1, 1),
+        )),
+        case(
+            "AVI uint8 gray T=3",
+            "avi_u8.avi",
+            tzc(PixelType::Uint8, 1, 1, 3),
+        ),
         case("AVI rgb8 odd row stride", "avi_odd.avi", odd_rgb),
         case("AVI rgb8 T=2", "avi_rgb8.avi", rgb8_t(2)),
-        case("QT uint8 gray T=3", "qt_u8.mov", tzc(PixelType::Uint8, 1, 1, 3)),
+        case(
+            "QT uint8 gray T=3",
+            "qt_u8.mov",
+            tzc(PixelType::Uint8, 1, 1, 3),
+        ),
         case("QT rgb8 T=2", "qt_rgb8.mov", rgb8_t(2)),
-        case("EPS uint8 gray", "eps_u8.eps", gray_single(PixelType::Uint8)),
+        case(
+            "EPS uint8 gray",
+            "eps_u8.eps",
+            gray_single(PixelType::Uint8),
+        ),
         case("EPS rgb8", "eps_rgb8.eps", rgb8()),
-        case("JP2 uint8 gray", "jp2_u8.jp2", gray_single(PixelType::Uint8)),
-        case("JP2 uint16 gray", "jp2_u16.jp2", gray_single(PixelType::Uint16)),
+        case(
+            "JP2 uint8 gray",
+            "jp2_u8.jp2",
+            gray_single(PixelType::Uint8),
+        ),
+        case(
+            "JP2 uint16 gray",
+            "jp2_u16.jp2",
+            gray_single(PixelType::Uint16),
+        ),
         case("JP2 rgb8", "jp2_rgb8.jp2", rgb8()),
-        case("APNG uint8 T=3", "apng_u8.png", tzc(PixelType::Uint8, 1, 1, 3)),
+        case(
+            "APNG uint8 T=3",
+            "apng_u8.png",
+            tzc(PixelType::Uint8, 1, 1, 3),
+        ),
         case("APNG rgb8 T=2", "apng_rgb8.png", rgb8_t(2)),
-        case("APNG uint16 T=2", "apng_u16.png", tzc(PixelType::Uint16, 1, 1, 2)),
+        case(
+            "APNG uint16 T=2",
+            "apng_u16.png",
+            tzc(PixelType::Uint16, 1, 1, 2),
+        ),
         ch5_u8,
         ch5_u16,
-        case("DICOM uint16 Z=2", "dicom_u16_z2.dcm", tzc(PixelType::Uint16, 2, 1, 1)),
+        case(
+            "DICOM uint16 Z=2",
+            "dicom_u16_z2.dcm",
+            tzc(PixelType::Uint16, 2, 1, 1),
+        ),
         case("DICOM rgb8", "dicom_rgb8.dcm", rgb8()),
-        case("DICOM int16", "dicom_i16.dcm", gray_single(PixelType::Int16)),
-        case("DICOM uint8 C=2", "dicom_u8_c2.dcm", tzc(PixelType::Uint8, 1, 2, 1)),
+        case(
+            "DICOM int16",
+            "dicom_i16.dcm",
+            gray_single(PixelType::Int16),
+        ),
+        case(
+            "DICOM uint8 C=2",
+            "dicom_u8_c2.dcm",
+            tzc(PixelType::Uint8, 1, 2, 1),
+        ),
         jpeg_gray,
     ]
 }
@@ -1014,14 +1086,16 @@ fn verify_case(cp: &str, case: &Case) -> (Vec<String>, Vec<String>) {
                 && js.u("sizeC") == m.size_c as u64
             {
                 let eff_c = |c: u64| if m.is_rgb { 1 } else { c as u32 };
-                let (z, c, t) = zct_coords(
-                    jdo,
+                let (z, c, t) = zct_coords(jdo, m.size_z, eff_c(js.u("sizeC")), m.size_t, p);
+                zct_index(
+                    dim_order_str(m.dimension_order),
                     m.size_z,
-                    eff_c(js.u("sizeC")),
+                    eff_c(m.size_c as u64),
                     m.size_t,
-                    p,
-                );
-                zct_index(dim_order_str(m.dimension_order), m.size_z, eff_c(m.size_c as u64), m.size_t, z, c, t)
+                    z,
+                    c,
+                    t,
+                )
             } else {
                 p
             };
@@ -1119,11 +1193,7 @@ fn java_writer_parity() {
 
     for case in cases() {
         let (fails, info) = verify_case(cp, &case);
-        let status = if !fails.is_empty() {
-            "BAD"
-        } else {
-            "ok "
-        };
+        let status = if !fails.is_empty() { "BAD" } else { "ok " };
         println!("== {} {} ==", status, case.label);
         for line in &info {
             println!("   . {line}");
@@ -1159,7 +1229,11 @@ fn java_reads_ome_xml_writer_physical_sizes() {
     }
     let Some(cp) = oracle_classpath() else { return };
     let mut meta = gray_zstack(PixelType::Uint8, 2);
-    for (key, value) in [("PhysicalSizeX", 0.75), ("PhysicalSizeY", 0.5), ("PhysicalSizeZ", 2.0)] {
+    for (key, value) in [
+        ("PhysicalSizeX", 0.75),
+        ("PhysicalSizeY", 0.5),
+        ("PhysicalSizeZ", 2.0),
+    ] {
         meta.series_metadata.insert(
             key.into(),
             bioformats::common::metadata::MetadataValue::Float(value),

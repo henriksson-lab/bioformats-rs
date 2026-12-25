@@ -13,8 +13,8 @@
 //!
 //! This is a faithful (if partial) port of the upstream Java `LeicaReader`.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -537,7 +537,10 @@ fn insert_string_metadata(meta_map: &mut HashMap<String, MetadataValue>, key: St
 }
 
 /// Java `LeicaReader.getString(boolean doubleLength)`.
-fn read_leica_length_string(in_: &mut RandomAccessInputStream, double_length: bool) -> Result<String> {
+fn read_leica_length_string(
+    in_: &mut RandomAccessInputStream,
+    double_length: bool,
+) -> Result<String> {
     let mut len = in_.read_int()?.max(0) as usize;
     if double_length {
         len = len.saturating_mul(2);
@@ -573,9 +576,17 @@ fn parse_leica_channel_metadata(
     let n_bands = in_.read_int()?.max(0) as usize;
     for band in 0..n_bands {
         let prefix = format!("Band #{} ", band + 1);
-        insert_float_metadata(meta_map, format!("{prefix}Lower wavelength"), in_.read_double()?);
+        insert_float_metadata(
+            meta_map,
+            format!("{prefix}Lower wavelength"),
+            in_.read_double()?,
+        );
         in_.skip_bytes(4);
-        insert_float_metadata(meta_map, format!("{prefix}Higher wavelength"), in_.read_double()?);
+        insert_float_metadata(
+            meta_map,
+            format!("{prefix}Higher wavelength"),
+            in_.read_double()?,
+        );
         in_.skip_bytes(4);
         insert_float_metadata(meta_map, format!("{prefix}Gain"), in_.read_double()?);
         insert_float_metadata(meta_map, format!("{prefix}Offset"), in_.read_double()?);
@@ -836,7 +847,6 @@ fn parse_leica_time_metadata(
 
 /// Java `LeicaReader.DATE_FORMAT`.
 const LEICA_DATE_FORMAT: &str = "yyyy:MM:dd,HH:mm:ss";
-
 
 /// Locate the .lei file for a given entry path.
 ///
@@ -1100,7 +1110,7 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
         if let Some(&dim_ptr) = ifd.get(&DIMDESCR) {
             in_.seek(dim_ptr as i64)?;
             in_.skip_bytes(4); // version/unused
-                       // ms.rgb = in.readInt() == 20
+                               // ms.rgb = in.readInt() == 20
             let voxel = in_.read_int()?;
             if voxel == 20 {
                 is_rgb = true;
@@ -1129,7 +1139,7 @@ fn parse_lei(lei_path: &Path) -> Result<Vec<LeiSeries>> {
             };
 
             let _resolution = in_.read_int()?; // bits per pixel / real-world resolution
-                                            // Maximum/Minimum voxel intensity strings (getString(true)).
+                                               // Maximum/Minimum voxel intensity strings (getString(true)).
             for _ in 0..2 {
                 let l = in_.read_int()?.max(0) as usize * 2;
                 in_.skip_bytes(l as i64);
@@ -2429,8 +2439,7 @@ mod tests {
         };
         ImageWriter::save(&tiff, &meta, &[vec![5, 6]]).unwrap();
         let mut data = minimal_lei("plane0.tif", 2, 1);
-        let images_ptr =
-            i32::from_le_bytes(data[48..52].try_into().unwrap()) as usize + 16;
+        let images_ptr = i32::from_le_bytes(data[48..52].try_into().unwrap()) as usize + 16;
         data[images_ptr..images_ptr + 4].copy_from_slice(&1i32.to_be_bytes());
         std::fs::write(&lei, data).unwrap();
 
@@ -2902,7 +2911,10 @@ mod tests {
         let mut meta_map = HashMap::new();
         parse_leica_time_metadata(&mut le_stream(&data), 0, &mut meta_map, 1).unwrap();
         assert_eq!(
-            meta_map.get("Timestamp.0").map(|v| v.to_string()).as_deref(),
+            meta_map
+                .get("Timestamp.0")
+                .map(|v| v.to_string())
+                .as_deref(),
             Some("2024:01:02,03:04:05:000")
         );
     }

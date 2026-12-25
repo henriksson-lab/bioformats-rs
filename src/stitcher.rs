@@ -381,7 +381,9 @@ fn stitch_layout(
     let order_certain = match base_meta.series_metadata.get("orderCertain") {
         Some(MetadataValue::Bool(certain)) => *certain,
         _ => files.first().is_some_and(|file| {
-            file.to_string_lossy().to_ascii_lowercase().ends_with(".fake")
+            file.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with(".fake")
         }),
     };
     let guess = pattern.map(|pattern| {
@@ -551,9 +553,9 @@ fn stitch_layout(
             })
             .collect();
         let file_idx = match &file_positions {
-            Some(map) => *map.get(&pos).ok_or_else(|| {
-                BioFormatsError::Format("Incomplete stitched plane map".into())
-            })?,
+            Some(map) => *map
+                .get(&pos)
+                .ok_or_else(|| BioFormatsError::Format("Incomplete stitched plane map".into()))?,
             None => pos[0] as usize,
         };
         let local = zct_to_plane(pos_z[0], pos_c[0], pos_t[0], &file_meta)
@@ -3696,7 +3698,10 @@ mod tests {
             }
             let mut r = FileStitcher::open(&dir.join(format!("img_a1_b1_d1{suffix}"))).unwrap();
             let m = r.metadata();
-            assert_eq!((m.size_z, m.size_c, m.size_t, m.image_count), (2, 2, 12, 48));
+            assert_eq!(
+                (m.size_z, m.size_c, m.size_t, m.image_count),
+                (2, 2, 12, 48)
+            );
             // Alternating files keeps both readers initialized (Java
             // ExternalSeries holds one reader per file) instead of re-parsing.
             for plane in [0, 2, 1, 3] {

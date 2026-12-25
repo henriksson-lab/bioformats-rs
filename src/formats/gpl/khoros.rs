@@ -351,10 +351,8 @@ impl FormatReader for KhorosReader {
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let mut f = InputFile::open(path)?;
         for (c, dst) in out.chunks_exact_mut(out_plane).enumerate() {
-            let start = plane_start
-                + c as u64 * channel_plane
-                + u64::from(y) * row
-                + u64::from(x) * bps;
+            let start =
+                plane_start + c as u64 * channel_plane + u64::from(y) * row + u64::from(x) * bps;
             crate::common::io::read_raw_rows(&mut f, start, row, out_row, dst)?;
         }
         Ok(out)
@@ -392,9 +390,8 @@ mod tests {
         ));
         let mut header = vec![0u8; 1024];
         header[..2].copy_from_slice(&[0xab, 0x01]);
-        let be = |b: &mut Vec<u8>, off: usize, v: i32| {
-            b[off..off + 4].copy_from_slice(&v.to_be_bytes())
-        };
+        let be =
+            |b: &mut Vec<u8>, off: usize, v: i32| b[off..off + 4].copy_from_slice(&v.to_be_bytes());
         be(&mut header, 520, 65536);
         be(&mut header, 524, 32768);
         be(&mut header, 556, 4);

@@ -31,10 +31,12 @@ fn load_image(path: &Path, behavior: RasterBehavior) -> Result<(ImageMetadata, V
         RasterBehavior::Still => {}
     }
 
-    let img = image::ImageReader::new(std::io::BufReader::new(crate::common::io::InputFile::open(path)?))
-        .with_guessed_format()?
-        .decode()
-        .map_err(|e| BioFormatsError::Format(e.to_string()))?;
+    let img = image::ImageReader::new(std::io::BufReader::new(crate::common::io::InputFile::open(
+        path,
+    )?))
+    .with_guessed_format()?
+    .decode()
+    .map_err(|e| BioFormatsError::Format(e.to_string()))?;
     let (w, h) = img.dimensions();
 
     let (pixel_type, spp, raw): (PixelType, u32, Vec<u8>) = match img {
@@ -1397,12 +1399,10 @@ fn load_pnm(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
         is_little_endian: true,
         resolution_count: 1,
         false_color: false,
-        series_metadata: [
-            (
-                "Black and white".to_string(),
-                MetadataValue::Bool(black_and_white),
-            ),
-        ]
+        series_metadata: [(
+            "Black and white".to_string(),
+            MetadataValue::Bool(black_and_white),
+        )]
         .into_iter()
         .collect(),
         ..Default::default()

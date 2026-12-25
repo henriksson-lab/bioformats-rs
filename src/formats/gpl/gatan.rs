@@ -3,8 +3,8 @@
 //! Supports DM3 (version 3) and DM4 (version 4) Digital Micrograph files.
 //! Reads the tag tree to find the primary image data (last ImageList entry, as Java).
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -2164,8 +2164,12 @@ fn parse_dm2_extra_tags(
 }
 
 /// Java GatanDM2Reader: `DateTools.formatDate(date + " " + time, format)`.
-const DM2_DATE_FORMATS: [&str; 4] =
-    ["M/d/yy h:mm:ss a", "d/M/yy h:mm:ss a", "M/d/yy H:mm:ss", "d/M/yy H:mm:ss"];
+const DM2_DATE_FORMATS: [&str; 4] = [
+    "M/d/yy h:mm:ss a",
+    "d/M/yy h:mm:ss a",
+    "M/d/yy H:mm:ss",
+    "d/M/yy H:mm:ss",
+];
 
 pub struct GatanDm2Reader {
     level: MetadataLevel,
@@ -2411,7 +2415,9 @@ impl FormatReader for GatanDm2Reader {
             // literally by Joda's "yy" as year 0007 (a bug); the year is
             // zero-padded to two digits so the two-digit-year pivot applies.
             let date = match date.trim().rsplit_once('/') {
-                Some((month_day, year)) if year.len() == 1 && year.bytes().all(|b| b.is_ascii_digit()) => {
+                Some((month_day, year))
+                    if year.len() == 1 && year.bytes().all(|b| b.is_ascii_digit()) =>
+                {
                     format!("{month_day}/0{year}")
                 }
                 _ => date.to_string(),
@@ -2612,7 +2618,11 @@ mod tests {
         );
         let image = tag(20, "ImageList", group(vec![tag(20, "", group(vec![data]))]));
         // A Latin-1 label as written by older DigitalMicrograph versions.
-        let mut latin = leaf("Emission Current (xA)", &[DM_TYPE_FLOAT32], &2.5f32.to_le_bytes());
+        let mut latin = leaf(
+            "Emission Current (xA)",
+            &[DM_TYPE_FLOAT32],
+            &2.5f32.to_le_bytes(),
+        );
         latin[3 + 18] = 0xb5;
         let utf16: Vec<u8> = "Hi".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let mut text = vec![];
@@ -3379,10 +3389,19 @@ mod tests {
         );
         assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Doe"));
         // GatanDM2Reader: store.setImageExperimenterRef(expID, 0)
-        assert_eq!(ome.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
+        assert_eq!(
+            ome.images[0].experimenter_ref.as_deref(),
+            Some("Experimenter:0")
+        );
         let xml = ome.to_ome_xml(reader.metadata());
-        assert!(xml.contains(r#"<Experimenter ID="Experimenter:0""#), "{xml}");
-        assert!(xml.contains(r#"<ExperimenterRef ID="Experimenter:0"/>"#), "{xml}");
+        assert!(
+            xml.contains(r#"<Experimenter ID="Experimenter:0""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<ExperimenterRef ID="Experimenter:0"/>"#),
+            "{xml}"
+        );
         reader.set_metadata_options(MetadataOptions {
             level: MetadataLevel::Minimal,
             ..Default::default()
@@ -3768,7 +3787,9 @@ mod tests {
         assert_eq!(obj.correction.as_deref(), Some("Other"));
         assert_eq!(obj.immersion.as_deref(), Some("Other"));
         // Java exposes every valued tag as original metadata.
-        assert!(meta.series_metadata.contains_key("Emission Current (\u{b5}A)"));
+        assert!(meta
+            .series_metadata
+            .contains_key("Emission Current (\u{b5}A)"));
         let ch = &ome.images[0].channels[0];
         assert_eq!(ch.detector_settings_voltage, Some(100000.0));
     }

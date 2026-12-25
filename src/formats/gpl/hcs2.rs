@@ -318,24 +318,23 @@ impl FormatReader for MetaxpressTiffReader {
                 // Per-well resolver: build `base = plateName + well`, stripped to
                 // its last path segment (Java: base.substring(lastIndexOf(sep)+1)),
                 // then walk TimePoint/ZStep collecting that well's TIFFs.
-                let mut resolver =
-                    |row: usize,
-                     col: usize,
-                     dims: &crate::formats::gpl::mias::WellResolveDims,
-                     subdirectories: &mut bool| {
-                        let base = format!("{}{}", dims.plate, Self::well_name(row, col));
-                        let file_base = Path::new(&base)
-                            .file_name()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .unwrap_or(base);
-                        Self::collect_override_tiff_files(
-                            &parent,
-                            &file_base,
-                            dims.n_timepoints,
-                            dims.z_steps,
-                            subdirectories,
-                        )
-                    };
+                let mut resolver = |row: usize,
+                                    col: usize,
+                                    dims: &crate::formats::gpl::mias::WellResolveDims,
+                                    subdirectories: &mut bool| {
+                    let base = format!("{}{}", dims.plate, Self::well_name(row, col));
+                    let file_base = Path::new(&base)
+                        .file_name()
+                        .map(|f| f.to_string_lossy().into_owned())
+                        .unwrap_or(base);
+                    Self::collect_override_tiff_files(
+                        &parent,
+                        &file_base,
+                        dims.n_timepoints,
+                        dims.z_steps,
+                        subdirectories,
+                    )
+                };
                 self.inner.set_id_with_resolver(path, &mut resolver)
             }
         }
@@ -8876,7 +8875,8 @@ mod bd {
         let (mut exposure, mut gain, mut offset) =
             (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
         for (c, name) in channel_names.iter().enumerate() {
-            let Ok(text) = crate::common::io::read_to_string(dir.join(format!("{name}.dye"))) else {
+            let Ok(text) = crate::common::io::read_to_string(dir.join(format!("{name}.dye")))
+            else {
                 continue;
             };
             let dye = parse_ini(&text);
@@ -10974,12 +10974,24 @@ mod tests {
         let mut reader = MetaxpressTiffReader::new();
         reader.set_id(path).unwrap();
         let ome = reader.ome_metadata().unwrap();
-        assert_eq!(ome.images[0].acquisition_date.as_deref(), Some("2011-04-19T11:54:58"));
+        assert_eq!(
+            ome.images[0].acquisition_date.as_deref(),
+            Some("2011-04-19T11:54:58")
+        );
         let plane = &ome.images[0].planes[0];
-        assert_eq!((plane.delta_t, plane.exposure_time), (Some(0.0), Some(0.013)));
-        assert_eq!((plane.position_x, plane.position_y), (Some(45108.9), Some(6885.94)));
+        assert_eq!(
+            (plane.delta_t, plane.exposure_time),
+            (Some(0.0), Some(0.013))
+        );
+        assert_eq!(
+            (plane.position_x, plane.position_y),
+            (Some(45108.9), Some(6885.94))
+        );
         let plane = &ome.images[2].planes[0];
-        assert_eq!((plane.position_x, plane.position_y), (Some(45109.0), Some(10240.02)));
+        assert_eq!(
+            (plane.position_x, plane.position_y),
+            (Some(45109.0), Some(10240.02))
+        );
     }
 
     #[test]
@@ -10993,7 +11005,10 @@ mod tests {
         let mut reader = TrestleReader::new();
         reader.set_id(path).unwrap();
         let ome = reader.ome_metadata().unwrap();
-        assert_eq!(ome.images[0].acquisition_date.as_deref(), Some("2010-01-04T14:41:53"));
+        assert_eq!(
+            ome.images[0].acquisition_date.as_deref(),
+            Some("2010-01-04T14:41:53")
+        );
         assert_eq!(ome.images[1].acquisition_date, None);
     }
 
@@ -11103,8 +11118,14 @@ mod tests {
         assert_eq!(acquisition.maximum_field_count, Some(1));
         assert_eq!(acquisition.well_sample_refs, ["WellSample:0:0:0"]);
         // ScanrReader.java:733-737: at most 26 rows -> letter rows, number columns.
-        assert_eq!(ome.plates[0].row_naming_convention.as_deref(), Some("letter"));
-        assert_eq!(ome.plates[0].column_naming_convention.as_deref(), Some("number"));
+        assert_eq!(
+            ome.plates[0].row_naming_convention.as_deref(),
+            Some("letter")
+        );
+        assert_eq!(
+            ome.plates[0].column_naming_convention.as_deref(),
+            Some("number")
+        );
         assert!(
             matches!(md.get("Channel 0 ExposureTime"), Some(MetadataValue::Float(v)) if (*v - 1.5).abs() < 1e-9),
             "exposure time (s) not captured: {md:?}"

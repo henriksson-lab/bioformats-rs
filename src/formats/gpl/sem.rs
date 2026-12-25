@@ -1923,7 +1923,10 @@ impl FormatReader for HitachiReader {
     }
 
     fn set_series(&mut self, s: usize) -> Result<()> {
-        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let helper = self
+            .helper
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
         if s >= self.metas.len() {
             return Err(BioFormatsError::SeriesOutOfRange(s));
         }
@@ -1941,7 +1944,10 @@ impl FormatReader for HitachiReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let helper = self
+            .helper
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
         helper.open_bytes(plane_index)
     }
 
@@ -1953,17 +1959,26 @@ impl FormatReader for HitachiReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let helper = self
+            .helper
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
         helper.open_bytes_region(plane_index, x, y, w, h)
     }
 
     fn open_thumb_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let helper = self
+            .helper
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
         helper.open_thumb_bytes(plane_index)
     }
 
     fn lookup_table(&mut self, plane_index: u32) -> Result<Option<LookupTable>> {
-        let helper = self.helper.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let helper = self
+            .helper
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
         helper.lookup_table(plane_index)
     }
 
@@ -1983,7 +1998,9 @@ impl FormatReader for HitachiReader {
     }
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
-        use crate::common::ome_metadata::{create_lsid, get_physical_size, OmeInstrument, OmeObjective, OmePlane};
+        use crate::common::ome_metadata::{
+            create_lsid, get_physical_size, OmeInstrument, OmeObjective, OmePlane,
+        };
         let meta = self.metas.first()?;
         let mut ome = crate::common::ome_metadata::OmeMetadata::from_image_metadata(meta);
         let ini = &self.ini;
@@ -2093,11 +2110,19 @@ impl LeoReader {
         };
         let u16_at = |o: usize| -> Option<u16> {
             let b: [u8; 2] = data.get(o..o + 2)?.try_into().ok()?;
-            Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+            Some(if little {
+                u16::from_le_bytes(b)
+            } else {
+                u16::from_be_bytes(b)
+            })
         };
         let u32_at = |o: usize| -> Option<u32> {
             let b: [u8; 4] = data.get(o..o + 4)?.try_into().ok()?;
-            Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+            Some(if little {
+                u32::from_le_bytes(b)
+            } else {
+                u32::from_be_bytes(b)
+            })
         };
         if u16_at(2)? != 42 {
             return None;
@@ -2110,7 +2135,11 @@ impl LeoReader {
                 continue;
             }
             let count = u32_at(entry + 4)? as usize;
-            let start = if count <= 4 { entry + 8 } else { u32_at(entry + 8)? as usize };
+            let start = if count <= 4 {
+                entry + 8
+            } else {
+                u32_at(entry + 8)? as usize
+            };
             let bytes = data.get(start..start.checked_add(count)?)?;
             let text: String = bytes.iter().map(|&b| b as char).collect();
             return Some(text.trim_end_matches('\0').to_string());
@@ -2148,7 +2177,10 @@ impl LeoReader {
         let end = trimmed
             .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == 'e'))
             .unwrap_or(trimmed.len());
-        let number: f64 = trimmed[..end].parse().ok().filter(|v: &f64| v.is_finite())?;
+        let number: f64 = trimmed[..end]
+            .parse()
+            .ok()
+            .filter(|v: &f64| v.is_finite())?;
         let unit = trimmed[end..].trim();
         if unit.is_empty() || unit.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
@@ -2582,10 +2614,7 @@ impl ZeissLmsReader {
             modulo_t: None,
         };
 
-        Ok((
-            vec![main, thumb],
-            vec![main_offset, thumb_offset],
-        ))
+        Ok((vec![main, thumb], vec![main_offset, thumb_offset]))
     }
 }
 
@@ -3477,8 +3506,14 @@ mod inr_tests {
         // FormatTools.parseLength("4.465 nm") keeps the unit: 0.004465 um.
         assert!((image.physical_size_x.unwrap() - 0.004465).abs() < 1e-12);
         assert!((image.physical_size_y.unwrap() - 0.004465).abs() < 1e-12);
-        assert_eq!(image.acquisition_date.as_deref(), Some("2010-09-30T14:05:33"));
-        assert_eq!(ome.instruments[0].objectives[0].working_distance, Some(8500.0));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2010-09-30T14:05:33")
+        );
+        assert_eq!(
+            ome.instruments[0].objectives[0].working_distance,
+            Some(8500.0)
+        );
         let _ = std::fs::remove_file(&path);
 
         // Without AP_IMAGE_PIXEL_SIZE, line 3 (metres) is used.
@@ -3507,8 +3542,12 @@ mod inr_tests {
         let ome = reader.ome_metadata().unwrap();
         assert!((ome.images[0].physical_size_x.unwrap() - 1.595).abs() < 1e-12);
         let _ = std::fs::remove_file(&path);
-        let format_date = |value| date_tools::format_date_formats(value, &LeoReader::DATE_FORMATS, None);
-        assert_eq!(format_date(" 14:05 30-Sep-2010").as_deref(), Some("2010-09-30T14:05:00"));
+        let format_date =
+            |value| date_tools::format_date_formats(value, &LeoReader::DATE_FORMATS, None);
+        assert_eq!(
+            format_date(" 14:05 30-Sep-2010").as_deref(),
+            Some("2010-09-30T14:05:00")
+        );
         assert_eq!(format_date("14:05:33  30 Sep 2010"), None);
     }
 }

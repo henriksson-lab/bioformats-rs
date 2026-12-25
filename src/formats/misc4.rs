@@ -2123,8 +2123,14 @@ mod jdce_tests {
         let ome = r.ome_metadata().unwrap();
         let acquisition = &ome.plates[0].plate_acquisitions[0];
         assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
-        assert_eq!(acquisition.start_time.as_deref(), Some("2024-03-01T09:30:05"));
-        assert_eq!(acquisition.well_sample_refs, ["WellSample:0:0:0", "WellSample:0:0:1"]);
+        assert_eq!(
+            acquisition.start_time.as_deref(),
+            Some("2024-03-01T09:30:05")
+        );
+        assert_eq!(
+            acquisition.well_sample_refs,
+            ["WellSample:0:0:0", "WellSample:0:0:1"]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2226,7 +2232,10 @@ mod jdce_tests {
             plate.plate_acquisitions[0].start_time.as_deref(),
             Some("2024-03-01T09:30:00")
         );
-        assert_eq!(plate.plate_acquisitions[0].well_sample_refs, ["WellSample:0:0:0"]);
+        assert_eq!(
+            plate.plate_acquisitions[0].well_sample_refs,
+            ["WellSample:0:0:0"]
+        );
     }
 }
 
@@ -2306,7 +2315,8 @@ impl JpxReader {
             ));
         }
         let mut data = vec![0u8; (next - start) as usize];
-        file.seek(SeekFrom::Start(start)).map_err(BioFormatsError::Io)?;
+        file.seek(SeekFrom::Start(start))
+            .map_err(BioFormatsError::Io)?;
         file.read_exact(&mut data).map_err(BioFormatsError::Io)?;
         if let Some(eoc) = data.windows(2).position(|w| w == [0xff, 0xd9]) {
             data.truncate(eoc + 2);
@@ -3185,15 +3195,16 @@ impl FormatReader for PciReader {
             })
             .collect();
         if let Some(MetadataValue::String(binning)) = meta.series_metadata.get("Binning") {
-            ome.instruments.push(crate::common::ome_metadata::OmeInstrument {
-                id: Some(create_lsid("Instrument", &[0])),
-                detectors: vec![crate::common::ome_metadata::OmeDetector {
-                    id: Some(create_lsid("Detector", &[0])),
-                    detector_type: Some("Other".to_string()),
+            ome.instruments
+                .push(crate::common::ome_metadata::OmeInstrument {
+                    id: Some(create_lsid("Instrument", &[0])),
+                    detectors: vec![crate::common::ome_metadata::OmeDetector {
+                        id: Some(create_lsid("Detector", &[0])),
+                        detector_type: Some("Other".to_string()),
+                        ..Default::default()
+                    }],
                     ..Default::default()
-                }],
-                ..Default::default()
-            });
+                });
             image.instrument_ref = Some(0);
             for channel in image.channels.iter_mut().take(effective_c as usize) {
                 channel.detector_ref = Some(create_lsid("Detector", &[0]));
@@ -3832,11 +3843,16 @@ impl FormatReader for HisReader {
         let file_len = file.len()?;
         let mut read_at = |pos: u64, len: usize| -> Result<Vec<u8>> {
             let mut buf = vec![0u8; len];
-            file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+            file.seek(SeekFrom::Start(pos))
+                .map_err(BioFormatsError::Io)?;
             file.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
             Ok(buf)
         };
-        let head = if file_len >= 16 { read_at(0, 16)? } else { Vec::new() };
+        let head = if file_len >= 16 {
+            read_at(0, 16)?
+        } else {
+            Vec::new()
+        };
         if head.len() < 16 || &head[..2] != b"IM" {
             return Err(BioFormatsError::UnsupportedFormat(
                 "HIS header missing IM magic".to_string(),
@@ -3867,7 +3883,10 @@ impl FormatReader for HisReader {
         let mut detector_offset: Vec<f64> = vec![0.0; series_count];
         let mut exposure_time: Vec<f64> = vec![0.0; series_count];
         for series in 0..series_count {
-            if (offset as u64).checked_add(64).is_none_or(|end| end > file_len) {
+            if (offset as u64)
+                .checked_add(64)
+                .is_none_or(|end| end > file_len)
+            {
                 return Err(BioFormatsError::UnsupportedFormat(format!(
                     "HIS series {series} header is truncated"
                 )));
@@ -3897,7 +3916,10 @@ impl FormatReader for HisReader {
                     offset = (prev_pixel_offset + total_bytes) as usize;
                     adjusted_bit_depth = true;
 
-                    if (offset as u64).checked_add(64).is_none_or(|end| end > file_len) {
+                    if (offset as u64)
+                        .checked_add(64)
+                        .is_none_or(|end| end > file_len)
+                    {
                         return Err(BioFormatsError::UnsupportedFormat(format!(
                             "HIS series {series} header is truncated"
                         )));
@@ -3993,10 +4015,8 @@ impl FormatReader for HisReader {
                         if key == "vDate" {
                             date[series] = Some(value.to_string());
                         } else if key == "vTime" {
-                            let joined = format!(
-                                "{} {value}",
-                                date[series].as_deref().unwrap_or("null")
-                            );
+                            let joined =
+                                format!("{} {value}", date[series].as_deref().unwrap_or("null"));
                             date[series] = crate::common::date_tools::format_date(
                                 &joined,
                                 "yyyy/MM/dd HH:mm:ss",
@@ -8315,7 +8335,13 @@ mod pci_tests {
     fn cobol_date_converts_to_iso8601() {
         // Java DateTools.convertDate(date, COBOL): COBOL_EPOCH is 1601-01-01
         // (oracle: 0 -> 1601-01-01T00:00:00, 11644473600000 -> 1970-01-01).
-        let convert = |ms| crate::common::date_tools::convert_date(ms, crate::common::date_tools::COBOL, crate::common::date_tools::ISO8601_FORMAT);
+        let convert = |ms| {
+            crate::common::date_tools::convert_date(
+                ms,
+                crate::common::date_tools::COBOL,
+                crate::common::date_tools::ISO8601_FORMAT,
+            )
+        };
         assert_eq!(convert(0), "1601-01-01T00:00:00");
         assert_eq!(convert(11_644_473_600_000), "1970-01-01T00:00:00");
     }
@@ -8506,7 +8532,9 @@ impl FormatReader for MolecularImagingReader {
         // MetadataStore; capture them as named global metadata.
         if let Some(raw) = &date {
             // Java MolecularImagingReader.DATE_FORMAT.
-            if let Some(iso) = crate::common::date_tools::format_date(raw, "dd.MM.yyyy HH:mm:ss", None) {
+            if let Some(iso) =
+                crate::common::date_tools::format_date(raw, "dd.MM.yyyy HH:mm:ss", None)
+            {
                 series_metadata.insert("Acquisition Date".to_string(), MetadataValue::String(iso));
             }
         }
@@ -8840,7 +8868,10 @@ mod apl_tests {
             physical_size_y: Some(0.25),
         });
         assert_eq!(reader.open_bytes(0).unwrap(), expected_plane);
-        assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), expected_region);
+        assert_eq!(
+            reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(),
+            expected_region
+        );
         assert_eq!(expected_region.len(), 6);
         let ome = reader.ome_metadata().unwrap();
         assert_eq!(ome.images[0].name.as_deref(), Some("Image 1"));

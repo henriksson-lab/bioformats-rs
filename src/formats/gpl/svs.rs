@@ -599,10 +599,7 @@ impl FormatReader for PyramidTiffReader {
                     pixels: Some((&meta).into()),
                     name: Some(format!("Series {}", i + 1)),
                     description: base_description.clone().filter(|_| i == 0),
-                    acquisition_date: base_calibration
-                        .acquisition_date
-                        .clone()
-                        .filter(|_| i == 0),
+                    acquisition_date: base_calibration.acquisition_date.clone().filter(|_| i == 0),
                     physical_size_x: base_calibration
                         .physical_size_x
                         .map(|v| v * series[0].metadata.size_x as f64 / meta.size_x as f64),
@@ -894,8 +891,8 @@ impl FormatReader for SvsReader {
                             match key {
                                 // FormatTools.getPhysicalSizeX: positive and finite
                                 "MPP" => {
-                                    entry.pixel_size = parse_double(value)
-                                        .filter(|v| *v > 0.0 && v.is_finite())
+                                    entry.pixel_size =
+                                        parse_double(value).filter(|v| *v > 0.0 && v.is_finite())
                                 }
                                 "Date" => date = Some(value.to_string()),
                                 "Time" => time = Some(value.to_string()),
@@ -1510,7 +1507,11 @@ mod pyramid_tiff_tests {
         push_u16(&mut d, 42);
         push_u32(&mut d, 8);
         for (i, (w, h, desc, pixels, tiled)) in ifds.iter().enumerate() {
-            let next = if i + 1 < ifds.len() { 8 + ((i + 1) * ifd_size) as u32 } else { 0 };
+            let next = if i + 1 < ifds.len() {
+                8 + ((i + 1) * ifd_size) as u32
+            } else {
+                0
+            };
             push_u16(&mut d, 10);
             push_long(&mut d, tag::IMAGE_WIDTH, *w);
             push_long(&mut d, tag::IMAGE_LENGTH, *h);
@@ -1587,18 +1588,30 @@ mod pyramid_tiff_tests {
         let mut reader = SvsReader::new();
         reader.set_id(&path).unwrap();
         let ome = reader.ome_metadata().unwrap();
-        assert_eq!(ome.images[0].description.as_deref(), Some("Aperio Image Library v1"));
+        assert_eq!(
+            ome.images[0].description.as_deref(),
+            Some("Aperio Image Library v1")
+        );
         // String.split drops the trailing empty token after '|'.
         assert_eq!(ome.images[1].description.as_deref(), Some("4x4 -> 2x2 - "));
         for image in &ome.images[..2] {
-            assert_eq!(image.acquisition_date.as_deref(), Some("2009-12-29T09:59:15"));
+            assert_eq!(
+                image.acquisition_date.as_deref(),
+                Some("2009-12-29T09:59:15")
+            );
         }
         assert_eq!(ome.images[0].physical_size_x, Some(0.25));
         assert_eq!(ome.images[1].physical_size_x, Some(0.5));
-        assert_eq!(ome.instruments[0].objectives[0].nominal_magnification, Some(20.0));
+        assert_eq!(
+            ome.instruments[0].objectives[0].nominal_magnification,
+            Some(20.0)
+        );
         assert_eq!(ome.images[0].planes[0].position_x, Some(1.5));
         assert_eq!(ome.images[0].planes[0].position_y, Some(2.5));
-        assert_eq!(ome.images[0].planes[0].position_x_unit.as_deref(), Some("mm"));
+        assert_eq!(
+            ome.images[0].planes[0].position_x_unit.as_deref(),
+            Some("mm")
+        );
 
         // MINIMUM: none of the comment-derived values.
         let mut reader = SvsReader::new();
@@ -1761,7 +1774,10 @@ mod pyramid_tiff_tests {
         let component = openjp2::ImageComponent::new(size, size, 8, false, data).unwrap();
         let image =
             openjp2::Image::new(size, size, openjp2::ColorSpace::Unknown, vec![component]).unwrap();
-        let codestream = openjp2::Encoder::new().resolutions(4).encode(&image).unwrap();
+        let codestream = openjp2::Encoder::new()
+            .resolutions(4)
+            .encode(&image)
+            .unwrap();
         let desc = b"Aperio Image Library v1|AppMag = 20\0";
         let mut d = Vec::new();
         d.extend_from_slice(b"II");

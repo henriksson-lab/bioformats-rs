@@ -55,9 +55,9 @@ impl ParsedOmeSeries {
                     .and_then(|offset| packed.get(offset..))
             }
             // Java: `if (index >= binDataOffsets.size()) index = size - 1`.
-            planes if !meta.is_rgb && !planes.is_empty() => {
-                planes.get((index as usize).min(planes.len() - 1)).map(Vec::as_slice)
-            }
+            planes if !meta.is_rgb && !planes.is_empty() => planes
+                .get((index as usize).min(planes.len() - 1))
+                .map(Vec::as_slice),
             planes => planes.get(index as usize).map(Vec::as_slice),
         };
         Ok(source.and_then(|block| block.get(..bytes)))
@@ -548,7 +548,10 @@ fn resolve_companion(base_dir: Option<&Path>, filename: &str) -> Option<PathBuf>
 }
 
 fn companion_is_little_endian(path: &Path) -> Result<bool> {
-    Ok(crate::tiff::parser::TiffParser::new(crate::common::io::InputFile::open(path)?)?.little_endian)
+    Ok(
+        crate::tiff::parser::TiffParser::new(crate::common::io::InputFile::open(path)?)?
+            .little_endian,
+    )
 }
 
 /// TiffData indexes the physical IFD chain even when a companion contains
@@ -1061,8 +1064,7 @@ impl FormatReader for OmeXmlReader {
         } else {
             (plane_index as usize).min(series.planes.len().saturating_sub(1))
         };
-        if series.planes.is_empty() || series.planes.get(clamped).is_some_and(Vec::is_empty)
-        {
+        if series.planes.is_empty() || series.planes.get(clamped).is_some_and(Vec::is_empty) {
             return Ok(vec![0; len]);
         }
         // Java OMEXMLWriter can store one block per RGB sample. Weave only
@@ -1221,9 +1223,21 @@ impl crate::common::writer::FormatWriter for OmeXmlWriter {
         if let Some(image) = ome.images.first_mut() {
             // Same calibration source as the automatic OME-TIFF path.
             for (axis, size, unit) in [
-                ('X', &mut image.physical_size_x, &mut image.physical_size_x_unit),
-                ('Y', &mut image.physical_size_y, &mut image.physical_size_y_unit),
-                ('Z', &mut image.physical_size_z, &mut image.physical_size_z_unit),
+                (
+                    'X',
+                    &mut image.physical_size_x,
+                    &mut image.physical_size_x_unit,
+                ),
+                (
+                    'Y',
+                    &mut image.physical_size_y,
+                    &mut image.physical_size_y_unit,
+                ),
+                (
+                    'Z',
+                    &mut image.physical_size_z,
+                    &mut image.physical_size_z_unit,
+                ),
             ] {
                 let _ = crate::tiff::populate_axis(meta, axis, size, unit);
             }
@@ -1567,10 +1581,7 @@ mod tests {
         fs::write(&path, xml).unwrap();
         let mut reader = OmeXmlReader::new();
         reader.set_id(&path).unwrap();
-        assert_eq!(
-            reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
-            [2, 4]
-        );
+        assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(), [2, 4]);
         assert_eq!(reader.open_bytes_region(2, 1, 0, 1, 2).unwrap(), [10, 12]);
         let _ = fs::remove_file(path);
     }
@@ -1619,10 +1630,7 @@ mod tests {
         let mut reader = OmeXmlReader::new();
         reader.set_id(&path).unwrap();
 
-        assert_eq!(
-            reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(),
-            vec![2, 4]
-        );
+        assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 2).unwrap(), vec![2, 4]);
         // Java clamps every plane to the single block; Rust reads it as
         // packed consecutive planes (kept improvement).
         assert_eq!(reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(), vec![6, 8]);

@@ -1185,7 +1185,10 @@ impl BdvReader {
             .map_err(|e| BioFormatsError::Format(format!("HDF5 read: {e}")))?;
         let raw: Vec<u8> = match bps {
             1 => words.iter().map(|&v| v as u8).collect(),
-            2 => words.iter().flat_map(|&v| (v as i16).to_le_bytes()).collect(),
+            2 => words
+                .iter()
+                .flat_map(|&v| (v as i16).to_le_bytes())
+                .collect(),
             4 => words.iter().flat_map(|v| v.to_le_bytes()).collect(),
             other => {
                 return Err(BioFormatsError::Format(format!(

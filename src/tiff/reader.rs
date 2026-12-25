@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -248,8 +248,7 @@ impl TiffFile {
     // Open only the physical chain. Following the companion's embedded OME
     // references here could lead back to the original file.
     fn open_physical(path: &Path) -> Result<Self> {
-        let mut parser =
-            TiffParser::new(TiffStream::File(BufReader::new(File::open(path)?)))?;
+        let mut parser = TiffParser::new(TiffStream::File(BufReader::new(File::open(path)?)))?;
         let ifds = parser.read_ifds()?;
         Ok(Self {
             parser,
@@ -1113,9 +1112,10 @@ impl TiffReader {
                 );
                 meta.insert(
                     super::ifd::get_ifd_tag_name(1),
-                    crate::common::metadata::MetadataValue::Bool(
-                        matches!(parser.variant, super::parser::TiffVariant::Big),
-                    ),
+                    crate::common::metadata::MetadataValue::Bool(matches!(
+                        parser.variant,
+                        super::parser::TiffVariant::Big
+                    )),
                 );
                 for (&key, value) in &exif.entries {
                     // addGlobalMeta(getExifTagName(k), exif.get(key)): the raw
@@ -1151,7 +1151,11 @@ impl TiffReader {
             50000 => Some("Zstandard"),
             _ => None,
         };
-        Self::put(meta, "Compression", comp.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "Compression",
+            comp.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         // IFD.getPhotometricInterpretation(): PhotoInterp name and metadata type
         let photo = match first_ifd.get(tag::PHOTOMETRIC_INTERPRETATION) {
@@ -1171,11 +1175,16 @@ impl TiffReader {
             32803 => (Some("Color Filter Array"), Some("RGB")),
             _ => (None, None),
         };
-        Self::put(meta, "PhotometricInterpretation", photo_interp.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "PhotometricInterpretation",
+            photo_interp.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
         Self::put(
             meta,
             "MetaDataPhotometricInterpretation",
-            meta_data_photo_interp.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+            meta_data_photo_interp
+                .map(|s| crate::common::metadata::MetadataValue::String(s.into())),
         );
 
         Self::put_int(meta, "CellWidth", first_ifd, tag::CELL_WIDTH);
@@ -1201,7 +1210,11 @@ impl TiffReader {
             8 => Some("1st row -> left; 1st column -> bottom"),
             _ => None,
         };
-        Self::put(meta, "Orientation", orientation.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "Orientation",
+            orientation.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
         Self::put_int(meta, "SamplesPerPixel", first_ifd, tag::SAMPLES_PER_PIXEL);
 
         Self::put_ifd(meta, "Software", first_ifd, tag::SOFTWARE);
@@ -1212,7 +1225,11 @@ impl TiffReader {
         let date_time = first_ifd
             .get_str(tag::DATE_TIME)
             .and_then(|date| date.split('\n').next());
-        Self::put(meta, "DateTime", date_time.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "DateTime",
+            date_time.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
         Self::put_ifd(meta, "Artist", first_ifd, tag::ARTIST);
 
         Self::put_ifd(meta, "HostComputer", first_ifd, tag::HOST_COMPUTER);
@@ -1227,19 +1244,27 @@ impl TiffReader {
             3 => Some("Randomized error diffusion"),
             _ => None,
         };
-        Self::put(meta, "Threshholding", threshholding.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "Threshholding",
+            threshholding.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         let fill = Self::get_ifd_int_value(first_ifd, tag::FILL_ORDER);
         let fill_order = match fill {
             1 => Some(
                 "Pixels with lower column values are stored in the higher order bits of a byte",
             ),
-            2 => Some(
-                "Pixels with lower column values are stored in the lower order bits of a byte",
-            ),
+            2 => {
+                Some("Pixels with lower column values are stored in the lower order bits of a byte")
+            }
             _ => None,
         };
-        Self::put(meta, "FillOrder", fill_order.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "FillOrder",
+            fill_order.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         Self::put_int(meta, "Make", first_ifd, tag::MAKE);
         Self::put_int(meta, "Model", first_ifd, tag::MODEL);
@@ -1255,14 +1280,23 @@ impl TiffReader {
             2 => Some("Planar"),
             _ => None,
         };
-        Self::put(meta, "PlanarConfiguration", planar_config.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "PlanarConfiguration",
+            planar_config.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         Self::put_double(meta, "XPosition", first_ifd, tag::X_POSITION);
         Self::put_double(meta, "YPosition", first_ifd, tag::Y_POSITION);
         Self::put_int(meta, "FreeOffsets", first_ifd, tag::FREE_OFFSETS);
         Self::put_int(meta, "FreeByteCounts", first_ifd, tag::FREE_BYTE_COUNTS);
         Self::put_int(meta, "GrayResponseUnit", first_ifd, tag::GRAY_RESPONSE_UNIT);
-        Self::put_int(meta, "GrayResponseCurve", first_ifd, tag::GRAY_RESPONSE_CURVE);
+        Self::put_int(
+            meta,
+            "GrayResponseCurve",
+            first_ifd,
+            tag::GRAY_RESPONSE_CURVE,
+        );
         Self::put_int(meta, "T4Options", first_ifd, tag::T4_OPTIONS);
         Self::put_int(meta, "T6Options", first_ifd, tag::T6_OPTIONS);
 
@@ -1273,7 +1307,11 @@ impl TiffReader {
             3 => Some("Centimeter"),
             _ => None,
         };
-        Self::put(meta, "ResolutionUnit", res_unit.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "ResolutionUnit",
+            res_unit.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         Self::put_string(meta, "PageNumber", first_ifd, tag::PAGE_NUMBER);
         Self::put_int(meta, "TransferFunction", first_ifd, tag::TRANSFER_FUNCTION);
@@ -1284,10 +1322,19 @@ impl TiffReader {
             2 => Some("Horizontal differencing"),
             _ => None,
         };
-        Self::put(meta, "Predictor", predictor.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "Predictor",
+            predictor.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         Self::put_int(meta, "WhitePoint", first_ifd, tag::WHITE_POINT);
-        Self::put_int(meta, "PrimaryChromacities", first_ifd, tag::PRIMARY_CHROMATICITIES);
+        Self::put_int(
+            meta,
+            "PrimaryChromacities",
+            first_ifd,
+            tag::PRIMARY_CHROMATICITIES,
+        );
 
         Self::put_int(meta, "HalftoneHints", first_ifd, tag::HALFTONE_HINTS);
         Self::put_int(meta, "TileWidth", first_ifd, tag::TILE_WIDTH);
@@ -1301,7 +1348,11 @@ impl TiffReader {
             2 => Some("Other"),
             _ => None,
         };
-        Self::put(meta, "InkSet", ink_set.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "InkSet",
+            ink_set.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         Self::put_int(meta, "InkNames", first_ifd, tag::INK_NAMES);
         Self::put_int(meta, "NumberOfInks", first_ifd, tag::NUMBER_OF_INKS);
@@ -1317,7 +1368,11 @@ impl TiffReader {
             4 => Some("undefined"),
             _ => None,
         };
-        Self::put(meta, "SampleFormat", sample_format.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "SampleFormat",
+            sample_format.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
         Self::put_ifd(meta, "SMinSampleValue", first_ifd, tag::S_MIN_SAMPLE_VALUE);
         Self::put_ifd(meta, "SMaxSampleValue", first_ifd, tag::S_MAX_SAMPLE_VALUE);
@@ -1329,17 +1384,46 @@ impl TiffReader {
             14 => Some("lossless process with Huffman coding"),
             _ => None,
         };
-        Self::put(meta, "JPEGProc", jpeg_proc.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "JPEGProc",
+            jpeg_proc.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
-        Self::put_int(meta, "JPEGInterchangeFormat", first_ifd, tag::JPEG_INTERCHANGE_FORMAT);
-        Self::put_int(meta, "JPEGRestartInterval", first_ifd, tag::JPEG_RESTART_INTERVAL);
+        Self::put_int(
+            meta,
+            "JPEGInterchangeFormat",
+            first_ifd,
+            tag::JPEG_INTERCHANGE_FORMAT,
+        );
+        Self::put_int(
+            meta,
+            "JPEGRestartInterval",
+            first_ifd,
+            tag::JPEG_RESTART_INTERVAL,
+        );
 
-        Self::put_int(meta, "JPEGLosslessPredictors", first_ifd, tag::JPEG_LOSSLESS_PREDICTORS);
-        Self::put_int(meta, "JPEGPointTransforms", first_ifd, tag::JPEG_POINT_TRANSFORMS);
+        Self::put_int(
+            meta,
+            "JPEGLosslessPredictors",
+            first_ifd,
+            tag::JPEG_LOSSLESS_PREDICTORS,
+        );
+        Self::put_int(
+            meta,
+            "JPEGPointTransforms",
+            first_ifd,
+            tag::JPEG_POINT_TRANSFORMS,
+        );
         Self::put_int(meta, "JPEGQTables", first_ifd, tag::JPEG_Q_TABLES);
         Self::put_int(meta, "JPEGDCTables", first_ifd, tag::JPEG_DC_TABLES);
         Self::put_int(meta, "JPEGACTables", first_ifd, tag::JPEG_AC_TABLES);
-        Self::put_int(meta, "YCbCrCoefficients", first_ifd, tag::YCBCR_COEFFICIENTS);
+        Self::put_int(
+            meta,
+            "YCbCrCoefficients",
+            first_ifd,
+            tag::YCBCR_COEFFICIENTS,
+        );
 
         let ycbcr = Self::get_ifd_int_value(first_ifd, tag::YCBCR_SUBSAMPLING);
         let sub_sampling = match ycbcr {
@@ -1348,10 +1432,24 @@ impl TiffReader {
             4 => Some("chroma image dimensions are 1/4 the luma image dimensions"),
             _ => None,
         };
-        Self::put(meta, "YCbCrSubSampling", sub_sampling.map(|s| crate::common::metadata::MetadataValue::String(s.into())));
+        Self::put(
+            meta,
+            "YCbCrSubSampling",
+            sub_sampling.map(|s| crate::common::metadata::MetadataValue::String(s.into())),
+        );
 
-        Self::put_int(meta, "YCbCrPositioning", first_ifd, tag::Y_CB_CR_POSITIONING);
-        Self::put_int(meta, "ReferenceBlackWhite", first_ifd, tag::REFERENCE_BLACK_WHITE);
+        Self::put_int(
+            meta,
+            "YCbCrPositioning",
+            first_ifd,
+            tag::Y_CB_CR_POSITIONING,
+        );
+        Self::put_int(
+            meta,
+            "ReferenceBlackWhite",
+            first_ifd,
+            tag::REFERENCE_BLACK_WHITE,
+        );
 
         // bits per sample and number of channels
         // IFD.getBitsPerSample(): {1} when absent, padded to SamplesPerPixel
@@ -1434,16 +1532,24 @@ impl TiffReader {
     ) {
         let value = ifd.get(tag).map(|value| match Self::get_ifd_value(value) {
             crate::common::metadata::MetadataValue::String(s)
-                if s.starts_with('[') && s.ends_with(']') && !matches!(value, IfdValue::Ascii(_)) =>
+                if s.starts_with('[')
+                    && s.ends_with(']')
+                    && !matches!(value, IfdValue::Ascii(_)) =>
             {
                 s[1..s.len() - 1].replace(", ", " ")
             }
-            crate::common::metadata::MetadataValue::String(s) if matches!(value, IfdValue::Ascii(_)) => {
+            crate::common::metadata::MetadataValue::String(s)
+                if matches!(value, IfdValue::Ascii(_)) =>
+            {
                 s.replace('\n', " ")
             }
             _ => String::new(),
         });
-        Self::put(meta, key, value.map(crate::common::metadata::MetadataValue::String));
+        Self::put(
+            meta,
+            key,
+            value.map(crate::common::metadata::MetadataValue::String),
+        );
     }
 
     /// Java `BaseTiffReader.putDouble`: only scalar `Number` values.
@@ -1462,7 +1568,9 @@ impl TiffReader {
         Self::put(
             meta,
             key,
-            Some(crate::common::metadata::MetadataValue::Float(value.as_vec_f64()[0])),
+            Some(crate::common::metadata::MetadataValue::Float(
+                value.as_vec_f64()[0],
+            )),
         );
     }
 
@@ -1569,8 +1677,12 @@ impl TiffReader {
             // which may contain additional metadata
 
             if level != MetadataLevel::Minimal {
-                let mut tags: Vec<u16> =
-                    first_ifd.entries.keys().copied().filter(|&tag| tag >= 65000).collect();
+                let mut tags: Vec<u16> = first_ifd
+                    .entries
+                    .keys()
+                    .copied()
+                    .filter(|&tag| tag >= 65000)
+                    .collect();
                 tags.sort_unstable();
                 for tag in tags {
                     // Java short[] values come from BYTE entries with count > 1
@@ -3226,9 +3338,7 @@ impl TiffReader {
             }
             _ => None,
         };
-        if length > i32::MAX as u64
-            || offset.saturating_add(length) > reader.length()?
-        {
+        if length > i32::MAX as u64 || offset.saturating_add(length) > reader.length()? {
             return Err(BioFormatsError::Format(
                 "TIFF tile extends beyond file".into(),
             ));
@@ -3361,7 +3471,9 @@ impl TiffReader {
                 None => *file.range_file_len.insert(stream.length()?),
             };
             if offset.checked_add(length).is_none_or(|end| end > file_len) {
-                return Err(BioFormatsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                return Err(BioFormatsError::Io(
+                    std::io::ErrorKind::UnexpectedEof.into(),
+                ));
             }
             CompressedBytes::FileRange {
                 path,
@@ -3374,7 +3486,9 @@ impl TiffReader {
             stream.seek(SeekFrom::Start(offset))?;
             let mut data = Vec::new();
             if stream.by_ref().take(length).read_to_end(&mut data)? as u64 != length {
-                return Err(BioFormatsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+                return Err(BioFormatsError::Io(
+                    std::io::ErrorKind::UnexpectedEof.into(),
+                ));
             }
             if mode == CompressedTileMode::DerivedLosslessJpeg {
                 let tables = info.jpeg_tables.as_deref().ok_or_else(|| {
@@ -3912,8 +4026,8 @@ impl TiffReader {
             // Crop rows within this strip to the requested y range
             let row_start = y.saturating_sub(strip_start_row) as usize;
             let row_end = y_end.saturating_sub(strip_start_row).min(strip_rows) as usize;
-            let window = jpeg2000_window
-                .then_some((x, row_start as u32, w, (row_end - row_start) as u32));
+            let window =
+                jpeg2000_window.then_some((x, row_start as u32, w, (row_end - row_start) as u32));
 
             if matches!(info.compression, Compression::Jpeg | Compression::JpegNew) {
                 // A stale NDPI strip count can cover gigabytes beyond EOF.
@@ -4235,8 +4349,12 @@ impl TiffReader {
                 let row_end = y_end.saturating_sub(strip_start_row).min(strip_rows) as usize;
                 // JPEG 2000 strips decode only the requested window, so
                 // channel_rows holds w-wide rows.
-                let window = jpeg2000_window
-                    .then_some((x, row_start as u32, w, (row_end - row_start) as u32));
+                let window = jpeg2000_window.then_some((
+                    x,
+                    row_start as u32,
+                    w,
+                    (row_end - row_start) as u32,
+                ));
                 let strip_data = if let Some(mut compressed) =
                     get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?
                 {
@@ -6018,9 +6136,8 @@ fn put_comment_meta(
     key: &str,
     value: &str,
 ) {
-    out.entry(key.to_string()).or_insert_with(|| {
-        crate::common::metadata::MetadataValue::String(value.to_string())
-    });
+    out.entry(key.to_string())
+        .or_insert_with(|| crate::common::metadata::MetadataValue::String(value.to_string()));
 }
 
 fn apply_imagej_dimensions(comment: &str, meta: &mut ImageMetadata) {
@@ -6910,7 +7027,10 @@ impl crate::common::reader::FormatReader for TiffReader {
             // BaseTiffReader.initMetadataStore: `if (ifds.get(0)
             // .containsKey(IFD.EXIF))`, exif = getExifIFDs().get(0).
             self.exif = None;
-            if ifds.first().is_some_and(|ifd| ifd.entries.contains_key(&tag::EXIF)) {
+            if ifds
+                .first()
+                .is_some_and(|ifd| ifd.entries.contains_key(&tag::EXIF))
+            {
                 let exif_offset = tf
                     .ifds
                     .iter()
@@ -6930,8 +7050,8 @@ impl crate::common::reader::FormatReader for TiffReader {
         let comment = tf.ifds[0]
             .get_str(tag::IMAGE_DESCRIPTION)
             .filter(|comment| check_comment_imagej(comment));
-        let [images, slices, channels, frames] =
-            ["images=", "slices=", "channels=", "frames="].map(|key| {
+        let [images, slices, channels, frames] = ["images=", "slices=", "channels=", "frames="]
+            .map(|key| {
                 comment
                     .and_then(|comment| {
                         comment
@@ -7454,20 +7574,18 @@ impl crate::common::reader::FormatReader for TiffReader {
         }
         // BaseTiffReader.initMetadataStore: format the creation date to
         // ISO 8601 and store it as image 0's AcquisitionDate.
-        let creation_date = self
-            .get_image_creation_date()
-            .and_then(|date| {
-                crate::common::date_tools::format_date_formats(date, &DATE_FORMATS, Some("."))
-            });
+        let creation_date = self.get_image_creation_date().and_then(|date| {
+            crate::common::date_tools::format_date_formats(date, &DATE_FORMATS, Some("."))
+        });
         if let (Some(date), Some(image)) = (creation_date, ome.images.get_mut(0)) {
             image.acquisition_date = Some(date);
         }
         // populate Experimenter
         const ARTIST: u16 = 315;
         const HOST_COMPUTER: u16 = 316;
-        let first_ifd = self
-            .first_ifd()
-            .filter(|_| self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal);
+        let first_ifd = self.first_ifd().filter(|_| {
+            self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal
+        });
         if let Some(first_ifd) = first_ifd {
             if let Some(artist) = first_ifd.get_str(ARTIST) {
                 let (first_name, last_name) = match artist.find(' ') {
@@ -7479,7 +7597,10 @@ impl crate::common::reader::FormatReader for TiffReader {
                 };
                 ome.experimenters = vec![crate::common::ome_metadata::OmeExperimenter {
                     user_name: None,
-                    id: Some(crate::common::ome_metadata::create_lsid("Experimenter", &[0])),
+                    id: Some(crate::common::ome_metadata::create_lsid(
+                        "Experimenter",
+                        &[0],
+                    )),
                     first_name,
                     last_name: Some(last_name),
                     email: first_ifd.get_str(HOST_COMPUTER).map(str::to_string),
@@ -7524,7 +7645,9 @@ impl crate::common::reader::FormatReader for TiffReader {
         if let (Some(IfdValue::Rational(exposure)), Some(image)) = (
             self.exif
                 .as_ref()
-                .filter(|_| self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal)
+                .filter(|_| {
+                    self.metadata_options.level != crate::common::metadata::MetadataLevel::Minimal
+                })
                 .and_then(|exif| exif.entries.get(&EXPOSURE_TIME)),
             ome.images.get_mut(0),
         ) {
@@ -7581,8 +7704,14 @@ mod tests {
         assert_eq!(s("Instrument Make").as_deref(), Some("Acme"));
         assert_eq!(s("PageName #0").as_deref(), Some("first page"));
         assert_eq!(s("Compression").as_deref(), Some("Uncompressed"));
-        assert_eq!(s("PhotometricInterpretation").as_deref(), Some("BlackIsZero"));
-        assert_eq!(s("MetaDataPhotometricInterpretation").as_deref(), Some("Monochrome"));
+        assert_eq!(
+            s("PhotometricInterpretation").as_deref(),
+            Some("BlackIsZero")
+        );
+        assert_eq!(
+            s("MetaDataPhotometricInterpretation").as_deref(),
+            Some("Monochrome")
+        );
         assert_eq!(s("MetaMorph").as_deref(), Some("no"));
         assert_eq!(s("NumberOfChannels").as_deref(), Some("1"));
         assert_eq!(s("ImageWidth").as_deref(), Some("1"));
@@ -7612,12 +7741,20 @@ mod tests {
     fn base_tiff_value_rendering_matches_java_put() {
         use crate::common::metadata::MetadataValue;
         let mut ifd = Ifd::default();
-        ifd.entries.insert(tag::PAGE_NUMBER, IfdValue::Short(vec![0, 1]));
-        ifd.entries.insert(tag::S_MAX_SAMPLE_VALUE, IfdValue::Short(vec![200, 201]));
-        ifd.entries.insert(tag::SOFTWARE, IfdValue::Ascii("Soft\n".into()));
-        ifd.entries.insert(tag::WHITE_POINT, IfdValue::Rational(vec![(313, 1000), (329, 1000)]));
-        ifd.entries.insert(tag::X_RESOLUTION, IfdValue::Rational(vec![(300, 2)]));
-        ifd.entries.insert(tag::TILE_OFFSETS, IfdValue::Long8(vec![16, 32]));
+        ifd.entries
+            .insert(tag::PAGE_NUMBER, IfdValue::Short(vec![0, 1]));
+        ifd.entries
+            .insert(tag::S_MAX_SAMPLE_VALUE, IfdValue::Short(vec![200, 201]));
+        ifd.entries
+            .insert(tag::SOFTWARE, IfdValue::Ascii("Soft\n".into()));
+        ifd.entries.insert(
+            tag::WHITE_POINT,
+            IfdValue::Rational(vec![(313, 1000), (329, 1000)]),
+        );
+        ifd.entries
+            .insert(tag::X_RESOLUTION, IfdValue::Rational(vec![(300, 2)]));
+        ifd.entries
+            .insert(tag::TILE_OFFSETS, IfdValue::Long8(vec![16, 32]));
         let mut meta = HashMap::new();
         TiffReader::put_string(&mut meta, "PageNumber", &ifd, tag::PAGE_NUMBER);
         TiffReader::put_ifd(&mut meta, "SMaxSampleValue", &ifd, tag::S_MAX_SAMPLE_VALUE);
@@ -7630,15 +7767,17 @@ mod tests {
         assert_eq!(s("SMaxSampleValue").as_deref(), Some("[200, 201]"));
         // Java String[] {"Soft", ""} from "Soft\0\0"
         assert_eq!(s("Software").as_deref(), Some("[Soft, ]"));
-        assert!(matches!(meta.get("WhitePoint"), Some(MetadataValue::Int(0))));
+        assert!(matches!(
+            meta.get("WhitePoint"),
+            Some(MetadataValue::Int(0))
+        ));
         assert!(matches!(meta.get("XResolution"), Some(MetadataValue::Float(v)) if *v == 150.0));
         // BigTIFF offsets are an OnDemandLongArray in Java: not an int.
         assert!(!meta.contains_key("TileOffsets"));
 
-        let xml = parse_xml_metadata(
-            "<root>some <a x=\"1\" y=\"2\"><b>t</b><c><d>u</d></c></a></root>",
-        )
-        .unwrap();
+        let xml =
+            parse_xml_metadata("<root>some <a x=\"1\" y=\"2\"><b>t</b><c><d>u</d></c></a></root>")
+                .unwrap();
         assert_eq!(xml.get("a - x").map(String::as_str), Some("1"));
         assert_eq!(xml.get("a - b").map(String::as_str), Some("t"));
         assert_eq!(xml.get("a - b - c - d").map(String::as_str), Some("u"));
@@ -8037,7 +8176,17 @@ mod tests {
     /// from whole-block decodes exactly as the reader did before window
     /// decoding (planar output: channel, row, column; file byte order).
     fn j2k_tiff_case(case: J2kTiffCase) -> (Vec<u8>, Vec<(u32, u32, Vec<u8>)>) {
-        let J2kTiffCase { width, height, tile, rows, spp, planar, prec, signed, .. } = case;
+        let J2kTiffCase {
+            width,
+            height,
+            tile,
+            rows,
+            spp,
+            planar,
+            prec,
+            signed,
+            ..
+        } = case;
         let (bw, bh) = tile.unwrap_or((width, rows));
         let across = width.div_ceil(bw);
         let down = height.div_ceil(bh);
@@ -8049,14 +8198,19 @@ mod tests {
         for channel in 0..if planar { spp as usize } else { 1 } {
             for by in 0..down {
                 for bx in 0..across {
-                    let block_h = if tile.is_some() { bh } else { bh.min(height - by * bh) };
+                    let block_h = if tile.is_some() {
+                        bh
+                    } else {
+                        bh.min(height - by * bh)
+                    };
                     let comps = (0..comps_per_block)
                         .map(|c| {
                             let ch = channel + c;
                             let data = (0..bw * block_h)
                                 .map(|i| {
                                     let (px, py) = (bx * bw + i % bw, by * bh + i / bw);
-                                    let v = (i64::from(px) * 29 + i64::from(py) * 13
+                                    let v = (i64::from(px) * 29
+                                        + i64::from(py) * 13
                                         + i64::from(px * py) % 7
                                         + ch as i64 * 501)
                                         % max;
@@ -8127,21 +8281,44 @@ mod tests {
         let le = case.little_endian;
         let u16b = |v: u16| if le { v.to_le_bytes() } else { v.to_be_bytes() };
         let u32b = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };
-        let offsets_tag = if tile.is_some() { tag::TILE_OFFSETS } else { tag::STRIP_OFFSETS };
-        let counts_tag =
-            if tile.is_some() { tag::TILE_BYTE_COUNTS } else { tag::STRIP_BYTE_COUNTS };
+        let offsets_tag = if tile.is_some() {
+            tag::TILE_OFFSETS
+        } else {
+            tag::STRIP_OFFSETS
+        };
+        let counts_tag = if tile.is_some() {
+            tag::TILE_BYTE_COUNTS
+        } else {
+            tag::STRIP_BYTE_COUNTS
+        };
         let bits = if prec == 12 { 12 } else { prec as u16 };
         let mut entries: Vec<(u16, u16, Vec<u32>)> = vec![
             (tag::IMAGE_WIDTH, 4, vec![width]),
             (tag::IMAGE_LENGTH, 4, vec![height]),
             (tag::BITS_PER_SAMPLE, 3, vec![u32::from(bits); spp as usize]),
             (tag::COMPRESSION, 3, vec![33003]),
-            (tag::PHOTOMETRIC_INTERPRETATION, 3, vec![u32::from(case.photometric)]),
+            (
+                tag::PHOTOMETRIC_INTERPRETATION,
+                3,
+                vec![u32::from(case.photometric)],
+            ),
             (offsets_tag, 4, vec![0; blocks.len()]),
             (tag::SAMPLES_PER_PIXEL, 3, vec![u32::from(spp)]),
-            (counts_tag, 4, blocks.iter().map(|b| b.0.len() as u32).collect()),
-            (tag::PLANAR_CONFIGURATION, 3, vec![if planar { 2 } else { 1 }]),
-            (tag::SAMPLE_FORMAT, 3, vec![if signed { 2 } else { 1 }; spp as usize]),
+            (
+                counts_tag,
+                4,
+                blocks.iter().map(|b| b.0.len() as u32).collect(),
+            ),
+            (
+                tag::PLANAR_CONFIGURATION,
+                3,
+                vec![if planar { 2 } else { 1 }],
+            ),
+            (
+                tag::SAMPLE_FORMAT,
+                3,
+                vec![if signed { 2 } else { 1 }; spp as usize],
+            ),
         ];
         if let Some((tw, th)) = tile {
             entries.push((tag::TILE_WIDTH, 4, vec![tw]));
@@ -8225,11 +8402,34 @@ mod tests {
         };
         let cases = [
             base,
-            J2kTiffCase { origin: (3, 5), irreversible: true, ..base },
-            J2kTiffCase { rows: 24, prec: 16, little_endian: false, ..base },
-            J2kTiffCase { rows: 17, prec: 12, origin: (3, 5), ..base },
-            J2kTiffCase { prec: 16, signed: true, origin: (3, 5), ..base },
-            J2kTiffCase { spp: 3, photometric: 2, ..base },
+            J2kTiffCase {
+                origin: (3, 5),
+                irreversible: true,
+                ..base
+            },
+            J2kTiffCase {
+                rows: 24,
+                prec: 16,
+                little_endian: false,
+                ..base
+            },
+            J2kTiffCase {
+                rows: 17,
+                prec: 12,
+                origin: (3, 5),
+                ..base
+            },
+            J2kTiffCase {
+                prec: 16,
+                signed: true,
+                origin: (3, 5),
+                ..base
+            },
+            J2kTiffCase {
+                spp: 3,
+                photometric: 2,
+                ..base
+            },
             J2kTiffCase {
                 spp: 3,
                 planar: true,
@@ -8239,8 +8439,18 @@ mod tests {
                 little_endian: false,
                 ..base
             },
-            J2kTiffCase { tile: Some((32, 32)), origin: (3, 5), ..base },
-            J2kTiffCase { tile: Some((48, 16)), spp: 3, photometric: 2, irreversible: true, ..base },
+            J2kTiffCase {
+                tile: Some((32, 32)),
+                origin: (3, 5),
+                ..base
+            },
+            J2kTiffCase {
+                tile: Some((48, 16)),
+                spp: 3,
+                photometric: 2,
+                irreversible: true,
+                ..base
+            },
             J2kTiffCase {
                 tile: Some((16, 32)),
                 spp: 3,
@@ -8250,9 +8460,22 @@ mod tests {
                 little_endian: false,
                 ..base
             },
-            J2kTiffCase { tile: Some((65, 67)), prec: 16, signed: true, ..base },
-            J2kTiffCase { photometric: 0, origin: (3, 5), ..base },
-            J2kTiffCase { photometric: 3, rows: 18, ..base },
+            J2kTiffCase {
+                tile: Some((65, 67)),
+                prec: 16,
+                signed: true,
+                ..base
+            },
+            J2kTiffCase {
+                photometric: 0,
+                origin: (3, 5),
+                ..base
+            },
+            J2kTiffCase {
+                photometric: 3,
+                rows: 18,
+                ..base
+            },
         ];
         let mut seed = 0x9e37_79b9_u32;
         let mut next = move |n: u32| {
@@ -8273,7 +8496,10 @@ mod tests {
             let bps = if case.prec <= 8 { 1usize } else { 2 };
             for (level, (rw, rh, plane)) in levels.iter().enumerate() {
                 reader.set_resolution(level).unwrap();
-                assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (*rw, *rh));
+                assert_eq!(
+                    (reader.metadata().size_x, reader.metadata().size_y),
+                    (*rw, *rh)
+                );
                 let mut windows = vec![
                     (0, 0, *rw, *rh),
                     (0, 0, 1, 1),
@@ -8686,7 +8912,14 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             let mut reader = TiffReader::new();
             reader.set_id(&path).unwrap();
-            reader.file.as_mut().unwrap().parser.reader.rewind().unwrap();
+            reader
+                .file
+                .as_mut()
+                .unwrap()
+                .parser
+                .reader
+                .rewind()
+                .unwrap();
             let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
             assert_eq!(tile.mode, CompressedTileMode::OriginalBytes);
             assert_eq!(tile.bytes, CompressedBytes::Owned(data[134..138].to_vec()));
@@ -9033,7 +9266,10 @@ mod tests {
         flat.synthesize_jpeg2000_sub_ifds().unwrap();
         let levels = &flat.series[0].sub_resolutions;
         assert!(!levels.is_empty());
-        assert_eq!(flat.file.as_ref().unwrap().ifds.len(), before + levels.len());
+        assert_eq!(
+            flat.file.as_ref().unwrap().ifds.len(),
+            before + levels.len()
+        );
         assert_eq!(levels, &flat.series.last().unwrap().sub_resolutions);
         assert!(levels
             .iter()
@@ -9559,8 +9795,8 @@ mod tests {
         push_u16_le(&mut data, 42);
         push_u32_le(&mut data, 8);
         push_u16_le(&mut data, entries as u16);
-        let pixel_offset = values_offset
-            + tags.iter().map(|(_, v)| v.len() as u32 + 1).sum::<u32>();
+        let pixel_offset =
+            values_offset + tags.iter().map(|(_, v)| v.len() as u32 + 1).sum::<u32>();
         push_ifd_long(&mut data, tag::IMAGE_WIDTH, 1);
         push_ifd_long(&mut data, tag::IMAGE_LENGTH, 1);
         push_ifd_short(&mut data, tag::BITS_PER_SAMPLE, 8);
@@ -9622,7 +9858,11 @@ mod tests {
         let names: Vec<_> = ome.images.iter().map(|i| i.name.as_deref()).collect();
         assert_eq!(
             names,
-            [Some("multi.tif #1"), Some("multi.tif #2"), Some("multi.tif #3")]
+            [
+                Some("multi.tif #1"),
+                Some("multi.tif #2"),
+                Some("multi.tif #3")
+            ]
         );
         let sizes: Vec<_> = ome
             .images
@@ -9700,7 +9940,10 @@ mod tests {
         reader.set_id(&path).unwrap();
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
-        assert_eq!(image.acquisition_date.as_deref(), Some("2019-03-04T05:06:07"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2019-03-04T05:06:07")
+        );
         // Java: "hello world; " (setImageDescription stores it verbatim).
         assert_eq!(image.description.as_deref(), Some("hello world; "));
         let experimenter = &ome.experimenters[0];
@@ -9720,11 +9963,18 @@ mod tests {
         for (name, comment, expected) in [
             ("single.tif", "just one line", Some("just one line")),
             // Java: "line one; line two; " (stored verbatim).
-            ("ini.tif", "[Section]\na=1\nline one\nline two\n", Some("line one; line two; ")),
+            (
+                "ini.tif",
+                "[Section]\na=1\nline one\nline two\n",
+                Some("line one; line two; "),
+            ),
         ] {
             let path = dir.path().join(name);
-            fs::write(&path, tiny_tiff_with_ascii_tags(&[(tag::IMAGE_DESCRIPTION, comment)]))
-                .unwrap();
+            fs::write(
+                &path,
+                tiny_tiff_with_ascii_tags(&[(tag::IMAGE_DESCRIPTION, comment)]),
+            )
+            .unwrap();
             let mut reader = TiffReader::new();
             reader.set_thumbnail_ifds_hidden(true);
             reader.set_id(&path).unwrap();
@@ -9824,7 +10074,9 @@ mod tests {
             vec![14, 15]
         );
         // A later plain set_id must not reuse the mapped bytes.
-        assert!(memory.set_id(&dir.path().join("never-created.tif")).is_err());
+        assert!(memory
+            .set_id(&dir.path().join("never-created.tif"))
+            .is_err());
     }
 
     #[test]
@@ -11676,12 +11928,13 @@ mod tests {
         assert!(!check_comment_imagej("<OME ...>"));
     }
 
-
     #[test]
     fn imagej_single_ifd_stack_recovers_contiguous_planes() {
         // ImageJ writes stacks over 4 GB with one IFD followed by all
         // pixel data (Java TiffReader creates fake IFDs for the rest).
-        let planes: Vec<Vec<u8>> = (0..3u8).map(|p| (0..6).map(|i| p * 10 + i).collect()).collect();
+        let planes: Vec<Vec<u8>> = (0..3u8)
+            .map(|p| (0..6).map(|i| p * 10 + i).collect())
+            .collect();
         let mut bytes = synthetic_tiff_chain(&[TinyIfdSpec {
             width: 3,
             height: 2,
@@ -11708,7 +11961,10 @@ mod tests {
         for (i, plane) in planes.iter().enumerate() {
             assert_eq!(&reader.open_bytes(i as u32).unwrap(), plane);
         }
-        assert_eq!(reader.open_bytes_region(2, 1, 1, 2, 1).unwrap(), vec![24, 25]);
+        assert_eq!(
+            reader.open_bytes_region(2, 1, 1, 2, 1).unwrap(),
+            vec![24, 25]
+        );
     }
 
     #[test]
@@ -11731,7 +11987,12 @@ mod tests {
         push_ifd_short(&mut data, tag::BITS_PER_SAMPLE, 8);
         push_ifd_short(&mut data, tag::COMPRESSION, 1);
         push_ifd_short(&mut data, tag::PHOTOMETRIC_INTERPRETATION, 1);
-        push_ifd_ascii(&mut data, tag::IMAGE_DESCRIPTION, desc.len() as u32, desc_offset);
+        push_ifd_ascii(
+            &mut data,
+            tag::IMAGE_DESCRIPTION,
+            desc.len() as u32,
+            desc_offset,
+        );
         push_ifd_long(&mut data, tag::STRIP_OFFSETS, pixel_offset);
         push_ifd_short(&mut data, tag::SAMPLES_PER_PIXEL, 1);
         push_ifd_long(&mut data, tag::ROWS_PER_STRIP, 2);
@@ -11817,7 +12078,10 @@ mod tests {
         for (series, (size, _)) in pages.iter().enumerate() {
             reader.set_series(series).unwrap();
             assert_eq!(reader.resolution_count(), 1);
-            assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (*size, *size));
+            assert_eq!(
+                (reader.metadata().size_x, reader.metadata().size_y),
+                (*size, *size)
+            );
             assert_eq!(reader.open_bytes(0).unwrap().len(), (size * size) as usize);
         }
     }

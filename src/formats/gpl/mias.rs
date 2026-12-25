@@ -208,7 +208,9 @@ impl CellWorxReader {
     fn set_id_impl(
         &mut self,
         path: &Path,
-        mut resolver: Option<&mut dyn FnMut(usize, usize, &WellResolveDims, &mut bool) -> Vec<PathBuf>>,
+        mut resolver: Option<
+            &mut dyn FnMut(usize, usize, &WellResolveDims, &mut bool) -> Vec<PathBuf>,
+        >,
     ) -> Result<()> {
         self.close()?;
 
@@ -3549,10 +3551,7 @@ fn mias_pack_mask_bits(plane: &[u8]) -> Option<Vec<u8>> {
 
 fn mias_channel_color_from_overlay(file: &Path) -> Option<i32> {
     let mut data = Vec::new();
-    InputFile::open(file)
-        .ok()?
-        .read_to_end(&mut data)
-        .ok()?;
+    InputFile::open(file).ok()?.read_to_end(&mut data).ok()?;
     let mut parser = TiffParser::new(Cursor::new(data)).ok()?;
     let (ifd, _) = parser.read_ifd(parser.first_ifd_offset).ok()?;
     let color_map = ifd.get(tag::COLOR_MAP)?.as_vec_u16();
@@ -5196,10 +5195,19 @@ mod cellworx_log_tests {
         assert_eq!(ome.images[0].instrument_ref, Some(0));
         assert_eq!(ome.instruments.len(), 1);
         assert_eq!(ome.instruments[0].detectors.len(), 1);
-        assert_eq!(ome.images[0].acquisition_date.as_deref(), Some("2011-04-19T11:54:58"));
+        assert_eq!(
+            ome.images[0].acquisition_date.as_deref(),
+            Some("2011-04-19T11:54:58")
+        );
         let plane = &ome.images[0].planes[0];
-        assert_eq!((plane.delta_t, plane.exposure_time), (Some(0.0), Some(0.013)));
-        assert_eq!((plane.position_x, plane.position_y), (Some(45108.9), Some(6885.94)));
+        assert_eq!(
+            (plane.delta_t, plane.exposure_time),
+            (Some(0.0), Some(0.013))
+        );
+        assert_eq!(
+            (plane.position_x, plane.position_y),
+            (Some(45108.9), Some(6885.94))
+        );
         assert_eq!(plane.position_y_unit.as_deref(), Some("reference frame"));
     }
 

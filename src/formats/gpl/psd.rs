@@ -3,9 +3,9 @@
 //! Supports PSD (version 1) and PSB Large Document (version 2) files.
 //! Returns the merged composite image data.
 
+use crate::common::io::InputFile as File;
 use byteorder::{BigEndian, ReadBytesExt};
 use std::collections::HashMap;
-use crate::common::io::InputFile as File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -920,7 +920,10 @@ fn spool_zip(
             "PSD incorrect ZIP composite length".into(),
         ));
     }
-    Ok(Composite::Raw { file: file.into(), start: 0 })
+    Ok(Composite::Raw {
+        file: file.into(),
+        start: 0,
+    })
 }
 
 fn load_psd(path: &Path, level: MetadataLevel) -> Result<(ImageMetadata, Composite, bool)> {

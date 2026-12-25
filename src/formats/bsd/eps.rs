@@ -216,8 +216,7 @@ impl EpsReader {
                 // A damaged optional preview must not hide a usable inline image.
                 let ps_offset = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap()));
                 let ps_len = u64::from(u32::from_le_bytes(header[8..12].try_into().unwrap()));
-                if ps_offset >= 30 && ps_len >= 4 && ps_offset + ps_len <= source.len()?
-                {
+                if ps_offset >= 30 && ps_len >= 4 && ps_offset + ps_len <= source.len()? {
                     return Ok(None);
                 }
                 return Err(error);

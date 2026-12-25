@@ -118,7 +118,14 @@ fn imspector_reads_native_v1_zlib_contiguous_stack() {
     forced.set_id(&path).unwrap();
     let m = forced.metadata();
     assert_eq!(
-        (m.size_x, m.size_y, m.size_z, m.size_c, m.size_t, m.image_count),
+        (
+            m.size_x,
+            m.size_y,
+            m.size_z,
+            m.size_c,
+            m.size_t,
+            m.image_count
+        ),
         (1, 1, 1, 1, 1, 1)
     );
     assert!(matches!(
@@ -385,7 +392,10 @@ fn lof_translates_metadata_through_lms_path_like_java() {
     let image = &ome.images[0];
     // String name = id.replaceAll("^.*[\\/\\\\]", "").replace(".lof", "")
     assert_eq!(image.name.as_deref(), Some("synthetic_xyt"));
-    assert_eq!(image.acquisition_date.as_deref(), Some("2021-12-10T13:49:30"));
+    assert_eq!(
+        image.acquisition_date.as_deref(),
+        Some("2021-12-10T13:49:30")
+    );
     assert_eq!(image.instrument_ref, Some(0));
     assert_eq!(ome.instruments.len(), 1);
     assert_eq!(ome.instruments[0].microscope_type.as_deref(), Some("Other"));
@@ -513,7 +523,14 @@ fn naf_reads_header_and_planes_from_stream_like_java() {
     reader.set_id(&path).unwrap();
     let m = reader.metadata();
     assert_eq!(
-        (m.size_x, m.size_y, m.size_c, m.size_z, m.size_t, m.image_count),
+        (
+            m.size_x,
+            m.size_y,
+            m.size_c,
+            m.size_z,
+            m.size_t,
+            m.image_count
+        ),
         (256, 256, 1, 1, 2, 2)
     );
     assert!(matches!(
@@ -524,7 +541,10 @@ fn naf_reads_header_and_planes_from_stream_like_java() {
     assert_eq!((p0[0], p0[1], p0[65535]), (0, 7, 168));
     let p1 = reader.open_bytes(1).unwrap();
     assert_eq!((p1[0], p1[1], p1[65535]), (1, 4, 25));
-    assert_eq!(reader.open_bytes_region(1, 1, 2, 3, 1).unwrap(), vec![22, 25, 28]);
+    assert_eq!(
+        reader.open_bytes_region(1, 1, 2, 3, 1).unwrap(),
+        vec![22, 25, 28]
+    );
 
     let plane1 = bytes.len() - 65536;
     bytes[plane1] = 99;

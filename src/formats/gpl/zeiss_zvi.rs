@@ -9,8 +9,8 @@
 //!   /Image/Item(N)/CONTENTS    — per-plane pixel data (N is 1-based)
 //!   /Image/Item(N)/Tags/CONTENTS — per-plane z/c/t indices
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -632,13 +632,13 @@ fn get_next_tag(s: &mut RandomAccessInputStream) -> Result<String> {
     // for VARENUM enumeration values
     let ty = s.read_short()?;
     Ok(match ty {
-        0 | 1 => String::new(),                    // VT_EMPTY / VT_NULL
-        2 => s.read_short()?.to_string(),          // VT_I2
-        3 | 22 => s.read_int()?.to_string(),       // VT_I4 / VT_INT
+        0 | 1 => String::new(),                        // VT_EMPTY / VT_NULL
+        2 => s.read_short()?.to_string(),              // VT_I2
+        3 | 22 => s.read_int()?.to_string(),           // VT_I4 / VT_INT
         19 | 23 => s.read_unsigned_int()?.to_string(), // VT_UI4 / VT_UINT
-        4 => s.read_float()?.to_string(),          // VT_R4
-        5 | 7 => s.read_double()?.to_string(),     // VT_R8 / VT_DATE
-        20 => s.read_long()?.to_string(),          // VT_I8
+        4 => s.read_float()?.to_string(),              // VT_R4
+        5 | 7 => s.read_double()?.to_string(),         // VT_R8 / VT_DATE
+        20 => s.read_long()?.to_string(),              // VT_I8
         21 => {
             // VT_UI8: new BigInteger(1, raw)
             let mut raw = [0u8; 8];
@@ -1289,7 +1289,10 @@ fn parse_zvi_item(data: &[u8], stream_len: usize) -> Result<Option<ParsedItem>> 
         let valid = s.read_int()?;
 
         let check_start = s.get_file_pointer();
-        let check = s.read_string(4)?.trim_matches(|c: char| c <= ' ').to_string();
+        let check = s
+            .read_string(4)?
+            .trim_matches(|c: char| c <= ' ')
+            .to_string();
         // Deliberate difference from Java: when the stream ends inside the
         // check bytes, readString(4) reads fewer bytes and Java's offset
         // (filePointer - 4) points back into `valid`, giving a garbage pixel.
@@ -1375,8 +1378,8 @@ fn parse_zvi(
     ZviOmeInfo,
     cfb::CompoundFile<File>,
 )> {
-    let mut comp =
-        cfb::CompoundFile::open(File::open(path)?).map_err(|e| BioFormatsError::Format(format!("ZVI CFB open error: {e}")))?;
+    let mut comp = cfb::CompoundFile::open(File::open(path)?)
+        .map_err(|e| BioFormatsError::Format(format!("ZVI CFB open error: {e}")))?;
 
     // ── Enumerate image item streams ─────────────────────────────────────────
     // ZeissZVIReader matches stream names case-insensitively: it uppercases the
@@ -2401,7 +2404,11 @@ mod tests {
     #[test]
     fn zvi_timestamp_conversion_matches_java_excel_epoch() {
         let convert = |value| {
-            date_tools::convert_date(parse_timestamp(value), date_tools::UNIX, date_tools::ISO8601_FORMAT_MS)
+            date_tools::convert_date(
+                parse_timestamp(value),
+                date_tools::UNIX,
+                date_tools::ISO8601_FORMAT_MS,
+            )
         };
         assert_eq!(convert("1.0"), "1900-01-01T00:00:00.000");
         assert_eq!(convert("43831.5"), "2020-01-01T12:00:00.000");
@@ -2571,8 +2578,8 @@ mod tests {
         // Bio-Formats 9.0.0 on fig3d_wt_sting_cd31.zvi (XYCZT, C=3; raw channel
         // indices 0, 2, 3): TheC 0..2, DeltaT from Camera Acquisition Time,
         // stage positions, and the first timestamp as acquisition date.
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/zvi/fig3d_wt_sting_cd31.zvi");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/zvi/fig3d_wt_sting_cd31.zvi");
         if !path.exists() {
             eprintln!("SKIP {} (not downloaded)", path.display());
             return;

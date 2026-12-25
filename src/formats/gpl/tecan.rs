@@ -1105,7 +1105,8 @@ mod imp {
 
             // ZipInputStream / ZipHandle adapter.
             let read_entries = (|| -> std::result::Result<(), String> {
-                let file = crate::common::io::InputFile::open(&spreadsheet).map_err(|e| e.to_string())?;
+                let file =
+                    crate::common::io::InputFile::open(&spreadsheet).map_err(|e| e.to_string())?;
                 let mut z = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
                 for i in 0..z.len() {
                     let mut ze = z.by_index(i).map_err(|e| e.to_string())?;

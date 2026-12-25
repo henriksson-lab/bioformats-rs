@@ -93,8 +93,7 @@ pub fn decompress_with_jpeg2000_reduce(
         Compression::Jpeg2000 => {
             // A horizontal predictor needs whole rows, and a codestream whose
             // geometry is not the block's is normalized as raw bytes below.
-            if let Some((x, y, w, h)) = window.filter(|_| predictor == 1 && jpeg2000_reduce < 32)
-            {
+            if let Some((x, y, w, h)) = window.filter(|_| predictor == 1 && jpeg2000_reduce < 32) {
                 let format = openjp2::Format::detect(data).unwrap_or(openjp2::Format::J2k);
                 if let Ok(info) = openjp2::Decoder::new().format(format).inspect(data) {
                     let scale = 1u64 << jpeg2000_reduce;

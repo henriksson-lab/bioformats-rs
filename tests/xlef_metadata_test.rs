@@ -986,12 +986,17 @@ fn xlef_ome_planes_carry_java_zct_coords() {
 fn public_u2os_xlef_planes_match_java_zct() {
     let root = std::env::var_os("BIOFORMATS_RS_EXTERNAL_FIXTURES")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("external-fixtures/data"));
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("external-fixtures/data")
+        });
     let path = root.join(
         "leica-xlef/downloads.openmicroscopy.org/2020_06_23_sample%203%20U2OS/XLEF-LOF%202020_06_23_sample%203%20U2OS/XLEF-LOF%202020_06_23_sample%203%20U2OS.xlef",
     );
     if !path.exists() {
-        eprintln!("skipping missing public Leica-XLEF fixture {}", path.display());
+        eprintln!(
+            "skipping missing public Leica-XLEF fixture {}",
+            path.display()
+        );
         return;
     }
     let reader = ImageReader::open(&path).unwrap();
@@ -1000,7 +1005,11 @@ fn public_u2os_xlef_planes_match_java_zct() {
     assert_eq!(planes.len(), 48);
     for (i, plane) in planes.iter().enumerate() {
         let i = i as u32;
-        assert_eq!((plane.the_z, plane.the_c, plane.the_t), (i / 6, i % 6, 0), "plane {i}");
+        assert_eq!(
+            (plane.the_z, plane.the_c, plane.the_t),
+            (i / 6, i % 6, 0),
+            "plane {i}"
+        );
     }
 }
 
@@ -1031,8 +1040,14 @@ fn xlef_shared_field_position_list_matches_java() {
     ];
     for (image, x, y) in expect {
         let plane = &ome.images[image].planes[0];
-        assert!((plane.position_x.unwrap() - x).abs() < 1e-12, "image {image} x");
-        assert!((plane.position_y.unwrap() - y).abs() < 1e-12, "image {image} y");
+        assert!(
+            (plane.position_x.unwrap() - x).abs() < 1e-12,
+            "image {image} x"
+        );
+        assert!(
+            (plane.position_y.unwrap() - y).abs() < 1e-12,
+            "image {image} y"
+        );
         assert_eq!(plane.position_x_unit.as_deref(), Some("m"));
     }
 }
@@ -1052,8 +1067,18 @@ fn xlef_emission_filter_refs_with_empty_filter_models_match_java() {
         .iter()
         .map(|lp| lp.emission_filter_ids.clone())
         .collect();
-    assert_eq!(refs, vec![vec!["Filter:0:0".to_string()], vec!["Filter:0:1".to_string()]]);
-    let filters: Vec<_> = ome.instruments[0].filters.iter().map(|f| f.id.clone().unwrap()).collect();
+    assert_eq!(
+        refs,
+        vec![
+            vec!["Filter:0:0".to_string()],
+            vec!["Filter:0:1".to_string()]
+        ]
+    );
+    let filters: Vec<_> = ome.instruments[0]
+        .filters
+        .iter()
+        .map(|f| f.id.clone().unwrap())
+        .collect();
     assert_eq!(filters, vec!["Filter:0:0", "Filter:0:1"]);
 }
 
@@ -1077,6 +1102,10 @@ fn xlef_empty_timestamp_list_gives_zero_delta_t_like_java() {
         return;
     };
     for image in 3..=5 {
-        assert_eq!(ome.images[image].planes[0].delta_t, Some(0.0), "image {image}");
+        assert_eq!(
+            ome.images[image].planes[0].delta_t,
+            Some(0.0),
+            "image {image}"
+        );
     }
 }

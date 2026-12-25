@@ -379,7 +379,8 @@ impl FormatReader for QtReader {
         while pos + 8 <= file_len {
             let mut header = [0u8; 16];
             let header_len = (file_len - pos).min(16) as usize;
-            file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+            file.seek(SeekFrom::Start(pos))
+                .map_err(BioFormatsError::Io)?;
             file.read_exact(&mut header[..header_len])
                 .map_err(BioFormatsError::Io)?;
             let size32 = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as u64;
@@ -395,7 +396,8 @@ impl FormatReader for QtReader {
             if size < 8 || pos.checked_add(size).is_none_or(|end| end > file_len) {
                 // Leave the malformed tail for scan_atoms to report.
                 let mut tail = Vec::new();
-                file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+                file.seek(SeekFrom::Start(pos))
+                    .map_err(BioFormatsError::Io)?;
                 file.by_ref()
                     .take(64)
                     .read_to_end(&mut tail)
@@ -406,7 +408,8 @@ impl FormatReader for QtReader {
             if !matches!(kind, b"mdat" | b"free" | b"skip" | b"wide") {
                 let start = data.len();
                 data.resize(start + size as usize, 0);
-                file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
+                file.seek(SeekFrom::Start(pos))
+                    .map_err(BioFormatsError::Io)?;
                 file.read_exact(&mut data[start..])
                     .map_err(BioFormatsError::Io)?;
             }
@@ -593,7 +596,9 @@ impl FormatReader for QtReader {
             mode: CompressedTileMode::OriginalBytes,
             bytes: CompressedBytes::from_open_input_range(
                 self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?,
-                self.path.as_deref().ok_or(BioFormatsError::NotInitialized)?,
+                self.path
+                    .as_deref()
+                    .ok_or(BioFormatsError::NotInitialized)?,
                 offset,
                 length as u64,
             )?,
@@ -3786,11 +3791,9 @@ impl crate::common::writer::FormatWriter for QtWriter {
                 return Ok(());
             }
         };
-        if let Err(e) = crate::formats::stack_writer::validate_complete(
-            "QuickTime",
-            &meta,
-            self.num_written,
-        ) {
+        if let Err(e) =
+            crate::formats::stack_writer::validate_complete("QuickTime", &meta, self.num_written)
+        {
             // Keep the open movie so the caller can supply missing planes.
             self.meta = Some(meta);
             return Err(e);
@@ -7165,7 +7168,9 @@ impl FormatReader for Jpeg2000Reader {
         self.close()?;
         let file_data = crate::common::io::read(path)?;
         let format = openjp2::Format::detect(&file_data).unwrap_or(openjp2::Format::J2k);
-        let image = openjp2::Decoder::new().format(format).inspect(&file_data)
+        let image = openjp2::Decoder::new()
+            .format(format)
+            .inspect(&file_data)
             .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}")))?;
         self.origin = (image.x0, image.y0);
 
@@ -7682,7 +7687,11 @@ mod jpeg2000_tests {
     fn jpeg2000_reader_regions_match_whole_level_crop_at_every_level() {
         let dir = tempfile::tempdir().unwrap();
         let (w, h) = (679u32, 300u32);
-        let cases = [(false, (3, 5), 3usize), (true, (0, 0), 1), (true, (3, 5), 3)];
+        let cases = [
+            (false, (3, 5), 3usize),
+            (true, (0, 0), 1),
+            (true, (3, 5), 3),
+        ];
         for (index, (irreversible, origin, comps)) in cases.into_iter().enumerate() {
             let components = (0..comps as u32)
                 .map(|c| {
@@ -7729,8 +7738,7 @@ mod jpeg2000_tests {
                         expected.extend_from_slice(&full[start..start + rw as usize * comps]);
                     }
                     assert_eq!(
-                        region,
-                        expected,
+                        region, expected,
                         "case {index} level {level} ({x},{y},{rw},{rh}) of {sx}x{sy}"
                     );
                 }
@@ -7832,7 +7840,10 @@ mod jpeg2000_tests {
         unflattened.set_flattened_resolutions(false).unwrap();
         unflattened.set_id(&path).unwrap();
         unflattened.set_resolution(1).unwrap();
-        assert_eq!(reader.open_bytes(0).unwrap(), unflattened.open_bytes(0).unwrap());
+        assert_eq!(
+            reader.open_bytes(0).unwrap(),
+            unflattened.open_bytes(0).unwrap()
+        );
         assert_eq!(
             (reader.metadata().size_x, reader.metadata().size_y),
             (unflattened.metadata().size_x, unflattened.metadata().size_y)
@@ -9047,7 +9058,10 @@ mod qt_writer_tests {
         assert_eq!(reader.metadata().size_c, 1);
         assert!(!reader.metadata().is_rgb);
         assert_eq!(reader.open_bytes(0).unwrap(), plane);
-        assert_eq!(reader.open_bytes_region(0, 4, 1, 2, 2).unwrap(), [10, 11, 16, 17]);
+        assert_eq!(
+            reader.open_bytes_region(0, 4, 1, 2, 2).unwrap(),
+            [10, 11, 16, 17]
+        );
 
         let _ = std::fs::remove_file(&path);
     }

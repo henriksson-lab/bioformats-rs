@@ -5,8 +5,8 @@
 //! channels are stored planar (channel-separated, not interleaved) and a
 //! version-5 256-entry palette/LUT is read for single-plane images.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 

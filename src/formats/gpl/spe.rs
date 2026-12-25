@@ -10,8 +10,8 @@
 //! frame descriptor specifies count, pixel format and stride. Use the
 //! binary header for older files or when a descriptor omits these fields.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 

@@ -541,7 +541,9 @@ mod tests {
                 let mut channel = info.create_group("Channel 0").unwrap();
                 // 0.188 * 255 = 47.94: Java (int) gives 47 (0x2f), not 48.
                 let colour = "0.188 0.875 0.188";
-                channel.add_fixed_ascii_attr("Color", colour, colour.len()).unwrap();
+                channel
+                    .add_fixed_ascii_attr("Color", colour, colour.len())
+                    .unwrap();
             }
             drop(info);
             let mut data_set = writable.create_group("DataSet").unwrap();
@@ -1034,7 +1036,8 @@ fn parse_ims(path: &Path) -> Result<ImsParse> {
                 continue;
             };
             for (slot, name) in recording_spacing.iter_mut().zip(spacing_names) {
-                if let Some(v) = read_str_attr(&group, name).and_then(|s| s.trim().parse::<f64>().ok())
+                if let Some(v) =
+                    read_str_attr(&group, name).and_then(|s| s.trim().parse::<f64>().ok())
                 {
                     *slot = Some(v);
                 }
@@ -3340,7 +3343,11 @@ impl FormatReader for ImarisHdfReader {
         }
         if self.flattened_resolutions {
             // Flattened core order: series 0's resolutions, then series 1's...
-            series = series.into_iter().flatten().map(|level| vec![level]).collect();
+            series = series
+                .into_iter()
+                .flatten()
+                .map(|level| vec![level])
+                .collect();
             for meta in &mut resolutions {
                 meta.resolution_count = 1;
             }

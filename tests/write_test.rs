@@ -2747,7 +2747,9 @@ fn streaming_stack_writers_write_planes_before_close() {
 
         let mut reader = ImageReader::open(&path).unwrap();
         assert_eq!(reader.metadata().size_x, 256, "{name}");
-        let p1 = reader.open_bytes(reader.metadata().image_count - 1).unwrap();
+        let p1 = reader
+            .open_bytes(reader.metadata().image_count - 1)
+            .unwrap();
         assert!(p1.iter().all(|&b| b == 9), "{name}: last plane mismatch");
         let _ = std::fs::remove_file(&path);
     }
@@ -2790,10 +2792,8 @@ fn ome_xml_writer_keeps_supplied_and_series_physical_sizes() {
     // Generic ImageWriter path: calibration from series metadata, as for
     // the automatic OME-TIFF path.
     let mut meta = stack_writer_meta();
-    meta.series_metadata.insert(
-        "PhysicalSizeX".into(),
-        MetadataValue::Float(0.75),
-    );
+    meta.series_metadata
+        .insert("PhysicalSizeX".into(), MetadataValue::Float(0.75));
     let path = temp_path("ome_series_physical_sizes.ome");
     ImageWriter::save(&path, &meta, &[vec![1; 16], vec![2; 16]]).unwrap();
     let xml = std::fs::read_to_string(&path).unwrap();

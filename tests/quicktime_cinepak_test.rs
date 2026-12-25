@@ -690,7 +690,10 @@ fn wrapped_quicktime_extracts_original_jpeg_samples_in_decode_order() {
     let mut reader = ImageReader::open(&path).unwrap();
     for (no, sample) in [(0, &a), (1, &b), (0, &a)] {
         let tile = reader.read_compressed_tile(no, 0, 0, 0, &[]).unwrap();
-        assert_eq!(tile.bytes, bioformats::CompressedBytes::Owned(sample.clone()));
+        assert_eq!(
+            tile.bytes,
+            bioformats::CompressedBytes::Owned(sample.clone())
+        );
     }
     let _ = std::fs::remove_file(path);
 }

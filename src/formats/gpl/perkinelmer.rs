@@ -371,8 +371,8 @@ fn pe_parse_tim(m: &mut PeMeta, content: &str) {
 /// followed by the Z positions.
 fn pe_parse_htm(m: &mut PeMeta, content: &str) {
     const HTML_REGEX: [&str; 14] = [
-        "<p>", "</p>", "<br>", "<hr>", "<b>", "</b>", "<HTML>", "<HEAD>", "</HTML>",
-        "</HEAD>", "<h1>", "</h1>", "<HR>", "</body>",
+        "<p>", "</p>", "<br>", "<hr>", "<b>", "</b>", "<HTML>", "<HEAD>", "</HTML>", "</HEAD>",
+        "<h1>", "</h1>", "<HR>", "</body>",
     ];
     // Adapter for Java String.split(HTML_REGEX): split at every alternative,
     // dropping trailing empty strings.
@@ -410,8 +410,10 @@ fn pe_parse_htm(m: &mut PeMeta, content: &str) {
         if tokens[ju].contains("Exposure") {
             let token = tokens[ju].clone();
             if let Some(c) = token.chars().nth(13) {
-                m.metadata
-                    .insert(format!("Camera Data {c}"), MetadataValue::String(token.clone()));
+                m.metadata.insert(
+                    format!("Camera Data {c}"),
+                    MetadataValue::String(token.clone()),
+                );
             }
             let ndx = token.find("Exposure").unwrap() + 9;
             if let Some(end) = token.get(ndx..).and_then(|t| t.find(' ')) {
@@ -1049,11 +1051,9 @@ impl FormatReader for PerkinElmerReader {
         let img = ome.images.get_mut(0)?;
 
         // finishTime -> Image AcquisitionDate (Java initFile, line 606-610).
-        if let Some(date) = self
-            .finish_time
-            .as_deref()
-            .and_then(|finish| date_tools::format_date(finish, PerkinElmerReader::DATE_FORMAT, None))
-        {
+        if let Some(date) = self.finish_time.as_deref().and_then(|finish| {
+            date_tools::format_date(finish, PerkinElmerReader::DATE_FORMAT, None)
+        }) {
             img.acquisition_date = Some(date);
         }
 
@@ -2349,7 +2349,10 @@ mod perkinelmer_metadata_tests {
     #[test]
     fn finish_time_converts_to_iso8601() {
         let format = |s| date_tools::format_date(s, PerkinElmerReader::DATE_FORMAT, None);
-        assert_eq!(format("09:31:05 (01/02/2020)").as_deref(), Some("2020-01-02T09:31:05"));
+        assert_eq!(
+            format("09:31:05 (01/02/2020)").as_deref(),
+            Some("2020-01-02T09:31:05")
+        );
         // Malformed strings yield None (Java returns null).
         assert_eq!(format("not a date"), None);
         assert_eq!(format("9:31 (1/2/2020)"), None);
@@ -2429,8 +2432,15 @@ mod perkinelmer_metadata_tests {
         assert_eq!(img.planes[0].delta_t, Some(0.0));
         // Corrected DATE_FORMAT parse of both times: 60 s start-to-finish.
         assert_eq!(
-            date_tools::get_time("09:31:00 (01/02/2020)", PerkinElmerReader::DATE_FORMAT, None)
-                - date_tools::get_time("09:30:00 (01/02/2020)", PerkinElmerReader::DATE_FORMAT, None),
+            date_tools::get_time(
+                "09:31:00 (01/02/2020)",
+                PerkinElmerReader::DATE_FORMAT,
+                None
+            ) - date_tools::get_time(
+                "09:30:00 (01/02/2020)",
+                PerkinElmerReader::DATE_FORMAT,
+                None
+            ),
             60_000
         );
 

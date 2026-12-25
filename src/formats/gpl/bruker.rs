@@ -1316,7 +1316,10 @@ mod tests {
         );
         assert_eq!(ome.experimenters[0].last_name.as_deref(), Some("Jane Doe"));
         // BrukerReader.java:425: setImageExperimenterRef(expID, series)
-        assert_eq!(ome.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
+        assert_eq!(
+            ome.images[0].experimenter_ref.as_deref(),
+            Some("Experimenter:0")
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -1326,7 +1329,11 @@ mod tests {
         // Java DATE_FORMAT "HH:mm:ss  d MMM yyyy" plus the corrected
         // single-space form (Java gives null for "09:05:01 12 Dec 1999").
         let format_bruker_date = |t| {
-            date_tools::format_date_formats(t, &[BrukerReader::DATE_FORMAT, "HH:mm:ss d MMM yyyy"], None)
+            date_tools::format_date_formats(
+                t,
+                &[BrukerReader::DATE_FORMAT, "HH:mm:ss d MMM yyyy"],
+                None,
+            )
         };
         assert_eq!(
             format_bruker_date("15:14:00  5 Jan 2015").as_deref(),
@@ -1473,7 +1480,7 @@ mod tests {
         let img = &ome.images[0];
         assert_eq!(img.description.as_deref(), Some("test microCT scan"));
         assert_eq!(img.physical_size_x, Some(25.0)); // 0.025 mm * 1000
-        // Corrected hh pattern honours PM (Java's HH pattern would give 03:14).
+                                                     // Corrected hh pattern honours PM (Java's HH pattern would give 03:14).
         assert_eq!(img.acquisition_date.as_deref(), Some("2015-01-05T15:14:00"));
         assert!(!img.planes.is_empty());
         assert_eq!(img.planes[0].exposure_time, Some(0.5)); // 500 ms -> 0.5 s

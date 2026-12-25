@@ -20,8 +20,8 @@
 //! Pixel data follows Java's simple gradient and special-pixel scheme: the
 //! upper-left boxes encode series, plane, Z, C, and T indices.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -1277,11 +1277,18 @@ fn fake_ome_image(
     // DateTools.FILENAME_FORMAT is stored, reformatted by formatDate.
     image.acquisition_date = fake_meta_string(meta, "acquisitionDate")
         .filter(|date| {
-            crate::common::date_tools::get_time(date, crate::common::date_tools::FILENAME_FORMAT, None)
-                != -1
+            crate::common::date_tools::get_time(
+                date,
+                crate::common::date_tools::FILENAME_FORMAT,
+                None,
+            ) != -1
         })
         .and_then(|date| {
-            crate::common::date_tools::format_date(&date, crate::common::date_tools::FILENAME_FORMAT, None)
+            crate::common::date_tools::format_date(
+                &date,
+                crate::common::date_tools::FILENAME_FORMAT,
+                None,
+            )
         });
     image.physical_size_x = fake_meta_f64(meta, "physicalSizeX").filter(|v| *v > 0.0);
     image.physical_size_y = fake_meta_f64(meta, "physicalSizeY").filter(|v| *v > 0.0);

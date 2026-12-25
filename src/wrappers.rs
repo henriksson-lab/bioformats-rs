@@ -2075,7 +2075,8 @@ mod tests {
             blue: vec![50, 60],
         };
         meta.lookup_table = Some(lut.clone());
-        let inner = Box::new(MockReader::new(meta.clone(), vec![vec![0, 1]]).with_luts(vec![lut.clone()]));
+        let inner =
+            Box::new(MockReader::new(meta.clone(), vec![vec![0, 1]]).with_luts(vec![lut.clone()]));
         let mut filler = ChannelFiller::new(inner);
         filler.rebuild_meta().expect("filler metadata");
         assert_eq!(filler.metadata().size_c, 1);
@@ -2316,7 +2317,11 @@ fn write_lut_sample(dst: &mut [u8], value: u16, bps: usize, little_endian: bool)
     if bps == 1 {
         // Java ChannelFiller reads UINT8 data through get8BitLookupTable(),
         // which narrows 16-bit ColorMap entries (> 255) to their high byte.
-        dst[0] = if value > 255 { (value >> 8) as u8 } else { value as u8 };
+        dst[0] = if value > 255 {
+            (value >> 8) as u8
+        } else {
+            value as u8
+        };
     } else {
         let bytes = if little_endian {
             value.to_le_bytes()

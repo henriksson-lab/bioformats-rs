@@ -42,10 +42,12 @@ fn load_png(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
     }
 
     use image::GenericImageView;
-    let img = image::ImageReader::new(std::io::BufReader::new(crate::common::io::InputFile::open(path)?))
-        .with_guessed_format()?
-        .decode()
-        .map_err(|e| BioFormatsError::Format(e.to_string()))?;
+    let img = image::ImageReader::new(std::io::BufReader::new(crate::common::io::InputFile::open(
+        path,
+    )?))
+    .with_guessed_format()?
+    .decode()
+    .map_err(|e| BioFormatsError::Format(e.to_string()))?;
     let (w, h) = img.dimensions();
 
     let (pixel_type, is_rgb, spp, raw) = match img {
@@ -1220,7 +1222,12 @@ mod tests {
         out.extend([0; 4]); // CRC is not checked by APNGReader
     }
 
-    fn still_png(bit_depth: u8, color_type: u8, rows: &[Vec<u8>], extra: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
+    fn still_png(
+        bit_depth: u8,
+        color_type: u8,
+        rows: &[Vec<u8>],
+        extra: &[(&[u8; 4], &[u8])],
+    ) -> Vec<u8> {
         let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
         let mut ihdr = Vec::new();
         ihdr.extend(2u32.to_be_bytes());
@@ -1250,7 +1257,11 @@ mod tests {
 
         let rgb = dir.join("rgb_trns.png");
         let rows = vec![vec![1, 2, 3, 4, 5, 6]];
-        std::fs::write(&rgb, still_png(8, 2, &rows, &[(b"tRNS", &[0, 1, 0, 2, 0, 3])])).unwrap();
+        std::fs::write(
+            &rgb,
+            still_png(8, 2, &rows, &[(b"tRNS", &[0, 1, 0, 2, 0, 3])]),
+        )
+        .unwrap();
         let mut r = PngReader::new();
         r.set_id(&rgb).unwrap();
         assert_eq!(r.metadata().size_c, 3);
@@ -1268,7 +1279,10 @@ mod tests {
         std::fs::write(&graya, still_png(16, 4, &rows, &[])).unwrap();
         r.set_id(&graya).unwrap();
         let meta = r.metadata();
-        assert_eq!((meta.size_c, meta.pixel_type, meta.is_little_endian), (2, PixelType::Uint16, false));
+        assert_eq!(
+            (meta.size_c, meta.pixel_type, meta.is_little_endian),
+            (2, PixelType::Uint16, false)
+        );
         assert_eq!(r.open_bytes(0).unwrap(), rows[0]);
         r.close().unwrap();
         let _ = std::fs::remove_dir_all(dir);

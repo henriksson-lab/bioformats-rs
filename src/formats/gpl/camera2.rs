@@ -486,15 +486,23 @@ impl PcoRawReader {
             match key {
                 "Exposure / Delay" => {
                     let exp = value.split(' ').next().unwrap_or(value);
-                    rec.exposure_time =
-                        Some(exp.trim().replace(',', ".").parse::<f64>().ok().map(|v| v / 1000.0));
+                    rec.exposure_time = Some(
+                        exp.trim()
+                            .replace(',', ".")
+                            .parse::<f64>()
+                            .ok()
+                            .map(|v| v / 1000.0),
+                    );
                 }
                 "Camera serial number" => rec.serial_number = Some(value.to_owned()),
                 "Binning horz./vert." => {
                     // Java: value = value.charAt(1) + value; substring(0, 3).
                     let mut chars = value.chars();
                     if let Some(second) = chars.nth(1) {
-                        let b: String = std::iter::once(second).chain(value.chars()).take(3).collect();
+                        let b: String = std::iter::once(second)
+                            .chain(value.chars())
+                            .take(3)
+                            .collect();
                         rec.binning = Some(b);
                     }
                 }
@@ -567,7 +575,8 @@ impl FormatReader for PcoRawReader {
                     }
                     prev_offset = *offset;
                 }
-                ifd.entries.insert(tag::STRIP_OFFSETS, IfdValue::Long8(offsets));
+                ifd.entries
+                    .insert(tag::STRIP_OFFSETS, IfdValue::Long8(offsets));
             }
         }
 
@@ -2129,7 +2138,8 @@ impl FormatReader for ImaconReader {
                 if let Some(date) = creation_date.as_deref() {
                     // Java uses "yyyyMMdd HHmmSSZ" (SS = fraction of second, a
                     // bug); corrected to ss.
-                    if let Some(formatted) = date_tools::format_date(date, "yyyyMMdd HHmmssZ", None) {
+                    if let Some(formatted) = date_tools::format_date(date, "yyyyMMdd HHmmssZ", None)
+                    {
                         meta.series_metadata
                             .insert("CreationDate".into(), MetadataValue::String(formatted));
                     }
@@ -2562,8 +2572,8 @@ impl IpwReader {
     /// in memory. Returns an initialised `TiffReader`.
     fn open_embedded_tiff(&self, stream_path: &str) -> Result<crate::tiff::TiffReader> {
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut comp =
-            cfb::CompoundFile::open(InputFile::open(path)?).map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
+        let mut comp = cfb::CompoundFile::open(InputFile::open(path)?)
+            .map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
         let mut stream = comp
             .open_stream(stream_path)
             .map_err(|e| BioFormatsError::Format(format!("IPW stream {stream_path}: {e}")))?;
@@ -2638,8 +2648,8 @@ impl FormatReader for IpwReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut comp =
-            cfb::CompoundFile::open(InputFile::open(path)?).map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
+        let mut comp = cfb::CompoundFile::open(InputFile::open(path)?)
+            .map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
 
         // Enumerate streams. ImageTIFF streams hold pixels; the numeric
         // storage just above the stream is the plane index (Java parses it
@@ -2789,11 +2799,7 @@ impl FormatReader for IpwReader {
             image.description = Some(d.clone());
         }
         if let Some(MetadataValue::String(ts)) = meta.series_metadata.get("Timestamp") {
-            let start = ts
-                .char_indices()
-                .rev()
-                .nth(25)
-                .map_or(0, |(i, _)| i);
+            let start = ts.char_indices().rev().nth(25).map_or(0, |(i, _)| i);
             // Java uses "MM/dd/yyyy HH:mm:ss aa" (HH with AM/PM, a bug: PM is
             // ignored); corrected to hh.
             image.acquisition_date =
@@ -4508,7 +4514,13 @@ mod tests {
         push_tiff_entry(&mut tiff, 277, 3, 1, 1);
         push_tiff_entry(&mut tiff, 278, 4, 1, 1);
         push_tiff_entry(&mut tiff, 279, 4, 1, 1);
-        push_tiff_entry(&mut tiff, PHOTOSHOP_IMAGE_SOURCE_DATA, 7, payload.len() as u32, 150);
+        push_tiff_entry(
+            &mut tiff,
+            PHOTOSHOP_IMAGE_SOURCE_DATA,
+            7,
+            payload.len() as u32,
+            150,
+        );
         tiff.extend_from_slice(&0u32.to_le_bytes());
         tiff.extend_from_slice(&[9, 0, 0, 0]); // pixel at 146, pad to 150
         tiff.extend_from_slice(&payload);
@@ -4961,12 +4973,22 @@ mod tests {
             Some("2009-03-05T02:07:33")
         );
         assert_eq!(
-            java_format_date("03/05/2009 2:07:33 PM.123", "MM/dd/yyyy HH:mm:ss aa", Some("."))
-                .as_deref(),
+            java_format_date(
+                "03/05/2009 2:07:33 PM.123",
+                "MM/dd/yyyy HH:mm:ss aa",
+                Some(".")
+            )
+            .as_deref(),
             Some("2009-03-05T02:07:33.123")
         );
-        assert_eq!(java_format_date("05-Mar-2009 14:07 junk", "dd-MMM-yyyy HH:mm", None), None);
-        assert_eq!(java_format_date("null 14:07:33", "MM/dd/yy HH:mm:ss", None), None);
+        assert_eq!(
+            java_format_date("05-Mar-2009 14:07 junk", "dd-MMM-yyyy HH:mm", None),
+            None
+        );
+        assert_eq!(
+            java_format_date("null 14:07:33", "MM/dd/yy HH:mm:ss", None),
+            None
+        );
     }
 
     #[test]
@@ -4978,7 +5000,10 @@ mod tests {
         reader.set_id(&path).unwrap();
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
-        assert_eq!(image.acquisition_date.as_deref(), Some("2026-06-19T12:34:56"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2026-06-19T12:34:56")
+        );
         assert_eq!(image.physical_size_x, Some(1.0));
         assert_eq!(image.physical_size_y, Some(2.0));
         assert_eq!(image.description.as_deref(), Some("synthetic"));
@@ -5008,7 +5033,11 @@ mod tests {
             assert_eq!(image.experimenter_ref.as_deref(), Some("Experimenter:0"));
         }
         let xml = ome.to_ome_xml(reader.metadata());
-        assert_eq!(xml.matches(r#"<ExperimenterRef ID="Experimenter:0"/>"#).count(), 2);
+        assert_eq!(
+            xml.matches(r#"<ExperimenterRef ID="Experimenter:0"/>"#)
+                .count(),
+            2
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -5057,7 +5086,11 @@ mod tests {
         b[166..170].copy_from_slice(&v.to_be_bytes());
         let area = anchor - 8187;
         let mut p = area;
-        for (text, gap) in [(&b"Scanner\0"[..], 8), (b"x\0", 8), (b"Image Area: (10.0 x 5.0 mm)\0", 0)] {
+        for (text, gap) in [
+            (&b"Scanner\0"[..], 8),
+            (b"x\0", 8),
+            (b"Image Area: (10.0 x 5.0 mm)\0", 0),
+        ] {
             b[p..p + text.len()].copy_from_slice(text);
             p += text.len() + gap;
         }
@@ -5072,7 +5105,10 @@ mod tests {
         assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (4, 2));
         let ome = reader.ome_metadata().unwrap();
         let image = &ome.images[0];
-        assert_eq!(image.acquisition_date.as_deref(), Some("2009-03-05T14:07:00"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2009-03-05T14:07:00")
+        );
         assert_eq!(image.physical_size_x, Some(2500.0));
         assert_eq!(image.physical_size_y, Some(2500.0));
         fs::remove_dir_all(root).unwrap();

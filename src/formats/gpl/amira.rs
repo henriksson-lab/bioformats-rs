@@ -329,7 +329,11 @@ impl AmiraReader {
     /// sequentially; going backwards re-initialises the decompressor.
     fn read_hx_zip_plane(&mut self, no: u32, buf: &mut [u8]) -> Result<()> {
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if self.hx_zip.as_ref().is_none_or(|(current_no, _)| no < *current_no) {
+        if self
+            .hx_zip
+            .as_ref()
+            .is_none_or(|(current_no, _)| no < *current_no)
+        {
             let mut f = InputFile::open(path)?;
             f.seek(SeekFrom::Start(self.data_offset))
                 .map_err(BioFormatsError::Io)?;
@@ -979,7 +983,8 @@ pub(crate) fn is_spider_file(path: &Path) -> bool {
     }
     // Reject unrelated headers before scanning for decompressed length.
     parse_spider_header(&header, 0).is_ok()
-        && f.len().is_ok_and(|len| spider_type_matches_stream_len(&header, len))
+        && f.len()
+            .is_ok_and(|len| spider_type_matches_stream_len(&header, len))
 }
 
 pub struct SpiderReader {
@@ -1170,7 +1175,9 @@ impl FormatReader for SpiderReader {
         }
         // FormatTools.getPhysicalSizeX/Y(pixelSize, UNITS.ANGSTROM)
         if let Some(MetadataValue::Float(size)) = meta.series_metadata.get("PIXSIZ") {
-            if let Some((size, unit)) = crate::common::ome_metadata::get_physical_size(*size, Some("Å")) {
+            if let Some((size, unit)) =
+                crate::common::ome_metadata::get_physical_size(*size, Some("Å"))
+            {
                 image.physical_size_x = Some(size);
                 image.physical_size_y = Some(size);
                 image.physical_size_x_unit = unit.clone();
@@ -1258,7 +1265,11 @@ mod amira_tests {
             reader.set_id(&path).unwrap();
             // Out of order, including backwards seeks.
             for no in [2u32, 0, 1, 2, 1, 0] {
-                assert_eq!(reader.open_bytes(no).unwrap(), planes[no as usize], "{comp} plane {no}");
+                assert_eq!(
+                    reader.open_bytes(no).unwrap(),
+                    planes[no as usize],
+                    "{comp} plane {no}"
+                );
             }
             assert_eq!(reader.open_bytes_region(2, 1, 1, 1, 1).unwrap(), [4]);
         }
@@ -1324,11 +1335,8 @@ mod spider_tests {
         hdr[844..856].copy_from_slice(b"05-MAR-2007 ");
         hdr[856..864].copy_from_slice(b"10:11:12");
         hdr[864..874].copy_from_slice(b"Spider run");
-        let path = std::env::temp_dir().join(format!(
-            "spider_ome_{}_{}.spi",
-            std::process::id(),
-            line!()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("spider_ome_{}_{}.spi", std::process::id(), line!()));
         {
             let mut f = File::create(&path).unwrap();
             f.write_all(&hdr).unwrap();
@@ -1339,7 +1347,10 @@ mod spider_tests {
         let ome = r.ome_metadata().unwrap();
         let image = &ome.images[0];
         assert_eq!(image.name.as_deref(), Some("Spider run"));
-        assert_eq!(image.acquisition_date.as_deref(), Some("2007-03-05T10:11:12"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2007-03-05T10:11:12")
+        );
         assert!((image.physical_size_x.unwrap() - 2.5e-4).abs() < 1e-12);
         assert!((image.physical_size_y.unwrap() - 2.5e-4).abs() < 1e-12);
         std::fs::remove_file(&path).ok();

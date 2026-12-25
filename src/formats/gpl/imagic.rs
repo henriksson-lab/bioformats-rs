@@ -10,8 +10,8 @@
 //!   off 52: sizeX (i32)
 //!   off 56: 4-char ASCII type string ("REAL"=float32, "INTG"=uint16, "PACK"=uint8)
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::Path;
 

@@ -20,8 +20,8 @@
 //!   - The dimension order starts as "XY" and appends C, Z, T (in axis order)
 //!     for any axis whose `Number` is greater than one.
 
-use std::collections::{BTreeMap, HashMap};
 use crate::common::io::InputFile as File;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -1196,7 +1196,9 @@ pub(crate) fn find_oif_file(base_file: &Path) -> Option<PathBuf> {
 
                 if !tmp_file.exists() {
                     // check in parent directory
-                    let parent = parent.strip_suffix(std::path::MAIN_SEPARATOR).unwrap_or(&parent);
+                    let parent = parent
+                        .strip_suffix(std::path::MAIN_SEPARATOR)
+                        .unwrap_or(&parent);
                     let dir = &parent[parent.rfind(std::path::MAIN_SEPARATOR)?..];
                     let dir = &dir[..dir.rfind('.')?];
                     // new Location(tmp, dir): File(parent, "/name") resolves
@@ -2553,7 +2555,10 @@ mod tests {
         let no_underscore = companion.join("plane.tif");
         std::fs::write(&no_underscore, []).unwrap();
 
-        assert_eq!(find_oif_file(&tif), Some(std::path::absolute(&root).unwrap()));
+        assert_eq!(
+            find_oif_file(&tif),
+            Some(std::path::absolute(&root).unwrap())
+        );
         let reader = Fv1000Reader::new();
         assert!(reader.is_this_type_by_name(&tif));
         assert!(!reader.is_this_type_by_name(&no_underscore));
@@ -2698,8 +2703,8 @@ mod tests {
         // store: DeltaT (AbsPositionValue of axis 4, ms -> s) overrides the
         // default pixelSizeT * p, and PositionX/Y/Z are reference-frame Lengths.
         // Values from Bio-Formats 9.0.0 on cry11_colocalization.oib.
-        let oib = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/oib/cry11_colocalization.oib");
+        let oib =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/oib/cry11_colocalization.oib");
         if !oib.exists() {
             eprintln!("SKIP {} (not downloaded)", oib.display());
             return;
@@ -2723,8 +2728,8 @@ mod tests {
         // OIB TIFF streams are parsed in memory (`set_id_from_bytes`, Java's
         // TiffParser over the POI stream). Concurrent readers must not share
         // any per-plane state; this guarded against the former temp files.
-        let oib = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("testdata/oib/cry11_colocalization.oib");
+        let oib =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/oib/cry11_colocalization.oib");
         if !oib.exists() {
             eprintln!("SKIP {} (not downloaded)", oib.display());
             return;
@@ -3047,7 +3052,10 @@ mod tests {
         // inside one tile must not re-initialise the helper. Prove it by
         // removing the tile file; the already-open helper still serves it.
         let tile1_name = tile1.to_string_lossy().to_string();
-        assert_eq!(reader.helper_current_id.as_deref(), Some(tile1_name.as_str()));
+        assert_eq!(
+            reader.helper_current_id.as_deref(),
+            Some(tile1_name.as_str())
+        );
         let tile1_bytes = std::fs::read(&tile1).unwrap();
         std::fs::remove_file(&tile1).unwrap();
         let crop = reader.open_bytes_region(0, 5, 1, 2, 2);

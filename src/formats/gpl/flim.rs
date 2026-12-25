@@ -16,8 +16,8 @@
 //! The setup block contains keys of the form:  sp_img_x, sp_img_y, sp_ADC_RE
 //! (ADC resolution = number of time channels).
 
-use std::collections::{BTreeMap, HashMap};
 use crate::common::io::InputFile as File;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -1771,7 +1771,10 @@ impl FormatReader for SdtReader {
                 MetadataValue::Int(info.time_bins as i64),
             );
             meta_map.insert("channels".into(), MetadataValue::Int(info.channels as i64));
-            meta_map.insert("time bins".into(), MetadataValue::Int(info.time_bins as i64));
+            meta_map.insert(
+                "time bins".into(),
+                MetadataValue::Int(info.time_bins as i64),
+            );
             meta_map.insert("time base".into(), MetadataValue::Float(time_base));
             meta_map.insert("incr".into(), MetadataValue::Int(info.incr as i64));
             meta_map.insert(
@@ -2419,7 +2422,9 @@ mod sdt_tests {
         // compressed block does not hold reads as zeros (FocalCheck.sdt: the
         // ZIP entry carries channel 0 only). It must not fail.
         let (w, h, times) = (4usize, 2usize, 3usize);
-        let channel0: Vec<u8> = (0..w * h * times * 2).map(|i| (i % 251) as u8 + 1).collect();
+        let channel0: Vec<u8> = (0..w * h * times * 2)
+            .map(|i| (i % 251) as u8 + 1)
+            .collect();
         let path = temp_sdt_path("zip_short_entry.sdt");
         fs::write(&path, zip_deflate_local_file(&channel0)).unwrap();
         let block = SdtBlock {
@@ -2427,12 +2432,12 @@ mod sdt_tests {
             next_block_offset: 0,
         };
         let mut f = File::open(&path).unwrap();
-        let c0 = read_sdt_zip_region_window(&mut f, &block, h, 0, 0, w, h, times, 1, 1, 0, w)
-            .unwrap();
+        let c0 =
+            read_sdt_zip_region_window(&mut f, &block, h, 0, 0, w, h, times, 1, 1, 0, w).unwrap();
         assert_eq!(&c0[..2], &channel0[2..4]);
         let mut f = File::open(&path).unwrap();
-        let c1 = read_sdt_zip_region_window(&mut f, &block, h, 0, 0, w, h, times, 1, 1, 1, w)
-            .unwrap();
+        let c1 =
+            read_sdt_zip_region_window(&mut f, &block, h, 0, 0, w, h, times, 1, 1, 1, w).unwrap();
         assert_eq!(c1, vec![0u8; w * h * 2]);
         fs::remove_file(&path).ok();
     }
@@ -3234,9 +3239,8 @@ mod sdt_tests {
 
     #[test]
     fn sdt_real_file_modulo_t_matches_java_oracle() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "userdata/openmicroscopy-images/SDT/gh-4198/FocalCheck_A1_20x_8xzoom_800nm.sdt",
-        );
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("userdata/openmicroscopy-images/SDT/gh-4198/FocalCheck_A1_20x_8xzoom_800nm.sdt");
         if !path.exists() {
             return;
         }
@@ -3466,7 +3470,10 @@ pub struct LiFlimReader {
     current_series: usize,
     /// Java `gz` / `gzPos`: the open gzip stream and its decoded position, so
     /// sequential planes do not re-inflate the stream from the start.
-    gz: Option<(usize, flate2::read::MultiGzDecoder<std::io::BufReader<File>>)>,
+    gz: Option<(
+        usize,
+        flate2::read::MultiGzDecoder<std::io::BufReader<File>>,
+    )>,
 }
 
 impl LiFlimReader {
@@ -3624,7 +3631,9 @@ impl FormatReader for LiFlimReader {
                 let (pos, gz) = self.gz.as_mut().expect("gzip stream initialised");
                 let skip = (offset - *pos) as u64;
                 let skipped = std::io::copy(&mut gz.by_ref().take(skip), &mut std::io::sink())
-                    .map_err(|e| BioFormatsError::Codec(format!("LI-FLIM gzip decode failed: {e}")))?;
+                    .map_err(|e| {
+                        BioFormatsError::Codec(format!("LI-FLIM gzip decode failed: {e}"))
+                    })?;
                 if skipped != skip {
                     self.gz = None;
                     return Err(BioFormatsError::InvalidData(format!(
@@ -3632,8 +3641,9 @@ impl FormatReader for LiFlimReader {
                     )));
                 }
                 // gz.readFully: EOFException is logged and the rest stays zero.
-                let n = read_up_to(gz, &mut stored)
-                    .map_err(|e| BioFormatsError::Codec(format!("LI-FLIM gzip decode failed: {e}")))?;
+                let n = read_up_to(gz, &mut stored).map_err(|e| {
+                    BioFormatsError::Codec(format!("LI-FLIM gzip decode failed: {e}"))
+                })?;
                 *pos = offset + n;
             }
             other => {
@@ -3749,7 +3759,9 @@ fn read_liflim_header(file: &mut File) -> Result<(String, u64)> {
     loop {
         let n = file.read(&mut block).map_err(BioFormatsError::Io)?;
         if n == 0 {
-            return Err(BioFormatsError::Format("LI-FLIM header missing {END}".into()));
+            return Err(BioFormatsError::Format(
+                "LI-FLIM header missing {END}".into(),
+            ));
         }
         let search_from = bytes.len().saturating_sub(MARKER.len() - 1);
         bytes.extend_from_slice(&block[..n]);

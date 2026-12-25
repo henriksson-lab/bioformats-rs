@@ -956,7 +956,12 @@ impl FormatReader for PrairieReader {
                 image.planes = (0..meta.image_count)
                     .map(|i| {
                         let (z, c, t) = zct_xyczt(i, size_z, size_c, size_t);
-                        OmePlane { the_z: z, the_c: c, the_t: t, ..Default::default() }
+                        OmePlane {
+                            the_z: z,
+                            the_c: c,
+                            the_t: t,
+                            ..Default::default()
+                        }
                     })
                     .collect();
             }
@@ -968,7 +973,8 @@ impl FormatReader for PrairieReader {
                 };
                 for z in 0..size_z {
                     // frameIndex(tSequence, z, t, s)
-                    let index = (if frames_are_time { t } else { z }) as i32 + t_sequence.index_min();
+                    let index =
+                        (if frames_are_time { t } else { z }) as i32 + t_sequence.index_min();
                     let Some(z_frame) = t_sequence.frame(index) else {
                         continue;
                     };

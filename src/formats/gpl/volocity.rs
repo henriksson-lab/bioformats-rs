@@ -1155,9 +1155,10 @@ fn volocity_get_stream_head(
             file.take(max as u64).read_to_end(&mut head).ok()?;
             Some((head, len))
         }
-        _ => row.inline_data.as_ref().map(|bytes| {
-            (bytes[..bytes.len().min(max)].to_vec(), bytes.len())
-        }),
+        _ => row
+            .inline_data
+            .as_ref()
+            .map(|bytes| (bytes[..bytes.len().min(max)].to_vec(), bytes.len())),
     }
 }
 
@@ -1258,7 +1259,9 @@ fn volocity_stack_candidates(
                     let stream_len = child_stream.as_ref().map_or(0, |(_, len)| *len);
                     let (aisf_id, pixels_dat) = if stream_len > 22 {
                         (
-                            volocity_channel_aisf_id(child_stream.as_ref().map(|(h, _)| h.as_slice())),
+                            volocity_channel_aisf_id(
+                                child_stream.as_ref().map(|(h, _)| h.as_slice()),
+                            ),
                             None,
                         )
                     } else {
@@ -1674,7 +1677,8 @@ impl VolocityPixels {
             VolocityPixels::File(path) => {
                 use std::io::{Read, Seek, SeekFrom};
                 let mut f = InputFile::open(path)?;
-                f.seek(SeekFrom::Start(offset)).map_err(BioFormatsError::Io)?;
+                f.seek(SeekFrom::Start(offset))
+                    .map_err(BioFormatsError::Io)?;
                 let mut out = Vec::with_capacity(len);
                 f.take(len as u64)
                     .read_to_end(&mut out)
@@ -1942,9 +1946,7 @@ fn volocity_split_channels(stacks: &mut Vec<VolocityStack>) {
                 continue;
             }
             let length = match pix {
-                VolocityPixels::File(path) => {
-                    crate::common::io::input_len(path).ok().unwrap_or(0)
-                }
+                VolocityPixels::File(path) => crate::common::io::input_len(path).ok().unwrap_or(0),
                 VolocityPixels::Embedded(bytes) => bytes.len() as u64,
             };
             if length > base_length {
@@ -3448,7 +3450,10 @@ mod tests {
         volocity_init_core_metadata(&mut stack).unwrap();
         assert_eq!((stack.size_x, stack.size_y, stack.size_z), (4, 3, 2));
         assert_eq!(stack.block_size, 256);
-        assert_eq!(volocity_open_plane(&stack, 1).unwrap(), (13..=24).collect::<Vec<u8>>());
+        assert_eq!(
+            volocity_open_plane(&stack, 1).unwrap(),
+            (13..=24).collect::<Vec<u8>>()
+        );
 
         // Clipping (LZO) plane of 64x64 bytes stored as one-literal LZO1X
         // blocks (18, byte, 0x11 0 0) each followed by 4 skipped bytes: the

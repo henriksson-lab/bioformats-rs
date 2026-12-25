@@ -1,7 +1,7 @@
 //! Norpix StreamPix SEQ, Image-Pro Sequence (SEQ), and IPLab format readers.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -631,7 +631,9 @@ impl FormatReader for NorpixReader {
             mode: CompressedTileMode::OriginalBytes,
             bytes: CompressedBytes::from_open_input_range(
                 self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?,
-                self.path.as_deref().ok_or(BioFormatsError::NotInitialized)?,
+                self.path
+                    .as_deref()
+                    .ok_or(BioFormatsError::NotInitialized)?,
                 offset,
                 length as u64,
             )?,
@@ -893,12 +895,13 @@ fn read_iplab_tags(
         }};
     }
     let mut list_counts: HashMap<&'static str, usize> = HashMap::new();
-    let mut add_list = |meta: &mut HashMap<String, MetadataValue>, key: &'static str, v: MetadataValue| {
-        // FormatReader.addGlobalMetaList: "key #n" numbering.
-        let n = list_counts.entry(key).or_insert(0);
-        *n += 1;
-        meta.insert(format!("{key} #{n}"), v);
-    };
+    let mut add_list =
+        |meta: &mut HashMap<String, MetadataValue>, key: &'static str, v: MetadataValue| {
+            // FormatReader.addGlobalMetaList: "key #n" numbering.
+            let n = list_counts.entry(key).or_insert(0);
+            *n += 1;
+            meta.insert(format!("{key} #{n}"), v);
+        };
 
     let mut tag_bytes = read_n!(4);
     while &tag_bytes != b"fini" && pos < length - 4 {
@@ -956,7 +959,11 @@ fn read_iplab_tags(
                     .and_then(|k| types.get(k))
                     .copied()
                     .unwrap_or("user");
-                add_list(&mut out.meta, "NormalizationSource", MetadataValue::String(source_type.into()));
+                add_list(
+                    &mut out.meta,
+                    "NormalizationSource",
+                    MetadataValue::String(source_type.into()),
+                );
                 let min = read_double!();
                 let max = read_double!();
                 let gamma = read_double!();
@@ -964,9 +971,21 @@ fn read_iplab_tags(
                 let white = read_double!();
                 add_list(&mut out.meta, "NormalizationMin", MetadataValue::Float(min));
                 add_list(&mut out.meta, "NormalizationMax", MetadataValue::Float(max));
-                add_list(&mut out.meta, "NormalizationGamma", MetadataValue::Float(gamma));
-                add_list(&mut out.meta, "NormalizationBlack", MetadataValue::Float(black));
-                add_list(&mut out.meta, "NormalizationWhite", MetadataValue::Float(white));
+                add_list(
+                    &mut out.meta,
+                    "NormalizationGamma",
+                    MetadataValue::Float(gamma),
+                );
+                add_list(
+                    &mut out.meta,
+                    "NormalizationBlack",
+                    MetadataValue::Float(black),
+                );
+                add_list(
+                    &mut out.meta,
+                    "NormalizationWhite",
+                    MetadataValue::Float(white),
+                );
             }
         } else if &tag_bytes == b"head" {
             for _ in 0..(size / 22).max(0) {
@@ -1001,8 +1020,16 @@ fn read_iplab_tags(
                 let x_res_style = read_int!();
                 let mut units_per_pixel = read_float!();
                 let x_unit_name = read_int!();
-                add_list(&mut out.meta, "ResolutionStyle", MetadataValue::Int(x_res_style.into()));
-                add_list(&mut out.meta, "UnitsPerPixel", MetadataValue::Float(units_per_pixel.into()));
+                add_list(
+                    &mut out.meta,
+                    "ResolutionStyle",
+                    MetadataValue::Int(x_res_style.into()),
+                );
+                add_list(
+                    &mut out.meta,
+                    "UnitsPerPixel",
+                    MetadataValue::Float(units_per_pixel.into()),
+                );
                 match x_unit_name {
                     2 => units_per_pixel *= 1000.0,
                     3 => units_per_pixel *= 10000.0,
@@ -1014,7 +1041,11 @@ fn read_iplab_tags(
                 if i == 0 {
                     out.pixel_size = Some(f64::from(units_per_pixel));
                 }
-                add_list(&mut out.meta, "UnitName", MetadataValue::Int(x_unit_name.into()));
+                add_list(
+                    &mut out.meta,
+                    "UnitName",
+                    MetadataValue::Int(x_unit_name.into()),
+                );
             }
         } else if &tag_bytes == b"note" {
             let descriptor = read_n!(64);
@@ -1037,7 +1068,11 @@ fn read_iplab_tags(
                     3 => timepoint *= 60.0 * 60.0,
                     _ => {}
                 }
-                add_list(&mut out.meta, "Timestamp", MetadataValue::Float(timepoint.into()));
+                add_list(
+                    &mut out.meta,
+                    "Timestamp",
+                    MetadataValue::Float(timepoint.into()),
+                );
                 out.timepoints.push(f64::from(timepoint));
                 if i == 1 {
                     out.time_increment = Some(f64::from(timepoint));
@@ -1293,8 +1328,14 @@ impl FormatReader for IplabReader {
             MetadataValue::Int(data_type as i64),
         );
         let post_pixel_tags = tag_offset.unwrap_or(data_offset + pixel_bytes);
-        let tags = read_iplab_tags(path, post_pixel_tags, is_little_endian, n_channels, n_frames)
-            .unwrap_or_default();
+        let tags = read_iplab_tags(
+            path,
+            post_pixel_tags,
+            is_little_endian,
+            n_channels,
+            n_frames,
+        )
+        .unwrap_or_default();
         meta_map.extend(tags.meta);
         self.pixel_size = tags.pixel_size;
         self.time_increment = tags.time_increment;
@@ -2172,8 +2213,14 @@ mod seq_tests {
         let tile = r.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
         let start = r.frame_offsets[0] as usize;
         let end = start + r.frame_lengths[0];
-        assert_eq!(tile.bytes, CompressedBytes::Owned(data[start..end].to_vec()));
-        assert_eq!(r.file.as_mut().unwrap().stream_position().unwrap(), end as u64);
+        assert_eq!(
+            tile.bytes,
+            CompressedBytes::Owned(data[start..end].to_vec())
+        );
+        assert_eq!(
+            r.file.as_mut().unwrap().stream_position().unwrap(),
+            end as u64
+        );
         r.close().unwrap();
         std::fs::remove_file(wrapped).unwrap();
         std::fs::remove_file(path).unwrap();
@@ -2373,13 +2420,12 @@ mod iplab_tests {
 
     #[test]
     fn iplab_unit_timestamp_note_and_roi_tags_reach_ome_like_java() {
-        let path = std::env::temp_dir().join(format!(
-            "bioformats_iplab_tags_{}.ipl",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("bioformats_iplab_tags_{}.ipl", std::process::id()));
         let mut d = vec![0u8; 44];
         d[..4].copy_from_slice(b"iiii");
-        let w = |d: &mut Vec<u8>, off: usize, v: i32| d[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        let w =
+            |d: &mut Vec<u8>, off: usize, v: i32| d[off..off + 4].copy_from_slice(&v.to_le_bytes());
         w(&mut d, 4, 4);
         w(&mut d, 8, 0x100e);
         w(&mut d, 16, 28 + 4); // dataSize = 4 pixel bytes

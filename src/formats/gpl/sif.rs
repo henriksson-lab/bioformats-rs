@@ -4,8 +4,8 @@
 //! The header is ASCII text; the pixel data follows after a specific marker.
 //! Header format contains image dimensions on lines beginning with "32 ".
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -283,7 +283,11 @@ fn has_layout_ahead(reader: &mut impl BufRead, mut solis: bool) -> Result<bool> 
 
 /// Parse the SIF text header using Java Bio-Formats' Pixel number layout when
 /// present, with the legacy "32 " acquisition-line parser retained as fallback.
-fn parse_sif_header(f: &mut File, collect_times: bool, lines: &mut Vec<String>) -> Result<SifHeader> {
+fn parse_sif_header(
+    f: &mut File,
+    collect_times: bool,
+    lines: &mut Vec<String>,
+) -> Result<SifHeader> {
     let file_len = f.len()?;
     let mut reader = BufReader::new(f);
 

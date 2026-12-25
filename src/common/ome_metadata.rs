@@ -666,7 +666,10 @@ impl OmeMetadata {
             // ome-xml writes every set quantity with its unit symbol
             // (`Plate.asXMLElement`: WellOriginX + WellOriginXUnit).
             if let Some(v) = plate.well_origin_x {
-                let unit = plate.well_origin_x_unit.as_deref().unwrap_or("reference frame");
+                let unit = plate
+                    .well_origin_x_unit
+                    .as_deref()
+                    .unwrap_or("reference frame");
                 let _ = write!(
                     xml,
                     r#" WellOriginX="{v}" WellOriginXUnit="{}""#,
@@ -674,7 +677,10 @@ impl OmeMetadata {
                 );
             }
             if let Some(v) = plate.well_origin_y {
-                let unit = plate.well_origin_y_unit.as_deref().unwrap_or("reference frame");
+                let unit = plate
+                    .well_origin_y_unit
+                    .as_deref()
+                    .unwrap_or("reference frame");
                 let _ = write!(
                     xml,
                     r#" WellOriginY="{v}" WellOriginYUnit="{}""#,
@@ -704,7 +710,10 @@ impl OmeMetadata {
                         sample.index
                     );
                     if let Some(v) = sample.position_x {
-                        let unit = sample.position_x_unit.as_deref().unwrap_or("reference frame");
+                        let unit = sample
+                            .position_x_unit
+                            .as_deref()
+                            .unwrap_or("reference frame");
                         let _ = write!(
                             xml,
                             r#" PositionX="{v}" PositionXUnit="{}""#,
@@ -712,7 +721,10 @@ impl OmeMetadata {
                         );
                     }
                     if let Some(v) = sample.position_y {
-                        let unit = sample.position_y_unit.as_deref().unwrap_or("reference frame");
+                        let unit = sample
+                            .position_y_unit
+                            .as_deref()
+                            .unwrap_or("reference frame");
                         let _ = write!(
                             xml,
                             r#" PositionY="{v}" PositionYUnit="{}""#,
@@ -751,7 +763,11 @@ impl OmeMetadata {
                     write_description_xml(&mut xml, v);
                 }
                 for well_sample_ref in &acquisition.well_sample_refs {
-                    let _ = write!(xml, r#"<WellSampleRef ID="{}"/>"#, xml_escape(well_sample_ref));
+                    let _ = write!(
+                        xml,
+                        r#"<WellSampleRef ID="{}"/>"#,
+                        xml_escape(well_sample_ref)
+                    );
                 }
                 xml.push_str("</PlateAcquisition>");
             }
@@ -1149,7 +1165,10 @@ impl OmeMetadata {
                     let _ = write!(xml, r#" Color="{c}""#);
                 }
                 if let Some(v) = ch.emission_wavelength {
-                    let _ = write!(xml, r#" EmissionWavelength="{v}" EmissionWavelengthUnit="nm""#);
+                    let _ = write!(
+                        xml,
+                        r#" EmissionWavelength="{v}" EmissionWavelengthUnit="nm""#
+                    );
                 }
                 if let Some(v) = ch.excitation_wavelength {
                     let _ = write!(
@@ -1282,7 +1301,10 @@ impl OmeMetadata {
                     let _ = write!(xml, r#" ExposureTime="{v}" ExposureTimeUnit="s""#);
                 }
                 if let Some(v) = plane.position_x {
-                    let unit = plane.position_x_unit.as_deref().unwrap_or("reference frame");
+                    let unit = plane
+                        .position_x_unit
+                        .as_deref()
+                        .unwrap_or("reference frame");
                     let _ = write!(
                         xml,
                         r#" PositionX="{v}" PositionXUnit="{}""#,
@@ -1290,7 +1312,10 @@ impl OmeMetadata {
                     );
                 }
                 if let Some(v) = plane.position_y {
-                    let unit = plane.position_y_unit.as_deref().unwrap_or("reference frame");
+                    let unit = plane
+                        .position_y_unit
+                        .as_deref()
+                        .unwrap_or("reference frame");
                     let _ = write!(
                         xml,
                         r#" PositionY="{v}" PositionYUnit="{}""#,
@@ -1298,7 +1323,10 @@ impl OmeMetadata {
                     );
                 }
                 if let Some(v) = plane.position_z {
-                    let unit = plane.position_z_unit.as_deref().unwrap_or("reference frame");
+                    let unit = plane
+                        .position_z_unit
+                        .as_deref()
+                        .unwrap_or("reference frame");
                     let _ = write!(
                         xml,
                         r#" PositionZ="{v}" PositionZUnit="{}""#,
@@ -2454,12 +2482,10 @@ impl OmeMetadata {
                                 name: xml_attr(tag, "Name"),
                                 description: xml_text_content(acq, "Description"),
                                 // PlateAcquisition.update: Timestamp.valueOf
-                                start_time: xml_attr(tag, "StartTime").and_then(|v| {
-                                    crate::common::date_tools::java_timestamp(&v)
-                                }),
-                                end_time: xml_attr(tag, "EndTime").and_then(|v| {
-                                    crate::common::date_tools::java_timestamp(&v)
-                                }),
+                                start_time: xml_attr(tag, "StartTime")
+                                    .and_then(|v| crate::common::date_tools::java_timestamp(&v)),
+                                end_time: xml_attr(tag, "EndTime")
+                                    .and_then(|v| crate::common::date_tools::java_timestamp(&v)),
                                 maximum_field_count: xml_attr(tag, "MaximumFieldCount")
                                     .and_then(|v| v.parse().ok()),
                                 well_sample_refs: all_tag_positions(acq, "WellSampleRef")
@@ -2620,7 +2646,8 @@ fn parse_channels(pixels_xml: &str) -> Vec<OmeChannel> {
             // its documented unit, as `Length.value(UNITS.X)` would give.
             let length = |t: &str, attr: &str, default_unit: &str, target: &str| {
                 let value = xml_attr(t, attr)?.parse::<f64>().ok()?;
-                let unit = xml_attr(t, &format!("{attr}Unit")).unwrap_or_else(|| default_unit.into());
+                let unit =
+                    xml_attr(t, &format!("{attr}Unit")).unwrap_or_else(|| default_unit.into());
                 Some(length_value(value, &unit, target))
             };
             let read_out_rate = xml_attr(detector, "ReadOutRate").and_then(|v| v.parse().ok());
@@ -3076,17 +3103,19 @@ fn parse_instruments(xml: &str) -> Vec<OmeInstrument> {
                         serial_number: xml_attr(t, "SerialNumber"),
                         lot_number: xml_attr(t, "LotNumber"),
                         // LightSource.update: PowerUnit, else "mW" (model: mW).
-                        power: xml_attr(t, "Power").and_then(|s| s.parse::<f64>().ok()).map(
-                            |value| match xml_attr(t, "PowerUnit").as_deref().unwrap_or("mW") {
-                                "W" => value * 1e3,
-                                "kW" => value * 1e6,
-                                "MW" => value * 1e9,
-                                "µW" | "uW" => value * 1e-3,
-                                "nW" => value * 1e-6,
-                                "pW" => value * 1e-9,
-                                _ => value,
-                            },
-                        ),
+                        power: xml_attr(t, "Power")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .map(|value| {
+                                match xml_attr(t, "PowerUnit").as_deref().unwrap_or("mW") {
+                                    "W" => value * 1e3,
+                                    "kW" => value * 1e6,
+                                    "MW" => value * 1e9,
+                                    "µW" | "uW" => value * 1e-3,
+                                    "nW" => value * 1e-6,
+                                    "pW" => value * 1e-9,
+                                    _ => value,
+                                }
+                            }),
                         // Laser.update: WavelengthUnit, else "nm" (model: nm).
                         wavelength: xml_attr(t, "Wavelength")
                             .and_then(|s| s.parse::<f64>().ok())
@@ -3125,7 +3154,8 @@ fn parse_instruments(xml: &str) -> Vec<OmeInstrument> {
                         cut_in: xml_attr(range, "CutIn")
                             .and_then(|s| s.parse::<f64>().ok())
                             .map(|v| {
-                                let unit = xml_attr(range, "CutInUnit").unwrap_or_else(|| "nm".into());
+                                let unit =
+                                    xml_attr(range, "CutInUnit").unwrap_or_else(|| "nm".into());
                                 length_value(v, &unit, "nm")
                             }),
                         cut_out: xml_attr(range, "CutOut")
@@ -5298,12 +5328,17 @@ mod tests {
         let java = r#"<OME><Image ID="Image:0" Name="test_8x8_gray8.tif"><Pixels BigEndian="false" DimensionOrder="XYCZT" ID="Pixels:0" Interleaved="false" SignificantBits="8" SizeC="1" SizeT="1" SizeX="8" SizeY="8" SizeZ="1" Type="uint8"><Channel ID="Channel:0:0" SamplesPerPixel="1"><LightPath/></Channel><MetadataOnly/></Pixels></Image></OME>"#;
         let parsed = OmeMetadata::from_ome_xml(java);
         assert!(!parsed.images[0].pixels.as_ref().unwrap().is_interleaved);
-        assert!(parsed.images[0].light_paths[0].emission_filter_ids.is_empty());
+        assert!(parsed.images[0].light_paths[0]
+            .emission_filter_ids
+            .is_empty());
         let xml = parsed.to_ome_xml(&ImageMetadata::default());
-        assert!(xml.contains(r#"BigEndian="false" Interleaved="false""#), "{xml}");
-        assert!(xml.contains(
-            r#"<Channel ID="Channel:0:0" SamplesPerPixel="1"><LightPath/></Channel>"#
-        ));
+        assert!(
+            xml.contains(r#"BigEndian="false" Interleaved="false""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"<Channel ID="Channel:0:0" SamplesPerPixel="1"><LightPath/></Channel>"#)
+        );
 
         let meta = ImageMetadata {
             size_x: 2,
@@ -5347,13 +5382,19 @@ mod tests {
         assert_eq!(parsed.images.len(), 2);
         assert_eq!(parsed.images[1].pixels.as_ref().unwrap().size_x, 4);
         assert_eq!(parsed.plates[0].name.as_deref(), Some("plate & one"));
-        assert_eq!(parsed.plates[0].external_identifier.as_deref(), Some("ext-1"));
+        assert_eq!(
+            parsed.plates[0].external_identifier.as_deref(),
+            Some("ext-1")
+        );
         assert_eq!(parsed.plates[0].description.as_deref(), Some("plate desc"));
         let acquisition = &parsed.plates[0].plate_acquisitions[0];
         assert_eq!(acquisition.id.as_deref(), Some("PlateAcquisition:0:0"));
         assert_eq!(acquisition.name.as_deref(), Some("run"));
         assert_eq!(acquisition.description.as_deref(), Some("acq desc"));
-        assert_eq!(acquisition.start_time.as_deref(), Some("2017-08-08T01:51:39.113"));
+        assert_eq!(
+            acquisition.start_time.as_deref(),
+            Some("2017-08-08T01:51:39.113")
+        );
         assert_eq!(acquisition.end_time.as_deref(), Some("2017-08-08T02:00:00"));
         assert_eq!(acquisition.maximum_field_count, Some(4));
         assert_eq!(acquisition.well_sample_refs, ["WellSample:custom"]);
@@ -5414,11 +5455,17 @@ mod tests {
         let plate = &parsed.plates[0];
         assert_eq!(plate.row_naming_convention.as_deref(), Some("letter"));
         assert_eq!(plate.column_naming_convention.as_deref(), Some("number"));
-        assert_eq!(parsed.images[0].experimenter_ref.as_deref(), Some("Experimenter:0"));
+        assert_eq!(
+            parsed.images[0].experimenter_ref.as_deref(),
+            Some("Experimenter:0")
+        );
         assert_eq!(parsed.images[1].experimenter_ref, None);
         assert!(parsed.images[0].pixels.as_ref().unwrap().is_interleaved);
         assert!(!parsed.images[1].pixels.as_ref().unwrap().is_interleaved);
-        assert_eq!(parsed.images[0].channels[0].light_source_settings_wavelength, Some(488.0));
+        assert_eq!(
+            parsed.images[0].channels[0].light_source_settings_wavelength,
+            Some(488.0)
+        );
         assert_eq!(plate.well_origin_x, Some(0.5));
         assert_eq!(plate.well_origin_x_unit.as_deref(), Some("mm"));
         assert_eq!(plate.well_origin_y_unit.as_deref(), Some("reference frame"));
@@ -5426,7 +5473,10 @@ mod tests {
         let channel = &parsed.images[0].channels[0];
         assert_eq!(channel.emission_wavelength, Some(500.0));
         assert_eq!(channel.detector_settings_read_out_rate, Some(10.0));
-        assert_eq!(channel.detector_settings_read_out_rate_unit.as_deref(), Some("Hz"));
+        assert_eq!(
+            channel.detector_settings_read_out_rate_unit.as_deref(),
+            Some("Hz")
+        );
         assert_eq!(xml.matches("<MetadataOnly/>").count(), 2);
         assert!(xml.find("<StructuredAnnotations>").unwrap() < xml.find("<ROI ID=").unwrap());
         assert!(xml.find("</Pixels>").unwrap() < xml.find("<ROIRef").unwrap());
@@ -5512,13 +5562,22 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
     fn from_ome_xml_timestamps_are_utc_like_java_timestamp() {
         let xml = r#"<OME><Plate ID="Plate:0"><PlateAcquisition ID="PlateAcquisition:0:0" StartTime="2017-08-08T01:51:39.113+02:00" EndTime="2017-08-08 02:00:00"/></Plate><Image ID="Image:0"><AcquisitionDate>2020-03-11T09:07:52+01:00</AcquisitionDate><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"/></Image><Image ID="Image:1"><AcquisitionDate>garbage</AcquisitionDate><Pixels ID="Pixels:1" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"/></Image></OME>"#;
         let ome = OmeMetadata::from_ome_xml(xml);
-        assert_eq!(ome.images[0].acquisition_date.as_deref(), Some("2020-03-11T08:07:52"));
+        assert_eq!(
+            ome.images[0].acquisition_date.as_deref(),
+            Some("2020-03-11T08:07:52")
+        );
         assert_eq!(ome.images[1].acquisition_date, None);
         let acquisition = &ome.plates[0].plate_acquisitions[0];
-        assert_eq!(acquisition.start_time.as_deref(), Some("2017-08-07T23:51:39.113"));
+        assert_eq!(
+            acquisition.start_time.as_deref(),
+            Some("2017-08-07T23:51:39.113")
+        );
         assert_eq!(acquisition.end_time, None);
         let out = ome.to_ome_xml(&ImageMetadata::default());
-        assert!(out.contains("<AcquisitionDate>2020-03-11T08:07:52</AcquisitionDate>"), "{out}");
+        assert!(
+            out.contains("<AcquisitionDate>2020-03-11T08:07:52</AcquisitionDate>"),
+            "{out}"
+        );
     }
 
     /// `ModuloAnnotation.makeModuloElement` (dumped by `XMLTools.dumpXML`,
@@ -5586,17 +5645,29 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         // separately (bf9 harness: type=other desc=spectra; angle desc="").
         let parsed = OmeMetadata::from_ome_xml(&xml);
         let c = parsed.images[0].modulo_c.as_ref().unwrap();
-        assert_eq!((c.modulo_type.as_str(), c.start, c.step, c.end), ("other", 0.0, 1.0, 2.0));
+        assert_eq!(
+            (c.modulo_type.as_str(), c.start, c.step, c.end),
+            ("other", 0.0, 1.0, 2.0)
+        );
         assert_eq!(c.type_description.as_deref(), Some("spectra"));
         assert_eq!(c.unit, "nm");
         let z = parsed.images[0].modulo_z.as_ref().unwrap();
-        assert_eq!((z.modulo_type.as_str(), z.type_description.as_deref()), ("angle", Some("")));
+        assert_eq!(
+            (z.modulo_type.as_str(), z.type_description.as_deref()),
+            ("angle", Some(""))
+        );
         let t = parsed.images[1].modulo_t.as_ref().unwrap();
         assert_eq!(t.type_description.as_deref(), Some("TCSPC"));
-        assert_eq!(parsed.images[0].modulo_t.as_ref().unwrap().labels, ["a&b", "c"]);
+        assert_eq!(
+            parsed.images[0].modulo_t.as_ref().unwrap().labels,
+            ["a&b", "c"]
+        );
         assert!(parsed.images[1].modulo_z.is_none());
         let rewritten = parsed.to_ome_xml(&ImageMetadata::default());
-        assert!(rewritten.contains(r#"Type="other" TypeDescription="spectra" Unit="nm""#), "{rewritten}");
+        assert!(
+            rewritten.contains(r#"Type="other" TypeDescription="spectra" Unit="nm""#),
+            "{rewritten}"
+        );
     }
 
     #[test]
@@ -6297,11 +6368,17 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         assert_eq!(ch.detector_settings_voltage, Some(0.5));
         // ReadOutRateUnit absent: the XSD default "MHz".
         assert_eq!(ch.detector_settings_read_out_rate, Some(20.0));
-        assert_eq!(ch.detector_settings_read_out_rate_unit.as_deref(), Some("MHz"));
+        assert_eq!(
+            ch.detector_settings_read_out_rate_unit.as_deref(),
+            Some("MHz")
+        );
         let xml = ome.to_ome_xml(&ImageMetadata::default());
         assert!(xml.contains(r#"Power="500" PowerUnit="mW""#), "{xml}");
         assert!(xml.contains(r#"WorkingDistanceUnit="µm""#), "{xml}");
-        assert!(xml.contains(r#"ReadOutRate="20" ReadOutRateUnit="MHz""#), "{xml}");
+        assert!(
+            xml.contains(r#"ReadOutRate="20" ReadOutRateUnit="MHz""#),
+            "{xml}"
+        );
         assert!(xml.contains(r#"Voltage="0.5" VoltageUnit="V""#), "{xml}");
     }
 
@@ -6312,11 +6389,17 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
         let input = r#"<OME><Plate ID="Plate:0"><Description/></Plate><Image ID="Image:0"><Description>  two  spaces </Description><Pixels ID="Pixels:0" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><Channel ID="Channel:0:0" SamplesPerPixel="1" Name="DAPI 2 (387) "/><MetadataOnly/></Pixels></Image><Image ID="Image:1"><Description/><Pixels ID="Pixels:1" DimensionOrder="XYZCT" Type="uint8" SizeX="1" SizeY="1" SizeZ="1" SizeC="1" SizeT="1"><MetadataOnly/></Pixels></Image></OME>"#;
         let ome = OmeMetadata::from_ome_xml(input);
         assert_eq!(ome.images[0].description.as_deref(), Some("  two  spaces "));
-        assert_eq!(ome.images[0].channels[0].name.as_deref(), Some("DAPI 2 (387) "));
+        assert_eq!(
+            ome.images[0].channels[0].name.as_deref(),
+            Some("DAPI 2 (387) ")
+        );
         assert_eq!(ome.images[1].description.as_deref(), Some(""));
         assert_eq!(ome.plates[0].description.as_deref(), Some(""));
         let xml = ome.to_ome_xml(&ImageMetadata::default());
-        assert!(xml.contains("<Description>  two  spaces </Description>"), "{xml}");
+        assert!(
+            xml.contains("<Description>  two  spaces </Description>"),
+            "{xml}"
+        );
         assert!(xml.contains(r#"Name="DAPI 2 (387) ""#), "{xml}");
         assert_eq!(xml.matches("<Description/>").count(), 2, "{xml}");
     }
@@ -6338,14 +6421,19 @@ public class ValidateOme { public static void main(String[] args) throws Excepti
             meta.series_metadata
                 .insert(key.into(), MetadataValue::String("vendor".into()));
         }
-        assert_eq!(OmeMetadata::from_image_metadata(&meta).images[0].description, None);
+        assert_eq!(
+            OmeMetadata::from_image_metadata(&meta).images[0].description,
+            None
+        );
         // SimplePCITiffReader: setImageDescription(MAGIC_STRING).
         meta.series_metadata.insert(
             "simplepci.image_description".into(),
             MetadataValue::String("Created by Hamamatsu Inc. ".into()),
         );
         assert_eq!(
-            OmeMetadata::from_image_metadata(&meta).images[0].description.as_deref(),
+            OmeMetadata::from_image_metadata(&meta).images[0]
+                .description
+                .as_deref(),
             Some("Created by Hamamatsu Inc. ")
         );
         // TiffReader: the exact "description" key wins, verbatim and even

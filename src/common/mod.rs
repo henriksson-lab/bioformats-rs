@@ -1,6 +1,6 @@
 pub mod codec;
-pub mod date_tools;
 pub mod compressed;
+pub mod date_tools;
 pub mod endian;
 pub mod error;
 pub mod io;

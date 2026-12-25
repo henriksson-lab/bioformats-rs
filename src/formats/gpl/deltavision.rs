@@ -906,9 +906,11 @@ impl DeltavisionReader {
                 if line.len() > 8 {
                     date_line = line[8..].trim();
                 }
-                if let Some(date) =
-                    date_tools::format_date_formats(date_line, &DeltavisionReader::DATE_FORMATS, None)
-                {
+                if let Some(date) = date_tools::format_date_formats(
+                    date_line,
+                    &DeltavisionReader::DATE_FORMATS,
+                    None,
+                ) {
                     log.acquisition_date = Some(date);
                 }
             } else if let Some(rest) = line.strip_prefix("#KEY") {
@@ -1091,9 +1093,7 @@ impl FormatReader for DeltavisionReader {
             let secondary_t = r_i32(&hdr, 852, le);
             let panels = r_i32(&hdr, 880, le);
             let plane_area = (num_x as u64).saturating_mul(num_y as u64).max(1);
-            let max_reasonable_panels = (f.len()?
-                / plane_area)
-                .min(u32::MAX as u64) as u32;
+            let max_reasonable_panels = (f.len()? / plane_area).min(u32::MAX as u64) as u32;
             if panels > 0 && (panels as u32) <= max_reasonable_panels {
                 num_panels = panels as u32;
                 if secondary_t > 0 && (raw_num_times == 0 || raw_num_times == u16::MAX as u32) {

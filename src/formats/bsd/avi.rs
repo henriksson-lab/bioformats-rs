@@ -1752,7 +1752,10 @@ mod tests {
             let expected = if no == 0 { b"abcd" } else { b"efgh" };
             assert_eq!(tile.bytes, CompressedBytes::Owned(expected.to_vec()));
             let end = reader.frame_offsets[no as usize].0 + 4;
-            assert_eq!(reader.file.as_mut().unwrap().stream_position().unwrap(), end);
+            assert_eq!(
+                reader.file.as_mut().unwrap().stream_position().unwrap(),
+                end
+            );
         }
     }
 

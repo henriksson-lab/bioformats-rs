@@ -505,12 +505,21 @@ fn external_nd2_zenodo_vpa002_opens_and_reads_first_plane() {
     assert_eq!(meta.size_y, 1608, "wrong height for {}", path.display());
     // Java 9.0 reports 4 channels whose planes are the first third of the
     // 12-component interleaved buffer; Rust exposes all 12 components.
-    assert_eq!(meta.size_c, 12, "wrong channel count for {}", path.display());
+    assert_eq!(
+        meta.size_c,
+        12,
+        "wrong channel count for {}",
+        path.display()
+    );
     assert_eq!(meta.size_z, 1, "wrong Z count for {}", path.display());
     assert_eq!(meta.size_t, 1, "wrong T count for {}", path.display());
     // Java 9.0.0: Indexed = false. The only uiColor is white; the camera's
     // plain "Color: 255" LV entry is not a channel colour.
-    assert!(!meta.is_indexed, "wrong indexed flag for {}", path.display());
+    assert!(
+        !meta.is_indexed,
+        "wrong indexed flag for {}",
+        path.display()
+    );
     assert_eq!(
         meta.bits_per_pixel,
         8,
@@ -1706,8 +1715,10 @@ struct NikonReaderOracle {
 }
 
 fn java_nikon_reader_oracle(path: &Path, jar: &Path) -> std::io::Result<NikonReaderOracle> {
-    let dir =
-        std::env::temp_dir().join(format!("bioformats-rs-nikon-reader-oracle-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "bioformats-rs-nikon-reader-oracle-{}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir)?;
     let source = dir.join("NikonReaderOracle.java");
     fs::write(&source, NIKON_READER_ORACLE_JAVA)?;
@@ -1835,7 +1846,10 @@ fn external_amira_header_with_latin1_bytes_opens_like_java() {
     let mut reader = ImageReader::open(&path).unwrap();
     let meta = reader.metadata().clone();
     assert_eq!((meta.size_x, meta.size_y, meta.size_z), (1291, 1591, 116));
-    assert!(!reader.open_bytes_region(115, 0, 0, 16, 16).unwrap().is_empty());
+    assert!(!reader
+        .open_bytes_region(115, 0, 0, 16, 16)
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -1865,7 +1879,14 @@ fn external_dicom_wsi_series_follow_java_compare_order_and_have_ome_images() {
     // OVERVIEW and LABEL, whichever file was opened.
     assert_eq!(
         sizes,
-        [(9959, 13840), (2489, 3460), (1244, 1730), (552, 768), (1600, 609), (807, 837)]
+        [
+            (9959, 13840),
+            (2489, 3460),
+            (1244, 1730),
+            (552, 768),
+            (1600, 609),
+            (807, 837)
+        ]
     );
     let ome = reader.ome_metadata().unwrap();
     let names: Vec<_> = ome.images.iter().map(|i| i.name.as_deref()).collect();
@@ -1935,14 +1956,19 @@ fn external_wsi_sub_resolutions_are_thumbnail_series_like_java() {
         let mut reader = ImageReader::open(&path).unwrap();
         for (s, &thumbnail) in expected.iter().enumerate() {
             reader.set_series(s).unwrap();
-            assert_eq!(reader.metadata().thumbnail, thumbnail, "{relative} series {s}");
+            assert_eq!(
+                reader.metadata().thumbnail,
+                thumbnail,
+                "{relative} series {s}"
+            );
         }
     }
 }
 
 #[test]
 fn external_imaris_flattens_resolutions_like_java() {
-    let Some(path) = ome_images_file("Imaris-IMS/bitplane/performance/performanceTestImage.ims") else {
+    let Some(path) = ome_images_file("Imaris-IMS/bitplane/performance/performanceTestImage.ims")
+    else {
         return;
     };
     let mut reader = ImageReader::open(&path).unwrap();
@@ -1971,7 +1997,10 @@ fn external_plain_tiff_multi_series_ome_matches_java() {
     let names: Vec<_> = ome.images.iter().map(|i| i.name.as_deref()).collect();
     assert_eq!(names, [Some("dscf0013.tif #1"), Some("dscf0013.tif #2")]);
     let first = &ome.images[0];
-    assert_eq!(first.acquisition_date.as_deref(), Some("2004-11-10T00:00:31"));
+    assert_eq!(
+        first.acquisition_date.as_deref(),
+        Some("2004-11-10T00:00:31")
+    );
     assert_eq!(first.physical_size_x, Some(352.77777777777777));
     let second = &ome.images[1];
     let pixels = second.pixels.as_ref().unwrap();
@@ -1988,7 +2017,10 @@ fn external_plain_tiff_4bit_and_1bit_pages_are_one_series_like_java() {
     };
     let mut reader = ImageReader::open(&path).unwrap();
     assert_eq!(reader.series_count(), 1);
-    assert_eq!((reader.metadata().size_t, reader.metadata().image_count), (2, 2));
+    assert_eq!(
+        (reader.metadata().size_t, reader.metadata().image_count),
+        (2, 2)
+    );
     let ome = reader.ome_metadata().unwrap();
     assert_eq!(ome.images.len(), 1);
     assert_eq!(ome.images[0].name.as_deref(), Some("text.tif"));

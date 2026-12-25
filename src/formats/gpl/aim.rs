@@ -461,10 +461,7 @@ mod tests {
 
         let mut reader = AimReader::new();
         reader.set_id(&path).expect("open AIM v1.1");
-        assert_eq!(
-            (reader.metadata().size_x, reader.metadata().size_y),
-            (2, 1)
-        );
+        assert_eq!((reader.metadata().size_x, reader.metadata().size_y), (2, 1));
         assert_eq!(reader.open_bytes(0).unwrap(), vec![5, 0, 6, 0]);
         let ome = reader.ome_metadata().unwrap();
         let img = &ome.images[0];
@@ -472,7 +469,10 @@ mod tests {
         assert_eq!(img.physical_size_y, Some(10.0));
         // "x" is unparsable: the slot stays open for the next token (4000).
         assert_eq!(img.physical_size_z, Some(20.0));
-        assert_eq!(img.acquisition_date.as_deref(), Some("2004-03-12T10:11:12.130"));
+        assert_eq!(
+            img.acquisition_date.as_deref(),
+            Some("2004-03-12T10:11:12.130")
+        );
         let _ = std::fs::remove_file(path);
     }
 }

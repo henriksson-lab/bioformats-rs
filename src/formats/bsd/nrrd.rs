@@ -376,7 +376,8 @@ fn data_start_offset(path: &Path, base: u64, hdr: &NrrdHeader) -> Result<u64> {
         let bytes = (samples / files)
             .checked_mul(hdr.pixel_type.bytes_per_sample())
             .ok_or_else(bad_skip)?;
-        return InputFile::open(path)?.len()?
+        return InputFile::open(path)?
+            .len()?
             .checked_sub(bytes as u64)
             .filter(|&start| start >= base)
             .ok_or_else(bad_skip);

@@ -1034,7 +1034,9 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
     #[cfg(not(feature = "gpl"))]
     let _ = header;
     let logical = crate::common::io::logical_path(path).ok();
-    let ext = logical.as_deref().unwrap_or(path)
+    let ext = logical
+        .as_deref()
+        .unwrap_or(path)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
@@ -2178,7 +2180,9 @@ mod tests {
         let path = temp_path("canon_dng_as_tif.tif");
         write_minimal_dng_cfa_tiff(&path);
 
-        assert!(super::tiff_first_ifd_matches_dng(super::tiff_first_ifd(&path).as_ref()));
+        assert!(super::tiff_first_ifd_matches_dng(
+            super::tiff_first_ifd(&path).as_ref()
+        ));
         let mut direct = crate::formats::extended::DNGReader::new();
         direct.set_id(&path).expect("direct DNG reader failed");
         assert!(matches!(

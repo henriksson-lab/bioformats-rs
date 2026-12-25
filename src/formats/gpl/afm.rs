@@ -334,11 +334,8 @@ fn parse_topometrix(path: &Path) -> Result<TopoMetrixHeader> {
     let physical_size_y = get_physical_size(y_size / height as f64);
 
     // Acquisition date parsed via DateTools.formatDate (Java L185-189).
-    let acquisition_date = date_tools::format_date_formats(
-        &date,
-        &["MM/dd/yy HH:mm:ss", "MM/dd/yyyy HH:mm:ss"],
-        None,
-    );
+    let acquisition_date =
+        date_tools::format_date_formats(&date, &["MM/dd/yy HH:mm:ss", "MM/dd/yyyy HH:mm:ss"], None);
     let description = if comment.is_empty() {
         None
     } else {

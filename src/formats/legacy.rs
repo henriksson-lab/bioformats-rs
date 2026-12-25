@@ -338,8 +338,7 @@ impl FormatReader for KodakReader {
 
         if let Some(MetadataValue::String(value)) = meta.series_metadata.get("Capture Time/Date") {
             // Java KodakReader.DATE_FORMAT.
-            img.acquisition_date =
-                date_tools::format_date(value, "HH:mm:ss 'on' MM/dd/yyyy", None);
+            img.acquisition_date = date_tools::format_date(value, "HH:mm:ss 'on' MM/dd/yyyy", None);
         }
         if let Some(MetadataValue::String(value)) = meta.series_metadata.get("Exposure Time") {
             if let Some(exposure_time) = kodak_first_number(value) {
@@ -2323,7 +2322,10 @@ mod tests {
         let image = &ome.images[0];
         assert_eq!(image.name.as_deref(), Some("my gel"));
         // Corrected "EEE MMM dd ..." (Java's "ddd" pattern gives null).
-        assert_eq!(image.acquisition_date.as_deref(), Some("2007-07-25T14:00:00"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2007-07-25T14:00:00")
+        );
         assert_eq!(image.physical_size_x, Some(10.5));
         assert_eq!(image.physical_size_y, Some(12.25));
         assert_eq!(image.instrument_ref, Some(0));

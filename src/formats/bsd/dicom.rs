@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 
 use crate::common::compressed::{
     mode_allowed, CompressedBytes, CompressedExtractionConstraint, CompressedExtractionSupport,
-    CompressedLevelInfo, CompressedTile, CompressedTileMode,
-    Jpeg2000Container, JpegColorSpace, JpegSubsampling, LossyCodec,
+    CompressedLevelInfo, CompressedTile, CompressedTileMode, Jpeg2000Container, JpegColorSpace,
+    JpegSubsampling, LossyCodec,
 };
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable, MetadataValue};
@@ -3939,9 +3939,8 @@ impl FormatReader for DicomReader {
                 // (VOLUME before THUMBNAIL, OVERVIEW, LABEL), larger images
                 // first, then zOffset. Each image layout then becomes a series
                 // (Java: a series or a flattened resolution) in that order.
-                groups.sort_by(|a, b| {
-                    dicom_file_info_compare((a.0, &a.1, &a.2), (b.0, &b.1, &b.2))
-                });
+                groups
+                    .sort_by(|a, b| dicom_file_info_compare((a.0, &a.1, &a.2), (b.0, &b.1, &b.2)));
                 for (.., files) in &mut groups {
                     files.sort_by(|a, b| a.0.total_cmp(&b.0));
                 }
@@ -6089,15 +6088,28 @@ mod tests {
         // "yyyy.MM.dd HH:mm:ss", ".") rejects standard DA/TM (Java null); the
         // corrected fallback parses "yyyyMMdd HHmmss" without the fraction.
         let stamp = |d: &str, t: &str| {
-            crate::common::date_tools::format_date(&format!("{d} {t}"), "yyyy.MM.dd HH:mm:ss", Some("."))
-                .or_else(|| {
-                    let t = t.split('.').next().unwrap_or(t);
-                    crate::common::date_tools::format_date(&format!("{d} {t}"), "yyyyMMdd HHmmss", None)
-                })
+            crate::common::date_tools::format_date(
+                &format!("{d} {t}"),
+                "yyyy.MM.dd HH:mm:ss",
+                Some("."),
+            )
+            .or_else(|| {
+                let t = t.split('.').next().unwrap_or(t);
+                crate::common::date_tools::format_date(&format!("{d} {t}"), "yyyyMMdd HHmmss", None)
+            })
         };
-        assert_eq!(stamp("20240115", "131415").as_deref(), Some("2024-01-15T13:14:15"));
-        assert_eq!(stamp("20240115", "131415.500000").as_deref(), Some("2024-01-15T13:14:15"));
-        assert_eq!(stamp("2024.01.15", "13:14:15.5").as_deref(), Some("2024-01-15T13:14:15.005"));
+        assert_eq!(
+            stamp("20240115", "131415").as_deref(),
+            Some("2024-01-15T13:14:15")
+        );
+        assert_eq!(
+            stamp("20240115", "131415.500000").as_deref(),
+            Some("2024-01-15T13:14:15")
+        );
+        assert_eq!(
+            stamp("2024.01.15", "13:14:15.5").as_deref(),
+            Some("2024-01-15T13:14:15.005")
+        );
     }
 
     #[test]

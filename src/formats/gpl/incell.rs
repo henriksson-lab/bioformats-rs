@@ -1691,7 +1691,11 @@ impl FormatReader for InCellReader {
             // InCellReader.java:603-606, 615-616:
             // Character.isDigit(rowName.charAt(0)) ? "Number" : "Letter"
             row_naming_convention: Some(
-                if h.row_name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if h.row_name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                {
                     "number"
                 } else {
                     "letter"
@@ -1699,7 +1703,11 @@ impl FormatReader for InCellReader {
                 .to_string(),
             ),
             column_naming_convention: Some(
-                if h.col_name.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                if h.col_name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                {
                     "number"
                 } else {
                     "letter"
@@ -2276,14 +2284,23 @@ mod tests {
         );
         // InCellReader.java:809-810 and the posX/posY reference-frame lengths.
         let plate = &ome.plates[0];
-        assert_eq!((plate.well_origin_x, plate.well_origin_y), (Some(0.5), Some(0.5)));
+        assert_eq!(
+            (plate.well_origin_x, plate.well_origin_y),
+            (Some(0.5), Some(0.5))
+        );
         assert_eq!(plate.well_origin_x_unit.as_deref(), Some("µm"));
         let sample = &plate.wells[0].well_samples[0];
         assert_eq!(sample.position_x, Some(1.0));
         assert_eq!(sample.position_x_unit.as_deref(), Some("reference frame"));
         let xml = ome.to_ome_xml(r.metadata());
-        assert!(xml.contains(r#"WellOriginX="0.5" WellOriginXUnit="µm""#), "{xml}");
-        assert!(xml.contains(r#"PositionX="1" PositionXUnit="reference frame""#), "{xml}");
+        assert!(
+            xml.contains(r#"WellOriginX="0.5" WellOriginXUnit="µm""#),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(r#"PositionX="1" PositionXUnit="reference frame""#),
+            "{xml}"
+        );
         let img0 = &ome.images[0];
         assert_eq!(img0.imaging_environment_temperature, Some(37.0));
         let p = |i: usize| &img0.planes[i];

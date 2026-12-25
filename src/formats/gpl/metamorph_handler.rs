@@ -337,7 +337,10 @@ mod tests {
         assert_eq!(handler.pixel_size_x, 0.65);
         assert_eq!(handler.position_x, Some(70360.2));
         assert_eq!(handler.wavelengths, vec![425]);
-        assert_eq!(handler.timestamps, vec!["20240816 12:49:43.921".to_string()]);
+        assert_eq!(
+            handler.timestamps,
+            vec!["20240816 12:49:43.921".to_string()]
+        );
         let metadata = handler.metadata.as_ref().unwrap();
         assert!(matches!(
             metadata.get("User Description"),

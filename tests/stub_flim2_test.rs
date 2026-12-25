@@ -264,7 +264,11 @@ fn write_imaris3_tiff(path: &Path) {
         tile_offs.push(buf.len() as u32);
         for y in 0..TILE {
             for x in 0..TILE {
-                let v: u16 = if x < W && y < H { 1000 * (ch + 1) + (y * W + x) as u16 } else { 0xffff };
+                let v: u16 = if x < W && y < H {
+                    1000 * (ch + 1) + (y * W + x) as u16
+                } else {
+                    0xffff
+                };
                 buf.extend_from_slice(&v.to_le_bytes());
             }
         }
@@ -329,7 +333,10 @@ fn imaris_tiff_tiled_channels_with_thumbnail_ifd_form_one_series() {
     reader.set_id(&path).unwrap();
     assert_eq!(reader.series_count(), 1);
     let m = reader.metadata().clone();
-    assert_eq!((m.size_x, m.size_y, m.size_z, m.size_c, m.size_t), (3, 3, 1, 2, 1));
+    assert_eq!(
+        (m.size_x, m.size_y, m.size_z, m.size_c, m.size_t),
+        (3, 3, 1, 2, 1)
+    );
     assert_eq!(m.pixel_type, PixelType::Uint16);
     assert!(!m.is_rgb);
     for ch in 0..2u16 {
@@ -358,7 +365,10 @@ fn imaris3_convallaria_grid_matches_java_core_metadata() {
     reader.set_id(path).unwrap();
     assert_eq!(reader.series_count(), 1);
     let m = reader.metadata().clone();
-    assert_eq!((m.size_x, m.size_y, m.size_z, m.size_c, m.size_t), (1949, 1949, 1, 3, 1));
+    assert_eq!(
+        (m.size_x, m.size_y, m.size_z, m.size_c, m.size_t),
+        (1949, 1949, 1, 3, 1)
+    );
     assert_eq!(m.pixel_type, PixelType::Uint16);
     let ome = reader.ome_metadata().unwrap();
     let px = ome.images[0].physical_size_x.unwrap();
@@ -383,7 +393,10 @@ fn oir_z_stack_timelapse_matches_java_plane_timing() {
     reader.set_id(path).unwrap();
     let ome = reader.ome_metadata().unwrap();
     let image = &ome.images[0];
-    assert_eq!(image.acquisition_date.as_deref(), Some("2024-12-02T01:52:10.944"));
+    assert_eq!(
+        image.acquisition_date.as_deref(),
+        Some("2024-12-02T01:52:10.944")
+    );
     assert_eq!(image.planes.len(), 80);
     for plane in &image.planes {
         let delta_t = plane.delta_t.expect("DeltaT");
@@ -414,9 +427,8 @@ fn oir_z_stack_timelapse_matches_java_plane_timing() {
 #[cfg(feature = "gpl")]
 #[test]
 fn oir_laser_wavelength_channel_laser_and_lut_color_match_java() {
-    let path = Path::new(
-        "/big/henriksson/ome_images/Olympus-OIR/etienne/amy slice z stack_0001.oir",
-    );
+    let path =
+        Path::new("/big/henriksson/ome_images/Olympus-OIR/etienne/amy slice z stack_0001.oir");
     if !path.exists() {
         eprintln!("skipping: {} not present", path.display());
         return;
@@ -468,7 +480,10 @@ fn oir_lambda_axis_modulo_and_laser_wavelengths_match_java() {
         .all(|channel| channel.light_source_settings_id.is_none()));
     let modulo = image.modulo_c.as_ref().expect("ModuloAlongC");
     assert_eq!(modulo.modulo_type, "spectra");
-    assert_eq!((modulo.start, modulo.step, modulo.end), (420.0, 50.0, 620.0));
+    assert_eq!(
+        (modulo.start, modulo.step, modulo.end),
+        (420.0, 50.0, 620.0)
+    );
 }
 
 /// Oracle (Bio-Formats 9.0.0): CellSensReader.initFile sets
@@ -480,8 +495,14 @@ fn oir_lambda_axis_modulo_and_laser_wavelengths_match_java() {
 fn cellsens_embedded_tiff_series_are_thumbnails_like_java() {
     use bioformats::formats::flim2::CellSensReader;
     for (path, count) in [
-        ("/big/henriksson/ome_images/CellSens/evident/Image_V4.1_BF.vsi", 28usize),
-        ("/big/henriksson/ome_images/CellSens/zenodo-17590655/metadataTest_01.vsi", 2),
+        (
+            "/big/henriksson/ome_images/CellSens/evident/Image_V4.1_BF.vsi",
+            28usize,
+        ),
+        (
+            "/big/henriksson/ome_images/CellSens/zenodo-17590655/metadataTest_01.vsi",
+            2,
+        ),
     ] {
         let path = Path::new(path);
         if !path.exists() {
@@ -540,11 +561,18 @@ fn ndpis_channel_names_and_samples_per_pixel_match_java() {
     reader.set_id(path).unwrap();
     let ome = reader.ome_metadata().unwrap();
     assert_eq!(ome.images.len(), 6);
-    let names: Vec<Option<&str>> =
-        ome.images[0].channels.iter().map(|c| c.name.as_deref()).collect();
+    let names: Vec<Option<&str>> = ome.images[0]
+        .channels
+        .iter()
+        .map(|c| c.name.as_deref())
+        .collect();
     assert_eq!(
         names,
-        vec![Some("DAPI 2 (387)"), Some("FITC 2 (485)"), Some("TRITC 2 (560)")]
+        vec![
+            Some("DAPI 2 (387)"),
+            Some("FITC 2 (485)"),
+            Some("TRITC 2 (560)")
+        ]
     );
     let channel_counts: Vec<usize> = ome.images.iter().map(|i| i.channels.len()).collect();
     assert_eq!(channel_counts, vec![3, 3, 3, 3, 3, 1]);

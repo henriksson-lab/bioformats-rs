@@ -11,8 +11,8 @@
 //!
 //! Compression: uncompressed, zlib, or JPEG2000.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -4486,9 +4486,15 @@ impl Nd2Reader {
         let mut data = probe;
         let remaining = total - data.len();
         if remaining > 0
-            && file.by_ref().take(remaining as u64).read_to_end(&mut data)? != remaining
+            && file
+                .by_ref()
+                .take(remaining as u64)
+                .read_to_end(&mut data)?
+                != remaining
         {
-            return Err(BioFormatsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            return Err(BioFormatsError::Io(
+                std::io::ErrorKind::UnexpectedEof.into(),
+            ));
         }
         let decoded = if let Some(at) = compressed {
             let payload = &data[at..];
@@ -7536,12 +7542,20 @@ mod tests {
         // read_chunk_map finally orders chunks by data offset.
         assert_eq!(
             names,
-            ["ImageDataSeq|0!", "ImageDataSeq|1!", "ImageDataSeq|2!", "ImageDataSeq|3!"]
+            [
+                "ImageDataSeq|0!",
+                "ImageDataSeq|1!",
+                "ImageDataSeq|2!",
+                "ImageDataSeq|3!"
+            ]
         );
         for (chunk, (_, position, _)) in chunks.iter().zip(blocks.iter()) {
             assert_eq!(chunk.block_offset, *position);
             assert_eq!(chunk.data_offset, position + 16 + chunk.name.len() as u64);
-            assert_eq!(chunk.data_length, 4 + chunk.name.as_bytes()[13] as u64 - b'0' as u64);
+            assert_eq!(
+                chunk.data_length,
+                4 + chunk.name.as_bytes()[13] as u64 - b'0' as u64
+            );
         }
         std::fs::remove_file(path).ok();
     }
@@ -7590,7 +7604,9 @@ mod tests {
         gz.write_all(b"headjp2data").unwrap();
         std::fs::write(&path, gz.finish().unwrap()).unwrap();
         let mut reader = Nd2Reader::new();
-        reader.file = Some(std::sync::Mutex::new(BufReader::new(File::open(&path).unwrap())));
+        reader.file = Some(std::sync::Mutex::new(BufReader::new(
+            File::open(&path).unwrap(),
+        )));
         reader.path = Some(path);
         reader.meta.push(ImageMetadata {
             size_x: 1,
@@ -8181,15 +8197,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("split.nd2.gz");
         let pixels = vec![37; 128 * 128];
-        let mut zlib =
-            flate2::write::ZlibEncoder::new(vec![0; 7], flate2::Compression::none());
+        let mut zlib = flate2::write::ZlibEncoder::new(vec![0; 7], flate2::Compression::none());
         zlib.write_all(&pixels).unwrap();
         let frame = zlib.finish().unwrap();
         assert!(frame.len() > 8192);
         let mut wrapped = Vec::new();
         for part in [&frame[..32], &frame[32..]] {
-            let mut gz =
-                flate2::write::GzEncoder::new(&mut wrapped, flate2::Compression::fast());
+            let mut gz = flate2::write::GzEncoder::new(&mut wrapped, flate2::Compression::fast());
             gz.write_all(part).unwrap();
             gz.finish().unwrap();
         }
@@ -8560,13 +8574,19 @@ mod tests {
         assert_eq!(ch0.detector_settings_gain, Some(-1.0));
         assert_eq!(ch0.detector_settings_voltage, Some(0.0));
         assert_eq!(ch0.detector_settings_read_out_rate, Some(10.0));
-        assert_eq!(ch0.detector_settings_read_out_rate_unit.as_deref(), Some("Hz"));
+        assert_eq!(
+            ch0.detector_settings_read_out_rate_unit.as_deref(),
+            Some("Hz")
+        );
         let ch1 = &image.channels[1];
         assert_eq!(ch1.acquisition_mode, None);
         assert_eq!(ch1.detector_settings_voltage, None);
         assert_eq!(ch1.detector_settings_read_out_rate, None);
         let xml = ome.to_ome_xml(&reader.meta[0]);
-        assert!(xml.contains(r#"ReadOutRate="10" ReadOutRateUnit="Hz""#), "{xml}");
+        assert!(
+            xml.contains(r#"ReadOutRate="10" ReadOutRateUnit="Hz""#),
+            "{xml}"
+        );
         let instrument = &ome.instruments[0];
         assert_eq!(
             instrument.detectors[0].model.as_deref(),
@@ -8664,5 +8684,4 @@ mod tests {
         reader.meta[0].is_indexed = false;
         assert!(reader.lookup_table(0).unwrap().is_none());
     }
-
 }

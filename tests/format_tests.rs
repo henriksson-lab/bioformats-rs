@@ -1,6 +1,6 @@
 use bioformats::{
-    BioFormatsError, DimensionOrder, FormatReader, ImageMetadata, ImageReader,
-    ImageWriter, MetadataValue, OmeAnnotation, PixelType,
+    BioFormatsError, DimensionOrder, FormatReader, ImageMetadata, ImageReader, ImageWriter,
+    MetadataValue, OmeAnnotation, PixelType,
 };
 #[cfg(feature = "gpl")]
 use bioformats::{FormatWriter, OmeShape};
@@ -1373,7 +1373,9 @@ fn ipw_preserves_imageinfo_metadata_lines_like_java() {
     ));
     // Corrected "hh:mm:ss aa" honours PM (Java's HH pattern gives 01:02:03).
     assert_eq!(
-        reader.ome_metadata().unwrap().images[0].acquisition_date.as_deref(),
+        reader.ome_metadata().unwrap().images[0]
+            .acquisition_date
+            .as_deref(),
         Some("2026-06-19T13:02:03")
     );
 
@@ -1403,7 +1405,11 @@ fn aim_rejects_missing_magic_zero_dimensions_and_short_payload() {
     let mut reader = bioformats::formats::gpl::aim::AimReader::new();
     reader.set_id(&random).unwrap();
     assert_eq!(
-        (reader.metadata().size_x, reader.metadata().size_y, reader.metadata().size_z),
+        (
+            reader.metadata().size_x,
+            reader.metadata().size_y,
+            reader.metadata().size_z
+        ),
         (1, 1, 1)
     );
     let _ = std::fs::remove_file(&random);
@@ -1498,7 +1504,10 @@ fn aim_processing_log_populates_java_derived_metadata() {
     // not as original-metadata keys.
     let ome = reader.ome_metadata().unwrap();
     let image = &ome.images[0];
-    assert_eq!(image.acquisition_date.as_deref(), Some("2026-06-13T09:41:07"));
+    assert_eq!(
+        image.acquisition_date.as_deref(),
+        Some("2026-06-13T09:41:07")
+    );
     assert!((image.physical_size_x.unwrap() - 10.0).abs() < 1.0e-12);
     assert!((image.physical_size_y.unwrap() - 20.0).abs() < 1.0e-12);
     assert!((image.physical_size_z.unwrap() - 30.0).abs() < 1.0e-12);
@@ -4623,8 +4632,14 @@ fn cellomics_dib_records_safe_header_and_filename_metadata() {
     // so the faithful name is "Well A03, Field #00" (not the plate+well string).
     assert_eq!(ome.images[0].name.as_deref(), Some("Well A03, Field #00"));
     // CellomicsReader: setPlateRow/ColumnNamingConvention(LETTER / NUMBER).
-    assert_eq!(ome.plates[0].row_naming_convention.as_deref(), Some("letter"));
-    assert_eq!(ome.plates[0].column_naming_convention.as_deref(), Some("number"));
+    assert_eq!(
+        ome.plates[0].row_naming_convention.as_deref(),
+        Some("letter")
+    );
+    assert_eq!(
+        ome.plates[0].column_naming_convention.as_deref(),
+        Some("number")
+    );
     // Original metadata stays out of the OME store by default, as in Java.
     assert!(!ome.annotations.iter().any(|annotation| matches!(
         annotation,
@@ -6217,7 +6232,10 @@ fn dcimg_ome_metadata_preserves_original_header_metadata() {
         Some(MetadataValue::Int(0))
     ));
     let ome = reader.ome_metadata().expect("DCIMG OME metadata");
-    assert_eq!(ome.images[0].name.as_deref(), Some("original_metadata.dcimg"));
+    assert_eq!(
+        ome.images[0].name.as_deref(),
+        Some("original_metadata.dcimg")
+    );
     // Java leaves original metadata out of the OME store unless
     // setOriginalMetadataPopulated(true) is requested.
     assert!(!ome.annotations.iter().any(|annotation| matches!(
@@ -8113,7 +8131,10 @@ fn rhk_requires_header_dimensions_and_crops_real_pixels() {
     let ome = reader.ome_metadata().unwrap();
     assert_eq!(ome.images[0].physical_size_x, Some(1_000_000.0));
     assert_eq!(ome.images[0].physical_size_y, None);
-    assert_eq!(ome.images[0].description.as_deref(), Some("test description"));
+    assert_eq!(
+        ome.images[0].description.as_deref(),
+        Some("test description")
+    );
     assert_eq!(
         reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(),
         vec![2, 0, 3, 0, 5, 0, 6, 0]
@@ -8811,7 +8832,9 @@ fn hamamatsu_his_ome_metadata_mirrors_java_store_block() {
     assert_eq!(detectors[0].offset, Some(1.5));
     assert_eq!(detectors[1].offset, Some(3.0));
     assert_eq!(
-        ome.images[0].channels[0].detector_settings_binning.as_deref(),
+        ome.images[0].channels[0]
+            .detector_settings_binning
+            .as_deref(),
         Some("2x2")
     );
     reader.set_series(1).unwrap();
@@ -8951,7 +8974,10 @@ fn arf_12_bit_planes_use_uint16_samples_like_java_get_plane_size() {
     assert_eq!(arf.metadata().bits_per_pixel, 12);
     assert_eq!(arf.open_bytes(0).unwrap(), pixels[..8]);
     assert_eq!(arf.open_bytes(1).unwrap(), pixels[8..]);
-    assert_eq!(arf.open_bytes_region(1, 1, 1, 1, 1).unwrap(), pixels[14..16]);
+    assert_eq!(
+        arf.open_bytes_region(1, 1, 1, 1, 1).unwrap(),
+        pixels[14..16]
+    );
     let _ = std::fs::remove_file(path);
 }
 
@@ -9708,7 +9734,10 @@ fn hitachi_ome_matches_java_populate_ome_metadata() {
     let ome = reader.ome_metadata().unwrap();
     let image = &ome.images[0];
     assert_eq!(image.name.as_deref(), Some("grid"));
-    assert_eq!(image.acquisition_date.as_deref(), Some("2010-09-30T14:05:33"));
+    assert_eq!(
+        image.acquisition_date.as_deref(),
+        Some("2010-09-30T14:05:33")
+    );
     assert!((image.physical_size_x.unwrap() - 0.0125).abs() < 1e-12);
     assert!((image.physical_size_y.unwrap() - 0.0125).abs() < 1e-12);
     assert_eq!(image.planes[0].position_x, Some(1000.0));
@@ -9876,8 +9905,14 @@ fn ics1_can_be_opened_from_ids_companion() {
         enc.write_all(&[1, 2, 3, 4]).unwrap();
         std::fs::write(&ids_bz, enc.finish().unwrap()).unwrap();
     }
-    assert_eq!(ImageReader::open(&gz).unwrap().open_bytes(0).unwrap(), [5, 6, 7, 8]);
-    assert_eq!(ImageReader::open(&ids_bz).unwrap().open_bytes(0).unwrap(), [1, 2, 3, 4]);
+    assert_eq!(
+        ImageReader::open(&gz).unwrap().open_bytes(0).unwrap(),
+        [5, 6, 7, 8]
+    );
+    assert_eq!(
+        ImageReader::open(&ids_bz).unwrap().open_bytes(0).unwrap(),
+        [1, 2, 3, 4]
+    );
 }
 
 #[test]
@@ -14068,9 +14103,18 @@ fn nd2_records_modern_loop_order_evidence_from_xml() {
     ));
     // Counts live in the uiCount child of each loop element (Java's SAX
     // handler reads them through prevRuntype).
-    assert!(matches!(md.get("nd2_loop_series_count"), Some(MetadataValue::Int(1))));
-    assert!(matches!(md.get("nd2_loop_size_z"), Some(MetadataValue::Int(2))));
-    assert!(matches!(md.get("nd2_loop_size_t"), Some(MetadataValue::Int(3))));
+    assert!(matches!(
+        md.get("nd2_loop_series_count"),
+        Some(MetadataValue::Int(1))
+    ));
+    assert!(matches!(
+        md.get("nd2_loop_size_z"),
+        Some(MetadataValue::Int(2))
+    ));
+    assert!(matches!(
+        md.get("nd2_loop_size_t"),
+        Some(MetadataValue::Int(3))
+    ));
     assert_eq!(reader.open_bytes(5).unwrap(), vec![35]);
 }
 
@@ -18164,7 +18208,10 @@ fn avi_uncompressed_rgb555_is_planar_uint16_and_matches_ffmpeg() {
     let mut bottom_up = top_down.clone();
     let strf = bottom_up.windows(4).position(|c| c == b"strf").unwrap();
     let height_off = strf + 8 + 8;
-    assert_eq!(&bottom_up[height_off..height_off + 4], &(-4i32).to_le_bytes());
+    assert_eq!(
+        &bottom_up[height_off..height_off + 4],
+        &(-4i32).to_le_bytes()
+    );
     bottom_up[height_off..height_off + 4].copy_from_slice(&4i32.to_le_bytes());
     let mut pos = 0;
     while let Some(p) = bottom_up[pos..].windows(4).position(|c| c == b"00dc") {
@@ -18262,7 +18309,10 @@ fn perkinelmer_htm_paragraph_tokens_define_dimensions_and_plane_metadata() {
     let mut pe = bioformats::formats::gpl::perkinelmer::PerkinElmerReader::new();
     pe.set_id(&dir.join("exp.htm")).unwrap();
     let m = pe.metadata();
-    assert_eq!((m.size_x, m.size_y, m.size_z, m.size_c, m.size_t), (4, 3, 2, 2, 3));
+    assert_eq!(
+        (m.size_x, m.size_y, m.size_z, m.size_c, m.size_t),
+        (4, 3, 2, 2, 3)
+    );
     let ome = pe.ome_metadata().unwrap();
     let img = &ome.images[0];
     assert_eq!(img.physical_size_x, Some(0.5));
@@ -18309,7 +18359,8 @@ fn prairie_odd_bit_depth_and_ome_plane_metadata() {
     );
     std::fs::write(dir.join("run.xml"), xml).unwrap();
     let mut r = bioformats::formats::gpl::prairie::PrairieReader::new();
-    r.set_id(&dir.join("run.xml")).expect("bitDepth 13 must open");
+    r.set_id(&dir.join("run.xml"))
+        .expect("bitDepth 13 must open");
     assert_eq!(r.metadata().pixel_type, PixelType::Uint16);
     assert_eq!(r.metadata().bits_per_pixel, 13);
     assert_eq!(r.metadata().size_z, 2);

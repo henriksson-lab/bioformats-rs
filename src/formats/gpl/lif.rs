@@ -17,8 +17,8 @@
 //! sample groups; other payload variants return precise `UnsupportedFormat`
 //! errors.
 
-use std::collections::{BTreeMap, HashSet};
 use crate::common::io::InputFile as File;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -1566,7 +1566,6 @@ impl Dom {
             }
         }
     }
-
 }
 
 /// Parse the LIF XML, returning (expanded series list, ordered memory-block IDs
@@ -3963,9 +3962,7 @@ fn build_instrument(
     let objective = OmeObjective {
         lens_na: acc.lens_na,
         nominal_magnification: acc.magnification,
-        immersion: Some(
-            super::leica_lms::metadata_immersion(acc.immersion.as_deref()).to_string(),
-        ),
+        immersion: Some(super::leica_lms::metadata_immersion(acc.immersion.as_deref()).to_string()),
         correction: Some(
             super::leica_lms::metadata_correction(acc.correction.as_deref()).to_string(),
         ),
@@ -4780,7 +4777,9 @@ mod tests {
     }
 
     fn synthetic_extra_dim_lif_bytes(dims: &str, payload_len: usize) -> Vec<u8> {
-        let xml = format!(r#"<LMSDataContainerHeader><Element Name="Experiment"><Element Name="Scan"><Memory MemoryBlockID="Mem1"/><Data><Image Name="Image A"><ImageDescription><Channels><ChannelDescription BytesInc="0" LUTName="Gray"/></Channels><Dimensions>{dims}</Dimensions></ImageDescription></Image></Data></Element></Element></LMSDataContainerHeader>"#);
+        let xml = format!(
+            r#"<LMSDataContainerHeader><Element Name="Experiment"><Element Name="Scan"><Memory MemoryBlockID="Mem1"/><Data><Image Name="Image A"><ImageDescription><Channels><ChannelDescription BytesInc="0" LUTName="Gray"/></Channels><Dimensions>{dims}</Dimensions></ImageDescription></Image></Data></Element></Element></LMSDataContainerHeader>"#
+        );
         let xml = utf16le(&xml);
         let mut bytes = vec![0x70, 0, 0, 0x70, 0, 0, 0, 0, 0x2a];
         bytes.extend_from_slice(&((xml.len() / 2) as i32).to_le_bytes());
@@ -4795,9 +4794,24 @@ mod tests {
         // Java LIFReader (sizeZ starts at 0): XY + lambda(3) -> Z=1, T=3,
         // XYZCT; XY + Z(2) + lambda(3) -> Z=2, T=3; XY + T(2) + lambda(3) -> T=6.
         let cases = [
-            (r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="12"/>"#, 36usize, 1u32, 3u32),
-            (r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="3" NumberOfElements="2" BytesInc="12"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="24"/>"#, 72, 2, 3),
-            (r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="4" NumberOfElements="2" BytesInc="12"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="24"/>"#, 72, 1, 6),
+            (
+                r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="12"/>"#,
+                36usize,
+                1u32,
+                3u32,
+            ),
+            (
+                r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="3" NumberOfElements="2" BytesInc="12"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="24"/>"#,
+                72,
+                2,
+                3,
+            ),
+            (
+                r#"<DimensionDescription DimID="1" NumberOfElements="4" BytesInc="1"/><DimensionDescription DimID="2" NumberOfElements="3" BytesInc="4"/><DimensionDescription DimID="4" NumberOfElements="2" BytesInc="12"/><DimensionDescription DimID="5" NumberOfElements="3" BytesInc="24"/>"#,
+                72,
+                1,
+                6,
+            ),
         ];
         for (i, (dims, len, z, t)) in cases.into_iter().enumerate() {
             let path = temp_lif_path(&format!("extra_dim_{i}"));
@@ -5661,7 +5675,10 @@ mod tests {
         let instrument = &ome.instruments[0];
         assert_eq!(instrument.microscope_type.as_deref(), Some("Other"));
         assert_eq!(instrument.objectives[0].immersion.as_deref(), Some("Other"));
-        assert_eq!(instrument.objectives[0].correction.as_deref(), Some("Other"));
+        assert_eq!(
+            instrument.objectives[0].correction.as_deref(),
+            Some("Other")
+        );
         assert_eq!(ome.images[0].objective_ref, Some(0));
         for c in 0..2 {
             assert_eq!(

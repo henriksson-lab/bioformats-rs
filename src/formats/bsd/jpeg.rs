@@ -52,9 +52,7 @@ fn load_jpeg(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             // switches to TileJPEGReader above 8192x8192). The image crate's
             // default 512 MiB decode limit would otherwise reject large but
             // valid JPEGs.
-            let file = std::io::BufReader::new(
-                crate::common::io::InputFile::open(path)?,
-            );
+            let file = std::io::BufReader::new(crate::common::io::InputFile::open(path)?);
             let mut decoder = image::ImageReader::with_format(file, image::ImageFormat::Jpeg);
             decoder.no_limits();
             let img = decoder
@@ -179,7 +177,10 @@ impl FormatReader for JpegReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         // Crop from the decoded plane without copying the whole image first.
-        let full = self.pixels.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let full = self
+            .pixels
+            .as_ref()
+            .ok_or(BioFormatsError::NotInitialized)?;
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         validate_region("JPEG", meta.size_x, meta.size_y, x, y, w, h)?;
         // Pixels are stored channel-separated (planar). Crop each channel's

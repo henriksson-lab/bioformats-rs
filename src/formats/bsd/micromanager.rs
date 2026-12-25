@@ -16,8 +16,8 @@
 //!   - Each TIFF may hold multiple pages; the inner page index is
 //!     `plane % tiffReader.getImageCount()`.
 
-use std::collections::HashMap;
 use crate::common::io::InputFile as File;
+use std::collections::HashMap;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -1448,13 +1448,21 @@ impl FormatReader for MicromanagerReader {
                 pos.plane_byte_count(pos.meta.size_x, pos.meta.size_y)?
             ]);
         }
-        if self.tiff_reader.as_ref().is_none_or(|(current, _)| *current != file) {
+        if self
+            .tiff_reader
+            .as_ref()
+            .is_none_or(|(current, _)| *current != file)
+        {
             self.tiff_reader = None;
             let mut r = TiffReader::new();
             r.set_id(&file)?;
             self.tiff_reader = Some((file, r));
         }
-        let r = &mut self.tiff_reader.as_mut().ok_or(BioFormatsError::NotInitialized)?.1;
+        let r = &mut self
+            .tiff_reader
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?
+            .1;
         let inner_count = r.metadata().image_count.max(1);
         let inner_idx = plane_index % inner_count;
         r.open_bytes(inner_idx)
@@ -1481,13 +1489,21 @@ impl FormatReader for MicromanagerReader {
         if !file.exists() {
             return Ok(vec![0; pos.plane_byte_count(w, h)?]);
         }
-        if self.tiff_reader.as_ref().is_none_or(|(current, _)| *current != file) {
+        if self
+            .tiff_reader
+            .as_ref()
+            .is_none_or(|(current, _)| *current != file)
+        {
             self.tiff_reader = None;
             let mut r = TiffReader::new();
             r.set_id(&file)?;
             self.tiff_reader = Some((file, r));
         }
-        let r = &mut self.tiff_reader.as_mut().ok_or(BioFormatsError::NotInitialized)?.1;
+        let r = &mut self
+            .tiff_reader
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?
+            .1;
         let inner_count = r.metadata().image_count.max(1);
         let inner_idx = plane_index % inner_count;
         r.open_bytes_region(inner_idx, x, y, w, h)

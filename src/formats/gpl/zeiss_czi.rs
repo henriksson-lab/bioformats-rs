@@ -2468,8 +2468,9 @@ impl ZeissCziReader {
             let mut reader = std::io::Cursor::new(bytes.as_slice());
             czi_compressed_signature(&mut reader, offset, len, entry.compression)?
         } else {
-            let mut reader =
-                BufReader::new(InputFile::open(entry.source_path.as_deref().unwrap_or(path))?);
+            let mut reader = BufReader::new(InputFile::open(
+                entry.source_path.as_deref().unwrap_or(path),
+            )?);
             czi_compressed_signature(&mut reader, offset, len, entry.compression)?
         };
         let _ = entry.compressed_signature.set(valid);
@@ -3325,7 +3326,8 @@ impl FormatReader for ZeissCziReader {
                     // getFirstNodeValue(manufacturerNode, ...)), null (not the
                     // Microscope Name) when there is no <Manufacturer>.
                     let manufacturer = first_element_body(microscope, "Manufacturer");
-                    instrument.microscope_model = manufacturer.and_then(|v| child_value(v, "Model"));
+                    instrument.microscope_model =
+                        manufacturer.and_then(|v| child_value(v, "Model"));
                     instrument.microscope_manufacturer =
                         manufacturer.and_then(|v| child_value(v, "Manufacturer"));
                     instrument.microscope_type = child_value(microscope, "Type");
@@ -3641,7 +3643,10 @@ impl FormatReader for ZeissCziReader {
             None => document.and_then(|v| child_value(v, "UserName")),
         };
         ome.experimenters = vec![crate::common::ome_metadata::OmeExperimenter {
-            id: Some(crate::common::ome_metadata::create_lsid("Experimenter", &[0])),
+            id: Some(crate::common::ome_metadata::create_lsid(
+                "Experimenter",
+                &[0],
+            )),
             user_name,
             first_name: user_value("FirstName"),
             last_name: user_value("LastName"),
@@ -3748,9 +3753,11 @@ impl FormatReader for ZeissCziReader {
         // ZeissCZIReader.translateInformation: scene <Position> (only into
         // empty slots) or, without one, <CenterPosition> when
         // mosaics <= 1 || prestitched; micrometres.
-        if let (Some(px), Some(py), Some(pz)) =
-            (positions_x.as_mut(), positions_y.as_mut(), positions_z.as_mut())
-        {
+        if let (Some(px), Some(py), Some(pz)) = (
+            positions_x.as_mut(),
+            positions_y.as_mut(),
+            positions_z.as_mut(),
+        ) {
             let mut next_position = 0usize;
             for scene in &scenes {
                 let mut positions = 0usize;
@@ -3864,17 +3871,22 @@ impl FormatReader for ZeissCziReader {
                 // (long) (planes.get(0).timestamp * 1000);
                 // DateTools.convertDate(timestamp, DateTools.UNIX) }
                 image.acquisition_date = acquired_date.clone().or_else(|| {
-                    self.entries.first().and_then(|v| v.timestamp).map(|timestamp| {
-                        crate::common::date_tools::convert_date(
-                            (timestamp * 1000.0) as i64,
-                            crate::common::date_tools::UNIX,
-                            crate::common::date_tools::ISO8601_FORMAT,
-                        )
-                    })
+                    self.entries
+                        .first()
+                        .and_then(|v| v.timestamp)
+                        .map(|timestamp| {
+                            crate::common::date_tools::convert_date(
+                                (timestamp * 1000.0) as i64,
+                                crate::common::date_tools::UNIX,
+                                crate::common::date_tools::ISO8601_FORMAT,
+                            )
+                        })
                 });
                 // ZeissCZIReader.java:1385-1387: setImageExperimenterRef(experimenterID, i)
-                image.experimenter_ref =
-                    Some(crate::common::ome_metadata::create_lsid("Experimenter", &[0]));
+                image.experimenter_ref = Some(crate::common::ome_metadata::create_lsid(
+                    "Experimenter",
+                    &[0],
+                ));
                 if let Some(settings) = objective_settings {
                     image.objective_settings_refractive_index =
                         child_value(settings, "RefractiveIndex").and_then(|v| v.parse().ok());
@@ -4046,7 +4058,11 @@ impl FormatReader for ZeissCziReader {
                         match z_step {
                             // positionsZ.value(zStep.unit()) + zIndex * zStep
                             Some(step) => {
-                                let value = if unit == "m" { value * 1_000_000.0 } else { value };
+                                let value = if unit == "m" {
+                                    value * 1_000_000.0
+                                } else {
+                                    value
+                                };
                                 Some((value + z_index * step, "µm"))
                             }
                             None => Some((value, unit)),
@@ -6367,7 +6383,10 @@ mod tests {
         assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("Zeiss"));
         assert_eq!(ome.experimenters[0].id.as_deref(), Some("Experimenter:0"));
         assert_eq!(image.experimenter_ref.as_deref(), Some("Experimenter:0"));
-        assert_eq!(image.acquisition_date.as_deref(), Some("2013-12-10T17:25:08.901"));
+        assert_eq!(
+            image.acquisition_date.as_deref(),
+            Some("2013-12-10T17:25:08.901")
+        );
         assert_eq!(image.pixels.as_ref().unwrap().bits_per_pixel, 12);
     }
 
@@ -6400,6 +6419,9 @@ mod tests {
             czi_close(image.physical_size_y, 0.17221300702379483);
         }
         assert_eq!(ome.instruments[0].microscope_model, None);
-        assert_eq!(ome.experimenters[0].user_name.as_deref(), Some("darkmaster"));
+        assert_eq!(
+            ome.experimenters[0].user_name.as_deref(),
+            Some("darkmaster")
+        );
     }
 }

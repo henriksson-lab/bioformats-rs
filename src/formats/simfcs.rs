@@ -3,9 +3,9 @@
 //! See lfdfiles SimfcsB64, SimfcsR64 and SimfcsI64 for the square image
 //! layouts. Older raw 256 x 256 streams retain their original pixel types.
 
+use crate::common::io::InputFile as File;
 use flate2::read::ZlibDecoder;
 use std::collections::HashMap;
-use crate::common::io::InputFile as File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 

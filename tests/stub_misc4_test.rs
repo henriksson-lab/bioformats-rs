@@ -430,8 +430,14 @@ fn pci_ole_projects_java_bits_physical_size_delta_t_and_date() {
             "/First Field Date & Time",
             &(11_644_473_600f64 + 1.0e9).to_le_bytes(),
         );
-        put("/Field Data/Field 1/Details/Time_From_Start", &0f64.to_le_bytes());
-        put("/Field Data/Field 2/Details/Time_From_Start", &1.5f64.to_le_bytes());
+        put(
+            "/Field Data/Field 1/Details/Time_From_Start",
+            &0f64.to_le_bytes(),
+        );
+        put(
+            "/Field Data/Field 2/Details/Time_From_Start",
+            &1.5f64.to_le_bytes(),
+        );
         put("/Field Data/Field 1/Image1/Data", &[1u8; 16]);
         put("/Field Data/Field 2/Image1/Data", &[2u8; 16]);
         comp.flush().unwrap();

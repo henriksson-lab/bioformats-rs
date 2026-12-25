@@ -149,10 +149,16 @@ pub(crate) fn jpeg_info(data: &[u8]) -> Result<JpegInfo> {
                 let descriptors = segment
                     .get(6..6 + 3 * usize::from(segment[5]))
                     .ok_or_else(|| BioFormatsError::Codec("JPEG: truncated frame header".into()))?;
-                let components: Vec<_> = descriptors.as_chunks::<3>().0.iter()
+                let components: Vec<_> = descriptors
+                    .as_chunks::<3>()
+                    .0
+                    .iter()
                     .map(|c| (c[0], c[1]))
                     .collect();
-                frame = Some((marker, segment[0], components,
+                frame = Some((
+                    marker,
+                    segment[0],
+                    components,
                     u16::from_be_bytes([segment[3], segment[4]]),
                     u16::from_be_bytes([segment[1], segment[2]]),
                 ));
@@ -553,7 +559,10 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
                 h_max = components.iter().map(|c| c.h).max()?;
                 v_max = components.iter().map(|c| c.v).max()?;
                 // jdsample.c: JERR_FRACT_SAMPLE_NOTIMPL.
-                if components.iter().any(|c| h_max % c.h != 0 || v_max % c.v != 0) {
+                if components
+                    .iter()
+                    .any(|c| h_max % c.h != 0 || v_max % c.v != 0)
+                {
                     return None;
                 }
                 mcus_x = width.div_ceil(8 * h_max);
@@ -597,7 +606,11 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
                 let (ah, al) = ((params[2] >> 4) as u32, (params[2] & 15) as u32);
                 if progressive {
                     // jdphuff.c start_pass_phuff: JERR_BAD_PROGRESSION.
-                    let bad = if ss == 0 { se != 0 } else { se < ss || se > 63 || count != 1 };
+                    let bad = if ss == 0 {
+                        se != 0
+                    } else {
+                        se < ss || se > 63 || count != 1
+                    };
                     if bad || (ah != 0 && al != ah - 1) || al > 13 {
                         return None;
                     }
@@ -616,7 +629,8 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
                     if td > 3 || ta > 3 {
                         return None;
                     }
-                    if (needs_dc && dc_tables[td].is_none()) || (needs_ac && ac_tables[ta].is_none())
+                    if (needs_dc && dc_tables[td].is_none())
+                        || (needs_ac && ac_tables[ta].is_none())
                     {
                         return None;
                     }
@@ -806,7 +820,11 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
                                                     let mut s = (rs & 15) as i16;
                                                     if s != 0 {
                                                         // s != 1 is JWRN_HUFF_BAD_CODE only.
-                                                        s = if reader.get(1) != 0 { p1 } else { m1 };
+                                                        s = if reader.get(1) != 0 {
+                                                            p1
+                                                        } else {
+                                                            m1
+                                                        };
                                                     } else if r != 15 {
                                                         eobrun = 1 << r;
                                                         if r != 0 {
@@ -820,12 +838,15 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
                                                     loop {
                                                         let coef = &mut block[NATURAL[k]];
                                                         if *coef != 0 {
-                                                            if reader.get(1) != 0 && *coef & p1 == 0 {
-                                                                *coef = coef.wrapping_add(if *coef >= 0 {
-                                                                    p1
-                                                                } else {
-                                                                    m1
-                                                                });
+                                                            if reader.get(1) != 0 && *coef & p1 == 0
+                                                            {
+                                                                *coef = coef.wrapping_add(
+                                                                    if *coef >= 0 {
+                                                                        p1
+                                                                    } else {
+                                                                        m1
+                                                                    },
+                                                                );
                                                             }
                                                         } else {
                                                             r -= 1;
@@ -960,7 +981,12 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
                 let input = &row(y)[..dw];
                 wide[0] = input[0];
                 wide[1] = ((input[0] as u32 * 3 + input[1] as u32 + 2) >> 2) as u8;
-                for (pair, w) in wide[2..2 * dw - 2].as_chunks_mut::<2>().0.iter_mut().zip(input.windows(3)) {
+                for (pair, w) in wide[2..2 * dw - 2]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(input.windows(3))
+                {
                     let value = w[1] as u32 * 3;
                     pair[0] = ((value + w[0] as u32 + 1) >> 2) as u8;
                     pair[1] = ((value + w[2] as u32 + 2) >> 2) as u8;
@@ -985,7 +1011,12 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
                 wide[0] = ((sums[0] * 4 + 8) >> 4) as u8;
                 wide[1] = ((sums[0] * 3 + sums[1] + 7) >> 4) as u8;
                 // lastcolsum, thiscolsum, nextcolsum
-                for (pair, w) in wide[2..2 * dw - 2].as_chunks_mut::<2>().0.iter_mut().zip(sums.windows(3)) {
+                for (pair, w) in wide[2..2 * dw - 2]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(sums.windows(3))
+                {
                     pair[0] = ((w[1] * 3 + w[0] + 8) >> 4) as u8;
                     pair[1] = ((w[1] * 3 + w[2] + 7) >> 4) as u8;
                 }
@@ -1034,8 +1065,13 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
         } else if ycbcr_to_rgb {
             // jdcolor.c ycc_rgb_convert; the table entries are computed
             // in place (same integers) so that the loop vectorises.
-            for (((pixel, &y), &cb), &cr) in
-                target.as_chunks_mut::<3>().0.iter_mut().zip(rows[0]).zip(rows[1]).zip(rows[2])
+            for (((pixel, &y), &cb), &cr) in target
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(rows[0])
+                .zip(rows[1])
+                .zip(rows[2])
             {
                 let (y, cb, cr) = (y as i32, cb as i32 - 128, cr as i32 - 128);
                 // Cr_r_tab, Cb_g_tab + Cr_g_tab, Cb_b_tab
@@ -1048,8 +1084,13 @@ fn decompress_jpeg_libjpeg(data: &[u8], ycbcr_to_rgb: bool, scale: usize) -> Opt
             }
         } else {
             // null_convert
-            for (((pixel, &a), &b), &c) in
-                target.as_chunks_mut::<3>().0.iter_mut().zip(rows[0]).zip(rows[1]).zip(rows[2])
+            for (((pixel, &a), &b), &c) in target
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(rows[0])
+                .zip(rows[1])
+                .zip(rows[2])
             {
                 pixel[0] = a;
                 pixel[1] = b;
@@ -1112,12 +1153,7 @@ fn jpeg_idct(block: &[i16; 64], q: &[i32; 64], out: &mut [u8], stride: usize, si
 
 /// jidctint.c `jpeg_idct_islow` (8-bit samples: CONST_BITS 13, PASS1_BITS 2),
 /// including its zero-AC shortcuts and `range_limit[x & RANGE_MASK]` clamp.
-fn jpeg_idct_islow(
-    coef: &[i16; 64],
-    quant: &[i32; 64],
-    out: &mut [u8],
-    stride: usize,
-) {
+fn jpeg_idct_islow(coef: &[i16; 64], quant: &[i32; 64], out: &mut [u8], stride: usize) {
     const CONST_BITS: i32 = 13;
     const PASS1_BITS: i32 = 2;
     const FIX_0_298631336: i32 = 2446;
@@ -1182,8 +1218,12 @@ fn jpeg_idct_islow(
             let z1 = z2.wrapping_add(z3).wrapping_mul(FIX_0_541196100);
             let tmp2 = z1.wrapping_add(z3.wrapping_mul(-FIX_1_847759065));
             let tmp3 = z1.wrapping_add(z2.wrapping_mul(FIX_0_765366865));
-            let tmp0 = x[0][l].wrapping_add(x[4][l]).wrapping_shl(CONST_BITS as u32);
-            let tmp1 = x[0][l].wrapping_sub(x[4][l]).wrapping_shl(CONST_BITS as u32);
+            let tmp0 = x[0][l]
+                .wrapping_add(x[4][l])
+                .wrapping_shl(CONST_BITS as u32);
+            let tmp1 = x[0][l]
+                .wrapping_sub(x[4][l])
+                .wrapping_shl(CONST_BITS as u32);
             let tmp10 = tmp0.wrapping_add(tmp3);
             let tmp13 = tmp0.wrapping_sub(tmp3);
             let tmp11 = tmp1.wrapping_add(tmp2);
@@ -1224,7 +1264,9 @@ fn jpeg_idct_islow(
     // A block without AC terms takes both shortcuts: every sample is
     // range_limit[DESCALE(dcval << PASS1_BITS, PASS1_BITS+3)].
     if coef[1..].iter().all(|&c| c == 0) {
-        let dcval = (coef[0] as i32).wrapping_mul(quant[0]).wrapping_shl(PASS1_BITS as u32);
+        let dcval = (coef[0] as i32)
+            .wrapping_mul(quant[0])
+            .wrapping_shl(PASS1_BITS as u32);
         let value = range_limit(descale(dcval, PASS1_BITS + 3));
         for r in 0..8 {
             out[r * stride..r * stride + 8].fill(value);
@@ -1585,7 +1627,10 @@ fn decompress_lossless_jpeg(data: &[u8]) -> Result<Vec<u8>> {
                 let code = (self.buffer >> (64 - l)) as i32;
                 if code <= table.3[l] {
                     self.take(l as u32);
-                    return table.1.get((table.4[l] + code - table.2[l]) as usize).copied();
+                    return table
+                        .1
+                        .get((table.4[l] + code - table.2[l]) as usize)
+                        .copied();
                 }
             }
             None
@@ -1648,8 +1693,7 @@ fn decompress_lossless_jpeg(data: &[u8]) -> Result<Vec<u8>> {
                                     let value = huffval[(k + c - code) as usize];
                                     let shift = 9 - l;
                                     let first = (c as usize) << shift;
-                                    lookahead[first..first + (1 << shift)]
-                                        .fill((l as u8, value));
+                                    lookahead[first..first + (1 << shift)].fill((l as u8, value));
                                 }
                             }
                             code += n;
@@ -2048,7 +2092,9 @@ pub fn decompress_jpeg2000_region_with_endianness(
         let mut components = 0usize;
         let mut tile_part_start = None;
         loop {
-            let Some(&[0xff, marker]) = data.get(pos..pos + 2) else { break 'scan false };
+            let Some(&[0xff, marker]) = data.get(pos..pos + 2) else {
+                break 'scan false;
+            };
             match marker {
                 // SOD: skip the tile-part body (Psot = 0 runs to EOC).
                 0x93 => match tile_part_start.take() {
@@ -2118,7 +2164,8 @@ pub fn decompress_jpeg2000_region_with_endianness(
     if let Ok(info) = openjp2::Decoder::new().format(format).inspect(data) {
         let scale = 1u64 << reduce.min(63);
         let reduced = |origin: u32, size: u32| {
-            (u64::from(origin) + u64::from(size)).div_ceil(scale) - u64::from(origin).div_ceil(scale)
+            (u64::from(origin) + u64::from(size)).div_ceil(scale)
+                - u64::from(origin).div_ceil(scale)
         };
         let precision = info.components.first().map_or(8, |c| c.precision);
         let level_bytes = reduced(info.x0, info.width)
@@ -4506,7 +4553,8 @@ pub(crate) fn decompress_cinepak_frame(
             break;
         }
         // One-byte strip id (0x10 intra, 0x11 inter) and a 24-bit size.
-        let strip_size = u32::from_be_bytes([0, data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let strip_size =
+            u32::from_be_bytes([0, data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let top = rd_be_u16(data, pos + 4)? as usize;
         let _left = rd_be_u16(data, pos + 6)? as usize;
         let bottom = rd_be_u16(data, pos + 8)? as usize;
@@ -4527,12 +4575,20 @@ pub(crate) fn decompress_cinepak_frame(
         // A clear frame flag inherits the preceding strip's tables.
         // Otherwise use this strip's tables from the previous frame.
         if index == state.strips.len() {
-            state.strips.push((CinepakCodebook::new(), CinepakCodebook::new()));
+            state
+                .strips
+                .push((CinepakCodebook::new(), CinepakCodebook::new()));
         }
         if index > 0 && data[0] & 1 == 0 {
             let (before, current) = state.strips.split_at_mut(index);
-            current[0].0.entries.clone_from(&before[index - 1].0.entries);
-            current[0].1.entries.clone_from(&before[index - 1].1.entries);
+            current[0]
+                .0
+                .entries
+                .clone_from(&before[index - 1].0.entries);
+            current[0]
+                .1
+                .entries
+                .clone_from(&before[index - 1].1.entries);
         }
         let (v1, v4) = &mut state.strips[index];
         cinepak_decode_strip(
@@ -4578,7 +4634,8 @@ fn cinepak_decode_strip(
     while pos + 4 <= strip_end {
         // FFmpeg cinepak.c: a one-byte chunk id and a 24-bit size.
         let chunk_id = data[pos];
-        let chunk_size = u32::from_be_bytes([0, data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let chunk_size =
+            u32::from_be_bytes([0, data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
         let chunk_data = pos + 4;
         let chunk_end = (pos + chunk_size).min(strip_end).max(chunk_data);
         pos = chunk_end;
@@ -4587,7 +4644,11 @@ fn cinepak_decode_strip(
         // 0x04 4-byte luma-only entries.
         match chunk_id {
             0x20..=0x27 => cinepak_read_codebook(
-                if chunk_id & 0x02 != 0 { &mut *v1 } else { &mut *v4 },
+                if chunk_id & 0x02 != 0 {
+                    &mut *v1
+                } else {
+                    &mut *v4
+                },
                 data,
                 chunk_data,
                 chunk_end,
@@ -4598,15 +4659,36 @@ fn cinepak_decode_strip(
             0x30 | 0x31 => {
                 let inter = chunk_id == 0x31;
                 cinepak_decode_vectors(
-                    out, width, height, channels, prev, v1, v4, data, chunk_data, chunk_end,
-                    strip_top, strip_mb_rows, mb_per_row, inter,
+                    out,
+                    width,
+                    height,
+                    channels,
+                    prev,
+                    v1,
+                    v4,
+                    data,
+                    chunk_data,
+                    chunk_end,
+                    strip_top,
+                    strip_mb_rows,
+                    mb_per_row,
+                    inter,
                 )?;
             }
             // V1-only vectors (no selector flags).
             0x32 => {
                 cinepak_decode_v1_only(
-                    out, width, height, channels, v1, data, chunk_data, chunk_end, strip_top,
-                    strip_mb_rows, mb_per_row,
+                    out,
+                    width,
+                    height,
+                    channels,
+                    v1,
+                    data,
+                    chunk_data,
+                    chunk_end,
+                    strip_top,
+                    strip_mb_rows,
+                    mb_per_row,
                 )?;
             }
             _ => {
@@ -5123,7 +5205,9 @@ mod tests {
     #[test]
     fn jpeg_frame_larger_than_payload_can_encode_is_rejected_before_decoding() {
         // SOI, SOF0 declaring 65535 x 65535 x 1, then a few hundred bytes.
-        let mut data = vec![0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0xff, 0xff, 0xff, 0xff, 1];
+        let mut data = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 8, 0xff, 0xff, 0xff, 0xff, 1,
+        ];
         data.extend_from_slice(&[1, 0x11, 0]);
         data.extend(std::iter::repeat_n(0u8, 300));
         let err = decompress_jpeg(&data).expect_err("corrupt frame size");
@@ -5489,10 +5573,12 @@ mod tests {
         assert_eq!(&out[0..4], &[0u8; 4]);
 
         // 16-bit: previous planar R,G,B frame survives a skip exactly.
-        let prev16: Vec<u8> = (0..48u32).map(|i| {
-            let v = (i * 5 % 32) as u8;
-            (v << 3) | (v >> 2)
-        }).collect();
+        let prev16: Vec<u8> = (0..48u32)
+            .map(|i| {
+                let v = (i * 5 % 32) as u8;
+                (v << 3) | (v >> 2)
+            })
+            .collect();
         let out = decompress_msvideo(&[0x01, 0x84], 4, 4, 16, Some(&prev16)).unwrap();
         assert_eq!(out, prev16);
     }
@@ -5525,7 +5611,8 @@ mod tests {
 
     #[test]
     fn msvideo_rejects_unsupported_depth() {
-        let err = decompress_msvideo(&[0, 0], 4, 4, 24, None).expect_err("unsupported depth must fail");
+        let err =
+            decompress_msvideo(&[0, 0], 4, 4, 24, None).expect_err("unsupported depth must fail");
         assert!(matches!(err, BioFormatsError::UnsupportedFormat(_)));
     }
 
@@ -6136,9 +6223,8 @@ mod tests {
         compress_jpeg2000(&pixels, width, height, 1, 8, false, &path).expect("encode gray JP2");
         let bytes = std::fs::read(&path).expect("read JP2 back");
         let full = decompress_jpeg2000(&bytes).expect("decode full JP2");
-        let region =
-            decompress_jpeg2000_region_with_endianness(&bytes, true, 3, 2, 7, 5, 0)
-                .expect("region");
+        let region = decompress_jpeg2000_region_with_endianness(&bytes, true, 3, 2, 7, 5, 0)
+            .expect("region");
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(
@@ -6163,9 +6249,8 @@ mod tests {
         compress_jpeg2000(&pixels, width, height, 3, 8, false, &path).expect("encode RGB JP2");
         let bytes = std::fs::read(&path).expect("read JP2 back");
         let full = decompress_jpeg2000(&bytes).expect("decode full JP2");
-        let region =
-            decompress_jpeg2000_region_with_endianness(&bytes, true, 1, 1, 6, 4, 0)
-                .expect("region");
+        let region = decompress_jpeg2000_region_with_endianness(&bytes, true, 1, 1, 6, 4, 0)
+            .expect("region");
         let _ = std::fs::remove_file(&path);
 
         assert_eq!(
@@ -6210,7 +6295,8 @@ mod tests {
                             let ch = (oy + height).div_ceil(dx) - oy.div_ceil(dx);
                             let data = (0..cw * ch)
                                 .map(|i| {
-                                    let v = (i64::from(i) * 37 + i64::from(i / cw) * 11
+                                    let v = (i64::from(i) * 37
+                                        + i64::from(i / cw) * 11
                                         + c as i64 * 1000)
                                         % max;
                                     (if signed { v - max / 2 } else { v }) as i32
@@ -6221,12 +6307,17 @@ mod tests {
                                 .with_subsampling(dx, dx)
                         })
                         .collect();
-                    let image =
-                        openjp2::Image::new(width, height, openjp2::ColorSpace::Unknown, components)
-                            .unwrap()
-                            .with_origin(ox, oy);
-                    let mut encoder =
-                        openjp2::Encoder::new().resolutions(4).irreversible(irreversible);
+                    let image = openjp2::Image::new(
+                        width,
+                        height,
+                        openjp2::ColorSpace::Unknown,
+                        components,
+                    )
+                    .unwrap()
+                    .with_origin(ox, oy);
+                    let mut encoder = openjp2::Encoder::new()
+                        .resolutions(4)
+                        .irreversible(irreversible);
                     // The encoder rejects tiled sub-sampled images with a
                     // shifted origin ("Size mismatch between tile data and
                     // image component data"); decode-side coverage is
@@ -6305,7 +6396,10 @@ mod tests {
         let component = openjp2::ImageComponent::new(w, h, 8, false, data).unwrap();
         let image =
             openjp2::Image::new(w, h, openjp2::ColorSpace::Unknown, vec![component]).unwrap();
-        let bytes = openjp2::Encoder::new().irreversible(true).encode(&image).unwrap();
+        let bytes = openjp2::Encoder::new()
+            .irreversible(true)
+            .encode(&image)
+            .unwrap();
         let full = decompress_jpeg2000_with_endianness_and_reduce(&bytes, true, 0).unwrap();
         for (x, y, rw, rh) in [(491, 208, 1, 1), (365, 196, 127, 72)] {
             assert_eq!(
@@ -6380,7 +6474,6 @@ mod tests {
         );
     }
 
-
     // ── BP regressions ──────────────────────────────────────────────────────
 
     fn hex(s: &str) -> Vec<u8> {
@@ -6423,7 +6516,8 @@ mod tests {
     #[test]
     fn lossless_jpeg_rejects_frame_larger_than_data() {
         // 65535x65535 SOF3 in a few dozen bytes must not allocate 8 GiB.
-        let mut data = hex("ffd8ffc400140000010000000000000000000000000000000000ffc3000b10ffffffff01011100");
+        let mut data =
+            hex("ffd8ffc400140000010000000000000000000000000000000000ffc3000b10ffffffff01011100");
         data.extend_from_slice(&hex("ffda0008010100000100000000ffd9"));
         assert!(decompress_jpeg(&data).is_err());
     }
