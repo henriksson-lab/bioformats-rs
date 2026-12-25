@@ -8,6 +8,7 @@
 //!   LIST "hdrl" > "avih" (AVIMAINHEADER) > LIST "strl" > "strh"/"strf"
 //!   LIST "movi" > "00dc"/"00db" frame chunks
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -67,13 +68,6 @@ fn padded_chunk_end(pos: usize, size: u32, limit: usize) -> Result<usize> {
         })
 }
 
-fn is_video_frame_chunk(cc: [u8; 4]) -> bool {
-    cc[0].is_ascii_digit()
-        && cc[1].is_ascii_digit()
-        && cc[2] == b'd'
-        && (cc[3] == b'b' || cc[3] == b'c')
-}
-
 fn is_raw_handler(handler: [u8; 4]) -> bool {
     handler == [0, 0, 0, 0]
         || handler == *b"DIB "
@@ -91,17 +85,8 @@ fn avi_frame_layout(width: u32, height: u32, channels: usize) -> Result<(usize, 
     let row_bytes = (width as usize).checked_mul(channels).ok_or_else(|| {
         BioFormatsError::InvalidData("AVI: decoded row byte count overflows".into())
     })?;
-    // Java AVIReader: npad = bmpWidth % 4; if (npad > 0) npad = 4 - npad;
-    // bmpScanLineSize = (bmpWidth + npad) * (bmpBitsPerPixel / 8)
-    // i.e. the *pixel width* is padded to a multiple of 4, then multiplied by
-    // bytes-per-pixel (here `channels`, since samples are 8-bit).
-    let padded_width = {
-        let npad = (4 - (width as usize) % 4) % 4;
-        (width as usize)
-            .checked_add(npad)
-            .ok_or_else(|| BioFormatsError::InvalidData("AVI: padded row width overflows".into()))?
-    };
-    let stored_row = padded_width.checked_mul(channels).ok_or_else(|| {
+    // DIB rows align the byte count to a DWORD, including for 24-bit RGB.
+    let stored_row = row_bytes.checked_next_multiple_of(4).ok_or_else(|| {
         BioFormatsError::InvalidData("AVI: padded row byte count overflows".into())
     })?;
     let plane_bytes = row_bytes.checked_mul(height as usize).ok_or_else(|| {
@@ -124,10 +109,16 @@ struct AviParse {
     /// stored scan-line stride (DIB rows are padded to a 4-byte boundary).
     bmp_width: u32,
     total_frames: u32,
+    must_use_index: bool,
     bit_count: u16,
     compression: [u8; 4],
     compression_int: u32,
     stream_handler: [u8; 4],
+    stream_count: usize,
+    multiple_video_streams: bool,
+    video_stream: Option<usize>,
+    // Cumulative physical, idx1 and OpenDML frame counts per RIFF.
+    segments: Vec<[usize; 3]>,
     is_rgb: bool,
     top_down: bool,
     movi_data_start: Option<usize>,
@@ -146,103 +137,237 @@ impl AviParse {
     fn new() -> Self {
         Self::default()
     }
+
+    fn is_video_frame(&self, cc: [u8; 4]) -> bool {
+        cc[0].is_ascii_digit()
+            && cc[1].is_ascii_digit()
+            && cc[2] == b'd'
+            && matches!(cc[3], b'b' | b'c')
+            && self
+                .video_stream
+                .is_none_or(|stream| stream == usize::from((cc[0] - b'0') * 10 + (cc[1] - b'0')))
+    }
+
+    fn take_frames(&mut self) -> Vec<(u64, u32)> {
+        // A legacy index may include repeated frames, so its length alone
+        // cannot tell us whether it covers an AVIX continuation.
+        let mut frames = Vec::new();
+        let mut start = [0; 3];
+        for mut end in self.segments.iter().copied() {
+            let count = end[0] - start[0];
+            // An ix## chunk in a later AVIX can index earlier RIFF data.
+            // Consume those entries with the segment containing the pixels
+            // so its physical frames are not emitted a second time.
+            end[2] = end[2].max(start[2]);
+            if count > 0 {
+                let last = self.frame_chunks[end[0] - 1].0;
+                while let Some(&(offset, _)) = self.odml_frames.get(end[2]) {
+                    if offset == 0 || offset > last {
+                        break;
+                    }
+                    end[2] += 1;
+                }
+            }
+            // Edited movies can deliberately omit stored frames. A
+            // validated shorter index is authoritative if marked mandatory
+            // or if it gives the frame count declared for the first RIFF.
+            let covers = |n: usize| {
+                n > 0
+                    && (n >= count
+                        || self.must_use_index
+                        || (start[0] == 0 && n == self.total_frames as usize))
+            };
+            let select = if covers(end[1] - start[1]) {
+                1
+            } else if covers(end[2] - start[2]) {
+                2
+            } else {
+                0
+            };
+            let source = match select {
+                1 => &mut self.idx1_frames,
+                2 => &mut self.odml_frames,
+                _ => &mut self.frame_chunks,
+            };
+            if self.segments.len() == 1 {
+                return std::mem::take(source);
+            }
+            frames.extend_from_slice(&source[start[select]..end[select]]);
+            start = end;
+        }
+        frames
+    }
 }
 
+#[cfg(test)]
 fn parse_avi(buf: &[u8]) -> Result<AviParse> {
-    if buf.len() < 12 || &buf[0..4] != b"RIFF" || &buf[8..12] != b"AVI " {
+    parse_avi_stream(&mut std::io::Cursor::new(buf), buf.len() as u64)
+}
+
+fn parse_avi_stream(file: &mut (impl Read + Seek), len: u64) -> Result<AviParse> {
+    let mut header = [0; 12];
+    if len < 12 {
         return Err(BioFormatsError::Format("Not an AVI RIFF file".into()));
     }
-    let riff_end = (8usize)
-        .checked_add(r_u32_le(buf, 4) as usize)
-        .map(|end| end.min(buf.len()))
-        .ok_or_else(|| BioFormatsError::Format("AVI RIFF size overflow".into()))?;
+    file.read_exact(&mut header)?;
+    if &header[..4] != b"RIFF" || &header[8..] != b"AVI " {
+        return Err(BioFormatsError::Format("Not an AVI RIFF file".into()));
+    }
     let mut parsed = AviParse::new();
-    parse_riff_chunks(buf, 12, riff_end, &mut parsed)?;
+    let mut pos = 0u64;
+    loop {
+        // OpenDML splits long movies across a first AVI RIFF followed by
+        // AVIX RIFFs. The legacy idx1 usually describes only the first.
+        let size = u64::from(r_u32_le(&header, 4));
+        let end = pos.saturating_add(8 + size).min(len);
+        let checked = |offset| {
+            usize::try_from(offset)
+                .map_err(|_| BioFormatsError::Format("AVI RIFF size overflow".into()))
+        };
+        parse_riff_chunks(file, checked(pos + 12)?, checked(end)?, &mut parsed)?;
+        parsed.segments.push([
+            parsed.frame_chunks.len(),
+            parsed.idx1_frames.len(),
+            parsed.odml_frames.len(),
+        ]);
+        pos = end.saturating_add(size & 1);
+        if len.saturating_sub(pos) < 12 {
+            break;
+        }
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut header)?;
+        if &header[..4] != b"RIFF" || &header[8..] != b"AVIX" {
+            break;
+        }
+    }
     Ok(parsed)
 }
 
-/// Mirror of Java `AVIReader.readTypeAndSize()`: read the chunk's 4-byte type
-/// (FourCC) and its little-endian u32 size at `pos`. Java reads these off the
-/// stream cursor; here we read them out of the in-memory buffer at `pos`.
-fn read_type_and_size(buf: &[u8], pos: usize) -> ([u8; 4], u32) {
-    let cc = fourcc(buf, pos);
-    let size = r_u32_le(buf, pos + 4);
-    (cc, size)
-}
-
-/// Mirror of Java `AVIReader.readChunkHeader()`: read the type and size, then
-/// the following FourCC (`fcc`) that LIST/RIFF container chunks use to name
-/// their list type. For non-container chunks the `fcc` is simply the first
-/// FourCC of the payload and is ignored by the caller.
-fn read_chunk_header(buf: &[u8], pos: usize) -> ([u8; 4], u32, [u8; 4]) {
-    let (cc, size) = read_type_and_size(buf, pos);
-    // The trailing FourCC is only meaningful for LIST/RIFF containers and is
-    // only consumed by the caller after a bounds check; read [0;4] if it would
-    // fall outside the buffer so this helper never reads out of bounds.
-    let fcc = if pos + 12 <= buf.len() {
-        fourcc(buf, pos + 8)
-    } else {
-        [0, 0, 0, 0]
-    };
-    (cc, size, fcc)
-}
-
-/// Mirror of Java `AVIReader.readChunk()`: parse a single RIFF chunk at `pos`,
-/// dispatching on its type and recursing into LIST/RIFF containers. Returns the
-/// position of the next chunk (padded to a 2-byte boundary), like Java advances
-/// its stream cursor past the chunk.
-fn read_chunk(buf: &[u8], pos: usize, limit: usize, parsed: &mut AviParse) -> Result<usize> {
-    let (cc, size, fcc) = read_chunk_header(buf, pos);
-    let payload = pos + 8;
-    let data_end = chunk_end(payload, size, limit)?;
-
-    match &cc {
-        b"LIST" => {
-            if payload + 4 <= data_end {
-                let list_type = fcc;
-                let list_data_start = payload + 4;
-                if &list_type == b"movi" {
-                    parsed.movi_data_start = Some(list_data_start);
-                    parsed.movi_data_end = Some(data_end);
-                }
-                parse_riff_chunks(buf, list_data_start, data_end, parsed)?;
-            }
-        }
-        b"RIFF" => {
-            if payload + 4 <= data_end {
-                parse_riff_chunks(buf, payload + 4, data_end, parsed)?;
-            }
-        }
-        b"avih" => parse_avih(buf, payload, data_end, parsed),
-        b"strh" => parse_strh(buf, payload, data_end, parsed),
-        b"strf" => parse_strf(buf, payload, data_end, parsed),
-        b"idx1" => parse_idx1(buf, payload, data_end, parsed)?,
-        _ if cc[0] == b'i' && cc[1] == b'x' => {
-            parse_odml_standard_index(buf, payload, data_end, parsed)?
-        }
-        _ if is_video_frame_chunk(cc) && size > 0 => {
-            parsed.frame_chunks.push((payload as u64, size));
-        }
-        _ => {}
-    }
-
-    padded_chunk_end(pos, size, limit)
-}
-
+// Visit chunks in physical order. Only the headers, palette and frame
+// offsets are needed to open an AVI, even for a multi-gigabyte movi list.
 fn parse_riff_chunks(
-    buf: &[u8],
+    file: &mut (impl Read + Seek),
     mut pos: usize,
     limit: usize,
     parsed: &mut AviParse,
 ) -> Result<()> {
-    while pos + 8 <= limit {
-        pos = read_chunk(buf, pos, limit, parsed)?;
+    // strh selects the type of the following strf within this strl.
+    // Headerless fixtures and older files may omit strh altogether.
+    let mut video_stream = true;
+    while limit.saturating_sub(pos) >= 8 {
+        file.seek(SeekFrom::Start(pos as u64))?;
+        let mut header = [0; 8];
+        file.read_exact(&mut header)?;
+        let cc = fourcc(&header, 0);
+        let size = r_u32_le(&header, 4);
+        let payload = pos + 8;
+        let end = chunk_end(payload, size, limit)?;
+        match &cc {
+            b"LIST" | b"RIFF" if size >= 4 => {
+                let mut kind = [0; 4];
+                file.read_exact(&mut kind)?;
+                if &kind == b"movi" {
+                    parsed.movi_data_start = Some(payload + 4);
+                    parsed.movi_data_end = Some(end);
+                }
+                parse_riff_chunks(file, payload + 4, end, parsed)?;
+            }
+            b"avih" | b"strh" | b"strf" => {
+                let mut buf = [0; 40 + 256 * 4];
+                let n = (size as usize).min(buf.len());
+                file.read_exact(&mut buf[..n])?;
+                match &cc {
+                    b"avih" => parse_avih(&buf, 0, n, parsed),
+                    b"strh" => {
+                        // This reader exposes one video stream. Number all
+                        // streams, including audio, as the chunk IDs do.
+                        let stream = parsed.stream_count;
+                        parsed.stream_count += 1;
+                        let video = n < 4 || &buf[..4] == b"vids";
+                        parsed.multiple_video_streams |= video && parsed.video_stream.is_some();
+                        video_stream = video && parsed.video_stream.is_none();
+                        if video_stream {
+                            parsed.video_stream = Some(stream);
+                            parse_strh(&buf, 0, n, parsed);
+                        }
+                    }
+                    _ if video_stream => parse_strf(&buf, 0, n, parsed),
+                    _ => {}
+                }
+            }
+            b"idx1" => {
+                let first = parsed.idx1_frames.len();
+                let mut entry = [0; 16];
+                let mut entries = std::io::BufReader::new(file.by_ref().take(u64::from(size)));
+                for _ in 0..size / 16 {
+                    entries.read_exact(&mut entry)?;
+                    if parsed.is_video_frame(fourcc(&entry, 0)) {
+                        let offset = u64::from(r_u32_le(&entry, 8));
+                        let len = r_u32_le(&entry, 12);
+                        parsed.idx1_frames.push((offset, len));
+                    }
+                }
+                let physical = parsed.segments.last().map_or(0, |end| end[0]);
+                let frames = &parsed.frame_chunks[physical..];
+                let entries = &mut parsed.idx1_frames[first..];
+                // The standard origin is the movi FOURCC, four bytes
+                // before the first chunk header. Also accept indexes
+                // relative to the first header or absolute file offsets.
+                let start = parsed.movi_data_start.unwrap_or(4) as u64;
+                let origins = [start + 4, start + 8, 8, start - 4, start, 0];
+                if !resolve_index(frames, entries, &origins) {
+                    parsed.idx1_frames.truncate(first);
+                }
+            }
+            [b'i', b'x', _, _] if size >= 24 => {
+                let mut index = [0; 24];
+                file.read_exact(&mut index)?;
+                let stride = usize::from(r_u16_le(&index, 0)) * 4;
+                if stride >= 8 && index[3] == 1 && parsed.is_video_frame(fourcc(&index, 8)) {
+                    let first = parsed.odml_frames.len();
+                    let base = u64::from_le_bytes(index[12..20].try_into().unwrap());
+                    let count = (r_u32_le(&index, 4) as usize).min((size as usize - 24) / stride);
+                    // Standard indexes use 8-byte entries. Field indexes
+                    // append a third DWORD. Read complete entries in batches
+                    // rather than issuing one read (and a seek) per frame.
+                    let batch = count.min((8192 / stride).max(1));
+                    let mut buf = vec![0; batch * stride];
+                    let mut remaining = count;
+                    while remaining > 0 {
+                        let n = remaining.min(batch);
+                        let entries = &mut buf[..n * stride];
+                        file.read_exact(entries)?;
+                        for entry in entries.chunks_exact(stride) {
+                            let offset = u64::from(r_u32_le(entry, 0));
+                            let len = r_u32_le(entry, 4) & 0x7fff_ffff;
+                            parsed.odml_frames.push((offset, len));
+                        }
+                        remaining -= n;
+                    }
+                    // OpenDML offsets normally point to payloads.
+                    let origins = [base, base.saturating_add(8)];
+                    if !resolve_index(
+                        &parsed.frame_chunks,
+                        &mut parsed.odml_frames[first..],
+                        &origins,
+                    ) {
+                        parsed.odml_frames.truncate(first);
+                    }
+                }
+            }
+            _ if parsed.is_video_frame(cc) => {
+                parsed.frame_chunks.push((payload as u64, size));
+            }
+            _ => {}
+        }
+        pos = padded_chunk_end(pos, size, limit)?;
     }
     Ok(())
 }
 
 fn parse_avih(buf: &[u8], payload: usize, data_end: usize, parsed: &mut AviParse) {
     if data_end.saturating_sub(payload) >= 40 {
+        parsed.must_use_index = r_u32_le(buf, payload + 12) & 0x20 != 0; // AVIF_MUSTUSEINDEX
         parsed.total_frames = r_u32_le(buf, payload + 16);
         // Java AVIReader seeds sizeX/sizeY from the avih dwWidth/dwHeight, then
         // reconciles sizeX against the strf scan-line width below. Keep the
@@ -390,109 +515,59 @@ fn parse_strf(buf: &[u8], payload: usize, data_end: usize, parsed: &mut AviParse
     }
 }
 
-fn parse_idx1(buf: &[u8], payload: usize, data_end: usize, parsed: &mut AviParse) -> Result<()> {
-    let mut pos = payload;
-    while pos + 16 <= data_end {
-        let chunk_id = fourcc(buf, pos);
-        let offset = r_u32_le(buf, pos + 8) as u64;
-        let size = r_u32_le(buf, pos + 12);
-        if is_video_frame_chunk(chunk_id) && size > 0 {
-            if let Some(frame) = resolve_indexed_frame(buf, parsed, offset, size, 0) {
-                parsed.idx1_frames.push(frame);
+// Use a single offset convention for the entire index. An offset computed
+// with the wrong convention can still land on another valid frame, especially
+// for short fixed-size frames or adjacent zero-length chunks.
+fn resolve_index(physical: &[(u64, u32)], entries: &mut [(u64, u32)], origins: &[u64]) -> bool {
+    let lookup = |origin: u64, offset: u64| {
+        let start = origin.checked_add(offset)?;
+        physical.binary_search_by_key(&start, |frame| frame.0).ok()
+    };
+    let Some(&origin) = origins.iter().find(|&&base| {
+        entries.iter().all(|&(offset, len)| {
+            len == 0 || lookup(base, offset).is_some_and(|i| physical[i].1 > 0)
+        })
+    }) else {
+        return false;
+    };
+    let mut following: Option<usize> = None;
+    let mut last_offset = 0;
+    let mut unlocated = false;
+    for entry in entries.iter_mut() {
+        let mut index = lookup(origin, entry.0);
+        if entry.1 == 0 {
+            // An empty chunk can be the last frame in a RIFF. If the
+            // index omits its offset, check the chunk following the prior
+            // indexed frame before assigning the drop to the next AVIX.
+            index = index
+                .filter(|&i| physical[i].1 == 0)
+                .or_else(|| following.filter(|&i| physical.get(i).is_some_and(|v| v.1 == 0)));
+        }
+        if let Some(i) = index {
+            let (start, size) = physical[i];
+            *entry = (start, size.min(entry.1));
+            following = Some(i + 1);
+            last_offset = start;
+        } else {
+            entry.0 = 0;
+            following = None;
+            unlocated = true;
+        }
+    }
+    if unlocated {
+        // Drops with no physical chunk belong with the next indexed
+        // frame, or the last available offset for a trailing hold.
+        for entry in entries.iter_mut().rev() {
+            if entry.0 == 0 {
+                entry.0 = last_offset;
+            } else {
+                last_offset = entry.0;
             }
         }
-        pos += 16;
     }
-    Ok(())
+    true
 }
 
-fn parse_odml_standard_index(
-    buf: &[u8],
-    payload: usize,
-    data_end: usize,
-    parsed: &mut AviParse,
-) -> Result<()> {
-    if data_end.saturating_sub(payload) < 24 {
-        return Ok(());
-    }
-    let longs_per_entry = r_u16_le(buf, payload) as usize;
-    let index_type = buf[payload + 3];
-    if longs_per_entry < 2 || index_type != 1 {
-        return Ok(());
-    }
-    let entries = r_u32_le(buf, payload + 4) as usize;
-    let chunk_id = fourcc(buf, payload + 8);
-    if !is_video_frame_chunk(chunk_id) {
-        return Ok(());
-    }
-    let base = u64::from_le_bytes([
-        buf[payload + 12],
-        buf[payload + 13],
-        buf[payload + 14],
-        buf[payload + 15],
-        buf[payload + 16],
-        buf[payload + 17],
-        buf[payload + 18],
-        buf[payload + 19],
-    ]);
-    let entry_size = longs_per_entry * 4;
-    let mut pos = payload + 24;
-    for _ in 0..entries {
-        if pos + entry_size > data_end {
-            break;
-        }
-        let offset = r_u32_le(buf, pos) as u64;
-        let size = r_u32_le(buf, pos + 4) & 0x7fff_ffff;
-        if size > 0 {
-            if let Some(frame) = resolve_indexed_frame(buf, parsed, offset, size, base) {
-                parsed.odml_frames.push(frame);
-            }
-        }
-        pos += entry_size;
-    }
-    Ok(())
-}
-
-fn resolve_indexed_frame(
-    buf: &[u8],
-    parsed: &AviParse,
-    offset: u64,
-    size: u32,
-    base: u64,
-) -> Option<(u64, u32)> {
-    let mut candidates = Vec::with_capacity(4);
-    if let Some(movi_start) = parsed.movi_data_start {
-        candidates.push(movi_start as u64 + offset);
-    }
-    candidates.push(base + offset);
-    candidates.push(offset);
-    if offset >= 8 {
-        candidates.push(offset - 8);
-    }
-
-    for candidate in candidates {
-        let chunk_start = candidate as usize;
-        if chunk_start + 8 <= buf.len() && is_video_frame_chunk(fourcc(buf, chunk_start)) {
-            let chunk_size = r_u32_le(buf, chunk_start + 4);
-            if chunk_size > 0 {
-                return Some((candidate + 8, chunk_size.min(size)));
-            }
-        }
-        let data_start = chunk_start;
-        if data_start >= 8 && data_start <= buf.len() {
-            let header = data_start - 8;
-            if is_video_frame_chunk(fourcc(buf, header)) {
-                let chunk_size = r_u32_le(buf, header + 4);
-                if chunk_size > 0 {
-                    return Some((data_start as u64, chunk_size.min(size)));
-                }
-            }
-        }
-    }
-    None
-}
-
-// AVI compression codec constants (from the Java AVIReader).
 const AVI_MSRLE: u32 = 1;
 const AVI_MS_VIDEO: u32 = 1296126531; // "CRAM"
 /// Other fourccs for the same Microsoft Video 1 codec (FFmpeg's riff.c tags
@@ -534,58 +609,28 @@ const MJPEG_HUFFMAN_TABLE: [u8; 420] = [
 
 /// Decode one JPEG/Motion-JPEG frame's raw chunk bytes.
 ///
-/// Mirrors `AVIReader.uncompress()` for the JPEG case: detects the
-/// Motion-JPEG ("AVI1") variant (bytes 6..10), splices in the fixed Huffman
-/// table that MJPEG omits, decodes, then converts the YCbCr output back to RGB.
+/// AVI1 streams can omit the default Huffman tables. Insert them after
+/// the variable-length APP0 marker, before any stream-specific overrides.
+/// The JPEG decoder already converts YCbCr to RGB.
 fn decode_jpeg_frame(raw: &[u8]) -> Result<Vec<u8>> {
-    // Motion-JPEG ("AVI1") detection: Java AVIReader.uncompress() checks
-    // bytes 6..10 == "AVI1". MJPEG omits the DHT (Huffman table) marker,
-    // so we splice the fixed MJPEG_HUFFMAN_TABLE into the stream after
-    // the first 20 bytes before decoding.
-    // Java checks length >= 10 for detection, but the splice copies the
-    // first 20 bytes, so require >= 20 to avoid slicing past the buffer.
-    let motion_jpeg = raw.len() >= 20 && &raw[6..10] == b"AVI1";
-
-    let decoded = if motion_jpeg {
-        let mut fixed = Vec::with_capacity(raw.len() + MJPEG_HUFFMAN_TABLE.len());
-        fixed.extend_from_slice(&raw[..20]);
-        fixed.extend_from_slice(&MJPEG_HUFFMAN_TABLE);
-        fixed.extend_from_slice(&raw[20..]);
-        crate::common::codec::decompress_jpeg(&fixed)?
-    } else {
-        crate::common::codec::decompress_jpeg(raw)?
-    };
-
-    if motion_jpeg {
-        // Decoded MJPEG output is YCbCr; convert to RGB.
-        // See AVIReader.uncompress() (and Wikipedia YCbCr JPEG conversion).
-        let mut buf = decoded;
-        let mut i = 0;
-        while i + 2 < buf.len() {
-            let y = buf[i] as f64;
-            let cb = buf[i + 1] as f64 - 128.0;
-            let cr = buf[i + 2] as f64 - 128.0;
-
-            let red = (y + 1.402 * cr) as i32;
-            let green = (y - 0.34414 * cb - 0.71414 * cr) as i32;
-            let blue = (y + 1.772 * cb) as i32;
-
-            buf[i] = red.clamp(0, 255) as u8;
-            buf[i + 1] = green.clamp(0, 255) as u8;
-            buf[i + 2] = blue.clamp(0, 255) as u8;
-            i += 3;
+    if raw.starts_with(&[0xff, 0xd8, 0xff, 0xe0]) && raw.get(6..10) == Some(b"AVI1") {
+        let end = 4 + usize::from(u16::from_be_bytes([raw[4], raw[5]]));
+        if (10..=raw.len()).contains(&end) {
+            let mut fixed = Vec::with_capacity(raw.len() + MJPEG_HUFFMAN_TABLE.len());
+            fixed.extend_from_slice(&raw[..end]);
+            fixed.extend_from_slice(&MJPEG_HUFFMAN_TABLE);
+            fixed.extend_from_slice(&raw[end..]);
+            return crate::common::codec::decode_jpeg(&fixed, 1, true);
         }
-        return Ok(buf);
     }
-
-    Ok(decoded)
+    crate::common::codec::decompress_jpeg(raw)
 }
 
 pub struct AviReader {
+    file: Option<InputFile>,
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     frame_offsets: Vec<(u64, u32)>, // (offset, size) per frame
-    bytes_per_pixel: usize,
     /// Stored DIB scan-line stride in bytes (from the strf biWidth padded to a
     /// 4-byte boundary), used to step over per-row padding when the display
     /// width is narrower than the stored scan line.
@@ -593,28 +638,107 @@ pub struct AviReader {
     top_down: bool,
     compression: u32,
     bit_count: u16,
-    /// Last decoded Cinepak frame (for inter-coded strips) and its index.
-    last_cinepak: Option<(u32, Vec<u8>)>,
-    /// Java AVIReader `lastImage` / `lastImageNo`: the last decoded MS Video 1
-    /// frame (decoder output layout) and its plane index (-1 = none).
-    last_image: Option<Vec<u8>>,
-    last_image_no: i64,
+    /// Last decoded reference frame, before palette or RGB expansion.
+    last_image: Option<(u32, Vec<u8>)>,
+    cinepak: crate::common::codec::CinepakState,
 }
 
 impl AviReader {
+    fn read_raw_region(
+        &mut self,
+        plane_index: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>> {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let &(offset, _) = self
+            .frame_offsets
+            .get(plane_index as usize)
+            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+        crate::common::region::validate_region("AVI", meta.size_x, meta.size_y, x, y, w, h)?;
+        let top_down = self.top_down || self.compression == AVI_Y8;
+        let first = if top_down { y } else { meta.size_y - y - h };
+        let bits = if self.compression == AVI_Y8 {
+            8
+        } else {
+            self.bit_count as usize
+        };
+        let x = x as usize;
+        let width = w as usize;
+        let height = h as usize;
+        let (skip, row) = if bits == 4 {
+            (x / 2, (x % 2 + width).div_ceil(2))
+        } else {
+            (x * (bits / 8), width * (bits / 8))
+        };
+        // set_id checked the entire stored frame against the chunk and file sizes.
+        let stride = self.stored_row as u64;
+        let start = offset + u64::from(first) * stride + skip as u64;
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let mut buf = vec![0; row * height];
+        crate::common::io::read_raw_rows(file, start, stride, row, &mut buf)?;
+        if !top_down {
+            for y in 0..height / 2 {
+                let (head, tail) = buf.split_at_mut((height - 1 - y) * row);
+                head[y * row..(y + 1) * row].swap_with_slice(&mut tail[..row]);
+            }
+        }
+        if bits == 4 || bits == 16 {
+            let len = width
+                .checked_mul(height)
+                .and_then(|n| n.checked_mul(if bits == 4 { 1 } else { 6 }))
+                .filter(|&n| n <= isize::MAX as usize)
+                .ok_or_else(|| {
+                    BioFormatsError::InvalidData("AVI: decoded frame size overflows".into())
+                })?;
+            let mut out = vec![0; len];
+            if bits == 4 {
+                // High nibble first, including the final pixel of an odd-width row.
+                for (src, dst) in buf.chunks_exact(row).zip(out.chunks_exact_mut(width)) {
+                    for (i, pixel) in dst.iter_mut().enumerate() {
+                        let j = x % 2 + i;
+                        *pixel = if j % 2 == 0 {
+                            src[j / 2] >> 4
+                        } else {
+                            src[j / 2] & 15
+                        };
+                    }
+                }
+            } else {
+                // BI_RGB stores little-endian RGB555. Return planar UINT16.
+                for (i, pixel) in buf.as_chunks::<2>().0.iter().enumerate() {
+                    let v = u16::from_le_bytes([pixel[0], pixel[1]]);
+                    for (c, shift) in [10, 5, 0].into_iter().enumerate() {
+                        let value = (((v >> shift) & 31) as u32 * 65535 / 31) as u16;
+                        let dst = (c * width * height + i) * 2;
+                        out[dst..dst + 2].copy_from_slice(&value.to_le_bytes());
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        if bits >= 24 {
+            for px in buf.chunks_exact_mut(bits / 8) {
+                px.swap(0, 2);
+            }
+        }
+        Ok(buf)
+    }
+
     pub fn new() -> Self {
         AviReader {
+            file: None,
             path: None,
             meta: None,
             frame_offsets: Vec::new(),
-            bytes_per_pixel: 3,
             stored_row: 0,
             top_down: false,
             compression: 0,
             bit_count: 24,
-            last_cinepak: None,
             last_image: None,
-            last_image_no: -1,
+            cinepak: Default::default(),
         }
     }
 }
@@ -639,10 +763,9 @@ impl FormatReader for AviReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).map_err(BioFormatsError::Io)?;
-        let parsed = parse_avi(&buf)?;
+        let mut f = InputFile::open(path)?;
+        let file_len = f.len()?;
+        let mut parsed = parse_avi_stream(&mut f, file_len)?;
 
         let compression = if AVI_MS_VIDEO_ALIASES.contains(&&parsed.compression) {
             AVI_MS_VIDEO
@@ -670,23 +793,21 @@ impl FormatReader for AviReader {
 
         let height = parsed.height;
         let bit_count = parsed.bit_count;
-        // Reconcile the display width with Java AVIReader. sizeX is seeded from
-        // the avih dwWidth; the strf BITMAPINFOHEADER biWidth drives the stored
-        // DIB scan-line stride (rows are padded to a 4-byte boundary). Java then
-        // computes effectiveWidth = bmpScanLineSize / (bits/8) and shrinks sizeX
-        // to it only if smaller. When there is no avih, sizeX falls back to the
-        // bitmap width. The stored scan-line stride is always derived from
-        // biWidth so we read the right number of bytes per row.
+        // A display rectangle may be narrower than the stored bitmap.
         let bmp_width = if parsed.bmp_width > 0 {
             parsed.bmp_width
         } else {
             parsed.avih_width.unwrap_or(0)
         };
+        // FFmpeg can populate avih from a different video stream. Use
+        // both dimensions from the selected stream's bitmap in that case.
         let mut width = match parsed.avih_width {
-            Some(w) if w > 0 => w,
+            Some(w) if w > 0 && !parsed.multiple_video_streams => w,
             _ => bmp_width,
         };
-        if bit_count != 0 && bmp_width != 0 {
+        if matches!(compression, 0 | AVI_Y8) {
+            width = width.min(bmp_width);
+        } else if bit_count != 0 && bmp_width != 0 {
             // bmpScanLineSize = (bmpWidth + npad) * (bits/8); effective scan-line
             // pixel width = bmpScanLineSize / (bits/8) = bmpWidth + npad.
             let npad = (4 - (bmp_width as usize) % 4) % 4;
@@ -712,13 +833,27 @@ impl FormatReader for AviReader {
                 "AVI uncompressed bit depth {bit_count} is not supported"
             )));
         }
-        let frame_offsets = if !parsed.idx1_frames.is_empty() {
-            parsed.idx1_frames
-        } else if !parsed.odml_frames.is_empty() {
-            parsed.odml_frames
-        } else {
-            parsed.frame_chunks
-        };
+        let mut frame_offsets = parsed.take_frames();
+        // Empty frames and repeated references to the preceding packet
+        // both hold its image. Independent samples can share a byte range.
+        // Delta codecs can reuse the decoded reference without seeking
+        // backwards and applying the packet twice.
+        let independent = matches!(compression, 0 | AVI_Y8 | AVI_JPEG);
+        let mut previous = None;
+        frame_offsets.retain_mut(|frame| {
+            if frame.1 != 0 && previous != Some(*frame) {
+                previous = Some(*frame);
+            } else if let Some(last) = previous {
+                if independent {
+                    *frame = last;
+                } else {
+                    frame.1 = 0;
+                }
+            } else {
+                return false;
+            }
+            true
+        });
         if frame_offsets.is_empty() {
             return Err(BioFormatsError::Format(
                 "AVI: no uncompressed video frame chunks found".into(),
@@ -727,7 +862,7 @@ impl FormatReader for AviReader {
         let n_frames = frame_offsets.len() as u32;
 
         // Output channel count and pixel type.
-        // JPEG decodes to 24-bit RGB. MSRLE/MSVideo decode to an 8-bit index
+        // JPEG decodes to grayscale or RGB. MSRLE/MSVideo decode to an 8-bit index
         // plane; with a palette they are indexed single-channel, otherwise the
         // grayscale index is broadcast to RGB (per the Java rgb derivation).
         // Y8 decodes to single-channel 8-bit. 16-bit is UINT16 RGB (BGR swap).
@@ -736,12 +871,30 @@ impl FormatReader for AviReader {
         // below (parsed is immutable and its frame vectors are moved out later).
         let chunk_metadata = parsed.series_metadata;
         let (size_c, pixel_type, out_is_rgb, is_indexed) = if compression == AVI_JPEG {
-            // Motion-JPEG. We deliberately do NOT decode frame 0 here to derive
-            // sizeC (Java does, but that makes set_id fail on corrupt pixel data
-            // and pay a JPEG decode at init). The reader is lazy: metadata is
-            // accepted as 3-channel RGB and any decode error surfaces at
-            // open_bytes. (Trade-off: grayscale MJPEG is reported as 3-channel.)
-            (3u32, PixelType::Uint8, true, false)
+            // Read only the frame header. Keep pixel errors lazy and use
+            // the usual RGB layout if a damaged header cannot be probed.
+            let (offset, length) = frame_offsets[0];
+            f.seek(SeekFrom::Start(offset))?;
+            let mut probe = Vec::new();
+            let mut remaining = length as usize;
+            let grayscale = loop {
+                let n = remaining.min(probe.len().max(4096));
+                if n == 0 {
+                    break false;
+                }
+                let start = probe.len();
+                probe.resize(start + n, 0);
+                f.read_exact(&mut probe[start..])?;
+                if let Ok(info) = crate::common::codec::jpeg_info(&probe) {
+                    break info.components == 1;
+                }
+                remaining -= n;
+            };
+            if grayscale {
+                (1u32, PixelType::Uint8, false, false)
+            } else {
+                (3u32, PixelType::Uint8, true, false)
+            }
         } else if compression == AVI_CINEPAK {
             // Cinepak decodes to 8-bit grayscale or 24-bit RGB.
             if bit_count == 8 {
@@ -773,13 +926,33 @@ impl FormatReader for AviReader {
             }
         };
 
-        // Only validate stored frame sizes for raw uncompressed data, where we
-        // know the exact expected layout. Sub-byte (4-bit) packing has its own
-        // layout, validated in the open_bytes 4-bit path.
-        if compression == 0 && bit_count != 16 && bit_count >= 8 {
-            let channels = size_c as usize;
-            let (_row_bytes, _stored_row, expected_stored) =
-                avi_frame_layout(width, height, channels)?;
+        let mut stored_row = 0;
+        if matches!(compression, 0 | AVI_Y8) {
+            let bits = if compression == AVI_Y8 { 8 } else { bit_count };
+            let packed = (u64::from(bmp_width) * u64::from(bits)).div_ceil(8);
+            let mut stride = packed.next_multiple_of(4);
+            let exact = |row: u64| {
+                frame_offsets
+                    .iter()
+                    .all(|&(_, n)| Some(u64::from(n)) == row.checked_mul(u64::from(height)))
+            };
+            // Some 4-bit/Y8 files use tight rows. Earlier RGB writers padded
+            // the pixel count before multiplying by the channel count.
+            if (bits == 4 || compression == AVI_Y8) && exact(packed) {
+                stride = packed;
+            } else if bits == 24 {
+                let legacy = u64::from(bmp_width).next_multiple_of(4) * 3;
+                if exact(legacy) {
+                    stride = legacy;
+                }
+            }
+            let expected_stored = stride
+                .checked_mul(u64::from(height))
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    BioFormatsError::InvalidData("AVI: stored frame byte count overflows".into())
+                })?;
+            stored_row = stride as usize;
             for &(offset, stored_size) in &frame_offsets {
                 if (stored_size as usize) < expected_stored {
                     return Err(BioFormatsError::InvalidData(format!(
@@ -789,7 +962,7 @@ impl FormatReader for AviReader {
                 let end = offset.checked_add(expected_stored as u64).ok_or_else(|| {
                     BioFormatsError::InvalidData("AVI: frame offset overflows".into())
                 })?;
-                if end > buf.len() as u64 {
+                if end > file_len {
                     return Err(BioFormatsError::InvalidData(
                         "AVI: uncompressed frame chunk extends past end of file".into(),
                     ));
@@ -845,22 +1018,9 @@ impl FormatReader for AviReader {
             modulo_c: None,
             modulo_t: None,
         });
+        self.file = Some(f);
         self.frame_offsets = frame_offsets;
-        self.bytes_per_pixel = size_c as usize;
-        // Stored DIB scan-line stride: biWidth padded to a 4-byte boundary,
-        // times bytes-per-pixel (bit_count / 8). For sub-byte (4-bit) data this
-        // is unused (its own packed layout is handled separately).
-        self.stored_row = if compression == 0 && bit_count == 16 && bmp_width != 0 {
-            // 16-bit DIB rows are padded to a 4-byte boundary. Java's
-            // (bmpWidth + npad) * 2 pads the pixel count instead, which
-            // overstates the stride whenever bmpWidth % 4 == 2.
-            (bmp_width as usize * 2).div_ceil(4) * 4
-        } else if bit_count >= 8 && bmp_width != 0 {
-            let npad = (4 - (bmp_width as usize) % 4) % 4;
-            (bmp_width as usize + npad) * (bit_count as usize / 8)
-        } else {
-            0
-        };
+        self.stored_row = stored_row;
         self.top_down = parsed.top_down;
         self.compression = compression;
         self.bit_count = bit_count;
@@ -870,12 +1030,12 @@ impl FormatReader for AviReader {
 
     fn close(&mut self) -> Result<()> {
         self.path = None;
+        self.file = None;
         self.meta = None;
         self.frame_offsets.clear();
         self.top_down = false;
-        self.last_cinepak = None;
         self.last_image = None;
-        self.last_image_no = -1;
+        self.cinepak = Default::default();
         Ok(())
     }
     fn series_count(&self) -> usize {
@@ -994,15 +1154,14 @@ impl FormatReader for AviReader {
                 }),
             },
             mode: CompressedTileMode::OriginalBytes,
-            bytes: CompressedBytes::FileRange {
-                path: self
-                    .path
-                    .as_ref()
-                    .ok_or(BioFormatsError::NotInitialized)?
-                    .clone(),
+            bytes: CompressedBytes::from_open_input_range(
+                self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?,
+                self.path
+                    .as_deref()
+                    .ok_or(BioFormatsError::NotInitialized)?,
                 offset,
-                length: length as u64,
-            },
+                length as u64,
+            )?,
         })
     }
 
@@ -1029,243 +1188,89 @@ impl FormatReader for AviReader {
         let width = meta.size_x;
         let height = meta.size_y;
         let channels = meta.size_c as usize;
-        let pixel_type = meta.pixel_type;
-        let is_rgb = meta.is_rgb;
         let compression = self.compression;
         let bit_count = self.bit_count;
-        let top_down = self.top_down;
-
-        // Locate the raw chunk for this frame.
-        let (offset, stored_size) = self
-            .frame_offsets
-            .get(plane_index as usize)
-            .copied()
-            .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        f.seek(SeekFrom::Start(offset))
-            .map_err(BioFormatsError::Io)?;
-
-        // --- compressed codecs ---
-        if compression == AVI_CINEPAK {
-            let mut raw = vec![0u8; stored_size as usize];
-            f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
-            // Inter-coded strips reference the previous decoded frame.
-            let prev = match &self.last_cinepak {
-                Some((idx, plane)) if *idx + 1 == plane_index => plane.clone(),
-                _ => Vec::new(),
-            };
-            let plane = crate::common::codec::decompress_cinepak(
-                &raw,
-                width,
-                height,
-                bit_count as u32,
-                &prev,
-            )?;
-            self.last_cinepak = Some((plane_index, plane.clone()));
-            return Ok(plane);
+        if matches!(compression, 0 | AVI_Y8) {
+            return self.read_raw_region(plane_index, 0, 0, width, height);
         }
 
-        if compression == AVI_MS_VIDEO {
-            // AVIReader.uncompress: reuse/cache the last decoded frame and feed
-            // it to the codec as options.previousImage, decoding the frames in
-            // between sequentially when it is not the immediate predecessor.
-            let no = plane_index as i64;
-            let plane = if self.last_image_no == no {
-                self.last_image.clone().unwrap_or_default()
-            } else {
-                let mut previous_image = if self.last_image_no == no - 1 {
-                    self.last_image.take()
-                } else {
-                    None
-                };
-                if previous_image.is_none() {
-                    // Java only walks forward from lastImageNo + 1; a backward
-                    // seek would reuse a later frame as the reference, so
-                    // restart from frame 0 instead.
-                    if self.last_image_no >= no {
-                        self.last_image = None;
-                        self.last_image_no = -1;
-                    }
-                    while self.last_image_no < no - 1 {
-                        self.open_bytes((self.last_image_no + 1) as u32)?;
-                    }
-                    previous_image = self.last_image.take();
-                }
-                let mut raw = vec![0u8; stored_size as usize];
-                f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
-                let buf = crate::common::codec::decompress_msvideo(
-                    &raw,
-                    width,
-                    height,
-                    bit_count as u32,
-                    previous_image.as_deref(),
-                )?;
-                self.last_image = Some(buf.clone());
-                self.last_image_no = no;
-                buf
-            };
-            if bit_count == 16 {
-                // 16-bit RGB555: decoder returns planar R,G,B (not interleaved).
-                return Ok(plane);
-            }
-            // 8-bit palettized: decoder returns an index plane.
-            if channels == 1 {
-                // indexed single-channel
-                return Ok(plane);
-            }
-            // broadcast index/grayscale to interleaved RGB
-            let mut out = vec![0u8; plane.len() * 3];
-            for (i, &v) in plane.iter().enumerate() {
-                out[i * 3] = v;
-                out[i * 3 + 1] = v;
-                out[i * 3 + 2] = v;
-            }
-            return Ok(out);
-        }
-
-        if compression == AVI_MSRLE {
-            let mut raw = vec![0u8; stored_size as usize];
-            f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
-            let plane = crate::common::codec::decompress_msrle(&raw, width, height)?;
-            if channels == 1 {
-                // indexed single-channel
-                return Ok(plane);
-            }
-            // broadcast grayscale to interleaved RGB
-            let mut out = vec![0u8; plane.len() * 3];
-            for (i, &v) in plane.iter().enumerate() {
-                out[i * 3] = v;
-                out[i * 3 + 1] = v;
-                out[i * 3 + 2] = v;
-            }
-            return Ok(out);
-        }
-
+        let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
         if compression == AVI_JPEG {
+            let &(offset, stored_size) = self
+                .frame_offsets
+                .get(plane_index as usize)
+                .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+            f.seek(SeekFrom::Start(offset))?;
             let mut raw = vec![0u8; stored_size as usize];
-            f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
+            f.read_exact(&mut raw)?;
             return decode_jpeg_frame(&raw);
         }
 
-        // --- 4-bit uncompressed (sub-byte packed indices) ---
-        // Mirrors AVIReader.java:214-231: nibbles are read MSB-first, two per
-        // byte, into a single-channel UINT8 index plane. There is no 4-byte row
-        // padding here (Java's effectiveWidth == sizeX and bmpScanLineSize == 0
-        // for 4-bit), and DIB rows are stored bottom-up.
-        if compression == 0 && bit_count == 4 {
-            // len = bytes per stored row = sizeX / 2 (Java truncates for odd X).
-            let len = width as usize / 2;
-            let raw_size = len * height as usize;
-            if (stored_size as usize) < raw_size {
-                return Err(BioFormatsError::InvalidData(format!(
-                    "AVI: 4-bit frame chunk is too short: got {stored_size}, expected at least {raw_size}"
-                )));
+        if matches!(compression, AVI_CINEPAK | AVI_MS_VIDEO | AVI_MSRLE) {
+            // Reconstruct inter-coded frames in order even for random access.
+            // Keep the last successful reference if an intermediate read fails.
+            if self
+                .last_image
+                .as_ref()
+                .is_some_and(|(no, _)| *no > plane_index)
+            {
+                self.last_image = None;
             }
-            let mut raw = vec![0u8; raw_size];
-            f.read_exact(&mut raw).map_err(BioFormatsError::Io)?;
-
-            // Output is a single-channel index plane (size_x * size_y), top-down.
-            // For odd widths only `len*2` pixels per row are decoded (matching
-            // Java's truncation); the trailing pixel stays 0.
-            let out_width = width as usize;
-            let decoded_per_row = len * 2;
-            let mut out = vec![0u8; out_width * height as usize];
-            for stored_row in 0..height as usize {
-                // DIB rows are bottom-up: stored row 0 is the bottom image row.
-                let dst_row = height as usize - 1 - stored_row;
-                let src = &raw[stored_row * len..stored_row * len + len];
-                let dst = &mut out[dst_row * out_width..dst_row * out_width + decoded_per_row];
-                for (i, &byte) in src.iter().enumerate() {
-                    // High nibble first (MSB-first readBits), then low nibble.
-                    dst[i * 2] = byte >> 4;
-                    dst[i * 2 + 1] = byte & 0x0f;
+            let start = self.last_image.as_ref().map_or(0, |(no, _)| no + 1);
+            let mut raw = Vec::new();
+            for no in start..=plane_index {
+                let &(offset, size) = self
+                    .frame_offsets
+                    .get(no as usize)
+                    .ok_or(BioFormatsError::PlaneOutOfRange(no))?;
+                if size == 0 {
+                    if let Some((last, _)) = &mut self.last_image {
+                        *last = no;
+                        continue;
+                    }
                 }
+                f.seek(SeekFrom::Start(offset))?;
+                raw.resize(size as usize, 0);
+                f.read_exact(&mut raw)?;
+                let prev = self.last_image.as_ref().map(|(_, p)| p.as_slice());
+                let plane = match compression {
+                    AVI_CINEPAK => crate::common::codec::decompress_cinepak_frame(
+                        &raw,
+                        width,
+                        height,
+                        bit_count as u32,
+                        prev.unwrap_or_default(),
+                        &mut self.cinepak,
+                    )?,
+                    AVI_MS_VIDEO => crate::common::codec::decompress_msvideo(
+                        &raw,
+                        width,
+                        height,
+                        bit_count as u32,
+                        prev,
+                    )?,
+                    _ => crate::common::codec::decompress_msrle_frame(&raw, width, height, prev)?,
+                };
+                self.last_image = Some((no, plane));
+            }
+            let (_, plane) = self
+                .last_image
+                .as_ref()
+                .ok_or(BioFormatsError::NotInitialized)?;
+            if compression == AVI_CINEPAK || bit_count == 16 || channels == 1 {
+                return Ok(plane.clone());
+            }
+            // Broadcast an unpaletted index plane to interleaved RGB.
+            let mut out = Vec::with_capacity(plane.len() * 3);
+            for &v in plane {
+                out.extend_from_slice(&[v; 3]);
             }
             return Ok(out);
         }
 
-        // --- uncompressed / Y8 ---
-        let bytes_per_sample = pixel_type.bytes_per_sample();
-        let row_bytes = width as usize * channels * bytes_per_sample;
-        // Java AVIReader: npad = bmpWidth % 4; if (npad > 0) npad = 4 - npad;
-        // bmpScanLineSize = (bmpWidth + npad) * (bmpBitsPerPixel / 8). The stride
-        // is derived from the stored bitmap width (biWidth), which may exceed the
-        // display width (sizeX) — the extra columns are row padding we skip.
-        // `self.stored_row` carries this stride; fall back to the padded display
-        // width if it was not computed (e.g. synthetic single-strf files).
-        let stored_bytes_per_pixel = (bit_count as usize) / 8;
-        let stored_row = if self.stored_row > 0 {
-            self.stored_row
-        } else {
-            let padded_width = width as usize + (4 - (width as usize) % 4) % 4;
-            padded_width * stored_bytes_per_pixel
-        };
-        let plane_bytes = row_bytes * height as usize;
-
-        let required_size = stored_row * height as usize;
-        if (stored_size as usize) < required_size {
-            return Err(BioFormatsError::InvalidData(format!(
-                "AVI: uncompressed frame chunk is too short: got {stored_size}, expected at least {required_size}"
-            )));
-        }
-        let mut buf = vec![0u8; required_size];
-        f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
-
-        let y8 = compression == AVI_Y8;
-        let mut out = vec![0u8; plane_bytes];
-
-        if bit_count == 16 {
-            // 16-bit BI_RGB: each stored pixel is one little-endian RGB555
-            // value (bit 15 unused). Java AVIReader reports this as UINT16,
-            // sizeC = 3, RGB, not interleaved (interleaved = bmpBitsPerPixel
-            // != 16) and intends R,G,B order (bgrToRgb), but copies the packed
-            // shorts unsplit and misaligned. Here the data matches that
-            // metadata: three planar R,G,B UINT16 planes, each 5-bit component
-            // scaled to 0..65535.
-            let plane = width as usize * height as usize;
-            for y in 0..height as usize {
-                let src_y = if top_down { y } else { height as usize - 1 - y };
-                for xpix in 0..width as usize {
-                    let s = src_y * stored_row + xpix * 2;
-                    if s + 1 >= buf.len() {
-                        break;
-                    }
-                    let v = u16::from_le_bytes([buf[s], buf[s + 1]]);
-                    let r = ((v >> 10) & 0x1f) as u32 * 65535 / 31;
-                    let g = ((v >> 5) & 0x1f) as u32 * 65535 / 31;
-                    let b = (v & 0x1f) as u32 * 65535 / 31;
-                    let p = y * width as usize + xpix;
-                    for (c, value) in [r, g, b].into_iter().enumerate() {
-                        let dst = (c * plane + p) * 2;
-                        out[dst..dst + 2].copy_from_slice(&(value as u16).to_le_bytes());
-                    }
-                }
-            }
-            return Ok(out);
-        }
-
-        for y in 0..height as usize {
-            // Y8 frames are stored top-down; other DIB frames bottom-up.
-            let src_y = if top_down || y8 {
-                y
-            } else {
-                height as usize - 1 - y
-            };
-            let src = src_y * stored_row;
-            let dst = y * row_bytes;
-            let end = src + row_bytes;
-            if end > buf.len() {
-                break;
-            }
-            out[dst..dst + row_bytes].copy_from_slice(&buf[src..end]);
-            if is_rgb && channels >= 3 {
-                for px in out[dst..dst + row_bytes].chunks_mut(channels) {
-                    px.swap(0, 2);
-                }
-            }
-        }
-        Ok(out)
+        Err(BioFormatsError::UnsupportedFormat(
+            "AVI: unknown codec".into(),
+        ))
     }
 
     fn open_bytes_region(
@@ -1276,6 +1281,9 @@ impl FormatReader for AviReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
+        if matches!(self.compression, 0 | AVI_Y8) {
+            return self.read_raw_region(plane_index, x, y, w, h);
+        }
         let full = self.open_bytes(plane_index)?;
         let meta = self.meta.as_ref().unwrap();
         let spp = meta.size_c as usize;
@@ -1393,6 +1401,7 @@ fn avi_writer_layout(
     }
 
     let channels = if is_rgb { 3 } else { 1 };
+    crate::formats::stack_writer::expected_plane_len("AVI", meta)?;
     let (row_bytes, padded_row, _) = avi_frame_layout(meta.size_x, meta.size_y, channels)?;
     let padded_frame = padded_row
         .checked_mul(meta.size_y as usize)
@@ -1407,12 +1416,14 @@ fn avi_writer_layout(
     let hdrl_size = avi_u32_size("hdrl LIST size", 4u64 + (8 + 56) + (8 + strl_size as u64))?;
     let movi_data_size = avi_u32_size(
         "movi data size",
-        n_frames as u64 * (8 + padded_frame as u64),
+        (n_frames as u64)
+            .checked_mul(8 + padded_frame as u64)
+            .ok_or_else(|| BioFormatsError::InvalidData("AVI: movi data size overflows".into()))?,
     )?;
     let movi_list_size = avi_u32_size("movi LIST size", 4u64 + movi_data_size as u64)?;
     let riff_size = avi_u32_size(
         "RIFF size",
-        4u64 + (8 + hdrl_size as u64) + (8 + movi_list_size as u64),
+        4u64 + (8 + hdrl_size as u64) + (8 + movi_list_size as u64) + (8 + 16 * n_frames as u64),
     )?;
 
     Ok(AviWriterLayout {
@@ -1465,14 +1476,23 @@ impl crate::common::writer::FormatWriter for AviWriter {
     }
 
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
+        if self.out.is_some() {
+            return Err(BioFormatsError::Format(
+                "AVI: close the current file first".into(),
+            ));
+        }
         validate_avi_writer_metadata(meta)?;
         self.meta = Some(meta.clone());
         Ok(())
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        if self.out.is_some() {
+            return Err(BioFormatsError::Format(
+                "AVI: close the current file first".into(),
+            ));
+        }
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        crate::formats::stack_writer::expected_plane_len("AVI", meta)?;
         let is_rgb = validate_avi_writer_metadata(meta)?;
         let bpp: u16 = if is_rgb { 24 } else { 8 };
         let expected_planes = crate::formats::stack_writer::expected_plane_count("AVI", meta)?;
@@ -1581,49 +1601,44 @@ impl crate::common::writer::FormatWriter for AviWriter {
             plane_index,
             data.len(),
         )?;
-        let layout = self.layout.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let layout = self
+            .layout
+            .as_ref()
+            .ok_or(BioFormatsError::NotInitialized)?;
         let w = self.out.as_mut().ok_or(BioFormatsError::NotInitialized)?;
         let is_rgb = meta.is_rgb;
         let height = meta.size_y;
         let row_bytes = layout.row_bytes;
         let padded_row = layout.padded_row;
         let padded_frame = layout.padded_frame;
-        let pad_bytes = padded_row - row_bytes;
-        let pad = vec![0u8; pad_bytes];
-        let plane: std::borrow::Cow<'_, [u8]> = if is_rgb {
-            crate::common::writer::to_interleaved_samples(meta, data)?.into()
-        } else {
-            data.into()
-        };
-        write_fourcc(w, b"00db").map_err(BioFormatsError::Io)?; // uncompressed frame
-        write_u32_le(w, padded_frame).map_err(BioFormatsError::Io)?;
-        // AVI stores rows bottom-up
+        let mut row = vec![0u8; padded_row];
+        let width = meta.size_x as usize;
+        let pixels = width * height as usize;
+        write_fourcc(w, b"00db")?;
+        write_u32_le(w, padded_frame)?;
+        // Convert directly into one reusable bottom-up BGR scan line.
         for y in (0..height as usize).rev() {
-            let offset = y * row_bytes;
-            let end = (offset + row_bytes).min(plane.len());
             if is_rgb {
-                let mut row = vec![0u8; row_bytes];
-                if offset < plane.len() {
-                    row[..end - offset].copy_from_slice(&plane[offset..end]);
-                }
-                for px in row.chunks_mut(3) {
-                    px.swap(0, 2);
-                }
-                w.write_all(&row).map_err(BioFormatsError::Io)?;
-            } else if offset < plane.len() {
-                w.write_all(&plane[offset..end])
-                    .map_err(BioFormatsError::Io)?;
-                if end - offset < row_bytes {
-                    w.write_all(&vec![0u8; row_bytes - (end - offset)])
-                        .map_err(BioFormatsError::Io)?;
+                for (x, pixel) in row[..row_bytes]
+                    .as_chunks_mut::<3>()
+                    .0
+                    .iter_mut()
+                    .enumerate()
+                {
+                    let p = y * width + x;
+                    let sample = |c: usize| {
+                        if meta.is_interleaved {
+                            data[p * 3 + c]
+                        } else {
+                            data[c * pixels + p]
+                        }
+                    };
+                    pixel.copy_from_slice(&[sample(2), sample(1), sample(0)]);
                 }
             } else {
-                w.write_all(&vec![0u8; row_bytes])
-                    .map_err(BioFormatsError::Io)?;
+                row[..row_bytes].copy_from_slice(&data[y * row_bytes..(y + 1) * row_bytes]);
             }
-            if pad_bytes > 0 {
-                w.write_all(&pad).map_err(BioFormatsError::Io)?;
-            }
+            w.write_all(&row)?;
         }
         self.frames_written += 1;
         Ok(())
@@ -1633,6 +1648,19 @@ impl crate::common::writer::FormatWriter for AviWriter {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let w = self.out.as_mut().ok_or(BioFormatsError::NotInitialized)?;
         crate::formats::stack_writer::validate_complete("AVI", meta, self.frames_written)?;
+        // All uncompressed frames are keyframes with a fixed chunk size.
+        let layout = self
+            .layout
+            .as_ref()
+            .ok_or(BioFormatsError::NotInitialized)?;
+        write_fourcc(w, b"idx1")?;
+        write_u32_le(w, layout.n_frames * 16)?;
+        for i in 0..layout.n_frames {
+            write_fourcc(w, b"00db")?;
+            write_u32_le(w, 0x10)?;
+            write_u32_le(w, 4 + i * (8 + layout.padded_frame))?;
+            write_u32_le(w, layout.padded_frame)?;
+        }
         w.flush().map_err(BioFormatsError::Io)?;
         self.meta = None;
         self.out = None;
@@ -1657,6 +1685,136 @@ mod tests {
             pixel_type: PixelType::Uint8,
             bits_per_pixel: 8,
             ..ImageMetadata::default()
+        }
+    }
+
+    #[test]
+    fn avi1_preserves_rgb_and_grayscale_frame_layout() {
+        use image::{codecs::jpeg::JpegEncoder, ColorType};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("motion.avi");
+        for (color, pixel) in [
+            (ColorType::L8, vec![61]),
+            (ColorType::Rgb8, vec![200, 30, 40]),
+        ] {
+            let mut jpeg = Vec::new();
+            JpegEncoder::new_with_quality(&mut jpeg, 100)
+                .encode(&pixel.repeat(64), 8, 8, color.into())
+                .unwrap();
+            let expected = crate::common::codec::decompress_jpeg(&jpeg).unwrap();
+            // Replace JFIF with a shorter AVI1 APP0 segment.
+            let end = 4 + usize::from(u16::from_be_bytes([jpeg[4], jpeg[5]]));
+            let mut frame = b"\xff\xd8\xff\xe0\x00\x08AVI1\x00\x00".to_vec();
+            frame.extend_from_slice(&jpeg[end..]);
+            let mut bytes = synthetic_avi();
+            let header = bytes.windows(4).position(|w| w == b"strf").unwrap() + 8;
+            bytes[header + 4..header + 8].copy_from_slice(&8i32.to_le_bytes());
+            bytes[header + 8..header + 12].copy_from_slice(&8i32.to_le_bytes());
+            bytes[header + 16..header + 20].copy_from_slice(b"MJPG");
+            bytes.extend_from_slice(b"00dc");
+            bytes.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&frame);
+            if frame.len() % 2 == 1 {
+                bytes.push(0);
+            }
+            let len = bytes.len() as u32 - 8;
+            bytes[4..8].copy_from_slice(&len.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let mut reader = AviReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.metadata().size_c as usize, pixel.len());
+            assert_eq!(reader.open_bytes(0).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn wrapped_mjpeg_extraction_advances_the_active_decoder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("motion.avi.gz");
+        let mut bytes = synthetic_avi();
+        let header = bytes.windows(4).position(|w| w == b"strf").unwrap() + 8;
+        bytes[header + 16..header + 20].copy_from_slice(b"MJPG");
+        for frame in [b"abcd", b"efgh"] {
+            bytes.extend(b"00dc");
+            bytes.extend(4u32.to_le_bytes());
+            bytes.extend(frame);
+        }
+        let len = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&bytes).unwrap();
+        std::fs::write(&path, gz.finish().unwrap()).unwrap();
+        let mut reader = AviReader::new();
+        reader.set_id(&path).unwrap();
+        reader.file.as_mut().unwrap().rewind().unwrap();
+        for no in [0, 1, 0] {
+            let tile = reader.read_compressed_tile(no, 0, 0, 0, &[]).unwrap();
+            let expected = if no == 0 { b"abcd" } else { b"efgh" };
+            assert_eq!(tile.bytes, CompressedBytes::Owned(expected.to_vec()));
+            let end = reader.frame_offsets[no as usize].0 + 4;
+            assert_eq!(reader.file.as_mut().unwrap().stream_position().unwrap(), end);
+        }
+    }
+
+    #[test]
+    fn avi_metadata_skips_frame_payloads() {
+        // The stream ends at the frame header. Reading any of its declared
+        // 512 MiB of pixels during metadata discovery would fail.
+        let mut bytes = synthetic_avi();
+        bytes.extend_from_slice(b"00db");
+        let size = 512u32 << 20;
+        bytes.extend_from_slice(&size.to_le_bytes());
+        let len = bytes.len() as u32 + size;
+        bytes[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+        let start = bytes.len() as u64;
+        let parsed = parse_avi_stream(&mut std::io::Cursor::new(bytes), len.into()).unwrap();
+        assert_eq!(parsed.frame_chunks.last(), Some(&(start, size)));
+    }
+
+    #[test]
+    fn avi_delta_frames_survive_random_access() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frames.avi");
+        let mut reader = AviReader::new();
+        reader.path = Some(path.clone());
+        reader.meta = Some(ImageMetadata {
+            image_count: 3,
+            size_c: 1,
+            ..gray_meta(4, 4)
+        });
+        reader.bit_count = 8;
+        reader.compression = AVI_MSRLE;
+        let mut frames = vec![4, 7, 0, 1];
+        frames.extend_from_slice(&[0, 2, 1, 0, 1, 9, 0, 1]);
+        frames.extend_from_slice(&[0, 1]);
+        std::fs::write(&path, frames).unwrap();
+        reader.file = Some(InputFile::open(&path).unwrap());
+        reader.frame_offsets = vec![(0, 4), (4, 8), (12, 2)];
+        for no in [2, 0, 1, 1, 2] {
+            let pixels = reader.open_bytes(no).unwrap();
+            assert_eq!(pixels[12..], [7, if no == 0 { 7 } else { 9 }, 7, 7]);
+        }
+
+        // A V1 entry unused in the first frame supplies the third frame.
+        let mut frames = vec![
+            0, 0, 0, 39, 0, 4, 0, 4, 0, 1, 0x10, 0, 0, 29, 0, 0, 0, 0, 0, 4, 0, 4, 0x26, 0, 0, 12,
+            50, 50, 50, 50, 77, 77, 77, 77, 0x32, 0, 0, 5, 0,
+        ];
+        frames.extend_from_slice(&[
+            1, 0, 0, 30, 0, 4, 0, 4, 0, 1, 0x11, 0, 0, 20, 0, 0, 0, 0, 0, 4, 0, 4, 0x31, 0, 0, 8,
+            0, 0, 0, 0, 1, 0, 0, 31, 0, 4, 0, 4, 0, 1, 0x11, 0, 0, 21, 0, 0, 0, 0, 0, 4, 0, 4,
+            0x31, 0, 0, 9, 128, 0, 0, 0, 1,
+        ]);
+        std::fs::write(&path, frames).unwrap();
+        reader.file = Some(InputFile::open(&path).unwrap());
+        reader.last_image = None;
+        reader.compression = AVI_CINEPAK;
+        reader.frame_offsets = vec![(0, 39), (39, 30), (69, 31)];
+        for no in [2, 1, 1, 0, 2] {
+            assert_eq!(
+                reader.open_bytes(no).unwrap(),
+                [if no == 2 { 77 } else { 50 }; 16]
+            );
         }
     }
 
@@ -1731,6 +1889,423 @@ mod tests {
         out.extend_from_slice(&(riff_body.len() as u32).to_le_bytes());
         out.extend_from_slice(&riff_body);
         out
+    }
+
+    #[test]
+    fn avi_stream_skips_audio_formats_and_follows_avix_after_legacy_index() {
+        use crate::common::writer::FormatWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("segments.avi");
+        let mut writer = AviWriter::new();
+        writer.set_metadata(&gray_meta(2, 1)).unwrap();
+        writer.set_id(&path).unwrap();
+        writer.save_bytes(0, &[1, 2]).unwrap();
+        writer.close().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        // A WAVEFORMATEXTENSIBLE audio format is also 40 bytes.
+        bytes.extend_from_slice(b"LIST");
+        bytes.extend_from_slice(&68u32.to_le_bytes());
+        bytes.extend_from_slice(b"strlstrh");
+        bytes.extend_from_slice(&8u32.to_le_bytes());
+        bytes.extend_from_slice(b"auds    strf");
+        bytes.extend_from_slice(&40u32.to_le_bytes());
+        bytes.extend_from_slice(&[0; 40]);
+        let first = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&first.to_le_bytes());
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&28u32.to_le_bytes());
+        bytes.extend_from_slice(b"AVIXLIST");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(b"movi00db");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[3, 4, 0, 0]);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = AviReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 2);
+        assert_eq!(reader.open_bytes(1).unwrap(), [3, 4]);
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn avi_open_dml_index_in_avix_can_cover_both_segments() {
+        let mut bytes = b"RIFF\x10\0\0\0AVI 00db\x04\0\0\0abcd".to_vec();
+        let first = bytes.len() as u32 - 4;
+        bytes.extend(b"RIFF\0\0\0\0AVIX00db\x04\0\0\0efgh");
+        let second = bytes.len() as u32 - 4;
+        bytes.extend(b"ix00");
+        bytes.extend(48u32.to_le_bytes());
+        bytes.extend([2, 0, 0, 1]);
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(b"00db");
+        bytes.extend([0; 12]);
+        for offset in [first, second, second] {
+            bytes.extend(offset.to_le_bytes());
+            bytes.extend(4u32.to_le_bytes());
+        }
+        let size = bytes.len() as u32 - 32;
+        bytes[28..32].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(
+            parse_avi(&bytes).unwrap().take_frames(),
+            [(first as u64, 4), (second as u64, 4), (second as u64, 4)]
+        );
+    }
+
+    #[test]
+    fn avi_open_dml_drops_do_not_split_an_earlier_segment() {
+        let mut bytes = b"RIFF\0\0\0\0AVI 00db\x04\0\0\0abcd".to_vec();
+        let first = bytes.len() as u32 - 4;
+        bytes.extend(b"00db\0\0\0\0");
+        let dropped = bytes.len() as u32;
+        bytes.extend(b"00db\x04\0\0\0efgh");
+        let next = bytes.len() as u32 - 4;
+        bytes.extend(b"00db\0\0\0\0");
+        let trailing = bytes.len() as u32;
+        bytes[4..8].copy_from_slice(&(trailing - 8).to_le_bytes());
+        bytes.extend(b"RIFF\0\0\0\0AVIX00db\x04\0\0\0ijkl");
+        let last = bytes.len() as u32 - 4;
+        bytes.extend(b"ix00");
+        bytes.extend(64u32.to_le_bytes());
+        bytes.extend([2, 0, 0, 1]);
+        bytes.extend(5u32.to_le_bytes());
+        bytes.extend(b"00db");
+        bytes.extend([0; 12]);
+        let entries = bytes.len();
+        for (offset, len) in [
+            (first, 4u32),
+            (dropped, 0),
+            (next, 4),
+            (trailing, 0),
+            (last, 4),
+        ] {
+            bytes.extend(offset.to_le_bytes());
+            bytes.extend(len.to_le_bytes());
+        }
+        let size = bytes.len() as u32 - trailing - 8;
+        bytes[trailing as usize + 4..trailing as usize + 8].copy_from_slice(&size.to_le_bytes());
+        // Either drop can be encoded without a physical offset, including
+        // the one immediately before the segment boundary.
+        for (position, tail) in [(dropped, trailing), (0, trailing), (dropped, 0), (0, 0)] {
+            bytes[entries + 8..entries + 12].copy_from_slice(&position.to_le_bytes());
+            bytes[entries + 24..entries + 28].copy_from_slice(&tail.to_le_bytes());
+            let mut parsed = parse_avi(&bytes).unwrap();
+            let physical = parsed.frame_chunks.clone();
+            let frames = parsed.take_frames();
+            assert_eq!(frames.len(), 5);
+            assert_eq!(frames[0], physical[0]);
+            assert_eq!(frames[1].1, 0);
+            assert_eq!(frames[2..], physical[2..]);
+        }
+        // Only the first RIFF is indexed. Its trailing unlocated drop
+        // must not replace the physical frame in the second RIFF.
+        bytes[entries - 20..entries - 16].copy_from_slice(&4u32.to_le_bytes());
+        bytes[entries + 24..entries + 28].fill(0);
+        let frames = parse_avi(&bytes).unwrap().take_frames();
+        assert_eq!(frames.len(), 5);
+        assert_eq!(frames[3].1, 0);
+        assert_eq!(frames[4], (u64::from(last), 4));
+    }
+
+    #[test]
+    fn avi_open_dml_reads_standard_and_field_indexes_in_batches() {
+        struct CountReads(std::io::Cursor<Vec<u8>>, usize);
+        impl Read for CountReads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 += 1;
+                self.0.read(buf)
+            }
+        }
+        impl Seek for CountReads {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.0.seek(pos)
+            }
+        }
+        for words in [2u8, 3] {
+            let count = 2049u32;
+            let mut bytes = b"RIFF\0\0\0\0AVI 00db".to_vec();
+            bytes.extend(4u32.to_le_bytes());
+            let payload = bytes.len() as u64;
+            bytes.extend([1, 2, 3, 4]);
+            bytes.extend(b"ix00");
+            bytes.extend((24 + count * u32::from(words) * 4).to_le_bytes());
+            bytes.extend([words, 0, words - 2, 1]);
+            bytes.extend(count.to_le_bytes());
+            bytes.extend(b"00db");
+            bytes.extend(payload.to_le_bytes());
+            bytes.extend([0; 4]);
+            for _ in 0..count {
+                bytes.extend(0u32.to_le_bytes());
+                bytes.extend(0x80000004u32.to_le_bytes());
+                if words == 3 {
+                    bytes.extend(2u32.to_le_bytes());
+                }
+            }
+            let len = bytes.len() as u32;
+            bytes[4..8].copy_from_slice(&(len - 8).to_le_bytes());
+            let mut file = CountReads(std::io::Cursor::new(bytes), 0);
+            let mut parsed = parse_avi_stream(&mut file, len.into()).unwrap();
+            assert_eq!(parsed.take_frames(), vec![(payload, 4); count as usize]);
+            assert!(file.1 < 16, "{} reads", file.1);
+        }
+    }
+
+    #[test]
+    fn avi_idx1_uses_one_origin_for_short_repeated_and_dropped_frames() {
+        use crate::common::writer::FormatWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("origins.avi");
+        let mut writer = AviWriter::new();
+        let meta = ImageMetadata {
+            size_t: 4,
+            image_count: 4,
+            ..gray_meta(2, 1)
+        };
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        for no in 0..4 {
+            writer.save_bytes(no, &[no as u8 + 1, 0]).unwrap();
+        }
+        writer.close().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let idx = bytes.len() - 8 - 4 * 16;
+        let first = bytes.windows(4).position(|w| w == b"movi").unwrap() + 4;
+        // Repeat the second frame and hold it for one extra time slot.
+        // Leave the fourth physical frame unreferenced to distinguish
+        // honoring the index from falling back to physical frame order.
+        bytes[idx + 4..idx + 8].copy_from_slice(&80u32.to_le_bytes());
+        bytes.extend_from_within(idx + 8..idx + 24);
+        let len = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        for origin in [0, 4, first, first + 8] {
+            for (i, no) in [0, 1, 1, 1, 2].into_iter().enumerate() {
+                let at = idx + 8 + 16 * i;
+                let offset = (origin + no * 12) as u32;
+                bytes[at + 8..at + 12].copy_from_slice(&offset.to_le_bytes());
+                let size = if i == 3 { 0u32 } else { 4 };
+                bytes[at + 12..at + 16].copy_from_slice(&size.to_le_bytes());
+            }
+            std::fs::write(&path, &bytes).unwrap();
+            let mut reader = AviReader::new();
+            reader.set_id(&path).unwrap();
+            assert_eq!(reader.metadata().image_count, 5);
+            for (i, expected) in [1, 2, 2, 2, 3].into_iter().enumerate() {
+                assert_eq!(
+                    reader.open_bytes(i as u32).unwrap(),
+                    [expected, 0],
+                    "origin={origin}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn avi_repeated_delta_packet_reuses_reference_across_a_drop() {
+        use crate::common::writer::FormatWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("holds.avi");
+        let mut writer = AviWriter::new();
+        writer.set_metadata(&gray_meta(4, 1)).unwrap();
+        writer.set_id(&path).unwrap();
+        writer.save_bytes(0, &[4, 7, 0, 1]).unwrap();
+        writer.close().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let compression = bytes.windows(4).position(|w| w == b"strf").unwrap() + 24;
+        bytes[compression..compression + 4].copy_from_slice(&AVI_MSRLE.to_le_bytes());
+        let idx = bytes.len() - 24;
+        bytes[idx + 4..idx + 8].copy_from_slice(&48u32.to_le_bytes());
+        bytes.extend(b"00db");
+        bytes.extend([0; 12]);
+        bytes.extend_from_within(idx + 8..idx + 24);
+        let len = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = AviReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 3);
+        assert_eq!(reader.open_bytes(0).unwrap(), [7; 4]);
+        reader.file.as_mut().unwrap().rewind().unwrap();
+        assert_eq!(reader.open_bytes(2).unwrap(), [7; 4]);
+        assert_eq!(reader.file.as_mut().unwrap().stream_position().unwrap(), 0);
+        assert_eq!(reader.open_bytes(1).unwrap(), [7; 4]);
+    }
+
+    #[test]
+    fn avi_mandatory_index_can_omit_physical_frames() {
+        use crate::common::writer::FormatWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("edited.avi");
+        let mut writer = AviWriter::new();
+        let meta = ImageMetadata {
+            size_t: 3,
+            image_count: 3,
+            ..gray_meta(2, 1)
+        };
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        for no in 0..3 {
+            writer.save_bytes(no, &[no as u8 + 1, 0]).unwrap();
+        }
+        writer.close().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let flags = bytes.windows(4).position(|w| w == b"avih").unwrap() + 20;
+        bytes[flags] |= 0x20;
+        let idx = bytes.len() - 8 - 3 * 16;
+        bytes[idx + 4..idx + 8].copy_from_slice(&32u32.to_le_bytes());
+        bytes.drain(idx + 8 + 16..idx + 8 + 32);
+        let len = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = AviReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 2);
+        assert_eq!(reader.open_bytes(1).unwrap(), [3, 0]);
+    }
+
+    #[test]
+    fn avi_repeated_idx1_frame_does_not_hide_avix_and_empty_chunks_hold_pixels() {
+        use crate::common::writer::FormatWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("repeated.avi");
+        let mut writer = AviWriter::new();
+        writer.set_metadata(&gray_meta(2, 1)).unwrap();
+        writer.set_id(&path).unwrap();
+        writer.save_bytes(0, &[1, 2]).unwrap();
+        writer.close().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let idx = bytes.len() - 24;
+        assert_eq!(&bytes[idx..idx + 4], b"idx1");
+        bytes[idx + 4..idx + 8].copy_from_slice(&48u32.to_le_bytes());
+        bytes.extend_from_within(idx + 8..idx + 24);
+        bytes.extend_from_slice(b"00db");
+        bytes.extend_from_slice(&[0; 12]); // dropped frame
+        let first = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&first.to_le_bytes());
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&36u32.to_le_bytes());
+        bytes.extend_from_slice(b"AVIXLIST");
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        bytes.extend_from_slice(b"movi00db");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[3, 4, 0, 0]);
+        bytes.extend_from_slice(b"00db");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = AviReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().image_count, 5);
+        for no in [4, 2, 1, 3, 0] {
+            assert_eq!(
+                reader.open_bytes(no).unwrap(),
+                if no < 3 { [1, 2] } else { [3, 4] }
+            );
+        }
+    }
+
+    #[test]
+    fn avi_audio_before_two_video_streams_keeps_first_video_format_and_frames() {
+        let mut bytes = synthetic_avi();
+        let strl = bytes.windows(4).position(|w| w == b"strl").unwrap() - 8;
+        let video = bytes[strl..].to_vec();
+        let mut audio = video.clone();
+        let kind = audio.windows(4).position(|w| w == b"vids").unwrap();
+        audio[kind..kind + 4].copy_from_slice(b"auds");
+        let mut other = video.clone();
+        other[kind + 4..kind + 8].copy_from_slice(b"MJPG");
+        let avih = bytes.windows(4).position(|w| w == b"avih").unwrap() + 8;
+        bytes[avih + 32..avih + 36].copy_from_slice(&160u32.to_le_bytes());
+        bytes.truncate(strl);
+        bytes.extend(audio);
+        bytes.extend(video);
+        bytes.extend(other);
+        let hdrl_len = bytes.len() as u32 - 20;
+        bytes[16..20].copy_from_slice(&hdrl_len.to_le_bytes());
+        bytes.extend_from_slice(b"LIST");
+        let size = 320u32 * 240 * 3;
+        bytes.extend_from_slice(&(24 + size).to_le_bytes());
+        bytes.extend_from_slice(b"movi01db");
+        bytes.extend_from_slice(&size.to_le_bytes());
+        let first = bytes.len() as u64;
+        bytes.resize(bytes.len() + size as usize, 1);
+        bytes.extend_from_slice(b"02dc");
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&[2; 4]);
+        let len = bytes.len() as u32 - 8;
+        bytes[4..8].copy_from_slice(&len.to_le_bytes());
+        let parsed = parse_avi(&bytes).unwrap();
+        assert_eq!(&parsed.stream_handler, b"DIB ");
+        assert_eq!(parsed.frame_chunks, [(first, size)]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multiple.avi");
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = AviReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_x, 320);
+        assert_eq!(reader.open_bytes_region(0, 319, 239, 1, 1).unwrap(), [1; 3]);
+    }
+
+    #[test]
+    fn avi_planar_rgb_indexes_each_bottom_up_frame() {
+        use crate::common::writer::FormatWriter;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stack.avi");
+        let meta = ImageMetadata {
+            is_rgb: true,
+            is_interleaved: false,
+            size_c: 3,
+            size_t: 2,
+            image_count: 2,
+            ..gray_meta(2, 2)
+        };
+        let mut writer = AviWriter::new();
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        writer.save_bytes(0, &[0; 12]).unwrap();
+        writer
+            .save_bytes(1, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+            .unwrap();
+        writer.close().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let parsed = parse_avi(&bytes).unwrap();
+        assert_eq!(parsed.idx1_frames.len(), 2);
+        assert_eq!(parsed.idx1_frames, parsed.frame_chunks);
+        assert_eq!(r_u32_le(&bytes, 4) as usize + 8, bytes.len());
+        let mut reader = AviReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
+            [2, 6, 10, 4, 8, 12]
+        );
+        assert_eq!(reader.open_bytes(0).unwrap(), [0; 12]);
+    }
+
+    #[test]
+    fn avi_odd_4bit_rows_preserve_last_pixel_and_crop_nibbles() {
+        for height in [-2i32, 2] {
+            let mut bytes = synthetic_avi();
+            let header = bytes.windows(4).position(|w| w == b"strf").unwrap() + 8;
+            bytes[header + 4..header + 8].copy_from_slice(&5i32.to_le_bytes());
+            bytes[header + 8..header + 12].copy_from_slice(&height.to_le_bytes());
+            bytes[header + 14..header + 16].copy_from_slice(&4u16.to_le_bytes());
+            bytes.extend_from_slice(b"00db");
+            bytes.extend_from_slice(&8u32.to_le_bytes());
+            bytes.extend_from_slice(&[0x12, 0x34, 0x5f, 0xee, 0x67, 0x89, 0xaf, 0xee]);
+            let len = bytes.len() as u32 - 8;
+            bytes[4..8].copy_from_slice(&len.to_le_bytes());
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nibbles.avi");
+            std::fs::write(&path, bytes).unwrap();
+            let mut reader = AviReader::new();
+            reader.set_id(&path).unwrap();
+            let mut expected = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+            if height > 0 {
+                expected.rotate_left(5);
+            }
+            assert_eq!(reader.open_bytes(0).unwrap(), expected);
+            assert_eq!(
+                reader.open_bytes_region(0, 1, 1, 3, 1).unwrap(),
+                expected[6..9]
+            );
+        }
     }
 
     #[test]

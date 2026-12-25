@@ -3,6 +3,7 @@
 //! `.mha` = inline (header + data in same file)
 //! `.mhd` = detached header; data in a separate `.raw` (or `.zraw`) file
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -95,7 +96,7 @@ struct MhdHeader {
 }
 
 fn parse_mhd(path: &Path) -> Result<MhdHeader> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let f = InputFile::open(path)?;
     let mut reader = BufReader::new(f);
 
     let mut ndims = 3usize;
@@ -315,7 +316,7 @@ impl NumberedSlices {
 
 struct ForwardStream {
     path: PathBuf,
-    decoder: flate2::read::ZlibDecoder<std::io::Take<File>>,
+    decoder: flate2::read::ZlibDecoder<std::io::Take<InputFile>>,
 }
 
 // ---- reader -----------------------------------------------------------------
@@ -360,7 +361,7 @@ pub struct MetaImageReader {
     header: Option<MhdHeader>,
     decoded: Option<DecodedRegion>,
     stream: Option<ForwardStream>,
-    raw: Option<(PathBuf, File, u64)>,
+    raw: Option<(PathBuf, InputFile, u64)>,
 }
 
 impl MetaImageReader {
@@ -446,9 +447,9 @@ impl MetaImageReader {
         let data_len = u64::from(planes_in_file)
             .checked_mul(plane_bytes as u64)
             .ok_or_else(invalid)?;
-        let open_payload = || -> Result<(File, u64, u64)> {
-            let f = File::open(&data_path)?;
-            let file_len = f.metadata()?.len();
+        let open_payload = || -> Result<(InputFile, u64, u64)> {
+            let f = InputFile::open(&data_path)?;
+            let file_len = f.len()?;
             let stored_size = if hdr.compressed {
                 hdr.extra
                     .get("COMPRESSEDDATASIZE")

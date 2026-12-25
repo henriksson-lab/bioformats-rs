@@ -12,9 +12,10 @@
 //! Compression: uncompressed, zlib, or JPEG2000.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crate::common::compressed::{
     mode_allowed, CompressedBytes, CompressedExtractionSupport, CompressedLevelInfo,
@@ -46,7 +47,7 @@ struct OldJp2Plane {
 
 fn scan_chunks(f: &mut BufReader<File>) -> std::io::Result<Vec<Nd2Chunk>> {
     let mut chunks = Vec::new();
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     f.seek(SeekFrom::Start(0))?;
 
     loop {
@@ -110,7 +111,7 @@ fn scan_chunks(f: &mut BufReader<File>) -> std::io::Result<Vec<Nd2Chunk>> {
 
 fn scan_chunks_before(f: &mut BufReader<File>, stop: u64) -> std::io::Result<Vec<Nd2Chunk>> {
     let mut chunks = Vec::new();
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     let stop = stop.min(file_len);
     let mut search_pos = 0u64;
     let mut buf = vec![0u8; 1024 * 1024];
@@ -207,7 +208,7 @@ fn metadata_seq_index(name: &str) -> Option<usize> {
 fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chunk>>> {
     const CHUNK_MAP_SIGNATURE: &[u8] = b"ND2 CHUNK MAP SIGNATURE 0000001";
 
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     if file_len < 40 {
         return Ok(None);
     }
@@ -224,7 +225,7 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
     let mut off = [0u8; 8];
     f.read_exact(&mut off)?;
     let map_offset = u64::from_le_bytes(off);
-    if map_offset + 16 > file_len {
+    if map_offset > file_len - 16 {
         return Ok(None);
     }
 
@@ -241,17 +242,19 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
     let mut data_len_bytes = [0u8; 8];
     f.read_exact(&mut data_len_bytes)?;
     let map_len = u64::from_le_bytes(data_len_bytes);
-    let entries_offset = map_offset + 16 + name_len;
-    let entries_end = entries_offset.checked_add(map_len).unwrap_or(u64::MAX);
-    if entries_offset > file_len || entries_end > file_len {
+    let Some(entries_offset) = (map_offset + 16).checked_add(name_len) else {
+        return Ok(None);
+    };
+    if entries_offset > file_len || map_len > file_len - entries_offset {
         return Ok(None);
     }
+    let entries_end = entries_offset + map_len;
 
     f.seek(SeekFrom::Start(entries_offset))?;
     let mut raw_entries = Vec::new();
     let mut pos = entries_offset;
 
-    while pos + 1 + 16 <= entries_end {
+    while entries_end.saturating_sub(pos) >= 17 {
         let mut name_bytes = Vec::new();
         loop {
             if pos >= entries_end {
@@ -270,6 +273,9 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
         if name.as_bytes() == CHUNK_MAP_SIGNATURE {
             break;
         }
+        if entries_end - pos < 16 {
+            return Ok(None);
+        }
         let mut position_bytes = [0u8; 8];
         let mut length_bytes = [0u8; 8];
         f.read_exact(&mut position_bytes)?;
@@ -277,7 +283,7 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
         pos += 16;
         let position = u64::from_le_bytes(position_bytes);
         let length = u64::from_le_bytes(length_bytes);
-        if position + length > file_len || position + 16 > file_len {
+        if position > file_len - 16 || length > file_len - position {
             return Ok(None);
         }
         raw_entries.push((name, position));
@@ -314,8 +320,10 @@ fn read_chunk_map(f: &mut BufReader<File>) -> std::io::Result<Option<Vec<Nd2Chun
         raw_entries.into_iter().zip(headers)
     {
         let image_index = image_data_index(&name);
-        let data_offset = position + 16 + actual_name_len;
-        if data_offset > file_len || data_offset + actual_data_len > file_len {
+        let Some(data_offset) = (position + 16).checked_add(actual_name_len) else {
+            return Ok(None);
+        };
+        if data_offset > file_len || actual_data_len > file_len - data_offset {
             return Ok(None);
         }
 
@@ -403,7 +411,7 @@ fn read_acq_times_cache(
         .data_offset
         .saturating_add(chunk.data_length)
         .saturating_sub(timestamp_bytes);
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     if tail_start >= file_len || tail_start + timestamp_bytes > file_len {
         return Ok(Vec::new());
     }
@@ -431,7 +439,7 @@ fn read_doubles_at(
         return Ok(Vec::new());
     }
     let need = (count as u64) * 8;
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     if offset >= file_len || offset + need > file_len {
         return Ok(Vec::new());
     }
@@ -454,7 +462,7 @@ fn read_ints_at(f: &mut BufReader<File>, offset: u64, count: usize) -> std::io::
         return Ok(Vec::new());
     }
     let need = (count as u64) * 4;
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     if offset >= file_len || offset + need > file_len {
         return Ok(Vec::new());
     }
@@ -2887,7 +2895,7 @@ fn looks_like_jpeg2000(data: &[u8]) -> bool {
 fn has_old_nd_box_footer(f: &mut BufReader<File>) -> std::io::Result<bool> {
     const OLD_ND_BOX_MARKER: &[u8] = b"LABORATORY IMAGING ND BOX MAP 00";
 
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     let start = file_len.saturating_sub(4096);
     f.seek(SeekFrom::Start(start))?;
     let mut tail = Vec::with_capacity((file_len - start) as usize);
@@ -2908,7 +2916,7 @@ fn read_be_u32(bytes: &[u8]) -> Option<u32> {
 fn scan_old_jp2_boxes(
     f: &mut BufReader<File>,
 ) -> std::io::Result<(Vec<OldJp2Plane>, u32, u32, u16, u32)> {
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     let mut planes = Vec::new();
     let (mut size_x, mut size_y, mut bands, mut pixel_type_code) = (0u32, 0u32, 1u16, 0u32);
     let mut pos = 0u64;
@@ -2963,7 +2971,7 @@ fn old_nd2_metadata_text(
     f: &mut BufReader<File>,
     last_codestream_offset: u64,
 ) -> std::io::Result<String> {
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     f.seek(SeekFrom::Start(last_codestream_offset))?;
 
     let mut found = false;
@@ -3060,7 +3068,7 @@ fn old_nd2_metadata_text(
 fn old_nd2_metadata_tail_text(f: &mut BufReader<File>) -> std::io::Result<String> {
     const OLD_ND2_METADATA_TAIL_LIMIT: u64 = 64 * 1024 * 1024;
 
-    let file_len = f.get_ref().metadata()?.len();
+    let file_len = f.get_ref().len()?;
     let start = file_len.saturating_sub(OLD_ND2_METADATA_TAIL_LIMIT);
     f.seek(SeekFrom::Start(start))?;
     let mut data = Vec::new();
@@ -3310,24 +3318,33 @@ fn nd2_jpeg2000_container(data: &[u8]) -> Jpeg2000Container {
     }
 }
 
-fn nd2_compressed_jpeg2000_payload(data: &[u8]) -> Option<(Vec<u8>, Jpeg2000Container)> {
+fn nd2_compressed_jpeg2000_payload(mut data: Vec<u8>) -> Option<(Vec<u8>, Jpeg2000Container)> {
+    const LEGACY_FRAME_PREFIX_LEN: usize = 7;
     const FRAME_PREFIX_LEN: usize = 8;
     const NIKON_PAYLOAD_OFFSET: usize = 4096;
 
-    for prefix_len in [0usize, FRAME_PREFIX_LEN, NIKON_PAYLOAD_OFFSET] {
+    // Keep extraction aligned with nd2_frame_payload_layout and the decoder.
+    for prefix_len in [
+        0usize,
+        LEGACY_FRAME_PREFIX_LEN,
+        FRAME_PREFIX_LEN,
+        NIKON_PAYLOAD_OFFSET,
+    ] {
         let Some(payload) = data.get(prefix_len..) else {
             continue;
         };
         if looks_like_jpeg2000(payload) {
-            return Some((payload.to_vec(), nd2_jpeg2000_container(payload)));
+            let container = nd2_jpeg2000_container(payload);
+            data.drain(..prefix_len);
+            return Some((data, container));
         }
     }
 
-    let table = nd2_frame_chunk_table_any_payload(data, data.len())?;
-    if nd2_chunk_table_per_chunk_compression_label(data, &table).is_some() {
+    let table = nd2_frame_chunk_table_any_payload(&data, data.len())?;
+    if nd2_chunk_table_per_chunk_compression_label(&data, &table).is_some() {
         return None;
     }
-    let payload = assemble_nd2_frame_chunks(data, &table);
+    let payload = assemble_nd2_frame_chunks(&data, &table);
     looks_like_jpeg2000(&payload).then(|| {
         let container = nd2_jpeg2000_container(&payload);
         (payload, container)
@@ -3875,9 +3892,19 @@ fn nd2_is_indexed_from_channel_colors(channel_colors: &HashMap<String, i32>) -> 
 
 // ---- reader -----------------------------------------------------------------
 
+struct Nd2CompressedFrame {
+    offset: u64,
+    length: u64,
+    payload: Vec<u8>,
+    container: Jpeg2000Container,
+}
+
 pub struct Nd2Reader {
     decoded_frame: Option<Nd2DecodedFrame>,
-    file: Option<BufReader<File>>,
+    file: Option<Mutex<BufReader<File>>>,
+    // A wrapped chunk probed by compressed_level_info may be much larger
+    // than the decoder replay buffer. Transfer it to the next tile read.
+    compressed_frame: Mutex<Option<Nd2CompressedFrame>>,
     path: Option<PathBuf>,
     chunks: Vec<Nd2Chunk>,
     meta: Vec<ImageMetadata>,
@@ -3954,6 +3981,7 @@ impl Nd2Reader {
         Nd2Reader {
             decoded_frame: None,
             file: None,
+            compressed_frame: Mutex::new(None),
             path: None,
             chunks: Vec::new(),
             meta: Vec::new(),
@@ -4317,7 +4345,7 @@ impl Nd2Reader {
         reader
             .seek(SeekFrom::Start(0))
             .map_err(BioFormatsError::Io)?;
-        self.file = Some(reader);
+        self.file = Some(Mutex::new(reader));
         self.path = Some(path.to_path_buf());
         Ok(())
     }
@@ -4387,6 +4415,7 @@ impl Nd2Reader {
             }
         }
         let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let file = file.get_mut().unwrap_or_else(|e| e.into_inner());
         let total = usize::try_from(chunk.data_length).map_err(|_| invalid())?;
         // Probe the same 8192-byte prefix set_id classifies with, so a chunk
         // table that follows the 4096-byte Nikon prefix is visible here too.
@@ -4452,11 +4481,15 @@ impl Nd2Reader {
             }
             return Ok(out);
         }
-        let data = if probe.len() == total {
-            probe
-        } else {
-            read_chunk_data(file, chunk)?
-        };
+        // Continue from the probe. Seeking back to the start of the chunk
+        // can restart the outer decoder if the probe crossed a gzip member.
+        let mut data = probe;
+        let remaining = total - data.len();
+        if remaining > 0
+            && file.by_ref().take(remaining as u64).read_to_end(&mut data)? != remaining
+        {
+            return Err(BioFormatsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+        }
         let decoded = if let Some(at) = compressed {
             let payload = &data[at..];
             if looks_like_zlib(payload) {
@@ -4538,15 +4571,10 @@ impl Nd2Reader {
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))
     }
 
-    fn read_normal_frame_data(&self, chunk: &Nd2Chunk) -> Result<Vec<u8>> {
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut reader = BufReader::new(File::open(path).map_err(BioFormatsError::Io)?);
-        read_chunk_data(&mut reader, chunk).map_err(BioFormatsError::Io)
-    }
-
     fn nd2_compressed_payload_for_plane(
         &self,
         plane_index: u32,
+        probe: bool,
     ) -> Result<(Vec<u8>, Jpeg2000Container)> {
         self.current_meta_checked(plane_index)?;
         if !self.old_jp2_planes.is_empty() {
@@ -4558,12 +4586,38 @@ impl Nd2Reader {
                 .ok_or(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let chunk = self.normal_frame_chunk_for_plane(plane_index)?;
-        let data = self.read_normal_frame_data(chunk)?;
-        nd2_compressed_jpeg2000_payload(&data).ok_or_else(|| {
+        let file = self.file.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        let mut reader = file.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .compressed_frame
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(frame) = pending.take() {
+            if frame.offset == chunk.data_offset && frame.length == chunk.data_length {
+                let container = frame.container;
+                if !probe {
+                    return Ok((frame.payload, container));
+                }
+                *pending = Some(frame);
+                return Ok((Vec::new(), container));
+            }
+        }
+        let data = read_chunk_data(&mut reader, chunk)?;
+        let (payload, container) = nd2_compressed_jpeg2000_payload(data).ok_or_else(|| {
             BioFormatsError::UnsupportedFormat(
                 "ND2 frame is not a clean whole-frame JPEG2000 payload".into(),
             )
-        })
+        })?;
+        if probe && reader.get_ref().is_compressed() {
+            *pending = Some(Nd2CompressedFrame {
+                offset: chunk.data_offset,
+                length: chunk.data_length,
+                payload,
+                container,
+            });
+            return Ok((Vec::new(), container));
+        }
+        Ok((payload, container))
     }
 }
 
@@ -6620,7 +6674,7 @@ impl FormatReader for Nd2Reader {
         self.image_chunks = image_chunks;
         self.chunks = chunks;
         self.split_channels = split_channels;
-        self.file = Some(reader);
+        self.file = Some(Mutex::new(reader));
         self.path = Some(path.to_path_buf());
         Ok(())
     }
@@ -6628,6 +6682,7 @@ impl FormatReader for Nd2Reader {
     fn close(&mut self) -> Result<()> {
         self.decoded_frame = None;
         self.file = None;
+        self.compressed_frame = Mutex::new(None);
         self.path = None;
         self.meta.clear();
         self.current_series = 0;
@@ -6710,6 +6765,7 @@ impl FormatReader for Nd2Reader {
                 .and_then(|planes| planes.get(plane_index as usize))
                 .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
             let f = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+            let f = f.get_mut().unwrap_or_else(|e| e.into_inner());
             f.seek(SeekFrom::Start(plane.data_offset))
                 .map_err(BioFormatsError::Io)?;
             let mut data = vec![0u8; plane.data_length as usize];
@@ -6877,7 +6933,7 @@ impl FormatReader for Nd2Reader {
                 reason: "ND2 split-channel logical planes require channel extraction".into(),
             });
         }
-        let container = match self.nd2_compressed_payload_for_plane(plane_index) {
+        let container = match self.nd2_compressed_payload_for_plane(plane_index, true) {
             Ok((_, container)) => container,
             Err(BioFormatsError::UnsupportedFormat(reason)) => {
                 return Ok(CompressedExtractionSupport::NotSupported { reason });
@@ -6928,6 +6984,7 @@ impl FormatReader for Nd2Reader {
         if col != 0 || row != 0 {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
+        let (width, height) = (meta.size_x, meta.size_y);
         let codec;
         let bytes = if !self.old_jp2_planes.is_empty() {
             let plane = self
@@ -6939,13 +6996,22 @@ impl FormatReader for Nd2Reader {
             codec = LossyCodec::Jpeg2000 {
                 container: Jpeg2000Container::Codestream,
             };
-            CompressedBytes::FileRange {
-                path: path.clone(),
-                offset: plane.data_offset,
-                length: plane.data_length,
+            let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+            let file = file.get_mut().unwrap_or_else(|e| e.into_inner());
+            if file.get_ref().is_compressed() {
+                CompressedBytes::read_ranges(
+                    file,
+                    std::iter::once((plane.data_offset, plane.data_length)),
+                )?
+            } else {
+                CompressedBytes::FileRange {
+                    path: path.clone(),
+                    offset: plane.data_offset,
+                    length: plane.data_length,
+                }
             }
         } else {
-            let (payload, container) = self.nd2_compressed_payload_for_plane(plane_index)?;
+            let (payload, container) = self.nd2_compressed_payload_for_plane(plane_index, false)?;
             codec = LossyCodec::Jpeg2000 { container };
             CompressedBytes::Owned(payload)
         };
@@ -6956,10 +7022,10 @@ impl FormatReader for Nd2Reader {
             row,
             origin_x: 0,
             origin_y: 0,
-            width: meta.size_x,
-            height: meta.size_y,
-            nominal_tile_width: meta.size_x,
-            nominal_tile_height: meta.size_y,
+            width,
+            height,
+            nominal_tile_width: width,
+            nominal_tile_height: height,
             codec,
             mode: CompressedTileMode::OriginalBytes,
             bytes,
@@ -7372,6 +7438,30 @@ mod tests {
     }
 
     #[test]
+    fn nd2_invalid_chunk_ranges_fall_back_to_scanning() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad-map.nd2");
+        let name = "ImageDataSeq|0!";
+        let mut bytes = nd2_chunk(name, &[0; 8]);
+        let mut entry = name.as_bytes().to_vec();
+        entry.extend(0u64.to_le_bytes());
+        entry.extend((bytes.len() as u64).to_le_bytes());
+        let map_offset = bytes.len() as u64;
+        bytes.extend(nd2_chunk("ImageMetadataSeqLV|0!", &entry));
+        let position = bytes.len() - 16;
+        bytes.extend(b"ND2 CHUNK MAP SIGNATURE 0000001\0");
+        let footer = bytes.len();
+        bytes.extend(map_offset.to_le_bytes());
+        for at in [8, position, footer] {
+            let mut damaged = bytes.clone();
+            damaged[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            std::fs::write(&path, damaged).unwrap();
+            let mut file = BufReader::new(File::open(&path).unwrap());
+            assert!(read_chunk_map(&mut file).unwrap().is_none());
+        }
+    }
+
+    #[test]
     fn nd2_chunk_map_uses_each_image_data_name_length() {
         let path = temp_nd2_path("chunk_map_variable_image_name_lengths.nd2");
         let mut bytes = Vec::new();
@@ -7492,9 +7582,93 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_old_nd2_extraction_uses_buffered_input() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.nd2.gz");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(b"headjp2data").unwrap();
+        std::fs::write(&path, gz.finish().unwrap()).unwrap();
+        let mut reader = Nd2Reader::new();
+        reader.file = Some(std::sync::Mutex::new(BufReader::new(File::open(&path).unwrap())));
+        reader.path = Some(path);
+        reader.meta.push(ImageMetadata {
+            size_x: 1,
+            size_y: 1,
+            image_count: 1,
+            ..Default::default()
+        });
+        reader.old_jp2_planes.push(vec![OldJp2Plane {
+            data_offset: 4,
+            data_length: 3,
+        }]);
+        let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+        assert_eq!(tile.bytes, CompressedBytes::Owned(b"jp2".to_vec()));
+        let file = reader.file.as_mut().unwrap().get_mut().unwrap();
+        assert_eq!(file.stream_position().unwrap(), 7);
+    }
+
+    #[test]
+    fn wrapped_modern_nd2_reuses_probed_frame_and_tracks_offsets() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("modern.nd2.gz");
+        let mut jp2 = vec![0xff, 0x4f, 0xff, 0x51];
+        jp2.resize(32768, 7);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for value in [7, 9] {
+            gz.write_all(&[0; 8]).unwrap();
+            jp2[4] = value;
+            gz.write_all(&jp2).unwrap();
+        }
+        let mut reader = frame_reader(&path, &gz.finish().unwrap(), 1, 1, 1);
+        let size = (jp2.len() + 8) as u64;
+        reader.meta[0].image_count = 2;
+        reader.chunks[0].data_length = size;
+        let mut second = reader.chunks[0].clone();
+        second.data_offset = size;
+        reader.chunks.push(second);
+        reader.image_chunks.push(1);
+        for no in [0, 1, 0] {
+            reader.compressed_level_info(no, 0).unwrap();
+            let file = reader.file.as_mut().unwrap().get_mut().unwrap();
+            assert_eq!(file.stream_position().unwrap(), (u64::from(no) + 1) * size);
+            file.rewind().unwrap();
+            let tile = reader.read_compressed_tile(no, 0, 0, 0, &[]).unwrap();
+            jp2[4] = if no == 0 { 7 } else { 9 };
+            assert_eq!(tile.bytes, CompressedBytes::Owned(jp2.clone()));
+            let file = reader.file.as_mut().unwrap().get_mut().unwrap();
+            assert_eq!(file.stream_position().unwrap(), 0);
+        }
+        reader.compressed_level_info(1, 0).unwrap();
+        reader.close().unwrap();
+        assert!(reader.compressed_frame.get_mut().unwrap().is_none());
+    }
+
+    #[test]
+    fn nd2_extracts_legacy_seven_byte_prefixed_jpeg2000() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.nd2");
+        let jp2 = include_bytes!("../../../tests/fixtures/jpeg2000/shift.j2k");
+        let mut frame = vec![0; 7];
+        frame.extend_from_slice(jp2);
+        assert_eq!(
+            decode_nd2_frame_payload(&frame, 17 * 13).unwrap(),
+            crate::common::codec::decompress_jpeg2000(jp2).unwrap()
+        );
+        let mut reader = frame_reader(&path, &frame, 17, 13, 1);
+        assert!(matches!(
+            reader.compressed_level_info(0, 0).unwrap(),
+            CompressedExtractionSupport::Supported(_)
+        ));
+        let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+        assert_eq!(tile.bytes, CompressedBytes::Owned(jp2.to_vec()));
+    }
+
+    #[test]
     fn nd2_compressed_payload_returns_direct_jpeg2000_frame() {
         let jp2 = vec![0xff, 0x4f, 0xff, 0x51, 1, 2, 3, 4];
-        let (payload, container) = nd2_compressed_jpeg2000_payload(&jp2).unwrap();
+        let (payload, container) = nd2_compressed_jpeg2000_payload(jp2.clone()).unwrap();
         assert_eq!(payload, jp2);
         assert_eq!(container, Jpeg2000Container::Codestream);
     }
@@ -7504,7 +7678,7 @@ mod tests {
         let jp2 = [0xff, 0x4f, 0xff, 0x51, 1, 2, 3, 4];
         let frame = chunk_table_frame(&[(20, &jp2[..4]), (28, &jp2[4..])]);
 
-        let (payload, container) = nd2_compressed_jpeg2000_payload(&frame).unwrap();
+        let (payload, container) = nd2_compressed_jpeg2000_payload(frame).unwrap();
         assert_eq!(payload, jp2);
         assert_eq!(container, Jpeg2000Container::Codestream);
     }
@@ -7515,7 +7689,7 @@ mod tests {
         let second = [0xff, 0x4f, 0xff, 0x51, 2];
         let frame = chunk_table_frame(&[(20, &first), (32, &second)]);
 
-        assert!(nd2_compressed_jpeg2000_payload(&frame).is_none());
+        assert!(nd2_compressed_jpeg2000_payload(frame).is_none());
     }
 
     #[test]
@@ -7951,7 +8125,7 @@ mod tests {
     fn frame_reader(path: &Path, data: &[u8], width: u32, height: u32, channels: u32) -> Nd2Reader {
         std::fs::write(path, data).unwrap();
         let mut reader = Nd2Reader::new();
-        reader.file = Some(BufReader::new(File::open(path).unwrap()));
+        reader.file = Some(Mutex::new(BufReader::new(File::open(path).unwrap())));
         reader.meta.push(ImageMetadata {
             size_x: width,
             size_y: height,
@@ -7999,6 +8173,33 @@ mod tests {
         assert!(reader.set_id(&path.with_extension("missing")).is_err());
         assert!(reader.open_bytes(0).is_err());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn wrapped_nd2_decodes_across_a_split_probe_without_reopening() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("split.nd2.gz");
+        let pixels = vec![37; 128 * 128];
+        let mut zlib =
+            flate2::write::ZlibEncoder::new(vec![0; 7], flate2::Compression::none());
+        zlib.write_all(&pixels).unwrap();
+        let frame = zlib.finish().unwrap();
+        assert!(frame.len() > 8192);
+        let mut wrapped = Vec::new();
+        for part in [&frame[..32], &frame[32..]] {
+            let mut gz =
+                flate2::write::GzEncoder::new(&mut wrapped, flate2::Compression::fast());
+            gz.write_all(part).unwrap();
+            gz.finish().unwrap();
+        }
+        let mut reader = frame_reader(&path, &wrapped, 128, 128, 1);
+        reader.chunks[0].data_length = frame.len() as u64;
+        reader.is_lossless = true;
+        // The open handle can finish a forward read. A decoder restart
+        // would have to reopen the original path.
+        std::fs::rename(&path, dir.path().join("moved.nd2.gz")).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), pixels);
     }
 
     #[test]

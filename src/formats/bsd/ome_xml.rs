@@ -548,7 +548,7 @@ fn resolve_companion(base_dir: Option<&Path>, filename: &str) -> Option<PathBuf>
 }
 
 fn companion_is_little_endian(path: &Path) -> Result<bool> {
-    Ok(crate::tiff::parser::TiffParser::new(fs::File::open(path)?)?.little_endian)
+    Ok(crate::tiff::parser::TiffParser::new(crate::common::io::InputFile::open(path)?)?.little_endian)
 }
 
 /// TiffData indexes the physical IFD chain even when a companion contains
@@ -980,7 +980,7 @@ impl FormatReader for OmeXmlReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let xml = fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let xml = crate::common::io::read_to_string(path)?;
         // Companion TIFFs referenced from <UUID FileName="..."> are resolved
         // relative to the directory containing the .ome file.
         let base_dir = path.parent();

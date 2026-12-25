@@ -4,7 +4,9 @@
 //! inline `image`/`colorimage` pixel payloads. Vector-only PostScript still
 //! requires a full interpreter and remains unsupported.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -161,7 +163,7 @@ pub struct EpsReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     pixels: Vec<u8>,
-    raw: Option<(fs::File, u64)>,
+    raw: Option<(InputFile, u64)>,
     packed: Option<PackedLayout>,
     preview: Option<TiffPreview>,
 }
@@ -183,12 +185,12 @@ impl EpsReader {
     fn try_tiff_preview(
         &self,
         path: &Path,
-        source: &mut fs::File,
+        source: &mut InputFile,
         header: &[u8; 30],
     ) -> Result<Option<(ImageMetadata, TiffPreview)>> {
         let offset = u64::from(u32::from_le_bytes(header[20..24].try_into().unwrap()));
         let len = u64::from(u32::from_le_bytes(header[24..28].try_into().unwrap()));
-        if offset < 30 || len < 4 || offset + len > source.metadata()?.len() {
+        if offset < 30 || len < 4 || offset + len > source.len()? {
             return Ok(None);
         }
         source.seek(SeekFrom::Start(offset))?;
@@ -214,7 +216,7 @@ impl EpsReader {
                 // A damaged optional preview must not hide a usable inline image.
                 let ps_offset = u64::from(u32::from_le_bytes(header[4..8].try_into().unwrap()));
                 let ps_len = u64::from(u32::from_le_bytes(header[8..12].try_into().unwrap()));
-                if ps_offset >= 30 && ps_len >= 4 && ps_offset + ps_len <= source.metadata()?.len()
+                if ps_offset >= 30 && ps_len >= 4 && ps_offset + ps_len <= source.len()?
                 {
                     return Ok(None);
                 }
@@ -461,9 +463,9 @@ impl FormatReader for EpsReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut source = fs::File::open(path)?;
+        let mut source = InputFile::open(path)?;
         let mut header = [0u8; 30];
-        let size = source.metadata()?.len();
+        let size = source.len()?;
         let n = size.min(header.len() as u64) as usize;
         source.read_exact(&mut header[..n])?;
         let (start, len) = if n == 30 && header.starts_with(&[0xC5, 0xD0, 0xD3, 0xC6]) {
@@ -865,7 +867,7 @@ impl FormatReader for EpsReader {
         } else if expected > EPS_MEMORY_LIMIT {
             let mut file = tempfile::tempfile()?;
             parse_hex_payload(&mut input, expected, &mut file)?;
-            self.raw = Some((file, 0));
+            self.raw = Some((file.into(), 0));
             Vec::new()
         } else {
             let mut pixels = Vec::with_capacity(expected);

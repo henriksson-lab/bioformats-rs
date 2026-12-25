@@ -5,7 +5,7 @@
 
 use byteorder::{BigEndian, ReadBytesExt};
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -920,12 +920,12 @@ fn spool_zip(
             "PSD incorrect ZIP composite length".into(),
         ));
     }
-    Ok(Composite::Raw { file, start: 0 })
+    Ok(Composite::Raw { file: file.into(), start: 0 })
 }
 
 fn load_psd(path: &Path, level: MetadataLevel) -> Result<(ImageMetadata, Composite, bool)> {
     let mut r = BufReader::new(File::open(path)?);
-    let file_len = r.get_ref().metadata()?.len();
+    let file_len = r.get_ref().len()?;
     let mut magic = [0; 4];
     r.read_exact(&mut magic)?;
     if &magic != b"8BPS" {

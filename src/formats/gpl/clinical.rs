@@ -1,7 +1,8 @@
 //! Clinical scanner format readers: ECAT7 PET, Inveon PET/CT, Varian FDF MRI.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -117,12 +118,12 @@ impl FormatReader for Ecat7Reader {
         // subheader begins at offset 1024; sizeZ/sizeT come from the main
         // header, while sizeX/sizeY/dataType come from the subheader after
         // skipping 512 bytes (i.e. at offset 1024).
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         // Read main header (512) + directory (512) + the full image subheader
         // scalars Java parses. The image subheader tail extends through
         // userFill[48] which ends at offset 1534; read up to HEADER_SIZE
         // (1536, where plane data begins) but no further than the file.
-        let file_len_for_hdr = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len_for_hdr = f.len()?;
         let hdr_len = 1536usize.min(file_len_for_hdr as usize);
         if hdr_len < 1078 {
             return Err(BioFormatsError::UnsupportedFormat(
@@ -182,7 +183,7 @@ impl FormatReader for Ecat7Reader {
             .checked_mul(size_y as u64)
             .and_then(|px| px.checked_mul(pixel_type.bytes_per_sample() as u64))
             .ok_or_else(|| BioFormatsError::Format("ECAT7 plane size overflows".into()))?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         let mut required_len = self.data_offset;
         for plane in 0..image_count {
             let t = (plane / size_z.max(1)) % size_t.max(1);
@@ -803,7 +804,7 @@ impl FormatReader for Ecat7Reader {
         let t_skip = ecat7_t_skip(t);
         let offset = self.data_offset + plane_index as u64 * plane_bytes as u64 + t_skip;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -1172,6 +1173,13 @@ fn inveon_parse_header_line(line: &str) -> Option<(String, String)> {
                 value = value[s + 1..].to_string();
             }
         }
+        "file_name" => {
+            // Java rewrites the value to its last path component before
+            // addGlobalMeta(key, value).
+            if let Some((_, name)) = value.rsplit_once(['/', '\\']) {
+                value = name.to_owned();
+            }
+        }
         _ => {}
     }
 
@@ -1223,7 +1231,7 @@ fn inveon_data_pointer(value: &str) -> Option<u64> {
 }
 
 fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let f = InputFile::open(path)?;
     let reader = BufReader::new(f);
 
     let mut nx: Option<u32> = None;
@@ -1265,8 +1273,12 @@ fn parse_inveon_header(path: &Path) -> Result<InveonHeader> {
         } else if lo.starts_with("time_frames") {
             nt = parts.get(1).and_then(|s| s.parse::<u32>().ok());
         } else if lo.starts_with("file_name") {
-            if let Some(raw) = parts.get(1) {
-                let normalized = raw.replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
+            // Java: value = line.substring(space + 1), i.e. the whole rest of
+            // the line, so a stored path containing spaces stays intact.
+            if let Some((_, raw)) = t.split_once(char::is_whitespace) {
+                let normalized = raw
+                    .trim_start()
+                    .replace(['/', '\\'], std::path::MAIN_SEPARATOR_STR);
                 if let Some(name) = Path::new(&normalized).file_name() {
                     let candidate = parent.join(name);
                     if candidate.exists() {
@@ -1500,7 +1512,7 @@ impl FormatReader for InveonReader {
         // Inveon .hdr files can conflict with Analyze; Java keeps suffix
         // detection non-sufficient and checks for the header marker.
         let hdr_path = Self::resolve_hdr_path(path);
-        std::fs::read_to_string(hdr_path)
+        crate::common::io::read_to_string(hdr_path)
             .map(|s| s.contains(INVEON_HEADER_MARKER))
             .unwrap_or(false)
     }
@@ -1536,9 +1548,7 @@ impl FormatReader for InveonReader {
             .and_then(|px| px.checked_mul(plane_count as u64))
             .and_then(|px| px.checked_mul(bps))
             .ok_or_else(|| BioFormatsError::Format("Inveon payload size overflows".into()))?;
-        let img_len = std::fs::metadata(&img_path)
-            .map_err(BioFormatsError::Io)?
-            .len();
+        let img_len = crate::common::io::input_len(&img_path)?;
         for data_offset in data_offsets.iter().take(header.series_count) {
             let required_len = data_offset
                 .checked_add(pixel_bytes)
@@ -1662,7 +1672,7 @@ impl FormatReader for InveonReader {
             .img_path
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(img_path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(img_path)?;
         f.seek(SeekFrom::Start(offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -1791,7 +1801,7 @@ fn fdf_physical_size(length: u32, physical_length: &str, unit: Option<&str>) -> 
 fn parse_fdf_header(path: &Path) -> Result<FdfHeader> {
     // Java: in.readString("\f") -- read the text header up to the form feed
     // only; the pixel payload is never buffered here.
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let f = InputFile::open(path)?;
     let mut buf = Vec::new();
     BufReader::new(f)
         .read_until(0x0C, &mut buf)
@@ -2070,7 +2080,7 @@ impl FormatReader for VarianFdfReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         let mut sniff = [0u8; 32];
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         let n = f.read(&mut sniff).map_err(BioFormatsError::Io)?;
         if !is_fdf_header(&sniff[..n]) {
             return Err(BioFormatsError::UnsupportedFormat(
@@ -2126,7 +2136,7 @@ impl FormatReader for VarianFdfReader {
         let mut plane_offsets = Vec::with_capacity(image_count as usize);
         if files.len() > 1 {
             for file in files.iter().take(image_count as usize) {
-                let len = fs::metadata(file).map_err(BioFormatsError::Io)?.len();
+                let len = crate::common::io::input_len(file)?;
                 let offset = len.checked_sub(plane_bytes).ok_or_else(|| {
                     BioFormatsError::UnsupportedFormat(format!(
                         "FDF pixel payload is shorter than declared ({len} < {plane_bytes})"
@@ -2138,7 +2148,7 @@ impl FormatReader for VarianFdfReader {
             let pixel_bytes = (image_count as u64)
                 .checked_mul(plane_bytes)
                 .ok_or_else(|| BioFormatsError::Format("FDF payload size overflows".into()))?;
-            let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+            let file_len = f.len()?;
             if file_len < header.data_offset || file_len < pixel_bytes {
                 let required_len = header
                     .data_offset
@@ -2244,7 +2254,7 @@ impl FormatReader for VarianFdfReader {
             .plane_offsets
             .get(plane_index as usize)
             .ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(*offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -2768,5 +2778,35 @@ mod clinical_metadata_tests {
 
         let _ = std::fs::remove_file(&hdr);
         let _ = std::fs::remove_file(&img);
+    }
+
+    /// BZ: Java keeps the whole rest of the `file_name` line (a path with
+    /// spaces) and stores only its last component as metadata. Expectations
+    /// from Bio-Formats 9.0.0 on the same bytes: 4x3 int16 LE, plane = 0..12,
+    /// `file_name` = "My scan.img".
+    #[test]
+    fn inveon_file_name_with_spaces_like_java() {
+        let dir = tmp_path("inveon_spaces");
+        std::fs::create_dir_all(&dir).unwrap();
+        let hdr = dir.join("x.hdr");
+        let img = dir.join("My scan.img");
+        std::fs::write(
+            &hdr,
+            "#\n# Header file for data file My scan.img\nfile_name C:\\My Data\\My scan.img\ndata_type 2\nx_dimension 4\ny_dimension 3\ndata_file_pointer 0 0\n",
+        )
+        .unwrap();
+        let pixels: Vec<u8> = (0i16..12).flat_map(|v| v.to_le_bytes()).collect();
+        std::fs::write(&img, &pixels).unwrap();
+        let mut reader = InveonReader::new();
+        reader.set_id(&hdr).unwrap();
+        let m = reader.metadata().clone();
+        assert_eq!((m.size_x, m.size_y, m.image_count), (4, 3, 1));
+        assert_eq!(m.pixel_type, PixelType::Int16);
+        assert_eq!(reader.open_bytes(0).unwrap(), pixels);
+        assert_eq!(
+            meta_str(&m.series_metadata, "file_name").as_deref(),
+            Some("My scan.img")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

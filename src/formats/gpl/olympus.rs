@@ -21,7 +21,7 @@
 //!     for any axis whose `Number` is greater than one.
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -60,7 +60,7 @@ impl FileSource {
                 let stream_path = mapping.get(&key).ok_or_else(|| {
                     BioFormatsError::Format(format!("OIB: logical file not found: {logical}"))
                 })?;
-                let mut comp = cfb::open(path)
+                let mut comp = cfb::CompoundFile::open(File::open(path)?)
                     .map_err(|e| BioFormatsError::Format(format!("OIB CFB open: {e}")))?;
                 let norm = normalize_cfb_path(stream_path);
                 let mut stream = comp
@@ -400,10 +400,10 @@ impl Fv1000Reader {
     /// Resolve and initialise from an `.oif` text + companion directory.
     fn init_oif(&mut self, oif_path: &Path) -> Result<()> {
         self.source = FileSource::Disk;
-        let oif_text = decode_text(&std::fs::read(oif_path).map_err(BioFormatsError::Io)?);
+        let oif_text = decode_text(&crate::common::io::read(oif_path)?);
         let dir = oif_path.parent().unwrap_or_else(|| Path::new("."));
         // The companion directory: prefer "<stem>.files" then "<stem>".
-        let companion = find_companion_dir(oif_path);
+        let companion = find_companion_dir(&crate::common::io::logical_path(oif_path)?);
         let prefix = companion
             .clone()
             .map(|d| d.to_string_lossy().to_string())
@@ -415,7 +415,7 @@ impl Fv1000Reader {
     /// Resolve and initialise from a `.oib` OLE2 compound document.
     fn init_oib(&mut self, oib_path: &Path) -> Result<()> {
         // Read OibInfo.txt and build the logical-name -> stream mapping.
-        let mut comp = cfb::open(oib_path)
+        let mut comp = cfb::CompoundFile::open(File::open(oib_path)?)
             .map_err(|e| BioFormatsError::Format(format!("OIB CFB open: {e}")))?;
 
         // Locate OibInfo.txt among the streams.
@@ -1345,7 +1345,7 @@ impl FormatReader for Fv1000Reader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let ext = path
+        let ext = crate::common::io::logical_path(path)?
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
@@ -1788,7 +1788,7 @@ impl OlympusTileReader {
     fn init_file(&mut self, id: &Path) -> Result<()> {
         self.current_id = Some(id.to_path_buf());
 
-        let xml = decode_text(&std::fs::read(id).map_err(BioFormatsError::Io)?);
+        let xml = decode_text(&crate::common::io::read(id)?);
         let xml = sanitize_xml(&xml);
         self.read_metadata(&xml)?;
 

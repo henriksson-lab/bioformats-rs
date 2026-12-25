@@ -9,6 +9,7 @@
 //!   fixed-offset block holding the image dimensions.
 //! - Unisoku STM/AFM (.hdr + .dat): text header with companion binary
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -163,7 +164,7 @@ struct TopoMetrixHeader {
 ///   metadata block: scaling fields, version-dependent layout (Java L130-173)
 ///   pixelType = UINT16, pixels read from `pixelOffset`.      (Java L175, L84)
 fn parse_topometrix(path: &Path) -> Result<TopoMetrixHeader> {
-    let content = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let content = crate::common::io::read(path)?;
 
     // Need at least through the version/pixelOffset ASCII fields.
     if content.len() < 14 {
@@ -500,7 +501,7 @@ impl FormatReader for TopometrixReader {
         let bps = meta.pixel_type.bytes_per_sample();
         let plane_bytes = meta.size_x as usize * meta.size_y as usize * bps;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(self.data_offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -650,7 +651,7 @@ fn unisoku_axis_physical_size(tokens: &[&str], size: u32) -> Option<f64> {
 
 fn parse_unisoku_hdr(path: &Path) -> Result<UnisokuHeader> {
     let header_path = resolve_unisoku_header_path(path);
-    let content = std::fs::read_to_string(&header_path).map_err(BioFormatsError::Io)?;
+    let content = crate::common::io::read_to_string(&header_path)?;
 
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
@@ -785,9 +786,7 @@ fn parse_unisoku_hdr(path: &Path) -> Result<UnisokuHeader> {
         .checked_mul(height as u64)
         .and_then(|v| v.checked_mul(bps as u64))
         .ok_or_else(|| BioFormatsError::Format("Unisoku plane size overflows".into()))?;
-    let dat_len = std::fs::metadata(&dat_path)
-        .map_err(BioFormatsError::Io)?
-        .len();
+    let dat_len = crate::common::io::input_len(&dat_path)?;
     if dat_len < plane_bytes {
         return Err(BioFormatsError::UnsupportedFormat(
             "Unisoku .dat payload is shorter than declared dimensions".into(),
@@ -841,7 +840,7 @@ impl FormatReader for UnisokuReader {
         } else {
             return false;
         };
-        std::fs::read(&header_path)
+        crate::common::io::read(&header_path)
             .map(|header| self.is_this_type_by_bytes(&header))
             .unwrap_or(false)
     }
@@ -924,7 +923,7 @@ impl FormatReader for UnisokuReader {
             .dat_path
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(dat).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(dat)?;
         let mut buf = vec![0u8; plane_bytes];
         f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
         Ok(buf)

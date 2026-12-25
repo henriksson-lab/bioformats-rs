@@ -3,6 +3,7 @@
 //! TIFF-based HCS wrappers and extension-only placeholder readers for
 //! various plate/HCS acquisition platforms.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -5023,7 +5024,7 @@ impl_assembled_reader!(
         if name == "measurementindex.columbusidx.xml" || name.ends_with("columbusidx.xml") {
             return true;
         }
-        if let Ok(data) = std::fs::read(path) {
+        if let Ok(data) = crate::common::io::read(path) {
             let snippet = std::str::from_utf8(&data[..data.len().min(1024)]).unwrap_or("");
             return snippet.contains("ColumbusMeasurementIndex");
         }
@@ -5074,7 +5075,7 @@ impl_assembled_reader!(
         ) {
             return true;
         }
-        if let Ok(data) = std::fs::read(path) {
+        if let Ok(data) = crate::common::io::read(path) {
             let snippet = std::str::from_utf8(&data[..data.len().min(1024)]).unwrap_or("");
             return snippet.contains("Harmony") || snippet.contains("Operett");
         }
@@ -5236,7 +5237,7 @@ impl FormatReader for InCell3000Reader {
         let mut data = [0u8; 6];
         {
             use std::io::Read;
-            let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+            let mut file = InputFile::open(path)?;
             if file.read_exact(&mut data).is_err() {
                 return Err(BioFormatsError::Format(
                     "InCell 3000: file too small for header".to_string(),
@@ -5337,7 +5338,7 @@ impl FormatReader for InCell3000Reader {
         let size_x = meta.size_x as usize;
         let size_y = meta.size_y as usize;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
 
         // Decompress the custom RLE stream, mirroring Java openBytes.
         // totalElements is measured in BYTES (sizeX*sizeY*2) in the Java code.
@@ -5736,7 +5737,7 @@ mod operetta {
     }
 
     pub fn parse(path: &Path) -> Result<HcsAssembly> {
-        let xml = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let xml = crate::common::io::read_to_string(path)?;
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
         // "Images" directory may need to be located; Operetta URLs are relative
         // to the directory containing Index.idx.xml.
@@ -6989,7 +6990,7 @@ mod columbus {
         let xml_path = find_index(path).unwrap_or_else(|| path.to_path_buf());
         let parent = xml_path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
-        let main_xml = std::fs::read_to_string(&xml_path).map_err(BioFormatsError::Io)?;
+        let main_xml = crate::common::io::read_to_string(&xml_path)?;
         let measurement = parse_measurement_index(&main_xml);
         let plate_rows = measurement.plate_rows;
         let plate_cols = measurement.plate_cols;
@@ -7615,7 +7616,7 @@ mod columbus {
     /// (the acquisition date), mirroring `ColumbusReader.parseImageXML`. Java
     /// only records it for the first/base timepoint (`externalTime <= 0`).
     fn parse_image_xml(path: &Path, external_time: i32, out: &mut Vec<Plane>) -> Option<String> {
-        let Ok(xml) = std::fs::read_to_string(path) else {
+        let Ok(xml) = crate::common::io::read_to_string(path) else {
             return None;
         };
         let parent = path.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -7859,7 +7860,7 @@ mod scanr {
 
     pub fn parse(path: &Path) -> Result<HcsAssembly> {
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();
-        let raw = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let raw = crate::common::io::read(path)?;
         // ScanR XML may be ISO-8859-1; decode leniently.
         let xml = String::from_utf8_lossy(&raw).to_string();
 
@@ -8554,7 +8555,7 @@ mod bd {
         let exp_path = locate_experiment_file(path)?;
         let dir = exp_path.parent().unwrap_or(Path::new(".")).to_path_buf();
 
-        let exp_text = std::fs::read_to_string(&exp_path).map_err(BioFormatsError::Io)?;
+        let exp_text = crate::common::io::read_to_string(&exp_path)?;
         let exp = parse_ini(&exp_text);
 
         // Find the .plt (plate type) file in the directory tree.
@@ -8571,7 +8572,7 @@ mod bd {
                     .and_then(|x| x.to_str())
                     .map(|x| x.to_ascii_lowercase());
                 if ext.as_deref() == Some("plt") {
-                    if let Ok(t) = std::fs::read_to_string(&p) {
+                    if let Ok(t) = crate::common::io::read_to_string(&p) {
                         let plt = parse_ini(&t);
                         plate_brand = get(&plt, "PlateType", "Brand").cloned();
                         plate_type_description = get(&plt, "PlateType", "Description").cloned();
@@ -8590,7 +8591,7 @@ mod bd {
                         }
                     }
                 } else if ext.as_deref() == Some("xyz") {
-                    if let Ok(t) = std::fs::read_to_string(&p) {
+                    if let Ok(t) = crate::common::io::read_to_string(&p) {
                         let xyz = parse_ini(&t);
                         let enabled = get(&xyz, "Z1Axis", "Z1AxisEnabled")
                             .map(|s| s == "1")
@@ -8832,7 +8833,7 @@ mod bd {
         }
         let mut plate_name: Option<String> = None;
         if let Some(roi) = &roi_file {
-            if let Ok(text) = std::fs::read_to_string(roi) {
+            if let Ok(text) = crate::common::io::read_to_string(roi) {
                 if let Some(line) = text.lines().map(str::trim).find(|l| l.ends_with(".adf\"")) {
                     if let Some(colon) = line.find(':') {
                         let mut name = line[colon..].trim().replace('\\', "/");
@@ -8875,7 +8876,7 @@ mod bd {
         let (mut exposure, mut gain, mut offset) =
             (vec![0.0f64; n], vec![0.0f64; n], vec![0.0f64; n]);
         for (c, name) in channel_names.iter().enumerate() {
-            let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.dye"))) else {
+            let Ok(text) = crate::common::io::read_to_string(dir.join(format!("{name}.dye"))) else {
                 continue;
             };
             let dye = parse_ini(&text);
@@ -9057,7 +9058,7 @@ mod bd {
 
         // parseROIs (metadata level != NO_OVERLAYS)
         if let Some(roi) = &roi_file {
-            if let Ok(roi_data) = std::fs::read_to_string(roi) {
+            if let Ok(roi_data) = crate::common::io::read_to_string(roi) {
                 let lines: Vec<&str> = roi_data.split("\r\n").collect();
                 let mut first_row = 0usize;
                 while first_row < lines.len() && !lines[first_row].starts_with("ROI") {
@@ -9136,7 +9137,7 @@ mod bd {
     fn get_timestamp(file: &Path) -> i64 {
         use crate::tiff::ifd::tag;
         use crate::tiff::parser::TiffParser;
-        if let Ok(f) = std::fs::File::open(file) {
+        if let Ok(f) = InputFile::open(file) {
             if let Ok(mut parser) = TiffParser::new(std::io::BufReader::new(f)) {
                 let offset = parser.first_ifd_offset;
                 if let Ok((ifd, _)) = parser.read_ifd(offset) {
@@ -9287,7 +9288,7 @@ mod cellvoyager {
             ms_file
         };
 
-        let xml = std::fs::read_to_string(&ms_file).map_err(BioFormatsError::Io)?;
+        let xml = crate::common::io::read_to_string(&ms_file)?;
 
         // Parse with the lightweight DOM builder.
         let dom = dom::parse(&xml);
@@ -9373,7 +9374,7 @@ mod cellvoyager {
         // we read it from the OME XML; we only fall back to the camera
         // cell-size / magnification when the OME XML is absent or unparsable.
         let ome_file = measurement_folder.join("MeasurementResult.ome.xml");
-        let ome_xml = std::fs::read_to_string(&ome_file).ok();
+        let ome_xml = crate::common::io::read_to_string(&ome_file).ok();
         // CellVoyagerReader.java:479-485: PhysicalSizeZ <= 0 defaults to 1.
         let physical_size_z = ome_xml.as_deref().and_then(|s| {
             let ome_dom = dom::parse(s);

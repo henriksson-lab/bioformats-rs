@@ -3,6 +3,7 @@
 //! Specification: MRC2014 — https://www.ccpem.ac.uk/mrc_format/mrc2014.php
 //! Header is exactly 1024 bytes.
 
+use crate::common::io::InputFile;
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -362,7 +363,7 @@ fn mode_from_pixel_type(pt: PixelType, is_rgb: bool) -> i32 {
 
 pub struct MrcReader {
     path: Option<PathBuf>,
-    file: Option<File>,
+    file: Option<InputFile>,
     meta: Option<ImageMetadata>,
     data_offset: u64,
 }
@@ -418,7 +419,7 @@ impl FormatReader for MrcReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut f = File::open(path)?;
+        let mut f = InputFile::open(path)?;
         let mut buf = vec![0u8; HEADER_SIZE as usize];
         f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
 
@@ -630,7 +631,7 @@ impl FormatReader for MrcReader {
             .and_then(|n| self.data_offset.checked_add(n))
             .ok_or_else(overflow)?;
         let row_bytes = usize::try_from(u64::from(w) * bpp).map_err(|_| overflow())?;
-        if offset.checked_add(plane_size).ok_or_else(overflow)? > file.metadata()?.len() {
+        if offset.checked_add(plane_size).ok_or_else(overflow)? > file.len()? {
             return Err(BioFormatsError::InvalidData("Truncated MRC plane".into()));
         }
         let mut out = vec![0; row_bytes.checked_mul(h as usize).ok_or_else(overflow)?];

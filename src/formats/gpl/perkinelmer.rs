@@ -4,6 +4,7 @@
 //! - OpenlabRawReader: Openlab Raw (.raw) with "LBLB" magic
 //! - PhotonDynamicsReader: Photon Dynamics (.pds) extension-only
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -55,7 +56,7 @@ fn open_bytes_impl(
     }
     let bps = meta.pixel_type.bytes_per_sample();
     let plane_bytes = meta.size_x as usize * meta.size_y as usize * bps;
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let mut f = InputFile::open(path)?;
     f.seek(SeekFrom::Start(offset))
         .map_err(BioFormatsError::Io)?;
     let mut buf = vec![0u8; plane_bytes];
@@ -680,21 +681,21 @@ fn parse_pe_dataset(id: &Path) -> Result<(PeMeta, Vec<PixelsFile>, usize, bool)>
     // the aggressive .htm pass that defines wavelength/timepoint counts.
     let mut m = PeMeta::default();
     if let Some(tf) = &tim_file {
-        if let Ok(content) = std::fs::read_to_string(tf) {
+        if let Ok(content) = crate::common::io::read_to_string(tf) {
             pe_parse_tim(&mut m, &content);
         }
     }
     if let Some(cf) = &csv_file {
-        if let Ok(content) = std::fs::read_to_string(cf) {
+        if let Ok(content) = crate::common::io::read_to_string(cf) {
             pe_parse_csv(&mut m, &content);
         }
     } else if let Some(zf) = &zpo_file {
-        if let Ok(content) = std::fs::read_to_string(zf) {
+        if let Ok(content) = crate::common::io::read_to_string(zf) {
             pe_parse_zpo(&mut m, &content);
         }
     }
     let htm = htm_file.clone().unwrap_or(htm_id);
-    if let Ok(content) = std::fs::read_to_string(&htm) {
+    if let Ok(content) = crate::common::io::read_to_string(&htm) {
         pe_parse_htm(&mut m, &content);
     } else {
         return Err(BioFormatsError::UnsupportedFormat(
@@ -783,7 +784,7 @@ impl FormatReader for PerkinElmerReader {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
         if matches!(ext.as_deref(), Some("cfg")) {
-            if let Ok(check) = std::fs::read_to_string(path) {
+            if let Ok(check) = crate::common::io::read_to_string(path) {
                 if !check.contains("Ultraview") {
                     return false;
                 }
@@ -826,9 +827,7 @@ impl FormatReader for PerkinElmerReader {
             is_rgb = tm.is_rgb;
             let _ = self.tiff_reader.close();
         } else {
-            let flen = std::fs::metadata(&first_path)
-                .map_err(BioFormatsError::Io)?
-                .len();
+            let flen = crate::common::io::input_len(&first_path)?;
             let area = (size_x as u64 * size_y as u64).max(1);
             let mut bpp = ((flen.saturating_sub(6)) / area) as u32;
             if bpp % 3 == 0 && bpp > 0 {
@@ -1002,8 +1001,8 @@ impl FormatReader for PerkinElmerReader {
         // raw binary with a 6-byte header per file, planes are concatenated.
         let mut buf = vec![0u8; plane_bytes];
         let offset = 6u64 + index as u64 * plane_bytes as u64;
-        let mut f = std::fs::File::open(&file.path).map_err(BioFormatsError::Io)?;
-        let len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(&file.path)?;
+        let len = f.len()?;
         let end = offset.checked_add(plane_bytes as u64).ok_or_else(|| {
             BioFormatsError::InvalidData("PerkinElmer plane offset overflows".into())
         })?;
@@ -1169,7 +1168,7 @@ impl Default for OpenlabRawReader {
 }
 
 fn parse_openlab(path: &Path) -> Result<(ImageMetadata, OpenlabRawLayout)> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let data = crate::common::io::read(path)?;
     if data.len() < 4 {
         return Err(BioFormatsError::Format("Openlab header too short".into()));
     }
@@ -1408,8 +1407,8 @@ impl FormatReader for OpenlabRawReader {
                     .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?
                     + OPENLAB_HEADER_SIZE;
                 let mut buf = vec![0u8; plane_bytes];
-                let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-                let len = f.metadata().map_err(BioFormatsError::Io)?.len();
+                let mut f = InputFile::open(&path)?;
+                let len = f.len()?;
                 if offset < len {
                     f.seek(SeekFrom::Start(offset))
                         .map_err(BioFormatsError::Io)?;
@@ -1532,7 +1531,7 @@ struct PhotonDynamicsParsed {
 
 fn parse_photon_dynamics_header(path: &Path) -> Result<PhotonDynamicsParsed> {
     let header_path = photon_dynamics_header_path(path);
-    let content = std::fs::read_to_string(&header_path).map_err(BioFormatsError::Io)?;
+    let content = crate::common::io::read_to_string(&header_path)?;
     if !content.starts_with(" IDENTIFICATION") {
         return Err(BioFormatsError::UnsupportedFormat(
             "Photon Dynamics PDS header missing IDENTIFICATION magic".into(),
@@ -1671,7 +1670,7 @@ fn read_photon_dynamics_plane(
         ));
     }
 
-    let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let mut file = InputFile::open(path)?;
     let channel_bytes = w as usize * h as usize * 2;
     let mut out = vec![0u8; channel_bytes * meta.size_c as usize];
     let read_x = if reverse_x { meta.size_x - w - x } else { x } as usize;
@@ -1735,12 +1734,12 @@ impl FormatReader for PhotonDynamicsReader {
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
         match ext.as_deref() {
-            Some("hdr") | Some("pds") => std::fs::read(path)
+            Some("hdr") | Some("pds") => crate::common::io::read(path)
                 .map(|header| self.is_this_type_by_bytes(&header))
                 .unwrap_or(false),
             Some("img") => {
                 let header_path = photon_dynamics_header_path(path);
-                std::fs::read(header_path)
+                crate::common::io::read(header_path)
                     .map(|header| self.is_this_type_by_bytes(&header))
                     .unwrap_or(false)
             }

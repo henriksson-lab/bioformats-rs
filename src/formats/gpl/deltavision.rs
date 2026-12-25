@@ -5,8 +5,9 @@
 //!
 //! Magic: int16 at offset 96 == -16224 (bytes [0xA0, 0xC0] little-endian).
 
+use crate::common::io::InputFile;
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -383,7 +384,7 @@ fn dv_old_position_plane_index_for_sizes(
 }
 
 fn read_extended_headers(
-    f: &mut File,
+    f: &mut InputFile,
     le: bool,
     ext_hdr_size: u64,
     image_count: u32,
@@ -769,7 +770,7 @@ impl DeltavisionReader {
         let Some(log_file) = find_log_file(&current_file) else {
             return false;
         };
-        let Ok(contents) = std::fs::read_to_string(&log_file) else {
+        let Ok(contents) = crate::common::io::read_to_string(&log_file) else {
             return false;
         };
 
@@ -1033,7 +1034,7 @@ impl FormatReader for DeltavisionReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         let path = resolve_deltavision_input_path(path);
-        let mut f = File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         let mut hdr = vec![0u8; HEADER_SIZE];
         f.read_exact(&mut hdr).map_err(BioFormatsError::Io)?;
 
@@ -1090,7 +1091,7 @@ impl FormatReader for DeltavisionReader {
             let secondary_t = r_i32(&hdr, 852, le);
             let panels = r_i32(&hdr, 880, le);
             let plane_area = (num_x as u64).saturating_mul(num_y as u64).max(1);
-            let max_reasonable_panels = (f.metadata().map_err(BioFormatsError::Io)?.len()
+            let max_reasonable_panels = (f.len()?
                 / plane_area)
                 .min(u32::MAX as u64) as u32;
             if panels > 0 && (panels as u32) <= max_reasonable_panels {
@@ -1382,10 +1383,10 @@ impl FormatReader for DeltavisionReader {
             .checked_mul(h as usize)
             .filter(|n| *n <= isize::MAX as usize)
             .ok_or_else(overflow)?;
-        let mut f = File::open(self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?)?;
+        let mut f = InputFile::open(self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?)?;
         let mut out = vec![0; len];
         // Preserve the available prefix of a truncated row, including partial samples.
-        let available = f.metadata()?.len().saturating_sub(start);
+        let available = f.len()?.saturating_sub(start);
         let full_rows = (available / stride).min(u64::from(h));
         let full_len = full_rows as usize * row_bytes;
         if full_len > 0 {

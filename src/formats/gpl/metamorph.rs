@@ -10,7 +10,7 @@
 //! The number of planes is encoded in UIC1Tag's rational numerator.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
@@ -44,7 +44,7 @@ fn read_uic_bytes(path: &Path) -> std::io::Result<Vec<u8>> {
     use crate::tiff::ifd::tag;
     use std::io::{Read, Seek, SeekFrom};
     let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+    let len = file.len()?;
     let mut pixels: Vec<(u64, u64)> = Vec::new();
     if let Ok(mut parser) = TiffParser::new(BufReader::new(File::open(path)?)) {
         if let Ok(ifds) = parser.read_ifds() {
@@ -1227,7 +1227,7 @@ struct NdInfo {
 /// Read a `.nd` file as windows-1252 (each byte maps directly to a char),
 /// matching `DataTools.readFile(.., "windows-1252")`.
 fn read_nd_text(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let bytes = crate::common::io::read(path)?;
     Ok(bytes.iter().map(|&b| b as char).collect())
 }
 
@@ -1685,7 +1685,7 @@ impl MetamorphReader {
             })?;
 
         let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-        let len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let len = file.len()?;
         let end = offset.checked_add(plane_bytes as u64).ok_or_else(|| {
             BioFormatsError::InvalidData("MetaMorph STK plane end offset overflow".into())
         })?;

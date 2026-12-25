@@ -5,7 +5,7 @@
 //! Header format contains image dimensions on lines beginning with "32 ".
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -99,7 +99,7 @@ fn checked_inline_payload(
 // The low bytes of a float may be ASCII "0\n" or "1\n". When the
 // unshifted payload ends at a SOLIS trailer, those bytes are pixels.
 // Only probe the end of the image when the prefix itself is ambiguous.
-fn solis_trailer(reader: &mut BufReader<&File>, end: u64, remaining: u64) -> Result<bool> {
+fn solis_trailer(reader: &mut BufReader<&mut File>, end: u64, remaining: u64) -> Result<bool> {
     let mut tail = [0u8; 9];
     let len = remaining.min(tail.len() as u64) as usize;
     reader.seek(SeekFrom::Start(end))?;
@@ -115,7 +115,7 @@ fn solis_trailer(reader: &mut BufReader<&File>, end: u64, remaining: u64) -> Res
 // and sample counts after the versioned "Pixel number65538" marker.
 // The file can append a second acquisition after the primary pixels.
 fn solis_header(
-    reader: &mut BufReader<&File>,
+    reader: &mut BufReader<&mut File>,
     parts: &[&str],
     file_len: u64,
     version: Option<u32>,
@@ -283,8 +283,8 @@ fn has_layout_ahead(reader: &mut impl BufRead, mut solis: bool) -> Result<bool> 
 
 /// Parse the SIF text header using Java Bio-Formats' Pixel number layout when
 /// present, with the legacy "32 " acquisition-line parser retained as fallback.
-fn parse_sif_header(f: &File, collect_times: bool, lines: &mut Vec<String>) -> Result<SifHeader> {
-    let file_len = f.metadata()?.len();
+fn parse_sif_header(f: &mut File, collect_times: bool, lines: &mut Vec<String>) -> Result<SifHeader> {
+    let file_len = f.len()?;
     let mut reader = BufReader::new(f);
 
     let mut line = String::new();
@@ -556,10 +556,10 @@ impl FormatReader for SifReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let file = File::open(path)?;
+        let mut file = File::open(path)?;
         let mut lines = Vec::new();
         let header = parse_sif_header(
-            &file,
+            &mut file,
             self.options.level != MetadataLevel::Minimal,
             &mut lines,
         )?;
@@ -841,8 +841,8 @@ mod tests {
         let pixels = data.len();
         data.extend_from_slice(&[0, 0, 128, 63]);
         std::fs::write(&path, &data).unwrap();
-        let file = File::open(&path).unwrap();
-        let mut reader = BufReader::with_capacity(boundary, &file);
+        let mut file = File::open(&path).unwrap();
+        let mut reader = BufReader::with_capacity(boundary, &mut file);
         let header =
             solis_header(&mut reader, &fields, data.len() as u64, Some(65567), true).unwrap();
         assert_eq!(header.data_offset, pixels as u64);

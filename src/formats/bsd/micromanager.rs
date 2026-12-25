@@ -17,7 +17,7 @@
 //!     `plane % tiffReader.getImageCount()`.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 
@@ -863,7 +863,7 @@ fn find_matching_brace(s: &str, open: usize) -> Option<usize> {
 
 fn parse_acquisition_xml(dir: &Path, meta: &mut HashMap<String, MetadataValue>) {
     let path = dir.join(ACQUISITION_XML);
-    let Ok(xml) = std::fs::read_to_string(path) else {
+    let Ok(xml) = crate::common::io::read_to_string(path) else {
         return;
     };
     let mut reader = quick_xml::Reader::from_str(&xml);
@@ -1185,7 +1185,7 @@ fn metadata_file_has_micromanager_marker(path: &Path) -> bool {
     let Ok(mut file) = File::open(path) else {
         return false;
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = file.len().unwrap_or(0);
     if len == 0 {
         return false;
     }

@@ -229,7 +229,7 @@ fn attr_f64(
 }
 
 fn incell_decode_xml_file(path: &Path) -> Result<String> {
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let bytes = crate::common::io::read(path)?;
     if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
         return Ok(String::from_utf8_lossy(&bytes[3..]).into_owned());
     }
@@ -1236,8 +1236,8 @@ fn series_to_well_field(
 fn read_incell_im_plane(path: &Path, plane_bytes: usize) -> Result<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-    let len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut f = crate::common::io::InputFile::open(path)?;
+    let len = f.len()?;
     let mut buf = vec![0u8; plane_bytes];
 
     // Java InCellReader only seeks past the 128-byte .im header when the file is
@@ -1272,7 +1272,7 @@ impl FormatReader for InCellReader {
             return true;
         }
         if matches!(ext.as_deref(), Some("xml")) {
-            if let Ok(data) = std::fs::read(path) {
+            if let Ok(data) = crate::common::io::read(path) {
                 let snippet = std::str::from_utf8(&data[..data.len().min(512)]).unwrap_or("");
                 return snippet.contains("<InCell") || snippet.contains("xdce");
             }

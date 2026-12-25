@@ -17,7 +17,7 @@
 //! (ADC resolution = number of time channels).
 
 use std::collections::{BTreeMap, HashMap};
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -428,7 +428,7 @@ fn copy_time_bin_window_row(
 }
 
 fn compressed_block_len(f: &File, block: &SdtBlock) -> Result<usize> {
-    let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let file_len = f.len()?;
     let end = if block.next_block_offset > block.data_offset {
         block.next_block_offset
     } else {
@@ -1671,7 +1671,7 @@ impl FormatReader for SdtReader {
         self.close()?;
 
         let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
 
         let mut hdr = [0u8; 42];
         f.read_exact(&mut hdr).map_err(BioFormatsError::Io)?;

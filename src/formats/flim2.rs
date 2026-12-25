@@ -3,7 +3,9 @@
 //! Includes FlowSightReader with binary header inspection plus explicit
 //! unsupported detectors and bounded native readers.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -290,7 +292,7 @@ impl FlowSightReader {
             ));
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut reader = BufReader::new(File::open(path).map_err(BioFormatsError::Io)?);
+        let mut reader = BufReader::new(InputFile::open(path)?);
         offsets
             .iter()
             .zip(byte_counts.iter())
@@ -716,7 +718,7 @@ impl FormatReader for FlowSightReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let file = File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         let mut parser = TiffParser::new(BufReader::new(file)).map_err(|err| {
             BioFormatsError::UnsupportedFormat(format!("FlowSight CIF is not TIFF-like: {err}"))
         })?;
@@ -988,7 +990,7 @@ fn checked_mul_usize(spec: SyntheticRawSpec, lhs: usize, rhs: usize, label: &str
 }
 
 fn parse_synthetic_raw(path: &Path, spec: SyntheticRawSpec) -> Result<SyntheticRawState> {
-    let mut file = File::open(path).map_err(BioFormatsError::Io)?;
+    let mut file = InputFile::open(path)?;
     let mut magic = vec![0u8; spec.magic.len()];
     match file.read_exact(&mut magic) {
         Ok(()) if magic == spec.magic => {}
@@ -1061,7 +1063,7 @@ fn parse_synthetic_raw(path: &Path, spec: SyntheticRawSpec) -> Result<SyntheticR
                 spec.format_name
             ))
         })?;
-    let actual_file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+    let actual_file_len = file.len()?;
     if actual_file_len != expected_file_len {
         return Err(BioFormatsError::InvalidData(format!(
             "{} synthetic raw payload length is {}, expected {expected_payload_len}",
@@ -1119,7 +1121,7 @@ fn synthetic_raw_open_bytes(
                 spec.format_name
             ))
         })?;
-    let mut reader = BufReader::new(File::open(&state.path).map_err(BioFormatsError::Io)?);
+    let mut reader = BufReader::new(InputFile::open(&state.path)?);
     read_bytes_at(&mut reader, offset, state.layout.plane_len)
 }
 
@@ -2012,7 +2014,7 @@ impl Im3Reader {
             return Err(BioFormatsError::NotInitialized);
         };
         let dataset = &state.datasets[self.current_series];
-        let mut reader = BufReader::new(File::open(&state.path).map_err(BioFormatsError::Io)?);
+        let mut reader = BufReader::new(InputFile::open(&state.path)?);
         self.data = Some(read_bytes_at(
             &mut reader,
             dataset.data_offset,
@@ -2051,7 +2053,7 @@ impl FormatReader for Im3Reader {
             Ok(state) => Im3State::Synthetic(state),
             Err(err @ BioFormatsError::UnsupportedFormat(_)) => {
                 let mut magic = vec![0u8; Self::spec().magic.len()];
-                if File::open(path)
+                if InputFile::open(path)
                     .and_then(|mut file| file.read_exact(&mut magic))
                     .is_ok()
                     && magic == Self::spec().magic
@@ -4623,7 +4625,7 @@ enum SlideBookCompression {
 
 impl SlideBookCompression {
     fn decoder(self, path: &Path) -> Result<Box<dyn Read + Send + Sync>> {
-        let f = File::open(path)?;
+        let f = std::fs::File::open(path)?;
         Ok(match self {
             Self::Gzip => Box::new(flate2::read::GzDecoder::new(f)),
             Self::Zlib => Box::new(flate2::read::ZlibDecoder::new(f)),
@@ -4695,7 +4697,7 @@ fn parse_slidebook7_npy_header(
     compressed: bool,
 ) -> Result<(SlideBook7NpyHeader, Option<SlideBookCompression>)> {
     if !compressed {
-        return Ok((slidebook7_read_header(File::open(path)?, path)?, None));
+        return Ok((slidebook7_read_header(InputFile::open(path)?, path)?, None));
     }
     let mut probes = Vec::new();
     for (label, kind) in [
@@ -4709,7 +4711,7 @@ fn parse_slidebook7_npy_header(
         }
     }
     let mut data = Vec::new();
-    File::open(path)?.take(8).read_to_end(&mut data)?;
+    InputFile::open(path)?.take(8).read_to_end(&mut data)?;
     let container = if data.starts_with(b"PK\x03\x04") {
         "ZIP container"
     } else if data.starts_with(b"\x1f\x8b") {
@@ -4821,7 +4823,7 @@ impl SlideBook7Reader {
     }
 
     fn extract_sldyz(path: &Path) -> Result<SlideBook7NativeRoot> {
-        let file = File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         let mut archive = zip::ZipArchive::new(file).map_err(|e| {
             BioFormatsError::Format(format!(
                 "SlideBook 7 compressed .sldyz archive open error: {e}"
@@ -4995,7 +4997,7 @@ impl SlideBook7Reader {
 
     fn parse_native_group(group: &Path) -> Result<SlideBook7Series> {
         let record_path = group.join("ImageRecord.yaml");
-        let record = std::fs::read_to_string(&record_path).map_err(BioFormatsError::Io)?;
+        let record = crate::common::io::read_to_string(&record_path)?;
         // Real SlideBook 7 record files use the typed StartClass/EndClass layout
         // decoded by CImageRecord70 (the faithful upstream path). Files that do
         // not carry a CImageRecord70 class leave these fields unset, and the
@@ -5095,7 +5097,7 @@ impl SlideBook7Reader {
         // algorithm or the native group is rejected as inconsistent.
         let dictionary_path = group.join("CompressionDictionary.yaml");
         let mut dictionary_entries = 0usize;
-        if let Ok(dictionary) = std::fs::read_to_string(&dictionary_path) {
+        if let Ok(dictionary) = crate::common::io::read_to_string(&dictionary_path) {
             for line in dictionary.lines() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -5322,7 +5324,7 @@ impl SlideBook7Reader {
         // (Java CImageGroup.LoadChannelRecord). When present, project the channel
         // name / camera / exposure / fluor wavelengths.
         let channel_record_path = group.join("ChannelRecord.yaml");
-        if let Ok(channel_text) = std::fs::read_to_string(&channel_record_path) {
+        if let Ok(channel_text) = crate::common::io::read_to_string(&channel_record_path) {
             let channel_node = slidebook7_decode_yaml(&channel_text)?;
             let (channel_records, extras) =
                 slidebook7_load_channel_records(&channel_node, declared_c as usize);
@@ -5568,7 +5570,7 @@ impl SlideBook7Reader {
         }
         // MaskRecord.yaml carries the typed CMaskRecord70 list plus per-timepoint
         // position tables (Java CImageGroup.LoadMaks).
-        if let Ok(mask_text) = std::fs::read_to_string(group.join("MaskRecord.yaml")) {
+        if let Ok(mask_text) = crate::common::io::read_to_string(group.join("MaskRecord.yaml")) {
             let (masks, position_tables) =
                 slidebook7_load_masks(&slidebook7_decode_yaml(&mask_text)?);
             meta.series_metadata.insert(
@@ -5611,7 +5613,7 @@ impl SlideBook7Reader {
         // AnnotationRecord.yaml carries a CDataTableHeaderRecord70 plus the
         // per-timepoint cube/base/FRAP/unknown annotation graph (Java
         // CImageGroup.LoadAnnotations).
-        if let Ok(annotation_text) = std::fs::read_to_string(group.join("AnnotationRecord.yaml")) {
+        if let Ok(annotation_text) = crate::common::io::read_to_string(group.join("AnnotationRecord.yaml")) {
             let (header, timepoints) =
                 slidebook7_load_annotations(&slidebook7_decode_yaml(&annotation_text)?);
             rois = slidebook7_annotation_rois(&timepoints, 0);
@@ -5780,7 +5782,7 @@ impl SlideBook7Reader {
         // ElapsedTimes.yaml / SAPositionData.yaml / StagePositionData.yaml carry
         // count-prefixed numeric arrays (Java LoadElapsedTimes / LoadSAPositions /
         // LoadStagePosition).
-        if let Ok(text) = std::fs::read_to_string(group.join("ElapsedTimes.yaml")) {
+        if let Ok(text) = crate::common::io::read_to_string(group.join("ElapsedTimes.yaml")) {
             elapsed_times = slidebook7_load_elapsed_times(&slidebook7_decode_yaml(&text)?);
             if !elapsed_times.is_empty() {
                 meta.series_metadata.insert(
@@ -5795,7 +5797,7 @@ impl SlideBook7Reader {
                 }
             }
         }
-        if let Ok(text) = std::fs::read_to_string(group.join("SAPositionData.yaml")) {
+        if let Ok(text) = crate::common::io::read_to_string(group.join("SAPositionData.yaml")) {
             let sa_positions = slidebook7_load_sa_positions(&slidebook7_decode_yaml(&text)?);
             if !sa_positions.is_empty() {
                 meta.series_metadata.insert(
@@ -5808,7 +5810,7 @@ impl SlideBook7Reader {
                 );
             }
         }
-        if let Ok(text) = std::fs::read_to_string(group.join("StagePositionData.yaml")) {
+        if let Ok(text) = crate::common::io::read_to_string(group.join("StagePositionData.yaml")) {
             stage_positions = slidebook7_load_stage_positions(&slidebook7_decode_yaml(&text)?);
             if let Some((x, y, z)) = stage_positions.first().copied() {
                 meta.series_metadata.insert(
@@ -5832,7 +5834,7 @@ impl SlideBook7Reader {
 
         // AuxData.yaml carries the typed multi-section aux data tables (Java
         // LoadAuxData).
-        if let Ok(text) = std::fs::read_to_string(group.join("AuxData.yaml")) {
+        if let Ok(text) = crate::common::io::read_to_string(group.join("AuxData.yaml")) {
             let aux = slidebook7_load_aux_data(&slidebook7_decode_yaml(&text)?);
             for (key, count) in [
                 ("slidebook7.aux.float_tables", aux.float_tables.len()),
@@ -6034,7 +6036,7 @@ impl SlideBook7Reader {
         }
         let mut out = vec![0; row * h as usize];
         crate::common::io::read_raw_rows(
-            &mut File::open(&file.path)?,
+            &mut InputFile::open(&file.path)?,
             start,
             stride as u64,
             row,
@@ -6348,7 +6350,7 @@ type NdpisChannelInfo = (Option<String>, usize, Option<f64>, Option<i32>);
 
 #[cfg(feature = "gpl")]
 fn ndpis_channel_info(path: &Path) -> NdpisChannelInfo {
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = InputFile::open(path) else {
         return (None, 0, None, None);
     };
     let Ok(mut parser) = crate::tiff::parser::TiffParser::new(file) else {
@@ -6531,7 +6533,7 @@ impl FormatReader for NdpisReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
 
-        let text = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let text = crate::common::io::read_to_string(path)?;
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
 
         // Parse the index: NoImages=N and ImageK=relative_path lines.
@@ -6909,8 +6911,8 @@ impl Default for IvisionReader {
 #[cfg(feature = "gpl")]
 fn parse_ivision_native(path: &Path, metadata_level: MetadataLevel) -> Result<IvisionNativeState> {
     // Header + LUT only (72 + 2048 bytes); the pixel payload is never read here.
-    let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-    let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut file = InputFile::open(path)?;
+    let file_len = file.len()?;
     let mut bytes = Vec::with_capacity(72 + 2048);
     (&mut file)
         .take(72 + 2048)
@@ -7806,7 +7808,7 @@ fn ivision_native_open_bytes(state: &IvisionNativeState, plane_index: u32) -> Re
                 })?,
         )
         .ok_or_else(|| BioFormatsError::Format("iVision IPM plane offset overflows".into()))?;
-    let mut reader = BufReader::new(File::open(&state.path).map_err(BioFormatsError::Io)?);
+    let mut reader = BufReader::new(InputFile::open(&state.path)?);
     let disk = read_bytes_at(&mut reader, offset, state.disk_plane_len)?;
     if !state.has_padding_byte {
         return Ok(disk);
@@ -8135,7 +8137,7 @@ impl FormatReader for AfiReader {
         true
     }
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let xml = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let xml = crate::common::io::read_to_string(path)?;
         let parent = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let rel_paths = Self::parse_paths(&xml);
         if rel_paths.is_empty() {
@@ -8758,7 +8760,7 @@ impl ImarisTiffReader {
         let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
         let little_endian = self.inner.is_little_endian();
 
-        let mut reader = BufReader::new(File::open(&path).map_err(BioFormatsError::Io)?);
+        let mut reader = BufReader::new(InputFile::open(&path)?);
         let raw = read_bytes_at(&mut reader, plane.offset, plane.byte_count)?;
 
         let bytes_per_sample = (plane.bits_per_sample.div_ceil(8)).max(1) as usize;
@@ -9092,7 +9094,7 @@ impl ImarisReader {
     /// Parses the fixed-layout classic-Imaris header, computes per-plane file
     /// offsets, and populates core + global metadata.
     fn init_file(&mut self, path: &Path) -> Result<()> {
-        let mut f = BufReader::new(File::open(path).map_err(BioFormatsError::Io)?);
+        let mut f = BufReader::new(InputFile::open(path)?);
 
         use crate::common::endian::{read_f32, read_i16, read_i32};
         const LE: bool = ImarisReader::IS_LITTLE;
@@ -9230,7 +9232,7 @@ impl ImarisReader {
         }
 
         let mut f = BufReader::new(
-            File::open(self.path.as_ref().ok_or_else(|| {
+            InputFile::open(self.path.as_ref().ok_or_else(|| {
                 BioFormatsError::UnsupportedFormat("Imaris reader not initialised".into())
             })?)
             .map_err(BioFormatsError::Io)?,
@@ -10488,7 +10490,7 @@ impl XlefReader {
                 BioFormatsError::Format("Leica XLEF LMS byte offset overflows".into())
             })?;
         let mut out = vec![0; out_len];
-        let mut file = File::open(&pixels.storage_path).map_err(BioFormatsError::Io)?;
+        let mut file = InputFile::open(&pixels.storage_path)?;
         for row in 0..h as usize {
             let src_offset = start_offset
                 .checked_add(row.checked_mul(pixels.row_stride).ok_or_else(|| {
@@ -10673,7 +10675,7 @@ fn xlef_collect_referenced_images(
         return Ok(Vec::new());
     }
 
-    let xml = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+    let xml = crate::common::io::read_to_string(path)?;
     // Tilescans: an XLIF document declares its tile count via the DimensionDescription
     // whose DimID is "10" (Java XlifDocument.getTileCount). Images referenced directly
     // by this XLIF inherit that tile count; non-XLIF documents default to a single tile.
@@ -11086,7 +11088,7 @@ fn xlef_lms_delegate_for_reference(reference: &Path) -> Result<Option<Box<dyn Fo
 
 #[cfg(feature = "gpl")]
 fn xlef_lms_metadata_for_reference(reference: &Path) -> Result<ImageMetadata> {
-    let data = std::fs::read(reference).map_err(BioFormatsError::Io)?;
+    let data = crate::common::io::read(reference)?;
     let xml = xlef_decode_lms_text(&data)?;
     let tags = scn_scan_tags(&xml);
     let mut meta = ImageMetadata::default();
@@ -11584,9 +11586,7 @@ fn xlef_lms_pixel_leaf_for_metadata(
     let t_stride = xlef_lms_optional_dimension_stride(meta, 4)?;
     let last_offset =
         xlef_lms_extent_last_byte(meta, x_stride, row_stride, z_stride, c_stride, t_stride)?;
-    let actual = std::fs::metadata(&storage_path)
-        .map_err(BioFormatsError::Io)?
-        .len();
+    let actual = crate::common::io::input_len(&storage_path)?;
     if actual < last_offset as u64 {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "Leica XLEF LMS storage file {} is shorter than declared strided pixel layout",
@@ -15248,7 +15248,7 @@ fn oir_open_plane(n: &OirNative, plane_index: u32) -> Result<Vec<u8>> {
         if y_off_bytes >= out.len() {
             break;
         }
-        let mut reader = BufReader::new(File::open(&block.file).map_err(BioFormatsError::Io)?);
+        let mut reader = BufReader::new(InputFile::open(&block.file)?);
         let data = read_bytes_at(&mut reader, block.data_offset, block.length)?;
         let end = (y_off_bytes + data.len()).min(out.len());
         let take = end - y_off_bytes;
@@ -15389,7 +15389,7 @@ struct EtsVolume {
     tiles: Vec<(Vec<i32>, u64, u32)>,
     tile_index: std::sync::OnceLock<HashMap<Vec<i32>, usize>>,
     offsets: std::sync::OnceLock<Vec<u64>>,
-    file: std::sync::Arc<std::sync::Mutex<Option<File>>>,
+    file: std::sync::Arc<std::sync::Mutex<Option<InputFile>>>,
     /// per-resolution geometry (index 0 = full resolution).
     levels: Vec<EtsLevel>,
     /// Exact full-resolution width/height parsed from the VSI `Pyramid` tag-tree
@@ -15919,9 +15919,7 @@ impl EtsVolume {
             .levels
             .get(resolution)
             .ok_or(BioFormatsError::PlaneOutOfRange(resolution as u32))?;
-        let file_len = std::fs::metadata(&self.path)
-            .map_err(BioFormatsError::Io)?
-            .len();
+        let file_len = crate::common::io::input_len(&self.path)?;
         for row in 0..level.rows {
             for col in 0..level.cols {
                 let Some(index) = self.find_tile(resolution, row as i32, col as i32, z, c, t)
@@ -16045,9 +16043,11 @@ impl EtsVolume {
             ));
         };
         let offset = self.tiles[index].1;
-        let file_len = std::fs::metadata(&self.path)
-            .map_err(BioFormatsError::Io)?
-            .len();
+        // Use the same handle as decoded tiles. Its length is cached for
+        // wrapped ETS files, avoiding a full inflate on every tile.
+        let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        let file = self.chunk_file(&mut guard)?;
+        let file_len = file.len()?;
         let n_bytes = self.chunk_size(index, file_len);
         if n_bytes == 0 || offset.checked_add(n_bytes).is_none_or(|end| end > file_len) {
             return Err(BioFormatsError::UnsupportedFormat(
@@ -16072,11 +16072,7 @@ impl EtsVolume {
             nominal_tile_height: self.tile_y,
             codec,
             mode: CompressedTileMode::OriginalBytes,
-            bytes: CompressedBytes::FileRange {
-                path: self.path.clone(),
-                offset,
-                length: n_bytes,
-            },
+            bytes: CompressedBytes::from_open_input_range(file, &self.path, offset, n_bytes)?,
         })
     }
 
@@ -16101,14 +16097,18 @@ impl EtsVolume {
             .saturating_sub(offset)
     }
 
+    fn chunk_file<'a>(&self, slot: &'a mut Option<InputFile>) -> Result<&'a mut InputFile> {
+        Ok(match slot {
+            Some(file) => file,
+            slot => slot.insert(InputFile::open(&self.path)?),
+        })
+    }
+
     fn read_chunk(&self, index: usize, decode: bool) -> Result<Vec<u8>> {
         let offset = self.tiles[index].1;
         let mut guard = self.file.lock().unwrap_or_else(|e| e.into_inner());
-        let file = match &mut *guard {
-            Some(file) => file,
-            slot => slot.insert(File::open(&self.path)?),
-        };
-        let file_len = file.metadata()?.len();
+        let file = self.chunk_file(&mut guard)?;
+        let file_len = file.len()?;
         let size = self.chunk_size(index, file_len);
         if !decode && size == 0 {
             return Err(BioFormatsError::Format("Empty ETS chunk range".into()));
@@ -17730,7 +17730,7 @@ impl CellSensReader {
     /// ETS is always little-endian.
     fn parse_ets(path: &Path) -> Result<EtsVolume> {
         fn read_exact_at(
-            reader: &mut BufReader<File>,
+            reader: &mut BufReader<InputFile>,
             path: &Path,
             off: u64,
             n: usize,
@@ -17751,34 +17751,34 @@ impl CellSensReader {
             })?;
             Ok(buf)
         }
-        fn u32_at(reader: &mut BufReader<File>, path: &Path, off: u64) -> Result<u32> {
+        fn u32_at(reader: &mut BufReader<InputFile>, path: &Path, off: u64) -> Result<u32> {
             let b = read_exact_at(reader, path, off, 4)?;
             Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         }
-        fn i32_at(reader: &mut BufReader<File>, path: &Path, off: u64) -> Result<i32> {
+        fn i32_at(reader: &mut BufReader<InputFile>, path: &Path, off: u64) -> Result<i32> {
             Ok(u32_at(reader, path, off)? as i32)
         }
-        fn u64_at(reader: &mut BufReader<File>, path: &Path, off: u64) -> Result<u64> {
+        fn u64_at(reader: &mut BufReader<InputFile>, path: &Path, off: u64) -> Result<u64> {
             let b = read_exact_at(reader, path, off, 8)?;
             Ok(u64::from_le_bytes([
                 b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
             ]))
         }
-        fn read_u32(reader: &mut BufReader<File>) -> Result<u32> {
+        fn read_u32(reader: &mut BufReader<InputFile>) -> Result<u32> {
             let mut b = [0u8; 4];
             reader.read_exact(&mut b).map_err(BioFormatsError::Io)?;
             Ok(u32::from_le_bytes(b))
         }
-        fn read_i32(reader: &mut BufReader<File>) -> Result<i32> {
+        fn read_i32(reader: &mut BufReader<InputFile>) -> Result<i32> {
             Ok(read_u32(reader)? as i32)
         }
-        fn read_u64(reader: &mut BufReader<File>) -> Result<u64> {
+        fn read_u64(reader: &mut BufReader<InputFile>) -> Result<u64> {
             let mut b = [0u8; 8];
             reader.read_exact(&mut b).map_err(BioFormatsError::Io)?;
             Ok(u64::from_le_bytes(b))
         }
 
-        let mut reader = BufReader::new(File::open(path).map_err(BioFormatsError::Io)?);
+        let mut reader = BufReader::new(InputFile::open(path)?);
         let file_len = reader
             .seek(std::io::SeekFrom::End(0))
             .map_err(BioFormatsError::Io)?;
@@ -17892,21 +17892,19 @@ impl CellSensReader {
             .seek(std::io::SeekFrom::Start(used_chunk_offset))
             .map_err(BioFormatsError::Io)?;
         for _ in 0..n_used_chunks {
-            reader
-                .seek(std::io::SeekFrom::Current(4))
-                .map_err(BioFormatsError::Io)?;
+            reader.seek_relative(4)?;
             let mut coord = Vec::with_capacity(n_dimensions as usize);
             for _ in 0..n_dimensions {
                 coord.push(read_i32(&mut reader)?);
             }
             let tile_offset = read_u64(&mut reader)?;
             let n_bytes = read_u32(&mut reader)?;
-            reader
-                .seek(std::io::SeekFrom::Current(4))
-                .map_err(BioFormatsError::Io)?;
+            reader.seek_relative(4)?;
             tiles.push((coord, tile_offset, n_bytes));
         }
 
+        // Keep the length already measured by the compressed decoder.
+        let cached = reader.get_ref().is_compressed().then(|| reader.into_inner());
         let mut vol = EtsVolume {
             path: path.to_path_buf(),
             n_dimensions,
@@ -17924,7 +17922,7 @@ impl CellSensReader {
             tiles,
             tile_index: Default::default(),
             offsets: Default::default(),
-            file: Default::default(),
+            file: std::sync::Arc::new(std::sync::Mutex::new(cached)),
             levels: Vec::new(),
             pyramid_width: None,
             pyramid_height: None,
@@ -17955,7 +17953,7 @@ impl CellSensReader {
         let Some((_, offset, n_bytes)) = tile else {
             return Err(BioFormatsError::PlaneOutOfRange(0));
         };
-        let mut reader = BufReader::new(File::open(&vol.path).map_err(BioFormatsError::Io)?);
+        let mut reader = BufReader::new(InputFile::open(&vol.path)?);
         read_bytes_at(&mut reader, *offset, *n_bytes as usize)
     }
 
@@ -17987,7 +17985,7 @@ impl CellSensReader {
         // width/height range, dropping any ETS that finds no match
         // (CellSensReader.java:782, 1329-1364).
         // initFile: readTags(vsi, false, "") once (CellSensReader.java:851-855).
-        let vsi_bytes = std::fs::read(vsi_path).unwrap_or_default();
+        let vsi_bytes = crate::common::io::read(vsi_path).unwrap_or_default();
         let mut parser = VsiTagParser::new(&vsi_bytes);
         parser.read_tags(8, false, "");
         let pyramids = std::mem::take(&mut parser.pyramids);
@@ -18162,7 +18160,7 @@ impl CellSensReader {
                 .map(|ifd| ifd.get_u64(crate::tiff::ifd::tag::EXIF).unwrap_or(0))
                 .find(|&offset| offset != 0);
             let exif = exif_offset.and_then(|offset| {
-                let file = BufReader::new(File::open(vsi_path).ok()?);
+                let file = BufReader::new(InputFile::open(vsi_path).ok()?);
                 let mut parser = TiffParser::new(file).ok()?;
                 parser.read_ifd(offset).ok().map(|(ifd, _)| ifd)
             });
@@ -18334,28 +18332,13 @@ impl CellSensReader {
         let Some(path) = self.vsi_path.clone() else {
             return Ok(None);
         };
-        let mut file = BufReader::new(File::open(&path)?);
+        let mut file = BufReader::new(InputFile::open(&path)?);
         let scan = read_bytes_at(&mut file, offsets[0], counts[0] as usize)?;
         let combined = merge_jpeg_tables(&tables, &scan);
         // TiffParser.getTile sets `codecOptions.ycbcr` only for
         // PhotometricInterpretation YCbCr (6); every other photometric value
-        // goes through JPEGCodec/ImageIO marker rules, which the shared
-        // `decompress_jpeg` mirrors.
-        if photometric != 6 {
-            return Ok(Some(crate::common::codec::decompress_jpeg(&combined)?));
-        }
-        // PhotometricInterpretation YCbCr: convert whatever the markers say,
-        // as the TIFF reader's JpegColor::YCbCr path does, with libjpeg's
-        // samples; the crate decodes only what that rejects.
-        let payload = crate::common::codec::jpeg_payload(&combined);
-        if let Some(pixels) = crate::common::codec::decompress_jpeg_libjpeg(payload, true) {
-            return Ok(Some(pixels));
-        }
-        let mut decoder = jpeg_decoder::Decoder::new(combined.as_slice());
-        let pixels = decoder
-            .decode()
-            .map_err(|e| BioFormatsError::Codec(e.to_string()))?;
-        Ok(Some(pixels))
+        // uses the same marker and photometric rules as TIFF tiles.
+        crate::common::codec::decode_jpeg(&combined, 1, photometric == 6).map(Some)
     }
 
     fn logical_series_metadata_for_ome(&self, target: CellSensTarget) -> Option<ImageMetadata> {
@@ -18710,7 +18693,8 @@ impl FormatReader for CellSensReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         let _ = self.close();
-        let ext = path
+        let logical = crate::common::io::logical_path(path)?;
+        let ext = logical
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_ascii_lowercase());
@@ -18918,7 +18902,7 @@ impl FormatReader for CellSensReader {
                 }
 
                 // decode_overview_jpeg_full manually JPEG-decodes the strip via
-                // `jpeg_decoder` (bypassing the inner TIFF reader) and always
+                // the shared codec (bypassing the inner TIFF reader) and always
                 // returns chunky/interleaved RGB, so that path still needs one
                 // de-interleave pass to match Java's non-interleaved (planar)
                 // report for the overview. The inner reader's own `open_bytes`
@@ -19333,7 +19317,7 @@ impl FormatReader for VolocityClippingReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         if data.len() < 9 {
             return Err(BioFormatsError::Format(
                 "Volocity clipping file is too short".into(),
@@ -19486,8 +19470,8 @@ impl FormatReader for VolocityClippingReader {
         let plane_size =
             (meta.size_x as usize) * (meta.size_y as usize) * meta.pixel_type.bytes_per_sample();
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let start = self.pixel_offset;
 
         // Java: if planeSize * 2 + pixelOffset < fileLength -> data is raw.
@@ -19673,8 +19657,8 @@ impl FormatReader for BioRadScnReader {
         use std::io::BufRead;
         self.close()?;
         let mut header = Vec::with_capacity(64);
-        let file = File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut input = BufReader::new(file);
         (&mut input)
             .take(64)
@@ -19955,7 +19939,7 @@ impl FormatReader for BioRadScnReader {
         let bpp = meta.pixel_type.bytes_per_sample();
         let plane = meta.size_x as usize * meta.size_y as usize * bpp;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut reader = BufReader::new(File::open(path).map_err(BioFormatsError::Io)?);
+        let mut reader = BufReader::new(InputFile::open(path)?);
         read_bytes_at(
             &mut reader,
             self.pixels_offset + (p as u64 * plane as u64),
@@ -20348,7 +20332,7 @@ fn slidebook_tiff_matches_header(header: &[u8]) -> bool {
 
 #[cfg(feature = "gpl")]
 fn slidebook_tiff_matches_path(path: &Path) -> Result<bool> {
-    let file = File::open(path).map_err(BioFormatsError::Io)?;
+    let file = InputFile::open(path)?;
     let mut parser = TiffParser::new(BufReader::new(file))?;
     // Java isThisType: TiffParser.getFirstIFD() only.
     let (ifd, _) = parser.read_ifd(parser.first_ifd_offset)?;
@@ -20369,7 +20353,7 @@ impl SlidebookTiffReader {
     }
 
     fn timestamp(path: &Path) -> Result<Option<String>> {
-        let file = File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         let mut parser = TiffParser::new(BufReader::new(file))?;
         // Java getTimestamp: parser.getFirstIFD() only.
         let (ifd, _) = parser.read_ifd(parser.first_ifd_offset)?;
@@ -20377,7 +20361,7 @@ impl SlidebookTiffReader {
     }
 
     fn first_channel(path: &Path) -> Result<Option<String>> {
-        let file = File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         let mut parser = TiffParser::new(BufReader::new(file))?;
         // Java getFirstChannel: parser.getFirstIFD() only.
         let (ifd, _) = parser.read_ifd(parser.first_ifd_offset)?;
@@ -20778,7 +20762,7 @@ pub struct SpcReader {
     spc_id: Option<PathBuf>,
 
     /// Open `.spc` stream. (Java: `in`, after `reopenFile`.)
-    spc_in: Option<File>,
+    spc_in: Option<InputFile>,
 
     /// Core metadata for the single series. (Java: `core.get(0)`.)
     meta: ImageMetadata,
@@ -20833,7 +20817,7 @@ impl SpcReader {
             .spc_id
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?;
-        self.spc_in = Some(File::open(id).map_err(BioFormatsError::Io)?);
+        self.spc_in = Some(InputFile::open(id)?);
         Ok(())
     }
 
@@ -20889,7 +20873,7 @@ impl SpcReader {
         self.all_files.push(spc_name.clone());
 
         // ---- Read info from .set file ----
-        let mut set_file = File::open(&set_name).map_err(BioFormatsError::Io)?;
+        let mut set_file = InputFile::open(&set_name)?;
 
         spc_skip(&mut set_file, 8)?;
 
@@ -20944,7 +20928,7 @@ impl SpcReader {
 
         // ---- Now read .spc file ----
         self.spc_id = Some(spc_name.clone());
-        let mut spc_file = File::open(&spc_name).map_err(BioFormatsError::Io)?;
+        let mut spc_file = InputFile::open(&spc_name)?;
 
         // The first 3 bytes contain macro-time clock info; skip them.
         spc_skip(&mut spc_file, 3)?;
@@ -21261,7 +21245,7 @@ impl Default for SpcReader {
 // -- Little-endian stream helpers mirroring RandomAccessInputStream(order=true).
 
 #[cfg(feature = "gpl")]
-fn spc_skip(f: &mut File, n: u64) -> Result<()> {
+fn spc_skip(f: &mut InputFile, n: u64) -> Result<()> {
     use std::io::Seek;
     f.seek(std::io::SeekFrom::Current(n as i64))
         .map_err(BioFormatsError::Io)?;
@@ -21269,7 +21253,7 @@ fn spc_skip(f: &mut File, n: u64) -> Result<()> {
 }
 
 #[cfg(feature = "gpl")]
-fn spc_seek(f: &mut File, pos: u64) -> Result<()> {
+fn spc_seek(f: &mut InputFile, pos: u64) -> Result<()> {
     use std::io::Seek;
     f.seek(std::io::SeekFrom::Start(pos))
         .map_err(BioFormatsError::Io)?;
@@ -21277,21 +21261,21 @@ fn spc_seek(f: &mut File, pos: u64) -> Result<()> {
 }
 
 #[cfg(feature = "gpl")]
-fn spc_read_i32_le(f: &mut File) -> Result<i32> {
+fn spc_read_i32_le(f: &mut InputFile) -> Result<i32> {
     let mut b = [0u8; 4];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(i32::from_le_bytes(b))
 }
 
 #[cfg(feature = "gpl")]
-fn spc_read_i16_le(f: &mut File) -> Result<i16> {
+fn spc_read_i16_le(f: &mut InputFile) -> Result<i16> {
     let mut b = [0u8; 2];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(i16::from_le_bytes(b))
 }
 
 #[cfg(feature = "gpl")]
-fn spc_read_i8(f: &mut File) -> Result<i8> {
+fn spc_read_i8(f: &mut InputFile) -> Result<i8> {
     let mut b = [0u8; 1];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(b[0] as i8)
@@ -21299,7 +21283,7 @@ fn spc_read_i8(f: &mut File) -> Result<i8> {
 
 /// Read up to `len` bytes as an ASCII string. (Java: `readString(int)`.)
 #[cfg(feature = "gpl")]
-fn spc_read_string(f: &mut File, len: usize) -> Result<String> {
+fn spc_read_string(f: &mut InputFile, len: usize) -> Result<String> {
     let mut b = vec![0u8; len];
     let n = f.read(&mut b).map_err(BioFormatsError::Io)?;
     b.truncate(n);
@@ -21309,7 +21293,7 @@ fn spc_read_string(f: &mut File, len: usize) -> Result<String> {
 /// Read into `buf`, returning the number of bytes read, or -1 at EOF.
 /// (Java: `RandomAccessInputStream.read(byte[])`.)
 #[cfg(feature = "gpl")]
-fn spc_read(f: &mut File, buf: &mut [u8]) -> Result<i32> {
+fn spc_read(f: &mut InputFile, buf: &mut [u8]) -> Result<i32> {
     let mut filled = 0usize;
     while filled < buf.len() {
         let n = f.read(&mut buf[filled..]).map_err(BioFormatsError::Io)?;
@@ -28147,6 +28131,15 @@ RecordingDate=2024-01-02 03:04:05.678\n",
             other => panic!("expected file range, got {other:?}"),
         }
 
+        let wrapped = path.with_extension("ets.gz");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&std::fs::read(&path).unwrap()).unwrap();
+        std::fs::write(&wrapped, gz.finish().unwrap()).unwrap();
+        reader.set_id(&wrapped).unwrap();
+        let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+        assert_eq!(tile.bytes, CompressedBytes::Owned(payload.to_vec()));
+        assert!(reader.ets[0].file.lock().unwrap().is_some());
+        let _ = std::fs::remove_file(wrapped);
         let _ = std::fs::remove_file(path);
     }
 

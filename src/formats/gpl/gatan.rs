@@ -4,7 +4,7 @@
 //! Reads the tag tree to find the primary image data (last ImageList entry, as Java).
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -1427,7 +1427,7 @@ impl FormatReader for GatanReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let f = File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata()?.len();
+        let file_len = f.len()?;
         let mut r = BufReader::new(f);
         let mut header = [0u8; 16];
         r.read_exact(&mut header)?;
@@ -2215,7 +2215,7 @@ impl FormatReader for GatanDm2Reader {
         self.close()?;
         // Port of GatanDM2Reader.initFile (big-endian, ISO-8859-1 strings).
         let mut file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let file_len = file.len()?;
         let mut bytes = [0u8; DM2_HEADER_SIZE as usize];
         if file_len < DM2_HEADER_SIZE {
             return Err(BioFormatsError::Format("DM2 file is too short".into()));

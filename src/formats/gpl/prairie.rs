@@ -2,6 +2,7 @@
 //!
 //! Both formats use an XML metadata file that references companion TIFF files.
 
+use crate::common::io::InputFile;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -179,7 +180,7 @@ struct PrairieParse {
 /// Parse the PrairieView XML into sequences/frames/files plus per-series core
 /// metadata.
 fn parse_prairie_xml(path: &Path) -> Result<PrairieParse> {
-    let content = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+    let content = crate::common::io::read_to_string(path)?;
     let dir = path
         .parent()
         .unwrap_or_else(|| Path::new("."))
@@ -775,7 +776,7 @@ impl FormatReader for PrairieReader {
 
         // Verify the XML is actually a PrairieView document.
         let content_prefix = {
-            let mut f = std::fs::File::open(&xml).map_err(BioFormatsError::Io)?;
+            let mut f = InputFile::open(&xml)?;
             let mut buf = vec![0u8; 256];
             use std::io::Read;
             let n = f.read(&mut buf).map_err(BioFormatsError::Io)?;
@@ -1065,7 +1066,7 @@ pub(crate) fn tcs_xml_sibling_references_tiff(path: &Path) -> bool {
 }
 
 fn tiff_first_ifd_text_tag(path: &Path, tag: u16) -> Option<String> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = InputFile::open(path) else {
         return None;
     };
     let mut parser = crate::tiff::parser::TiffParser::new(file).ok()?;
@@ -1094,7 +1095,7 @@ fn load_single_tcs_tiff(path: &Path) -> Result<ImageMetadata> {
 }
 
 fn parse_leica_xml(path: &Path) -> Result<(ImageMetadata, Vec<PathBuf>)> {
-    let content = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+    let content = crate::common::io::read_to_string(path)?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
 
     let mut width = 0u32;
@@ -1370,7 +1371,7 @@ impl FormatReader for TcsReader {
             }
         }
         let content_prefix = {
-            let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+            let mut f = InputFile::open(path)?;
             let mut buf = vec![0u8; 256];
             use std::io::Read;
             let n = f.read(&mut buf).map_err(BioFormatsError::Io)?;

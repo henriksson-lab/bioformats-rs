@@ -18,7 +18,7 @@
 //! errors.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -264,7 +264,7 @@ impl LifReader {
 
     fn parse_file_metadata(&mut self, path: &Path) -> Result<()> {
         let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-        self.file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        self.file_len = file.len()?;
         if self.file_len < 13 {
             return Err(BioFormatsError::Format("LIF file too short".into()));
         }
@@ -836,7 +836,7 @@ fn copy_lif_file_ranges(
         .file_offset
         .checked_add(block.byte_len)
         .ok_or_else(|| BioFormatsError::Format("Leica LIF block end overflows".into()))?;
-    let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+    let file_len = file.len()?;
     if let Some(compression) = compression {
         if block_end > file_len {
             return Err(BioFormatsError::UnsupportedFormat(format!(

@@ -4,6 +4,7 @@
 //! without enough structure to read pixels fail with `UnsupportedFormat` instead
 //! of exposing placeholder metadata or synthetic planes.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -123,14 +124,14 @@ fn parse_strict_raw_subset(
     magic: &[u8; 8],
     format_name: &str,
 ) -> Result<(ImageMetadata, StrictRawLayout)> {
-    let mut file = match std::fs::File::open(path) {
+    let mut file = match InputFile::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::NotFound => {
             return Err(strict_raw_unsupported(format_name));
         }
         Err(err) => return Err(BioFormatsError::Io(err)),
     };
-    let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+    let file_len = file.len()?;
     if file_len < magic.len() as u64 {
         return Err(BioFormatsError::Format(format!(
             "{format_name} file is too short for strict raw subset magic"
@@ -241,7 +242,7 @@ fn read_strict_raw_plane(
         .ok_or_else(|| {
             BioFormatsError::Format("strict raw subset plane offset overflows".to_string())
         })?;
-    let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let mut file = InputFile::open(path)?;
     file.seek(SeekFrom::Start(offset))
         .map_err(BioFormatsError::Io)?;
     let mut plane = vec![0u8; layout.plane_bytes];
@@ -845,7 +846,7 @@ impl FormatReader for ArfReader {
         self.path = None;
         self.meta = None;
 
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         let mut hdr = [0u8; 12];
         f.read_exact(&mut hdr).map_err(BioFormatsError::Io)?;
 
@@ -980,7 +981,7 @@ impl FormatReader for ArfReader {
         }
         let n_bytes = checked_plane_len(meta)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(
             ARF_PIXELS_OFFSET + plane_index as u64 * n_bytes as u64,
         ))
@@ -1096,7 +1097,7 @@ impl FormatReader for I2iReader {
         self.path = None;
         self.meta = None;
 
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         let mut header = [0u8; I2I_HEADER_SIZE as usize];
         f.read_exact(&mut header).map_err(BioFormatsError::Io)?;
 
@@ -1272,8 +1273,8 @@ impl FormatReader for I2iReader {
 
         // Java leaves the buffer zero-filled when the offset is out of range.
         let mut buf = vec![0u8; plane_size];
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(path)?;
+        let file_len = f.len()?;
         if offset + plane_size as u64 <= file_len {
             f.seek(SeekFrom::Start(offset))
                 .map_err(BioFormatsError::Io)?;
@@ -1481,7 +1482,7 @@ impl FormatReader for JdceReader {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| PathBuf::from("."));
 
-        let mut json_text = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let mut json_text = crate::common::io::read_to_string(path)?;
         if !json_text.starts_with('{') {
             if let Some(brace) = json_text.find('{') {
                 json_text = json_text[brace..].to_string();
@@ -1626,7 +1627,7 @@ impl FormatReader for JdceReader {
         // sets ms0.imageCount before multiplying sizeC by the TIFF channels).
         let image_count = size_z * wavelength_count * size_t;
 
-        let csv_text = std::fs::read_to_string(&csv_path).map_err(BioFormatsError::Io)?;
+        let csv_text = crate::common::io::read_to_string(&csv_path)?;
         let mut lines = csv_text.split("\r\n");
         let header = lines
             .next()
@@ -2256,7 +2257,7 @@ impl JpxReader {
 
     /// Java JPXReader.findPixelOffsets: stream the file in 8 KiB blocks with
     /// a 3-byte overlap, recording every `FF 4F FF 51` codestream start.
-    fn find_pixel_offsets(file: &mut std::fs::File) -> Result<Vec<u64>> {
+    fn find_pixel_offsets(file: &mut InputFile) -> Result<Vec<u64>> {
         const OVERLAP: usize = 3;
         let mut offsets = Vec::new();
         file.seek(SeekFrom::Start(0)).map_err(BioFormatsError::Io)?;
@@ -2287,8 +2288,8 @@ impl JpxReader {
     /// Java: in.seek(pixelOffsets.get(no)) and decode the codestream there.
     /// Read only that codestream (up to the next start / EOC), not the file.
     fn read_codestream(&self, path: &Path, plane_index: u32) -> Result<Vec<u8>> {
-        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let start = *self
             .pixel_offsets
             .get(plane_index as usize)
@@ -2399,7 +2400,7 @@ impl FormatReader for JpxReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut file = InputFile::open(path)?;
         let pixel_offsets = Self::find_pixel_offsets(&mut file)?;
         if pixel_offsets.is_empty() {
             return Err(BioFormatsError::Format(
@@ -2589,7 +2590,7 @@ pub struct PciReader {
     /// Plane index -> OLE2 stream path holding that plane's pixels.
     image_files: HashMap<u32, String>,
     /// Java `poi`: the open compound document, kept across openBytes calls.
-    poi: Option<crate::common::ole::OleFile>,
+    poi: Option<crate::common::ole::OleInput>,
 }
 
 impl PciReader {
@@ -2737,7 +2738,7 @@ impl PciReader {
     /// via a temp file) or a raw planar block cropped to the requested region.
     fn read_image_stream(
         &self,
-        ole: &mut crate::common::ole::OleFile,
+        ole: &mut crate::common::ole::OleInput,
         file: &str,
         x: u32,
         y: u32,
@@ -2826,7 +2827,7 @@ impl FormatReader for PciReader {
         self.image_files.clear();
         self.poi = None;
 
-        let mut ole = crate::common::ole::OleFile::open(path)?;
+        let mut ole = crate::common::ole::OleInput::open_input(path)?;
         let all_files = ole.document_list();
         if all_files.is_empty() {
             return Err(BioFormatsError::Format(
@@ -3251,7 +3252,7 @@ impl FormatReader for PciReader {
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
         let mut ole = match self.poi.take() {
             Some(ole) => ole,
-            None => crate::common::ole::OleFile::open(
+            None => crate::common::ole::OleInput::open_input(
                 self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?,
             )?,
         };
@@ -3345,7 +3346,7 @@ impl PdsReader {
             for hdr_ext in ["hdr", "HDR"] {
                 if let Some(hdr) = Self::with_extension(path, hdr_ext) {
                     if hdr.exists() {
-                        let data = std::fs::read(&hdr).map_err(BioFormatsError::Io)?;
+                        let data = crate::common::io::read(&hdr)?;
                         return Ok((hdr, data));
                     }
                 }
@@ -3354,7 +3355,7 @@ impl PdsReader {
                 "Could not find matching .hdr file.".to_string(),
             ));
         }
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         Ok((path.to_path_buf(), data))
     }
 }
@@ -3375,21 +3376,21 @@ impl FormatReader for PdsReader {
             // Java accepts "hdr" (and we also accept "pds") directly when the
             // file content matches; isThisType(name, open=true) defers to the
             // byte check, which we approximate by reading the header here.
-            Some("hdr") | Some("pds") => std::fs::read(path)
+            Some("hdr") | Some("pds") => crate::common::io::read(path)
                 .map(|d| Self::header_has_magic(&d))
                 .unwrap_or(false),
             // Java: for ".img", look up the sibling ".hdr" and check its magic.
             Some("img") => {
                 if let Some(hdr) = Self::with_extension(path, "hdr") {
                     if hdr.exists() {
-                        return std::fs::read(&hdr)
+                        return crate::common::io::read(&hdr)
                             .map(|d| Self::header_has_magic(&d))
                             .unwrap_or(false);
                     }
                 }
                 if let Some(hdr) = Self::with_extension(path, "HDR") {
                     if hdr.exists() {
-                        return std::fs::read(&hdr)
+                        return crate::common::io::read(&hdr)
                             .map(|d| Self::header_has_magic(&d))
                             .unwrap_or(false);
                     }
@@ -3617,7 +3618,7 @@ impl FormatReader for PdsReader {
             .pixels_file
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?;
-        let data = std::fs::read(pixels_file).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(pixels_file)?;
 
         let bpp = 2usize; // UINT16
                           // Java: pad = recordWidth - (sizeX % recordWidth)
@@ -3827,8 +3828,8 @@ impl FormatReader for HisReader {
         // Java reads the headers through a RandomAccessInputStream; seek to
         // each 64-byte header and comment block instead of loading the whole
         // (pixel-dominated) file.
-        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut read_at = |pos: u64, len: usize| -> Result<Vec<u8>> {
             let mut buf = vec![0u8; len];
             file.seek(SeekFrom::Start(pos)).map_err(BioFormatsError::Io)?;
@@ -4172,7 +4173,7 @@ impl FormatReader for HisReader {
             .pixel_offsets
             .get(self.current_series)
             .ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(pixel_offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; n_bytes];
@@ -4283,7 +4284,7 @@ impl FormatReader for HrdgdfReader {
         self.meta = None;
         self.surface_wind = Vec::new();
 
-        let text = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let text = crate::common::io::read_to_string(path)?;
         // Java splits on the regex "[\r\n]", i.e. on each CR or LF character.
         let data: Vec<&str> = text.split(['\r', '\n']).collect();
         if data.is_empty() {
@@ -4673,7 +4674,7 @@ impl FormatReader for FilePatternReader {
         self.layout = None;
         self.stitcher = None;
 
-        let header = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let header = crate::common::io::read(path)?;
         if header.starts_with(b"BFPATT\0\0") {
             let (meta, layout) =
                 parse_strict_raw_subset(path, b"BFPATT\0\0", "FilePattern synthetic raw")?;
@@ -5757,7 +5758,7 @@ impl KlbReader {
             .unwrap_or(false)
     }
 
-    fn read_u32_from(f: &mut std::fs::File, buf32: &mut [u8; 4]) -> Result<u32> {
+    fn read_u32_from(f: &mut InputFile, buf32: &mut [u8; 4]) -> Result<u32> {
         f.read_exact(buf32).map_err(BioFormatsError::Io)?;
         Ok(u32::from_le_bytes(*buf32))
     }
@@ -5768,7 +5769,7 @@ impl KlbReader {
         size_t_override: Option<u32>,
         image_name: Option<String>,
     ) -> Result<(ImageMetadata, KlbLayout)> {
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
 
         // -- readHeader --
         let mut byte = [0u8; 1];
@@ -5845,7 +5846,7 @@ impl KlbReader {
             .and_then(|v| v.checked_add(KLB_METADATA_SIZE as u64))
             .and_then(|v| v.checked_add(1))
             .ok_or_else(|| BioFormatsError::Format("KLB header size overflows".to_string()))?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         if file_len < header_size {
             return Err(BioFormatsError::Format(format!(
                 "KLB header is truncated: got {file_len} bytes, expected at least {header_size}"
@@ -6243,7 +6244,7 @@ impl FormatReader for KlbReader {
             .and_then(|px| px.checked_mul(bpp))
             .ok_or_else(|| BioFormatsError::Format("KLB plane is too large".to_string()))?;
         let mut out = vec![0u8; out_len];
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
 
         for by in 0..blocks_per_col {
             for bx in 0..blocks_per_row {
@@ -6555,7 +6556,7 @@ fn obf_parse_ome_pixels(ome_xml: &str) -> Vec<ObfOmePixels> {
 
 /// Little-endian sequential reader over the OBF file used during parsing.
 struct ObfIn {
-    file: std::fs::File,
+    file: InputFile,
 }
 
 impl ObfIn {
@@ -6602,7 +6603,7 @@ impl ObfIn {
 
 /// Decode state for the active series, mirroring OBFReader.State.
 struct ObfReadState {
-    file: std::fs::File,
+    file: InputFile,
     pos: u64,
     next_read_position: i64,
     current_chunk: i64,
@@ -6617,7 +6618,7 @@ struct ObfReadState {
 }
 
 impl ObfReadState {
-    fn new(file: std::fs::File) -> Self {
+    fn new(file: InputFile) -> Self {
         ObfReadState {
             file,
             pos: 0,
@@ -7437,7 +7438,7 @@ impl ObfReader {
         // retry cannot accidentally consume stale bytes.
         let mut state = match self.state.take() {
             Some(state) => state,
-            None => ObfReadState::new(std::fs::File::open(path)?),
+            None => ObfReadState::new(InputFile::open(path)?),
         };
         if stack.is_flim {
             state.read_flim_frame(
@@ -7513,7 +7514,7 @@ impl FormatReader for ObfReader {
         self.state = None;
         self.series = 0;
 
-        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         let mut input = ObfIn { file };
 
         let version = Self::file_version(&mut input)?;
@@ -7736,7 +7737,7 @@ mod pds_tests {
     fn obf_reads_across_discontiguous_chunks() {
         let path = unique_base("chunked").with_extension("obf");
         std::fs::write(&path, [0, 1, 2, 3, 99, 99, 4, 5, 6, 7]).unwrap();
-        let mut state = ObfReadState::new(std::fs::File::open(&path).unwrap());
+        let mut state = ObfReadState::new(InputFile::open(&path).unwrap());
         let stack = ObfStack {
             position: 0,
             data_length: 10,
@@ -7785,7 +7786,7 @@ mod pds_tests {
                 chunk_file_positions: None,
                 is_flim: false,
             };
-            let state = || ObfReadState::new(std::fs::File::open(&path).unwrap());
+            let state = || ObfReadState::new(InputFile::open(&path).unwrap());
             let mut buf = [0; 4];
             state()
                 .read_stack_frame(&stack, 2, 2, 0, &mut buf, 2, 2)
@@ -8413,7 +8414,7 @@ impl FormatReader for MolecularImagingReader {
         self.meta = None;
         self.pixel_offset = 0;
 
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
 
         // findString("Data_section  \r\n"): read forward from the start until the
         // marker is found; `data` is everything up to and including the marker,
@@ -8607,7 +8608,7 @@ impl FormatReader for MolecularImagingReader {
         }
         let n_bytes = checked_plane_len(meta)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         // Java: in.seek(pixelOffset + no * getPlaneSize()).
         let offset = self
             .pixel_offset

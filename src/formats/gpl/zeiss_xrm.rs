@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::common::date_tools;
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
-use crate::common::ole::{cfb_path_without_root, OleFile};
+use crate::common::ole::{cfb_path_without_root, OleInput};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
 use crate::common::region::validate_region;
@@ -25,7 +25,7 @@ const REFERENCE: &str = "/ReferenceData/";
 const OLE2_MAGIC: &[u8; 8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
 
 pub struct ZeissXrmReader {
-    ole: Option<OleFile>,
+    ole: Option<OleInput>,
     meta: Option<ImageMetadata>,
     image_paths: BTreeMap<u32, String>,
 }
@@ -64,7 +64,7 @@ impl FormatReader for ZeissXrmReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut ole = OleFile::open(path)?;
+        let mut ole = OleInput::open_input(path)?;
         let (meta, image_paths) = parse_xrm(path, &mut ole)?;
         self.ole = Some(ole);
         self.meta = Some(meta);
@@ -192,7 +192,7 @@ impl FormatReader for ZeissXrmReader {
     }
 }
 
-fn parse_xrm(path: &Path, ole: &mut OleFile) -> Result<(ImageMetadata, BTreeMap<u32, String>)> {
+fn parse_xrm(path: &Path, ole: &mut OleInput) -> Result<(ImageMetadata, BTreeMap<u32, String>)> {
     // Java keys metadata emission off the .txm/.txrm suffix (initFile: isTXM/isTXRM).
     let suffix = path
         .extension()
@@ -480,11 +480,11 @@ fn normalize_cfb_path(path: &str) -> String {
     format!("/{}", cfb_path_without_root(path))
 }
 
-fn read_xrm_stream(ole: &mut OleFile, path: &str) -> Result<Vec<u8>> {
+fn read_xrm_stream(ole: &mut OleInput, path: &str) -> Result<Vec<u8>> {
     ole.document_bytes(path)
 }
 
-fn read_xrm_i32(ole: &mut OleFile, path: &str) -> Result<i32> {
+fn read_xrm_i32(ole: &mut OleInput, path: &str) -> Result<i32> {
     let data = read_xrm_stream(ole, path)?;
     let bytes = data
         .get(..4)
@@ -492,7 +492,7 @@ fn read_xrm_i32(ole: &mut OleFile, path: &str) -> Result<i32> {
     Ok(i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_xrm_f32(ole: &mut OleFile, path: &str) -> Result<f32> {
+fn read_xrm_f32(ole: &mut OleInput, path: &str) -> Result<f32> {
     let data = read_xrm_stream(ole, path)?;
     let bytes = data
         .get(..4)
@@ -500,7 +500,7 @@ fn read_xrm_f32(ole: &mut OleFile, path: &str) -> Result<f32> {
     Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
-fn read_xrm_f32_array(ole: &mut OleFile, path: &str) -> Result<Vec<f64>> {
+fn read_xrm_f32_array(ole: &mut OleInput, path: &str) -> Result<Vec<f64>> {
     let data = read_xrm_stream(ole, path)?;
     Ok(data
         .as_chunks::<4>()
@@ -510,7 +510,7 @@ fn read_xrm_f32_array(ole: &mut OleFile, path: &str) -> Result<Vec<f64>> {
         .collect())
 }
 
-fn read_xrm_string(ole: &mut OleFile, path: &str) -> Result<String> {
+fn read_xrm_string(ole: &mut OleInput, path: &str) -> Result<String> {
     let data = read_xrm_stream(ole, path)?;
     Ok(String::from_utf8_lossy(&data)
         .trim_matches(char::from(0))
@@ -518,7 +518,7 @@ fn read_xrm_string(ole: &mut OleFile, path: &str) -> Result<String> {
         .to_string())
 }
 
-fn read_xrm_date_array(ole: &mut OleFile, path: &str) -> Result<Vec<String>> {
+fn read_xrm_date_array(ole: &mut OleInput, path: &str) -> Result<Vec<String>> {
     let data = read_xrm_stream(ole, path)?;
     Ok(data
         .as_chunks::<40>()
@@ -533,7 +533,7 @@ fn read_xrm_date_array(ole: &mut OleFile, path: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-fn read_xrm_yes_no(ole: &mut OleFile, path: &str) -> Result<&'static str> {
+fn read_xrm_yes_no(ole: &mut OleInput, path: &str) -> Result<&'static str> {
     let data = read_xrm_stream(ole, path)?;
     Ok(if data.first().copied().unwrap_or(0) == 0 {
         "No"
@@ -543,7 +543,7 @@ fn read_xrm_yes_no(ole: &mut OleFile, path: &str) -> Result<&'static str> {
 }
 
 fn handle_txm_metadata(
-    ole: &mut OleFile,
+    ole: &mut OleInput,
     path: &str,
     metadata: &mut HashMap<String, MetadataValue>,
     voltage: &mut Option<Vec<f64>>,
@@ -735,7 +735,7 @@ fn handle_txm_metadata(
 }
 
 fn handle_txrm_metadata(
-    ole: &mut OleFile,
+    ole: &mut OleInput,
     path: &str,
     metadata: &mut HashMap<String, MetadataValue>,
     current: &mut Option<Vec<f64>>,
@@ -950,7 +950,7 @@ fn xrm_path(prefix: &str, leaf: &str) -> String {
 }
 
 fn insert_f32(
-    ole: &mut OleFile,
+    ole: &mut OleInput,
     path: &str,
     metadata: &mut HashMap<String, MetadataValue>,
     key: &str,
@@ -963,7 +963,7 @@ fn insert_f32(
 }
 
 fn insert_formatted_f32(
-    ole: &mut OleFile,
+    ole: &mut OleInput,
     path: &str,
     metadata: &mut HashMap<String, MetadataValue>,
     key: &str,
@@ -976,7 +976,7 @@ fn insert_formatted_f32(
 }
 
 fn insert_string(
-    ole: &mut OleFile,
+    ole: &mut OleInput,
     path: &str,
     metadata: &mut HashMap<String, MetadataValue>,
     key: &str,
@@ -989,7 +989,7 @@ fn insert_string(
 }
 
 fn insert_yes_no(
-    ole: &mut OleFile,
+    ole: &mut OleInput,
     path: &str,
     metadata: &mut HashMap<String, MetadataValue>,
     key: &str,

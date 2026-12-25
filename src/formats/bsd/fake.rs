@@ -21,7 +21,7 @@
 //! upper-left boxes encode series, plane, Z, C, and T indices.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 

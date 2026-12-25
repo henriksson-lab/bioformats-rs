@@ -4,6 +4,7 @@
 //! Supports inline (`.nrrd`) and detached (`.nhdr` + data file) formats.
 //! Encoding: raw, gzip, bzip2 and ASCII.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -124,7 +125,7 @@ fn detached_header(path: &Path) -> Option<(PathBuf, NrrdHeader)> {
 }
 
 fn parse_nrrd_header(path: &Path) -> Result<NrrdHeader> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let f = InputFile::open(path)?;
     let mut reader = BufReader::new(f);
 
     // First line must be "NRRD00XX"
@@ -351,6 +352,18 @@ fn parse_nrrd_pixel_size(value: &str) -> Option<f64> {
     (spacing.is_finite() && spacing > 0.0).then_some(spacing)
 }
 
+// Detached gzip/bzip2 payloads are decoded by the NRRD encoding layer.
+// Inline data still needs the outer wrapper removed before parsing.
+fn open_payload(path: &Path, hdr: &NrrdHeader) -> Result<InputFile> {
+    if (hdr.data_file.is_some() || !hdr.data_files.is_empty())
+        && matches!(hdr.encoding, Encoding::Gzip | Encoding::Bzip2)
+    {
+        Ok(File::open(path)?.into())
+    } else {
+        Ok(InputFile::open(path)?)
+    }
+}
+
 fn data_start_offset(path: &Path, base: u64, hdr: &NrrdHeader) -> Result<u64> {
     let bad_skip = || BioFormatsError::InvalidData("NRRD: invalid byte skip".into());
     if hdr.byte_skip == -1 && hdr.encoding == Encoding::Raw {
@@ -363,8 +376,7 @@ fn data_start_offset(path: &Path, base: u64, hdr: &NrrdHeader) -> Result<u64> {
         let bytes = (samples / files)
             .checked_mul(hdr.pixel_type.bytes_per_sample())
             .ok_or_else(bad_skip)?;
-        return std::fs::metadata(path)?
-            .len()
+        return InputFile::open(path)?.len()?
             .checked_sub(bytes as u64)
             .filter(|&start| start >= base)
             .ok_or_else(bad_skip);
@@ -379,7 +391,7 @@ fn data_start_offset(path: &Path, base: u64, hdr: &NrrdHeader) -> Result<u64> {
     };
     let mut offset = base;
     if hdr.line_skip > 0 {
-        let mut file = BufReader::new(File::open(path)?);
+        let mut file = BufReader::new(open_payload(path, hdr)?);
         file.seek(SeekFrom::Start(base))?;
         for _ in 0..hdr.line_skip {
             let bytes = file.skip_until(b'\n')?;
@@ -407,7 +419,7 @@ struct CompressedStream {
     decoder: Box<dyn Read + Send + Sync>,
 }
 
-fn decoder(file: File, hdr: &NrrdHeader) -> Result<Box<dyn Read + Send + Sync>> {
+fn decoder(file: InputFile, hdr: &NrrdHeader) -> Result<Box<dyn Read + Send + Sync>> {
     let mut reader: Box<dyn Read + Send + Sync> = match hdr.encoding {
         Encoding::Gzip => Box::new(flate2::read::MultiGzDecoder::new(file)),
         Encoding::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(file)),
@@ -517,8 +529,8 @@ impl NrrdReader {
         let mut out = Vec::new();
         match hdr.encoding {
             Encoding::Raw => {
-                let mut file = File::open(path)?;
-                if file.metadata()?.len().saturating_sub(start) < expected as u64 {
+                let mut file = open_payload(path, hdr)?;
+                if file.len()?.saturating_sub(start) < expected as u64 {
                     return Err(BioFormatsError::InvalidData(
                         "NRRD: data is shorter than expected".into(),
                     ));
@@ -543,7 +555,7 @@ impl NrrdReader {
                 let mut stream = match self.stream.take() {
                     Some(stream) if stream.path == *path && stream.position <= offset => stream,
                     _ => {
-                        let mut file = File::open(path)?;
+                        let mut file = open_payload(path, hdr)?;
                         file.seek(SeekFrom::Start(start))?;
                         CompressedStream {
                             path: path.clone(),
@@ -603,7 +615,7 @@ impl NrrdReader {
         hdr: &NrrdHeader,
         max_bytes: usize,
     ) -> Result<Vec<u8>> {
-        let mut f = File::open(data_path).map_err(BioFormatsError::Io)?;
+        let mut f = open_payload(data_path, hdr)?;
         let data_start = data_start_offset(data_path, base_offset, hdr)?;
 
         let data = match hdr.encoding {
@@ -865,6 +877,24 @@ mod sidecar_path_tests {
         assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
         assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), [5, 6]);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn detached_gzip_payload_is_decoded_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("scan.nhdr");
+        std::fs::write(
+            &header,
+            b"NRRD0005\ntype: uint8\ndimension: 2\nsizes: 3 2\nencoding: gzip\ndata file: scan.raw.gz\n\n",
+        )
+        .unwrap();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&[1, 2, 3, 4, 5, 6]).unwrap();
+        std::fs::write(dir.path().join("scan.raw.gz"), encoder.finish().unwrap()).unwrap();
+
+        let mut reader = crate::ImageReader::open(&header).unwrap();
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 1).unwrap(), [5, 6]);
+        assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
     }
 
     #[test]

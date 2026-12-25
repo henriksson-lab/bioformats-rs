@@ -4,6 +4,7 @@
 //! SEM-adjacent formats. Readers without a decoded native layout require
 //! explicit strict raw fixtures rather than heuristic dimensions.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -26,7 +27,7 @@ use crate::common::region::crop_full_plane;
 /// pixel data. Key=value pairs in the header define dimensions and pixel type.
 pub struct InrReader {
     data_offset: u64,
-    file: Option<std::fs::File>,
+    file: Option<InputFile>,
     meta: Option<ImageMetadata>,
 }
 
@@ -61,8 +62,8 @@ impl FormatReader for InrReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut file = std::fs::File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut header_bytes = [0; 256];
         if file_len < 256 {
             return Err(BioFormatsError::UnsupportedFormat(
@@ -441,7 +442,7 @@ impl FormatReader for FeiReader {
         // Java reads only the fixed header (through offset 524 = headerSize
         // field); don't load the pixel payload here.
         let mut data = Vec::with_capacity(524);
-        std::fs::File::open(path)
+        InputFile::open(path)
             .map_err(BioFormatsError::Io)?
             .take(524)
             .read_to_end(&mut data)
@@ -543,7 +544,7 @@ impl FormatReader for FeiReader {
         }
 
         let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         f.seek(SeekFrom::Start(self.header_size))
             .map_err(BioFormatsError::Io)?;
 
@@ -804,7 +805,7 @@ impl FormatReader for VeecoReader {
         // Probe the signature first: the HDF path must not load the whole
         // file a second time just to check 8 magic bytes.
         let mut signature = Vec::with_capacity(8);
-        std::fs::File::open(path)
+        InputFile::open(path)
             .map_err(BioFormatsError::Io)?
             .take(8)
             .read_to_end(&mut signature)
@@ -818,7 +819,7 @@ impl FormatReader for VeecoReader {
             return Ok(());
         }
 
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let text = String::from_utf8_lossy(&data).into_owned();
 
         let mut width: Option<u32> = None;
@@ -975,7 +976,7 @@ impl FormatReader for VeecoReader {
         }
 
         let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         f.seek(SeekFrom::Start(self.data_offset as u64))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; n_bytes];
@@ -1211,7 +1212,7 @@ impl ZeissTiffReader {
             ));
         };
 
-        let xml = std::fs::read_to_string(&info.xml_name).map_err(BioFormatsError::Io)?;
+        let xml = crate::common::io::read_to_string(&info.xml_name)?;
         if let Some(filename) = Self::extract_filename_from_xml(&xml) {
             let candidate = if let Some(base_dir) = &info.base_dir {
                 base_dir.join(filename)
@@ -1365,7 +1366,7 @@ fn parse_strict_sem_raw(
     magic: &[u8],
     format_name: &str,
 ) -> Result<(ImageMetadata, u64)> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let data = crate::common::io::read(path)?;
     if !data.starts_with(magic) {
         return Err(unsupported_raw_sem(format_name));
     }
@@ -1601,8 +1602,8 @@ impl FormatReader for JeolReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let image_path = Self::resolve_image_path(path)?;
-        let mut file = std::fs::File::open(&image_path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(&image_path)?;
+        let file_len = file.len()?;
         let mut data = Vec::with_capacity(0x644);
         (&mut file)
             .take(0x644)
@@ -1667,7 +1668,7 @@ impl FormatReader for JeolReader {
         let n_bytes = usize::try_from(self.plane_bytes)
             .map_err(|_| BioFormatsError::Format("JEOL SEM plane size overflows".into()))?;
         let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         f.seek(SeekFrom::Start(self.data_offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; n_bytes];
@@ -1844,7 +1845,7 @@ impl FormatReader for HitachiReader {
             path.with_extension("txt")
         };
 
-        let bytes = std::fs::read(&txt_path).map_err(BioFormatsError::Io)?;
+        let bytes = crate::common::io::read(&txt_path)?;
         let text = Self::decode_header(&bytes);
         if !text.contains(Self::MAGIC) {
             return Err(BioFormatsError::UnsupportedFormat(
@@ -2084,7 +2085,7 @@ impl LeoReader {
     /// LEO tag bytes as Latin-1. `None` (fall back to the parsed tag) for
     /// anything but a classic TIFF holding an ASCII LEO tag.
     fn read_leo_tag_latin1(path: &Path) -> Option<String> {
-        let data = std::fs::read(path).ok()?;
+        let data = crate::common::io::read(path).ok()?;
         let little = match data.get(..2)? {
             b"II" => true,
             b"MM" => false,
@@ -2455,8 +2456,8 @@ impl ZeissLmsReader {
     /// Port of `initFile`; streams the file rather than loading the (up to
     /// several hundred MB) Z stack into memory.
     fn parse_native(path: &Path) -> Result<(Vec<ImageMetadata>, Vec<u64>)> {
-        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut input = std::io::BufReader::new(file);
         let mut header = [0u8; 22];
         let header_len = (&mut input).take(22).read(&mut header)?;
@@ -2614,7 +2615,7 @@ impl FormatReader for ZeissLmsReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let mut data = Vec::with_capacity(ZEISS_LMS_STRICT_MAGIC.len());
-        std::fs::File::open(path)
+        InputFile::open(path)
             .map_err(BioFormatsError::Io)?
             .take(ZEISS_LMS_STRICT_MAGIC.len() as u64)
             .read_to_end(&mut data)
@@ -2687,7 +2688,7 @@ impl FormatReader for ZeissLmsReader {
             .and_then(|n| n.checked_mul(meta.pixel_type.bytes_per_sample()))
             .ok_or_else(|| BioFormatsError::Format("Zeiss LMS plane size overflows".into()))?;
         let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         let base = *self
             .data_offsets
             .get(self.current_series)

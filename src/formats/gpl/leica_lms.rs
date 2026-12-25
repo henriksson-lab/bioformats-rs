@@ -389,7 +389,7 @@ pub struct XlifDocument {
 impl XlifDocument {
     /// Mirror of XlifDocument constructor: parse, init image paths, detect format.
     pub fn new(filepath: &Path) -> Option<XlifDocument> {
-        let xml = std::fs::read_to_string(filepath).ok()?;
+        let xml = crate::common::io::read_to_string(filepath).ok()?;
         let doc = parse_dom(&xml)?;
         let dir = filepath.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut xlif = XlifDocument {
@@ -565,7 +565,7 @@ pub struct XlcfDocument {
 impl XlcfDocument {
     /// Construct from a filepath, parsing references into children.
     pub fn new(filepath: &Path) -> Option<XlcfDocument> {
-        let xml = std::fs::read_to_string(filepath).ok()?;
+        let xml = crate::common::io::read_to_string(filepath).ok()?;
         let doc = parse_dom(&xml)?;
         let dir = filepath.parent().map(Path::to_path_buf).unwrap_or_default();
         let mut collection = XlcfDocument {

@@ -33,16 +33,13 @@ fn load_jpeg(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
     // Java decodes through ImageIO (libjpeg 6b), which `decompress_jpeg`
     // matches sample for sample for 1- and 3-component frames; anything else
     // it leaves to the `image` crate below.
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let bytes = crate::common::io::read(path)?;
     let mut fast: Option<(u32, u32, u32, Vec<u8>)> = None;
-    let mut header = jpeg_decoder::Decoder::new(bytes.as_slice());
-    if header.read_info().is_ok() {
-        if let (Some(info), Ok(decoded)) =
-            (header.info(), crate::common::codec::decompress_jpeg(&bytes))
-        {
+    if let Ok(info) = crate::common::codec::jpeg_info(&bytes) {
+        if let Ok(decoded) = crate::common::codec::decompress_jpeg(&bytes) {
             let (w, h) = (info.width as u32, info.height as u32);
             let plane = w as usize * h as usize;
-            if decoded.len() == plane || decoded.len() == 3 * plane {
+            if decoded.len() == plane || plane.checked_mul(3) == Some(decoded.len()) {
                 let size_c = (decoded.len() / plane.max(1)) as u32;
                 fast = Some((w, h, size_c, decoded));
             }
@@ -56,7 +53,7 @@ fn load_jpeg(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
             // default 512 MiB decode limit would otherwise reject large but
             // valid JPEGs.
             let file = std::io::BufReader::new(
-                std::fs::File::open(path).map_err(BioFormatsError::Io)?,
+                crate::common::io::InputFile::open(path)?,
             );
             let mut decoder = image::ImageReader::with_format(file, image::ImageFormat::Jpeg);
             decoder.no_limits();

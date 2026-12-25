@@ -4,11 +4,12 @@
 //! exposing synthetic metadata or zero-filled planes. Partial readers in this
 //! module only decode documented/simple payload cases.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use crate::common::codec::decompress_rpza;
+use crate::common::codec::decompress_rpza_frame;
 use crate::common::compressed::{
     mode_allowed, CompressedBytes, CompressedExtractionSupport, CompressedLevelInfo,
     CompressedTile, CompressedTileMode, JpegColorSpace, JpegSubsampling, LossyCodec,
@@ -297,6 +298,7 @@ macro_rules! placeholder_reader {
 /// multiple codec variants). Returns `UnsupportedFormat` with a descriptive
 /// message instead of a generic "not yet implemented".
 pub struct QtReader {
+    file: Option<InputFile>,
     path: Option<PathBuf>,
     series: Vec<QuickTimeParsed>,
     current_series: usize,
@@ -305,16 +307,19 @@ pub struct QtReader {
     /// decode one sample.
     prev_plane: Option<(usize, usize)>,
     prev_pixels: Option<Vec<u8>>,
+    cinepak: crate::common::codec::CinepakState,
 }
 
 impl QtReader {
     pub fn new() -> Self {
         QtReader {
+            file: None,
             path: None,
             series: Vec::new(),
             current_series: 0,
             prev_plane: None,
             prev_pixels: None,
+            cinepak: Default::default(),
         }
     }
 }
@@ -367,8 +372,8 @@ impl FormatReader for QtReader {
         // Java QTReader.parse walks the atoms through a RandomAccessInputStream
         // and only records the mdat position. Load the header atoms but never
         // the (pixel-sized) mdat/free payloads.
-        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut data = Vec::new();
         let mut pos = 0u64;
         while pos + 8 <= file_len {
@@ -409,6 +414,7 @@ impl FormatReader for QtReader {
         }
         let parsed = parse_quicktime(&data, &mut file, file_len)?;
         self.path = Some(path.to_path_buf());
+        self.file = Some(file);
         self.series = parsed;
         self.current_series = 0;
         Ok(())
@@ -416,10 +422,12 @@ impl FormatReader for QtReader {
 
     fn close(&mut self) -> Result<()> {
         self.path = None;
+        self.file = None;
         self.series.clear();
         self.current_series = 0;
         self.prev_plane = None;
         self.prev_pixels = None;
+        self.cinepak = Default::default();
         Ok(())
     }
 
@@ -583,15 +591,12 @@ impl FormatReader for QtReader {
                 }),
             },
             mode: CompressedTileMode::OriginalBytes,
-            bytes: CompressedBytes::FileRange {
-                path: self
-                    .path
-                    .as_ref()
-                    .ok_or(BioFormatsError::NotInitialized)?
-                    .clone(),
+            bytes: CompressedBytes::from_open_input_range(
+                self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?,
+                self.path.as_deref().ok_or(BioFormatsError::NotInitialized)?,
                 offset,
-                length: length as u64,
-            },
+                length as u64,
+            )?,
         })
     }
 
@@ -610,114 +615,105 @@ impl FormatReader for QtReader {
             .as_ref()
             .and_then(|order| order.get(index).copied())
             .unwrap_or(index);
-        let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
-        // Java: in.seek(pixelOffset + offset); in.read(pixs) -- one sample only.
-        let mut read_sample = |current: usize| -> Result<Vec<u8>> {
-            let offset = series.sample_offsets[current];
-            let size = series.sample_sizes[current] as u64;
-            let end = offset.checked_add(size).ok_or_else(|| {
-                BioFormatsError::Format("QuickTime sample offset overflows".into())
-            })?;
-            if end > file_len {
-                return Err(BioFormatsError::UnsupportedFormat(format!(
-                    "QuickTime sample {current} extends past end of file"
-                )));
-            }
-            let mut pixs = vec![0u8; size as usize];
-            file.seek(SeekFrom::Start(offset))
-                .map_err(BioFormatsError::Io)?;
-            file.read_exact(&mut pixs).map_err(BioFormatsError::Io)?;
-            Ok(pixs)
+        let codec_at = |i: usize| series.sample_codecs.get(i).copied().unwrap_or(series.codec);
+        let needs_reference = |codec| {
+            matches!(
+                codec,
+                QuickTimeCodec::Cinepak { .. }
+                    | QuickTimeCodec::AnimationRle { .. }
+                    | QuickTimeCodec::Rpza
+            )
         };
-        let sample_codec = series
-            .sample_codecs
-            .get(sample_index)
-            .copied()
-            .unwrap_or(series.codec);
-        let delta_depth = match sample_codec {
-            QuickTimeCodec::AnimationRle { depth } | QuickTimeCodec::Cinepak { depth } => {
-                Some(depth)
-            }
-            _ => None,
-        };
-        if let Some(depth) = delta_depth {
-            // Delta-coded samples depend on the previous decoded sample. Java
-            // reuses prevPixels only when prevPlane == no - 1; decode forward
-            // from the cached sample (or from 0) so random access stays exact.
-            let series_index = self.current_series;
-            let (mut current, mut previous) = match (self.prev_plane, self.prev_pixels.take()) {
-                (Some((s, p)), Some(pixels)) if s == series_index && p <= sample_index => {
-                    (p, Some(pixels))
+        let mut start = sample_index;
+        let mut previous = None;
+        let cache = needs_reference(codec_at(sample_index));
+        if cache {
+            // stss numbers samples in decode order, before presentation edits.
+            let sync = &series.sync_samples;
+            let preceding = sync.partition_point(|&i| i as usize <= sample_index);
+            let first = sync[..preceding].last().copied().unwrap_or(0) as usize;
+            // Walk back to a decoded reference or an independent sample. Each
+            // chunk can select a different stsd entry, including a raw keyframe.
+            while needs_reference(codec_at(start)) {
+                if self.prev_plane == Some((self.current_series, start)) {
+                    if let Some(pixels) = self.prev_pixels.take() {
+                        if start == sample_index {
+                            self.prev_pixels = Some(pixels.clone());
+                            return Ok(pixels);
+                        }
+                        previous = Some(pixels);
+                        start += 1;
+                        break;
+                    }
                 }
-                _ => (0, None),
-            };
-            if previous.is_some() && current == sample_index {
-                let pixels = previous.unwrap();
-                self.prev_pixels = Some(pixels.clone());
-                return Ok(pixels);
-            }
-            if previous.is_some() {
-                current += 1;
+                if start == first {
+                    break;
+                }
+                start -= 1;
             }
             self.prev_plane = None;
-            while current <= sample_index {
-                let pixs = read_sample(current)?;
-                previous = Some(match sample_codec {
-                    QuickTimeCodec::Cinepak { .. } => quicktime_decompress_cinepak(
-                        &pixs,
-                        meta,
-                        current as u32,
-                        depth,
-                        previous.as_deref(),
-                    )?,
-                    _ => quicktime_decompress_qtrle(
-                        &pixs,
-                        meta,
-                        current as u32,
-                        depth,
-                        previous.as_deref(),
-                    )?,
-                });
-                current += 1;
+            self.prev_pixels = None;
+            if previous.is_none() {
+                self.cinepak = Default::default();
             }
-            let pixels = previous.ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-            self.prev_plane = Some((series_index, sample_index));
-            self.prev_pixels = Some(pixels.clone());
-            return Ok(pixels);
         }
-        let sample = read_sample(sample_index)?;
-        let sample = sample.as_slice();
-        match sample_codec {
-            QuickTimeCodec::UncompressedRgb | QuickTimeCodec::UncompressedGray => {
-                let sample_depth = series
-                    .sample_depths
-                    .get(sample_index)
-                    .copied()
-                    .unwrap_or(series.depth);
-                decode_quicktime_uncompressed_sample(
-                    sample,
+
+        // All sample ranges were checked in parse_quicktime. Calling len()
+        // again would decode an entire gzip/bzip2 movie for every frame.
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let mut sample = Vec::new();
+        for current in start..=sample_index {
+            let codec = codec_at(current);
+            if codec.is_raw() {
+                previous = Some(read_quicktime_raw(
+                    file,
+                    series,
+                    current,
+                    [0, 0, meta.size_x, meta.size_y],
+                )?);
+                continue;
+            }
+            file.seek(SeekFrom::Start(series.sample_offsets[current]))?;
+            sample.resize(series.sample_sizes[current] as usize, 0);
+            file.read_exact(&mut sample)?;
+            let no = current as u32;
+            previous = Some(match codec {
+                QuickTimeCodec::UncompressedRgb | QuickTimeCodec::UncompressedGray => {
+                    unreachable!()
+                }
+                QuickTimeCodec::Jpeg => decode_quicktime_jpeg_sample(&sample, meta, no)?,
+                QuickTimeCodec::Mjpb => decode_quicktime_mjpb_sample(&sample, no)?,
+                QuickTimeCodec::Png => decode_quicktime_png_sample(&sample, meta, no)?,
+                QuickTimeCodec::Rpza => quicktime_decompress_rpza(
+                    &sample,
                     meta,
-                    sample_index as u32,
-                    sample_codec,
-                    sample_depth,
-                )
-            }
-            QuickTimeCodec::Jpeg => decode_quicktime_jpeg_sample(sample, meta, sample_index as u32),
-            QuickTimeCodec::Mjpb => decode_quicktime_mjpb_sample(sample, sample_index as u32),
-            QuickTimeCodec::Png => decode_quicktime_png_sample(sample, meta, sample_index as u32),
-            QuickTimeCodec::Rpza => {
-                // Java QTReader's RPZA branch mutates a decoded temporary
-                // plane, then returns the untouched caller buffer without
-                // copying the temporary plane into it.
-                let _ = quicktime_decompress_rpza(sample, meta, sample_index as u32)?;
-                quicktime_java_rpza_output(meta)
-            }
-            QuickTimeCodec::AnimationRle { .. } | QuickTimeCodec::Cinepak { .. } => {
-                unreachable!("delta-coded samples are decoded above")
-            }
+                    no,
+                    previous.as_deref().unwrap_or_default(),
+                )?,
+                QuickTimeCodec::AnimationRle { depth } => {
+                    quicktime_decompress_qtrle(&sample, meta, no, depth, previous.as_deref())?
+                }
+                QuickTimeCodec::Cinepak { depth } => {
+                    if current > 0 && codec_at(current - 1) != codec {
+                        self.cinepak = Default::default();
+                    }
+                    quicktime_decompress_cinepak(
+                        &sample,
+                        meta,
+                        no,
+                        depth,
+                        &mut self.cinepak,
+                        previous.as_deref(),
+                    )?
+                }
+            });
         }
+        let pixels = previous.ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
+        if cache {
+            self.prev_plane = Some((self.current_series, sample_index));
+            self.prev_pixels = Some(pixels.clone());
+        }
+        Ok(pixels)
     }
 
     fn open_bytes_region(
@@ -728,6 +724,23 @@ impl FormatReader for QtReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
+        let series = self
+            .series
+            .get(self.current_series)
+            .ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= series.meta.image_count {
+            return Err(BioFormatsError::PlaneOutOfRange(plane_index));
+        }
+        let index = plane_index as usize;
+        let sample = series
+            .sample_read_order
+            .as_ref()
+            .and_then(|order| order.get(index).copied())
+            .unwrap_or(index);
+        if series.sample_codecs[sample].is_raw() {
+            let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+            return read_quicktime_raw(file, series, sample, [x, y, w, h]);
+        }
         let full = self.open_bytes(plane_index)?;
         let series = self
             .series
@@ -798,6 +811,7 @@ struct QuickTimeParsed {
     meta: ImageMetadata,
     sample_offsets: Vec<u64>,
     sample_sizes: Vec<u32>,
+    sync_samples: Vec<u32>,
     sample_read_order: Option<Vec<usize>>,
     sample_codecs: Vec<QuickTimeCodec>,
     sample_depths: Vec<u16>,
@@ -927,6 +941,9 @@ fn quicktime_invert_pixels(buf: &mut [u8]) {
 
 fn quicktime_codec_from_fourcc(fourcc: &[u8], depth: u16) -> Result<QuickTimeCodec> {
     match fourcc {
+        // QuickTime depth 40 denotes 8-bit grayscale, including the
+        // inverted, row-padded samples emitted by QTWriter.
+        b"raw " | b"RAW " if depth == 40 => Ok(QuickTimeCodec::UncompressedGray),
         b"raw " | b"RAW " | b"rgb " => Ok(QuickTimeCodec::UncompressedRgb),
         b"gray" | b"GREY" | b"y800" => Ok(QuickTimeCodec::UncompressedGray),
         b"jpeg" | b"mjpa" | b"mjpg" | b"MJPG" => Ok(QuickTimeCodec::Jpeg),
@@ -1101,86 +1118,75 @@ fn quicktime_insert_edit_list_pixel_order_diagnostic(
     );
 }
 
-fn decode_quicktime_uncompressed_sample(
-    sample: &[u8],
-    meta: &ImageMetadata,
-    plane_index: u32,
-    codec: QuickTimeCodec,
-    depth: u16,
-) -> Result<Vec<u8>> {
-    let width = meta.size_x as usize;
-    let height = meta.size_y as usize;
-    let channels = meta.size_c as usize;
-    let expected = width
-        .checked_mul(height)
-        .and_then(|px| px.checked_mul(channels))
-        .and_then(|samples| samples.checked_mul(meta.pixel_type.bytes_per_sample()))
-        .ok_or_else(|| BioFormatsError::Format("QuickTime plane size overflows".into()))?;
+impl QuickTimeCodec {
+    fn is_raw(self) -> bool {
+        matches!(self, Self::UncompressedRgb | Self::UncompressedGray)
+    }
+}
 
-    let mut out = match (codec, depth) {
-        (QuickTimeCodec::UncompressedRgb, 32) => {
-            let stored_row = width.checked_mul(4).ok_or_else(|| {
-                BioFormatsError::Format("QuickTime uncompressed row size overflows".into())
-            })?;
-            let required = stored_row.checked_mul(height).ok_or_else(|| {
-                BioFormatsError::Format("QuickTime uncompressed plane size overflows".into())
-            })?;
-            if sample.len() != required {
-                return Err(BioFormatsError::UnsupportedFormat(format!(
-                    "QuickTime sample {plane_index} has {} bytes, expected {required} for 32-bit uncompressed pixels",
-                    sample.len()
-                )));
-            }
-            let mut decoded = Vec::with_capacity(expected);
-            for px in sample.as_chunks::<4>().0 {
-                decoded.extend_from_slice(&px[1..4]);
-            }
-            decoded
-        }
-        _ => {
-            let stored_channels = match codec {
-                QuickTimeCodec::UncompressedGray => 1usize,
-                _ => channels,
-            };
-            let pixel_bytes = stored_channels
-                .checked_mul(meta.pixel_type.bytes_per_sample())
-                .ok_or_else(|| {
-                    BioFormatsError::Format("QuickTime uncompressed pixel size overflows".into())
-                })?;
-            let row_bytes = width.checked_mul(pixel_bytes).ok_or_else(|| {
-                BioFormatsError::Format("QuickTime uncompressed row size overflows".into())
-            })?;
-            let pad = (4 - (width % 4)) % 4;
-            let padded_row = row_bytes.checked_add(pad).ok_or_else(|| {
-                BioFormatsError::Format("QuickTime uncompressed row size overflows".into())
-            })?;
-            let padded_expected = padded_row.checked_mul(height).ok_or_else(|| {
-                BioFormatsError::Format("QuickTime uncompressed plane size overflows".into())
-            })?;
-            if sample.len() == expected {
-                sample.to_vec()
-            } else if pad > 0 && sample.len() == padded_expected {
-                let mut decoded = Vec::with_capacity(expected);
-                for row in sample.chunks_exact(padded_row) {
-                    decoded.extend_from_slice(&row[..row_bytes]);
-                }
-                decoded
-            } else {
-                return Err(BioFormatsError::UnsupportedFormat(format!(
-                    "QuickTime sample {plane_index} has {} bytes, expected {expected} for uncompressed pixels",
-                    sample.len()
-                )));
-            }
+/// A raw sample has a fixed stride. Read only the requested rectangle,
+/// respecting the sample's own description and presentation order.
+fn read_quicktime_raw(
+    file: &mut InputFile,
+    series: &QuickTimeParsed,
+    sample: usize,
+    [x, y, w, h]: [u32; 4],
+) -> Result<Vec<u8>> {
+    let meta = &series.meta;
+    crate::common::region::validate_region("QuickTime", meta.size_x, meta.size_y, x, y, w, h)?;
+    let gray = series.sample_codecs[sample] == QuickTimeCodec::UncompressedGray;
+    let depth = series
+        .sample_depths
+        .get(sample)
+        .copied()
+        .unwrap_or(series.depth);
+    let bytes = if gray {
+        1usize
+    } else {
+        match depth {
+            16 => 2,
+            32 => 4,
+            _ => 3,
         }
     };
-
-    // Java QTReader inverts 8-bit and 40-bit uncompressed planes after
-    // cropping, except for mjpb. In bioformats-rs this corresponds to the
-    // explicit grayscale uncompressed codecs.
-    if matches!(codec, QuickTimeCodec::UncompressedGray) {
-        quicktime_invert_pixels(&mut out);
+    let width = meta.size_x as usize;
+    let height = meta.size_y as usize;
+    let row = width * bytes;
+    let length = series.sample_sizes[sample] as usize;
+    let stride = length / height;
+    // Some writers use Java's pixel-width padding, others DWORD-align bytes.
+    if stride * height != length
+        || !(stride == row
+            || stride == row.next_multiple_of(4)
+            || (bytes != 4 && stride == row + (4 - width % 4) % 4))
+    {
+        return Err(BioFormatsError::UnsupportedFormat(format!(
+            "QuickTime sample {sample} has {length} bytes, invalid for {width}x{height} raw pixels"
+        )));
     }
-    Ok(out)
+    let start = series.sample_offsets[sample] + y as u64 * stride as u64 + x as u64 * bytes as u64;
+    let row_bytes = w as usize * bytes;
+    let mut raw = vec![0; row_bytes * h as usize];
+    crate::common::io::read_raw_rows(file, start, stride as u64, row_bytes, &mut raw)?;
+    match bytes {
+        1 => quicktime_invert_pixels(&mut raw),
+        2 => {
+            let mut rgb = Vec::with_capacity(raw.len() / 2 * 3);
+            for &pixel in raw.as_chunks::<2>().0 {
+                rgb.extend_from_slice(&quicktime_rgb555_to_rgb24(u16::from_be_bytes(pixel)));
+            }
+            return Ok(rgb);
+        }
+        4 => {
+            let count = raw.len() / 4;
+            for pixel in 0..count {
+                raw.copy_within(pixel * 4 + 1..pixel * 4 + 4, pixel * 3);
+            }
+            raw.truncate(count * 3);
+        }
+        _ => {}
+    }
+    Ok(raw)
 }
 
 fn decode_quicktime_jpeg_sample(
@@ -1189,38 +1195,27 @@ fn decode_quicktime_jpeg_sample(
     plane_index: u32,
 ) -> Result<Vec<u8>> {
     let sample = crate::common::codec::jpeg_payload(sample);
-    let mut decoder = jpeg_decoder::Decoder::new(sample);
-    let decoded = decoder.decode().map_err(|err| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "QuickTime JPEG sample {plane_index} failed to decode: {err}"
-        ))
-    })?;
-    let info = decoder.info().ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "QuickTime JPEG sample {plane_index} has no image info"
-        ))
-    })?;
+    let info = crate::common::codec::jpeg_info(sample)?;
     if u32::from(info.width) != meta.size_x || u32::from(info.height) != meta.size_y {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "QuickTime JPEG sample {plane_index} is {}x{}, expected {}x{}",
             info.width, info.height, meta.size_x, meta.size_y
         )));
     }
-    let samples_per_pixel = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => 1,
-        jpeg_decoder::PixelFormat::RGB24 => 3,
-        other => {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "QuickTime JPEG sample {plane_index} pixel format {other:?} is unsupported"
-            )))
-        }
-    };
-    if samples_per_pixel as u32 != meta.size_c {
+    if info.precision != 8
+        || !matches!(info.components, 1 | 3)
+        || u32::from(info.components) != meta.size_c
+    {
         return Err(BioFormatsError::UnsupportedFormat(format!(
-            "QuickTime JPEG sample {plane_index} has {samples_per_pixel} channel(s), expected {}",
-            meta.size_c
+            "QuickTime JPEG sample {plane_index} has {} bits and {} channels, expected 8 bits and {} channels",
+            info.precision, info.components, meta.size_c
         )));
     }
+    let decoded = crate::common::codec::decompress_jpeg(sample).map_err(|err| {
+        BioFormatsError::UnsupportedFormat(format!(
+            "QuickTime JPEG sample {plane_index} failed to decode: {err}"
+        ))
+    })?;
     Ok(decoded)
 }
 
@@ -1282,26 +1277,18 @@ fn quicktime_decompress_rpza(
     sample: &[u8],
     meta: &ImageMetadata,
     plane_index: u32,
+    previous: &[u8],
 ) -> Result<Vec<u8>> {
     if meta.size_c != 3 || meta.pixel_type != PixelType::Uint8 {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "QuickTime RPZA sample {plane_index} only supports 3-channel Uint8 output"
         )));
     }
-    decompress_rpza(sample, meta.size_x, meta.size_y).map_err(|err| {
+    decompress_rpza_frame(sample, meta.size_x, meta.size_y, previous).map_err(|err| {
         BioFormatsError::UnsupportedFormat(format!(
             "QuickTime RPZA sample {plane_index} failed to decode: {err}"
         ))
     })
-}
-
-fn quicktime_java_rpza_output(meta: &ImageMetadata) -> Result<Vec<u8>> {
-    let len = (meta.size_x as usize)
-        .checked_mul(meta.size_y as usize)
-        .and_then(|pixels| pixels.checked_mul(meta.size_c as usize))
-        .and_then(|samples| samples.checked_mul(meta.pixel_type.bytes_per_sample()))
-        .ok_or_else(|| BioFormatsError::Format("QuickTime RPZA plane size overflows".into()))?;
-    Ok(vec![0; len])
 }
 
 /// QuickTime Animation (QTRLE) codec entry point, mirroring Java
@@ -1338,26 +1325,6 @@ fn quicktime_decompress_qtrle(
         .ok_or_else(|| {
             BioFormatsError::Format("QuickTime Animation RLE plane size overflows".into())
         })?;
-
-    // Delta frames (header flag 0x0008) patch the previous frame; key frames
-    // start from a fresh buffer. Reject a delta frame that has no predecessor.
-    let is_delta = quicktime_rle_is_delta(sample)?;
-    let mut out = if is_delta {
-        let previous = previous.ok_or_else(|| {
-            BioFormatsError::UnsupportedFormat(format!(
-                "QuickTime Animation RLE sample {plane_index} is a partial/delta frame without a previous frame"
-            ))
-        })?;
-        if previous.len() != expected {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "QuickTime Animation RLE sample {plane_index} previous frame has {} bytes, expected {expected}",
-                previous.len()
-            )));
-        }
-        previous.to_vec()
-    } else {
-        vec![0u8; expected]
-    };
 
     if sample.len() < 6 {
         return Err(BioFormatsError::UnsupportedFormat(format!(
@@ -1396,12 +1363,29 @@ fn quicktime_decompress_qtrle(
             "QuickTime Animation RLE sample {plane_index} changed-line range exceeds image height"
         )));
     }
+    // Flag 0x0008 selects a changed-line window. Even a full-height
+    // packet may skip pixels or consist solely of an end-of-frame code.
+    if (start_line != 0 || changed_lines != height) && previous.is_none() {
+        return Err(BioFormatsError::UnsupportedFormat(format!(
+            "QuickTime Animation RLE sample {plane_index} is a partial/delta frame without a previous frame"
+        )));
+    }
+    let mut out = if let Some(previous) = previous {
+        if previous.len() != expected {
+            return Err(BioFormatsError::UnsupportedFormat(format!(
+                "QuickTime Animation RLE sample {plane_index} previous frame has {} bytes, expected {expected}",
+                previous.len()
+            )));
+        }
+        previous.to_vec()
+    } else {
+        vec![0u8; expected]
+    };
+
     for y in start_line..end_line {
         let initial_skip = quicktime_rle_read_u8(sample, &mut i, chunk_size)? as usize;
         if initial_skip == 0 {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "QuickTime Animation RLE sample {plane_index} line skip underflows"
-            )));
+            break; // zero at the beginning of a line terminates the frame
         }
         let mut x = initial_skip - 1;
         loop {
@@ -1427,7 +1411,7 @@ fn quicktime_decompress_qtrle(
                     }
                 }
                 n if n < 0 => {
-                    let count = (-n) as usize;
+                    let count = n.unsigned_abs() as usize;
                     let pixel = quicktime_rle_read_pixel(sample, &mut i, chunk_size, depth)?;
                     quicktime_rle_write_pixels(&mut out, width, y, &mut x, count, pixel)?;
                 }
@@ -1441,22 +1425,6 @@ fn quicktime_decompress_qtrle(
         }
     }
     Ok(out)
-}
-
-fn quicktime_rle_is_delta(sample: &[u8]) -> Result<bool> {
-    if sample.len() < 6 {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "QuickTime Animation RLE sample is truncated".into(),
-        ));
-    }
-    let chunk_size = u32::from_be_bytes([sample[0], sample[1], sample[2], sample[3]]) as usize;
-    if chunk_size < 6 || chunk_size > sample.len() {
-        return Err(BioFormatsError::UnsupportedFormat(
-            "QuickTime Animation RLE sample has invalid chunk size".into(),
-        ));
-    }
-    let header = u16::from_be_bytes([sample[4], sample[5]]);
-    Ok(header & 0x0008 != 0)
 }
 
 fn quicktime_rle_read_u16(sample: &[u8], i: &mut usize, limit: usize) -> Result<u16> {
@@ -1575,6 +1543,7 @@ fn quicktime_decompress_cinepak(
     meta: &ImageMetadata,
     plane_index: u32,
     depth: u16,
+    state: &mut crate::common::codec::CinepakState,
     previous: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let expected_channels = match depth {
@@ -1609,19 +1578,17 @@ fn quicktime_decompress_cinepak(
                 previous.len()
             )))
         }
-        None if sample[0] == 0 => &[],
-        None => {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "QuickTime Cinepak sample {plane_index} is a delta frame without a previous frame"
-            )))
-        }
+        // Frame flag bit zero controls codebook inheritance between strips.
+        // Only skipped vectors require pixels from a preceding sample.
+        None => &[],
     };
-    let decoded = crate::common::codec::decompress_cinepak(
+    let decoded = crate::common::codec::decompress_cinepak_frame(
         sample,
         meta.size_x,
         meta.size_y,
         depth as u32,
         previous,
+        state,
     )?;
     if decoded.len() != expected {
         return Err(BioFormatsError::UnsupportedFormat(format!(
@@ -2941,7 +2908,7 @@ fn quicktime_edit_presentation_times(
 
 fn parse_quicktime(
     data: &[u8],
-    file: &mut std::fs::File,
+    file: &mut InputFile,
     file_len: u64,
 ) -> Result<Vec<QuickTimeParsed>> {
     if scan_atoms(data, 0)?.is_empty() {
@@ -3032,7 +2999,7 @@ fn quicktime_tracks_are_compatible(tracks: &[QuickTimeParsed]) -> bool {
 }
 
 fn parse_quicktime_track(
-    file: &mut std::fs::File,
+    file: &mut InputFile,
     file_len: u64,
     trak: Atom<'_>,
     stsd: Atom<'_>,
@@ -3058,17 +3025,6 @@ fn parse_quicktime_track(
         }
     };
     let descriptions = parse_quicktime_stsd(stsd)?;
-    let first_description = descriptions.first().ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(
-            "QuickTime stsd contains no video sample descriptions".into(),
-        )
-    })?;
-    let codec = first_description.codec_fourcc;
-    let qt_codec = first_description.codec;
-    let width = first_description.width;
-    let height = first_description.height;
-    let mut samples_per_pixel = first_description.samples_per_pixel;
-
     if stsz.data.len() < 12 {
         return Err(BioFormatsError::UnsupportedFormat(
             "QuickTime stsz atom is truncated".into(),
@@ -3093,6 +3049,28 @@ fn parse_quicktime_track(
             "QuickTime file declares no video samples".into(),
         ));
     }
+
+    // Keep replaying from the beginning for legacy delta-coded tracks
+    // with an absent or invalid sync table.
+    let sync_samples = descendant(trak, &[*b"mdia", *b"minf", *b"stbl", *b"stss"])?
+        .and_then(|atom| {
+            let count = be_u32_at(atom.data, 4)? as usize;
+            if atom.data[0] != 0 || count > sample_count || count > (atom.data.len() - 8) / 4 {
+                return None;
+            }
+            let mut sync = Vec::with_capacity(count);
+            let mut previous = 0;
+            for i in 0..count {
+                let number = be_u32_at(atom.data, 8 + 4 * i)?;
+                if number <= previous || number as usize > sample_count {
+                    return None;
+                }
+                sync.push(number - 1);
+                previous = number;
+            }
+            Some(sync)
+        })
+        .unwrap_or_default();
 
     if chunk_offsets_atom.data.len() < 8 {
         return Err(BioFormatsError::UnsupportedFormat(format!(
@@ -3137,6 +3115,19 @@ fn parse_quicktime_track(
         sample_sizes.len(),
         stsc_entries.as_deref(),
     )?;
+    let first_description = descriptions
+        .get(sample_description_indices[0].saturating_sub(1) as usize)
+        .ok_or_else(|| {
+            BioFormatsError::UnsupportedFormat(
+                "QuickTime stsd contains no video sample descriptions".into(),
+            )
+        })?;
+    let codec = first_description.codec_fourcc;
+    let qt_codec = first_description.codec;
+    let width = first_description.width;
+    let height = first_description.height;
+    let mut samples_per_pixel = first_description.samples_per_pixel;
+
     let mut sample_codecs = Vec::with_capacity(sample_description_indices.len());
     let mut sample_depths = Vec::with_capacity(sample_description_indices.len());
     for description_index in &sample_description_indices {
@@ -3168,35 +3159,24 @@ fn parse_quicktime_track(
             ));
         }
     }
-    let mut first_sample = vec![0u8; sample_sizes[0] as usize];
-    file.seek(SeekFrom::Start(sample_offsets[0]))
-        .map_err(BioFormatsError::Io)?;
-    file.read_exact(&mut first_sample)
-        .map_err(BioFormatsError::Io)?;
+    // Raw samples carry all layout information in the sample description.
+    let mut first_sample = Vec::new();
+    if !qt_codec.is_raw() {
+        first_sample.resize(sample_sizes[0] as usize, 0);
+        file.seek(SeekFrom::Start(sample_offsets[0]))?;
+        file.read_exact(&mut first_sample)?;
+    }
     let first_sample = first_sample.as_slice();
     match qt_codec {
         QuickTimeCodec::Jpeg => {
-            let mut decoder =
-                jpeg_decoder::Decoder::new(crate::common::codec::jpeg_payload(first_sample));
-            decoder.decode().map_err(|err| {
-                BioFormatsError::UnsupportedFormat(format!(
-                    "QuickTime JPEG sample 0 failed to decode: {err}"
-                ))
-            })?;
-            let info = decoder.info().ok_or_else(|| {
-                BioFormatsError::UnsupportedFormat(
-                    "QuickTime JPEG sample 0 has no image info".into(),
-                )
-            })?;
-            samples_per_pixel = match info.pixel_format {
-                jpeg_decoder::PixelFormat::L8 => 1,
-                jpeg_decoder::PixelFormat::RGB24 => 3,
-                other => {
-                    return Err(BioFormatsError::UnsupportedFormat(format!(
-                        "QuickTime JPEG sample 0 pixel format {other:?} is unsupported"
-                    )))
-                }
-            };
+            let info = crate::common::codec::jpeg_info(first_sample)?;
+            if info.precision != 8 || !matches!(info.components, 1 | 3) {
+                return Err(BioFormatsError::UnsupportedFormat(
+                    "QuickTime JPEG sample 0 must be 8-bit grayscale or RGB".into(),
+                ));
+            }
+            crate::common::codec::decompress_jpeg(first_sample)?;
+            samples_per_pixel = usize::from(info.components);
         }
         QuickTimeCodec::Mjpb => {
             decode_quicktime_mjpb_sample(first_sample, 0)?;
@@ -3244,7 +3224,14 @@ fn parse_quicktime_track(
                 modulo_c: None,
                 modulo_t: None,
             };
-            quicktime_decompress_cinepak(first_sample, &probe_meta, 0, depth, None)?;
+            quicktime_decompress_cinepak(
+                first_sample,
+                &probe_meta,
+                0,
+                depth,
+                &mut Default::default(),
+                None,
+            )?;
         }
         QuickTimeCodec::Rpza => {
             let probe_meta = ImageMetadata {
@@ -3270,7 +3257,7 @@ fn parse_quicktime_track(
                 modulo_c: None,
                 modulo_t: None,
             };
-            quicktime_decompress_rpza(first_sample, &probe_meta, 0)?;
+            quicktime_decompress_rpza(first_sample, &probe_meta, 0, &[])?;
         }
         QuickTimeCodec::AnimationRle { depth } => {
             let probe_meta = ImageMetadata {
@@ -3307,9 +3294,14 @@ fn parse_quicktime_track(
         "quicktime.codec".into(),
         MetadataValue::String(String::from_utf8_lossy(&codec).into_owned()),
     );
+    let family = if qt_codec == QuickTimeCodec::UncompressedGray {
+        "uncompressed grayscale"
+    } else {
+        quicktime_codec_family(&codec)
+    };
     metadata.insert(
         "quicktime.codec_family".into(),
-        MetadataValue::String(quicktime_codec_family(&codec).into()),
+        MetadataValue::String(family.into()),
     );
     if let Some(second_description) = descriptions.get(1) {
         metadata.insert(
@@ -3575,6 +3567,7 @@ fn parse_quicktime_track(
         meta,
         sample_offsets,
         sample_sizes,
+        sync_samples,
         sample_read_order,
         sample_codecs,
         sample_depths,
@@ -3603,10 +3596,8 @@ fn parse_quicktime_track(
 ///
 /// As in Java, grayscale (single-channel) planes are written with each pixel
 /// inverted (`255 - p`) and rows padded to a multiple of 4 bytes; RGB planes
-/// are written verbatim with no padding. Note that the bundled
-/// [`QtReader`] maps the `"raw "` codec to interleaved RGB, so RGB
-/// output round-trips through it directly, whereas Java-style inverted
-/// grayscale would be re-read as 3-channel RGB.
+/// are written verbatim with no padding. The sample depth distinguishes
+/// grayscale (40) from interleaved RGB (24).
 pub struct QtWriter {
     meta: Option<ImageMetadata>,
     /// Java `out`: the mdat header is written in `set_id`, planes are
@@ -4179,7 +4170,7 @@ impl MngReader {
     }
 
     fn parse(path: &Path) -> Result<(bool, Vec<MngSeries>)> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let mut c = Cursor::new(&data, false); // MNG is big-endian
 
         c.skip(12);
@@ -4368,8 +4359,8 @@ impl FormatReader for MngReader {
         let (offset, end) = (s.offsets[no], s.lengths[no]);
         let (bands, pt) = (s.meta.size_c, s.meta.pixel_type);
         // Java: in.seek(offset); in.read(b) for this frame's chunk range only.
-        let mut file = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(&path)?;
+        let file_len = file.len()?;
         if end <= offset || end as u64 > file_len {
             return Err(BioFormatsError::InvalidData(
                 "MNG frame range is outside the file".into(),
@@ -4709,7 +4700,7 @@ impl SlidebookReader {
     }
 
     fn parse(path: &Path) -> Result<Vec<SlideBookSeries>> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let is_spool = Self::is_spool(path);
         let (little, metadata_offsets, mut pixel_offsets, mut pixel_lengths) =
             Self::scan_offsets(&data)?;
@@ -5000,8 +4991,8 @@ impl FormatReader for SlidebookReader {
         let (offset, plane_bytes) = (s.plane_offsets[no], s.plane_bytes);
         // Java: in.seek(planeOffset[series][no]); readPlane(...) -- read only
         // this plane rather than the whole file.
-        let mut file = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(&path)?;
+        let file_len = file.len()?;
         let end = offset
             .checked_add(plane_bytes)
             .ok_or_else(|| BioFormatsError::Format("3i SlideBook plane offset overflows".into()))?;
@@ -5415,7 +5406,7 @@ impl MincReader {
         use std::io::Read as _;
 
         let mut bytes = Vec::new();
-        std::fs::File::open(path)
+        InputFile::open(path)
             .map_err(BioFormatsError::Io)?
             .read_to_end(&mut bytes)
             .map_err(BioFormatsError::Io)?;
@@ -5668,7 +5659,7 @@ impl FormatReader for MincReader {
         let mut magic = [0u8; 4];
         {
             use std::io::Read as _;
-            let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+            let mut f = InputFile::open(path)?;
             let _ = f.read(&mut magic);
         }
         if &magic[0..3] == b"CDF" {
@@ -6247,7 +6238,7 @@ impl OpenlabReader {
     }
 
     fn parse(path: &Path) -> Result<OpenlabReader> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let mut c = Cursor::new(&data, false); // big-endian
 
         c.seek(4);
@@ -6913,8 +6904,8 @@ impl FormatReader for OpenlabReader {
             * meta.size_y as u64
             * meta.pixel_type.bytes_per_sample() as u64
             * channels;
-        let mut file = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(&path)?;
+        let file_len = file.len()?;
         let first = plane.plane_offset as u64;
         let window = if plane.pict {
             // An embedded PICT carries its own header/colour table, which for
@@ -7172,7 +7163,7 @@ impl FormatReader for Jpeg2000Reader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let file_data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let file_data = crate::common::io::read(path)?;
         let format = openjp2::Format::detect(&file_data).unwrap_or(openjp2::Format::J2k);
         let image = openjp2::Decoder::new().format(format).inspect(&file_data)
             .map_err(|e| BioFormatsError::Codec(format!("JPEG 2000: {e:?}")))?;
@@ -8086,7 +8077,7 @@ impl FormatReader for SmCameraReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         if !self.is_this_type_by_bytes(&data) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "SM-Camera file is missing the expected SMC magic".to_string(),
@@ -8185,7 +8176,7 @@ impl FormatReader for SmCameraReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let plane_bytes = (meta.size_x as usize)
             .checked_mul(meta.size_y as usize)
             .ok_or_else(|| BioFormatsError::Format("SM-Camera plane size overflows".to_string()))?;
@@ -8277,7 +8268,7 @@ impl FormatReader for TextReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let text = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let text = crate::common::io::read_to_string(path)?;
         let (width, height, channels, pixel_data, metadata) = parse_text_pixels(&text)?;
         self.path = Some(path.to_path_buf());
         self.pixel_data = pixel_data;
@@ -9007,8 +8998,7 @@ mod qt_writer_tests {
     }
 
     /// Grayscale planes are written faithfully (inverted, row-padded to a
-    /// multiple of 4). The bundled reader maps `"raw "` to RGB, so this only
-    /// checks the writer produces a parseable file with the expected geometry.
+    /// multiple of 4) and read back as one channel.
     #[test]
     fn writes_grayscale_atoms() {
         // width 6 is not a multiple of 4 -> pad = 2 per row.
@@ -9051,6 +9041,13 @@ mod qt_writer_tests {
         assert_eq!(bytes[16], 255);
         // moov atom follows the 32-byte pixel payload (16 header + 32 = 48).
         assert_eq!(&bytes[48 + 4..48 + 8], b"moov");
+
+        let mut reader = QtReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.metadata().size_c, 1);
+        assert!(!reader.metadata().is_rgb);
+        assert_eq!(reader.open_bytes(0).unwrap(), plane);
+        assert_eq!(reader.open_bytes_region(0, 4, 1, 2, 2).unwrap(), [10, 11, 16, 17]);
 
         let _ = std::fs::remove_file(&path);
     }

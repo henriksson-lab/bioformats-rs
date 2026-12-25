@@ -2028,3 +2028,91 @@ fn external_nd2_xml_channel_color_is_not_a_channel_color_like_java() {
         assert!(channels.iter().all(|c| c.color.is_none()), "{relative}");
     }
 }
+
+/// Java opens `*.tiff.gz` through `GZipHandle` (Location.getHandle) and
+/// detects TiffDelegateReader on the decompressed stream. Bio-Formats 9.0.0:
+/// one series, 1360x1024 uint16 little-endian, plane FNV-1a64 0x0379b25f034a21b2.
+#[test]
+fn external_operetta_tiff_gz_reads_through_gzip_handle_like_java() {
+    let Some(root) = external_root() else {
+        eprintln!("set BIOFORMATS_RS_EXTERNAL_FIXTURES to run external gzip fixture tests");
+        return;
+    };
+    let path = fixture_path(
+        &root,
+        "perkinelmer-operetta/downloads.openmicroscopy.org/59548/96015bda-454a-4a19-929b-2212ce6b3a6b/r01c01-0991679013.tiff.gz",
+    );
+    if !path.exists() {
+        eprintln!("skipping missing external fixture {}", path.display());
+        return;
+    }
+    let mut reader = ImageReader::open(&path)
+        .unwrap_or_else(|err| panic!("failed to open {}: {err}", path.display()));
+    assert_eq!(reader.series_count(), 1);
+    let meta = reader.metadata().clone();
+    assert_eq!((meta.size_x, meta.size_y), (1360, 1024));
+    assert_eq!(
+        (meta.size_z, meta.size_c, meta.size_t, meta.image_count),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(meta.pixel_type, PixelType::Uint16);
+    assert!(meta.is_little_endian);
+    assert!(!meta.is_rgb);
+    assert!(!reader.is_thumbnail_series());
+    let plane = reader.open_bytes(0).unwrap();
+    assert_eq!(plane.len(), 2_785_280);
+    assert_eq!(fnv1a64(&plane), 0x0379_b25f_034a_21b2);
+    assert_eq!(
+        reader.ome_metadata().unwrap().images[0].name.as_deref(),
+        Some("r01c01-0991679013.tiff.gz")
+    );
+}
+
+/// Java NikonReader (which also claims these DNG files) keeps
+/// CoreMetadata.thumbnail false: IFD 0 is a reduced-resolution preview but
+/// the merged full-resolution SubIFD becomes `ifds.get(0)`.
+#[test]
+fn external_nikon_reader_raw_series_is_not_thumbnail_like_java() {
+    let Some(root) = external_root() else {
+        eprintln!("set BIOFORMATS_RS_EXTERNAL_FIXTURES to run external Nikon RAW fixture tests");
+        return;
+    };
+    // (path, sizeX, sizeY, little-endian, optional plane FNV-1a64 from 9.0.0)
+    let fixtures: [(&str, u32, u32, bool, Option<u64>); 2] = [
+        (
+            "nikon-nef/raw.pixls.us/data/Nikon/D70/20170902_0047.NEF",
+            3040,
+            2014,
+            false,
+            None,
+        ),
+        (
+            "dng/raw.pixls.us/data/Canon/Canon%20PowerShot%20A410/CANON_A410_CHDK_CRW_0741.DNG",
+            2144,
+            1560,
+            true,
+            Some(0x29b7_427e_31ed_47a6),
+        ),
+    ];
+    for (relative, size_x, size_y, little, hash) in fixtures {
+        let path = fixture_path(&root, relative);
+        if !path.exists() {
+            eprintln!("skipping missing external fixture {}", path.display());
+            continue;
+        }
+        let mut reader = ImageReader::open(&path)
+            .unwrap_or_else(|err| panic!("failed to open {}: {err}", path.display()));
+        assert_eq!(reader.series_count(), 1, "{relative}");
+        let meta = reader.metadata().clone();
+        assert_eq!((meta.size_x, meta.size_y), (size_x, size_y), "{relative}");
+        assert_eq!((meta.size_c, meta.image_count), (3, 1), "{relative}");
+        assert_eq!(meta.pixel_type, PixelType::Uint16, "{relative}");
+        assert!(meta.is_rgb && meta.is_interleaved, "{relative}");
+        assert_eq!(meta.is_little_endian, little, "{relative}");
+        assert!(!meta.thumbnail, "{relative}");
+        assert!(!reader.is_thumbnail_series(), "{relative}");
+        if let Some(hash) = hash {
+            assert_eq!(fnv1a64(&reader.open_bytes(0).unwrap()), hash, "{relative}");
+        }
+    }
+}

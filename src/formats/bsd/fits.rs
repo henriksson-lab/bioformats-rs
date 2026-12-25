@@ -3,6 +3,7 @@
 //! Supports primary image HDUs and the first IMAGE extension after an empty
 //! primary HDU. No tile compression yet.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
@@ -70,7 +71,7 @@ struct FitsHdu {
     series_metadata: HashMap<String, MetadataValue>,
 }
 
-fn read_hdu(f: &mut File) -> Result<FitsHdu> {
+fn read_hdu(f: &mut InputFile) -> Result<FitsHdu> {
     let bad = |key: &str| BioFormatsError::Format(format!("FITS: invalid {key}"));
     let mut series_metadata = HashMap::new();
     let mut primary = true;
@@ -149,7 +150,7 @@ fn read_hdu(f: &mut File) -> Result<FitsHdu> {
             .and_then(|n| n.div_ceil(block_bytes).checked_mul(block_bytes))
             .and_then(|n| data_offset.checked_add(n))
             .ok_or_else(|| bad("HDU size"))?;
-        if next >= f.metadata()?.len() {
+        if next >= f.len()? {
             return Err(BioFormatsError::Format(
                 "FITS file contains no image HDU".into(),
             ));
@@ -216,7 +217,7 @@ fn fits_series_from_hdu(hdu: FitsHdu) -> Result<FitsSeries> {
 // ---- reader -----------------------------------------------------------------
 
 pub struct FitsReader {
-    file: Option<File>,
+    file: Option<InputFile>,
     path: Option<PathBuf>,
     series: Vec<FitsSeries>,
     current_series: usize,
@@ -259,7 +260,7 @@ impl FormatReader for FitsReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut f = File::open(path)?;
+        let mut f = InputFile::open(path)?;
         let mut first_record = [0u8; RECORD];
         f.read_exact(&mut first_record)?;
         if read_keyword(&first_record).0 != "SIMPLE" {
@@ -271,7 +272,7 @@ impl FormatReader for FitsReader {
         let plane_size = (u64::from(meta.size_x) * u64::from(meta.size_y))
             .checked_mul(meta.pixel_type.bytes_per_sample() as u64)
             .ok_or_else(|| BioFormatsError::Format("FITS plane size overflow".into()))?;
-        let available = (f.metadata()?.len() - series.data_offset) / plane_size;
+        let available = (f.len()? - series.data_offset) / plane_size;
         if available == 0 {
             return Err(BioFormatsError::Format(
                 "FITS contains no complete plane".into(),

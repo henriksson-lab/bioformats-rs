@@ -1,3 +1,4 @@
+use crate::common::io::InputFile;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -66,7 +67,7 @@ fn bmp_abs_dimension(value: i32, axis: &str) -> Result<(u32, bool)> {
 enum BmpPixels {
     Indexed(RleRaster),
     Rows {
-        file: File,
+        file: InputFile,
         offset: u64,
         stride: u64,
         top_down: bool,
@@ -80,7 +81,7 @@ fn invalid(message: &str) -> BioFormatsError {
 }
 
 struct RleRaster {
-    input: BufReader<File>,
+    input: BufReader<InputFile>,
     end_offset: u64,
     /// Rows at or beyond this file-order index are blank after an early EOB.
     blank_from: Option<usize>,
@@ -278,7 +279,7 @@ impl RleRaster {
     }
 }
 
-fn read_masks(file: &mut File, depth: usize, alpha: bool) -> Result<[u32; 4]> {
+fn read_masks(file: &mut InputFile, depth: usize, alpha: bool) -> Result<[u32; 4]> {
     let mut used = 0u32;
     let mut masks = [0; 4];
     for (i, mask) in masks.iter_mut().take(if alpha { 4 } else { 3 }).enumerate() {
@@ -301,8 +302,8 @@ fn read_masks(file: &mut File, depth: usize, alpha: bool) -> Result<[u32; 4]> {
 }
 
 fn open_bmp(path: &Path, level: MetadataLevel) -> Result<(ImageMetadata, BmpPixels)> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+    let mut file = InputFile::open(path)?;
+    let len = file.len()?;
     let mut header = [0u8; 54];
     if len < 26 {
         return Err(invalid("short header"));

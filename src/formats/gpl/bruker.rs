@@ -30,6 +30,7 @@
 //! delegation is involved (unlike the prompt's description — this matches the
 //! actual Java source).
 
+use crate::common::io::InputFile;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -261,8 +262,8 @@ impl BrukerReader {
         let full_plane = Self::plane_size(meta);
         let base = no as usize * full_plane;
 
-        let mut file = fs::File::open(path)?;
-        let len = file.metadata()?.len() as usize;
+        let mut file = InputFile::open(path)?;
+        let len = file.len()? as usize;
 
         for row in 0..h as usize {
             let src = base + ((y as usize + row) * sx + x as usize) * bpp;
@@ -499,7 +500,7 @@ fn build_metadata(p: &mut SeriesParse, parsed_proc_file: bool) -> Result<ImageMe
 
 /// Read a metadata text file as a (lossy-UTF-8) string.
 fn read_text(path: &Path) -> Result<String> {
-    let bytes = fs::read(path)?;
+    let bytes = crate::common::io::read(path)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -793,7 +794,7 @@ impl MicroCtVffReader {
 
     // Stop at the header terminator. VFF slices may contain entire 3D
     // volumes, so reading the whole file as text is particularly expensive.
-    fn read_header(file: &mut fs::File) -> Result<(u64, String)> {
+    fn read_header(file: &mut InputFile) -> Result<(u64, String)> {
         use std::io::BufRead;
         let mut reader = std::io::BufReader::new(file);
         let mut bytes = Vec::new();
@@ -822,7 +823,7 @@ impl MicroCtVffReader {
         if !path.symlink_metadata().ok()?.is_file() {
             return None;
         }
-        let mut file = fs::File::open(path).ok()?;
+        let mut file = InputFile::open(path).ok()?;
         // Reject binary files as soon as a block contains a control byte,
         // without truncating valid text at an arbitrary file size.
         let mut block = [0; 8192];
@@ -847,7 +848,7 @@ impl MicroCtVffReader {
     fn init_file(&mut self, id: &Path) -> Result<()> {
         let original = abs(id);
 
-        let (header_size, header) = Self::read_header(&mut fs::File::open(&original)?)?;
+        let (header_size, header) = Self::read_header(&mut InputFile::open(&original)?)?;
         // FilePattern: find any other .vff files in the same dataset.
         self.vffs = match crate::stitcher::FilePattern::from_file(&original) {
             Ok(p) => {
@@ -1002,7 +1003,7 @@ impl MicroCtVffReader {
         let vff_index = (no as usize) % n;
 
         let path = self.vffs[vff_index].clone();
-        let mut file = fs::File::open(&path)?;
+        let mut file = InputFile::open(&path)?;
 
         if self.header_size[vff_index] == 0 {
             self.header_size[vff_index] = Self::read_header(&mut file)?.0;

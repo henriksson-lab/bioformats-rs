@@ -7,7 +7,9 @@
 //!
 //! Supported compressions: Uncompressed, JPEG (new-style), JPEG-XR, LZW, Zstd.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -2369,7 +2371,7 @@ impl ZeissCziReader {
                 })?;
             compressed.copy_from_slice(data);
         } else {
-            let mut f = File::open(entry.source_path.as_deref().unwrap_or(path))
+            let mut f = InputFile::open(entry.source_path.as_deref().unwrap_or(path))
                 .map_err(BioFormatsError::Io)?;
             f.seek(SeekFrom::Start(data_offset))
                 .map_err(BioFormatsError::Io)?;
@@ -2400,9 +2402,7 @@ impl ZeissCziReader {
             let length = entry.data_size;
             let source_length = match &entry.source_bytes {
                 Some(source) => source.len() as u64,
-                None => std::fs::metadata(entry.source_path.as_deref().unwrap_or(path))
-                    .map_err(BioFormatsError::Io)?
-                    .len(),
+                None => crate::common::io::input_len(entry.source_path.as_deref().unwrap_or(path))?,
             };
             if length == 0
                 || offset
@@ -2420,7 +2420,7 @@ impl ZeissCziReader {
                 "CZI subblock has negative file position".into(),
             ));
         }
-        let mut f = File::open(entry.source_path.as_deref().unwrap_or(path))
+        let mut f = InputFile::open(entry.source_path.as_deref().unwrap_or(path))
             .map_err(BioFormatsError::Io)?;
         f.seek(SeekFrom::Start(entry.file_position as u64))
             .map_err(BioFormatsError::Io)?;
@@ -2444,7 +2444,7 @@ impl ZeissCziReader {
             .and_then(|v| v.checked_add(padding))
             .and_then(|v| v.checked_add(metadata_size))
             .ok_or_else(|| BioFormatsError::Format("CZI subblock data offset overflows".into()))?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         if data_size == 0
             || data_offset
                 .checked_add(data_size)
@@ -2469,7 +2469,7 @@ impl ZeissCziReader {
             czi_compressed_signature(&mut reader, offset, len, entry.compression)?
         } else {
             let mut reader =
-                BufReader::new(File::open(entry.source_path.as_deref().unwrap_or(path))?);
+                BufReader::new(InputFile::open(entry.source_path.as_deref().unwrap_or(path))?);
             czi_compressed_signature(&mut reader, offset, len, entry.compression)?
         };
         let _ = entry.compressed_signature.set(valid);
@@ -2642,7 +2642,7 @@ impl FormatReader for ZeissCziReader {
         let mut entries = Vec::new();
         let mut attachments = Vec::new();
         for file in files {
-            let mut input = BufReader::new(File::open(&file).map_err(BioFormatsError::Io)?);
+            let mut input = BufReader::new(InputFile::open(&file)?);
             let (xml, mut local, mut extra) =
                 parse_czi_file(&mut input).map_err(BioFormatsError::Io)?;
             if meta_xml.is_empty() && !xml.is_empty() {
@@ -3193,11 +3193,11 @@ impl FormatReader for ZeissCziReader {
                         source[offset as usize..offset as usize + length as usize].to_vec(),
                     )
                 } else {
-                    CompressedBytes::FileRange {
-                        path: entry.source_path.clone().unwrap_or_else(|| path.clone()),
+                    CompressedBytes::from_input_range(
+                        entry.source_path.as_deref().unwrap_or(path),
                         offset,
                         length,
-                    }
+                    )?
                 },
             });
         }

@@ -3,6 +3,8 @@
 //! Supports ICS version 1.0 (`.ics` + `.ids` pair) and 2.0 (single `.ics` file).
 //! Handles gzip-compressed data and all standard pixel types.
 
+use crate::common::io::InputFile;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -473,7 +475,7 @@ fn parse_double(value: &str) -> Option<f64> {
 
 impl IcsHeader {
     fn parse(path: &Path) -> Result<IcsHeader> {
-        let f = File::open(path).map_err(BioFormatsError::Io)?;
+        let f = InputFile::open(path)?;
         let mut reader = BufReader::new(f);
         let mut hdr = IcsHeader::default();
         let mut text_block = String::new();
@@ -687,15 +689,14 @@ impl IcsHeader {
                             .collect(),
                     );
                 } else if lower == "history stage_xyzum" {
-                    hdr.stage_pos = Some(
-                        value
-                            .split(' ')
-                            .map(|p| p.parse::<f64>().ok())
-                            .collect(),
-                    );
-                } else if let Some(axis) = ["history stage positionx", "history stage positiony", "history stage positionz"]
-                    .iter()
-                    .position(|k| lower == *k)
+                    hdr.stage_pos = Some(value.split(' ').map(|p| p.parse::<f64>().ok()).collect());
+                } else if let Some(axis) = [
+                    "history stage positionx",
+                    "history stage positiony",
+                    "history stage positionz",
+                ]
+                .iter()
+                .position(|k| lower == *k)
                 {
                     let pos = hdr.stage_pos.get_or_insert_with(|| vec![None; 3]);
                     // Java throws NumberFormatException on a malformed value;
@@ -848,7 +849,12 @@ fn find_key_value_other(tokens: &[String], regexes_array: &[&[&str]]) -> Option<
 }
 
 /// Java `compareTokens`.
-fn compare_tokens(tokens: &[String], token_index: usize, regexes: &[&str], regexes_index: usize) -> bool {
+fn compare_tokens(
+    tokens: &[String],
+    token_index: usize,
+    regexes: &[&str],
+    regexes_index: usize,
+) -> bool {
     let mut i = token_index;
     for regex in &regexes[regexes_index..] {
         if i >= tokens.len() || !regex_matches(&tokens[i].to_lowercase(), regex) {
@@ -1094,7 +1100,12 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
 
     // Java ICSReader treats stored RGB as separate channel planes when each
     // stored channel has an emission wavelength annotation.
-    if is_rgb && hdr.em_waves.as_ref().is_some_and(|w| w.len() == size_c as usize) {
+    if is_rgb
+        && hdr
+            .em_waves
+            .as_ref()
+            .is_some_and(|w| w.len() == size_c as usize)
+    {
         is_rgb = false;
         stored_rgb = true;
     }
@@ -1238,13 +1249,13 @@ fn build_metadata(hdr: &IcsHeader) -> Result<ImageMetadata> {
 /// A single decoded window allows forward reads across planes and repeated
 /// small crops without retaining a complete uncompressed stack.
 struct GzipWindow {
-    decoder: flate2::read::MultiGzDecoder<File>,
+    decoder: flate2::read::MultiGzDecoder<InputFile>,
     start: usize,
     bytes: Vec<u8>,
 }
 
 struct IcsPixels {
-    file: File,
+    file: InputFile,
     offset: u64,
     length: usize,
     compressed: bool,
@@ -1308,9 +1319,7 @@ impl IcsPixels {
                     self.window = None;
                     // Some raw files falsely declare gzip. Only retry as raw
                     // when the entire stored payload fits that layout exactly.
-                    if self.file.metadata()?.len().checked_sub(self.offset)
-                        != Some(self.length as u64)
-                    {
+                    if self.file.len()?.checked_sub(self.offset) != Some(self.length as u64) {
                         return Err(err.into());
                     }
                     self.compressed = false;
@@ -1344,42 +1353,8 @@ impl IcsReader {
         }
     }
 
-    /// Java initFile: "convert D to C regardless of case" by decrementing the
-    /// second-to-last character of an `.ids` path (`.Ids` -> `.Ics`).
-    fn header_path(path: &Path) -> PathBuf {
-        match path.extension().and_then(|e| e.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("ids") => match path.to_str() {
-                Some(s) => {
-                    let mut c: Vec<char> = s.chars().collect();
-                    let i = c.len() - 2;
-                    c[i] = char::from_u32(c[i] as u32 - 1).unwrap_or(c[i]);
-                    PathBuf::from(c.into_iter().collect::<String>())
-                }
-                None => path.with_extension("ics"),
-            },
-            _ => path.to_path_buf(),
-        }
-    }
-
-    /// Java initFile: "convert C to D regardless of case" by incrementing the
-    /// second-to-last character of the `.ics` path. ICS2 keeps pixels inline.
-    fn data_path(ics_path: &Path, hdr: &IcsHeader) -> Result<PathBuf> {
-        if hdr.version < 2.0 {
-            Ok(match ics_path.extension().and_then(|e| e.to_str()) {
-                Some(ext) if ext.eq_ignore_ascii_case("ics") => match ics_path.to_str() {
-                    Some(s) => {
-                        let mut c: Vec<char> = s.chars().collect();
-                        let i = c.len() - 2;
-                        c[i] = char::from_u32(c[i] as u32 + 1).unwrap_or(c[i]);
-                        PathBuf::from(c.into_iter().collect::<String>())
-                    }
-                    None => ics_path.with_extension("ids"),
-                },
-                _ => ics_path.to_path_buf(),
-            })
-        } else {
-            Ok(ics_path.to_path_buf())
-        }
+    pub(crate) fn paired_header(path: &Path, logical: &Path) -> Option<PathBuf> {
+        crate::common::io::find_companion(path, logical, "ics")
     }
 
     fn plane_coords(meta: &ImageMetadata, plane_index: u32) -> (u32, u32, u32) {
@@ -1557,40 +1532,64 @@ impl IcsReader {
         let mut out = vec![0; row_len * h as usize];
         let first_y = if hdr.invert_y { meta.size_y - y - h } else { y } as usize;
         let first = base + x as usize * dx + first_y * dy;
-        let packed = dx == samples && components.iter().copied().eq(0..samples);
+        let contiguous_samples = components.iter().copied().eq(0..samples);
+        let packed = dx == samples && contiguous_samples;
         if packed && dy * bps == row_len {
             source.read_at(first * bps, &mut out)?;
-        } else {
-            // Bound the input buffer even for layouts with very long strides.
-            let span = components.last().copied().unwrap_or(0) + 1;
-            let mut block = Vec::new();
+        } else if packed {
             for (row, dst) in out.chunks_exact_mut(row_len).enumerate() {
-                let start = first + row * dy;
-                if packed {
-                    source.read_at(start * bps, dst)?;
-                    continue;
-                }
-                if span * bps > 1024 * 1024 {
-                    for (col, pixel) in dst.chunks_exact_mut(samples * bps).enumerate() {
-                        for (&component, value) in
-                            components.iter().zip(pixel.chunks_exact_mut(bps))
-                        {
-                            source.read_at((start + col * dx + component) * bps, value)?;
+                source.read_at((first + row * dy) * bps, dst)?;
+            }
+        } else {
+            // Follow storage order even when Z, time, or a channel axis
+            // separates adjacent pixels. Rewinding an internal gzip stream
+            // for every output row would repeatedly decode the same plane.
+            let pixel_bytes = samples * bps;
+            let (inner, outer, step, pitch, dst_step, dst_pitch) = if dy < dx {
+                (h as usize, w as usize, dy, dx, row_len, pixel_bytes)
+            } else {
+                (w as usize, h as usize, dx, dy, pixel_bytes, row_len)
+            };
+            // Components before the fast spatial axis share a read. Later
+            // components are stored in separate runs, e.g. bits y ch x.
+            let group = components.partition_point(|&offset| offset < step);
+            let span = components[group - 1] + 1;
+            let capacity = 1024 * 1024 / bps;
+            let batch = ((capacity.saturating_sub(span)) / step + 1).min(inner);
+            let mut block = Vec::new();
+            for line in 0..outer {
+                for (g, offsets) in components.chunks_exact(group).enumerate() {
+                    let start = first + line * pitch;
+                    let dest = line * dst_pitch + g * group * bps;
+                    if span > capacity {
+                        for i in 0..inner {
+                            for (c, &offset) in offsets.iter().enumerate() {
+                                let at = dest + i * dst_step + c * bps;
+                                source.read_at(
+                                    (start + i * step + offset) * bps,
+                                    &mut out[at..at + bps],
+                                )?;
+                            }
                         }
+                        continue;
                     }
-                    continue;
-                }
-                let batch = ((1024 * 1024 / bps - span) / dx + 1).min(w as usize);
-                for (i, pixels) in dst.chunks_mut(batch * samples * bps).enumerate() {
-                    let n = pixels.len() / (samples * bps);
-                    block.resize(((n - 1) * dx + span) * bps, 0);
-                    source.read_at((start + i * batch * dx) * bps, &mut block)?;
-                    for (col, pixel) in pixels.chunks_exact_mut(samples * bps).enumerate() {
-                        for (&component, value) in
-                            components.iter().zip(pixel.chunks_exact_mut(bps))
-                        {
-                            let at = (col * dx + component) * bps;
-                            value.copy_from_slice(&block[at..at + bps]);
+                    for pos in (0..inner).step_by(batch) {
+                        let n = batch.min(inner - pos);
+                        block.resize(((n - 1) * step + span) * bps, 0);
+                        source.read_at((start + offsets[0] + pos * step) * bps, &mut block)?;
+                        for i in 0..n {
+                            let at = dest + (pos + i) * dst_step;
+                            let src = i * step * bps;
+                            if span == group {
+                                out[at..at + group * bps]
+                                    .copy_from_slice(&block[src..src + group * bps]);
+                            } else {
+                                for (c, &offset) in offsets.iter().enumerate() {
+                                    let from = src + (offset - offsets[0]) * bps;
+                                    let to = at + c * bps;
+                                    out[to..to + bps].copy_from_slice(&block[from..from + bps]);
+                                }
+                            }
                         }
                     }
                 }
@@ -1629,21 +1628,32 @@ impl FormatReader for IcsReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
 
-        let ics_path = Self::header_path(path);
+        let logical = crate::common::io::logical_path(path)?;
+        let from_ids = logical
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("ids"));
+        let ics_path = if from_ids {
+            Self::paired_header(path, &logical).unwrap_or_else(|| logical.with_extension("ics"))
+        } else {
+            path.to_owned()
+        };
         let hdr = IcsHeader::parse(&ics_path)?;
         let meta = build_metadata(&hdr)?;
-        if hdr.version < 2.0 {
-            let ids_path = Self::data_path(&ics_path, &hdr)?;
-            if !ids_path.exists() {
-                return Err(BioFormatsError::Format("IDS file not found.".into()));
+        let data_path = if hdr.version < 2.0 {
+            if from_ids {
+                path.to_owned()
+            } else {
+                crate::common::io::find_companion(path, &logical, "ids")
+                    .ok_or_else(|| BioFormatsError::Format("IDS file not found.".into()))?
             }
-        }
-        if hdr.version >= 2.0 && hdr.data_offset == 0 {
-            return Err(BioFormatsError::InvalidData(
-                "ICS2 missing end of header".into(),
-            ));
-        }
-        let data_path = Self::data_path(&ics_path, &hdr)?;
+        } else {
+            if hdr.data_offset == 0 {
+                return Err(BioFormatsError::InvalidData(
+                    "ICS2 missing end of header".into(),
+                ));
+            }
+            ics_path.clone()
+        };
         let length = hdr
             .order
             .iter()
@@ -1660,7 +1670,7 @@ impl FormatReader for IcsReader {
             hdr.data_offset
         };
         self.pixels = Some(IcsPixels {
-            file: File::open(data_path)?,
+            file: InputFile::open(data_path)?,
             offset,
             length,
             compressed: hdr.gzip_compressed,
@@ -1681,9 +1691,12 @@ impl FormatReader for IcsReader {
     }
 
     fn series_count(&self) -> usize {
-        1
+        usize::from(self.meta.is_some())
     }
     fn set_series(&mut self, s: usize) -> Result<()> {
+        if self.meta.is_none() {
+            return Err(BioFormatsError::NotInitialized);
+        }
         if s != 0 {
             Err(BioFormatsError::SeriesOutOfRange(s))
         } else {
@@ -1701,12 +1714,11 @@ impl FormatReader for IcsReader {
     }
 
     fn open_bytes(&mut self, plane_index: u32) -> Result<Vec<u8>> {
-        let count = self.meta.as_ref().map(|m| m.image_count).unwrap_or(0);
-        if plane_index >= count {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
-        let m = self.metadata();
-        self.read_raw_region(plane_index, 0, 0, m.size_x, m.size_y)
+        self.read_raw_region(plane_index, 0, 0, meta.size_x, meta.size_y)
     }
 
     fn open_bytes_region(
@@ -1717,8 +1729,8 @@ impl FormatReader for IcsReader {
         w: u32,
         h: u32,
     ) -> Result<Vec<u8>> {
-        let count = self.meta.as_ref().map(|m| m.image_count).unwrap_or(0);
-        if plane_index >= count {
+        let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
+        if plane_index >= meta.image_count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         self.read_raw_region(plane_index, x, y, w, h)
@@ -1733,7 +1745,7 @@ impl FormatReader for IcsReader {
 
     fn ome_metadata(&self) -> Option<crate::common::ome_metadata::OmeMetadata> {
         use crate::common::ome_metadata::{
-            create_lsid, OmeDetector, OmeExperimenter, OmeFilter, OmeDichroic, OmeFilterSet,
+            create_lsid, OmeDetector, OmeDichroic, OmeExperimenter, OmeFilter, OmeFilterSet,
             OmeInstrument, OmeLightSource, OmeObjective, OmePlane,
         };
         let meta = self.meta.as_ref()?;
@@ -2058,6 +2070,216 @@ mod tests {
     }
 
     #[test]
+    fn ics_calibration_follows_rgb_and_scalar_layouts() {
+        let dir = tmp_dir("rgb_calibration");
+        for (name, interval, rgb) in [
+            ("volume.ics", Some(0.125), true),
+            ("volume_pair.ids", None, true),
+            ("scalar.ics", None, false),
+            ("scalar_pair.ids", None, false),
+        ] {
+            let path = dir.join(name);
+            let mut meta = ImageMetadata {
+                size_x: 1,
+                size_y: 1,
+                size_c: if rgb { 3 } else { 1 },
+                size_z: 2,
+                size_t: 2,
+                image_count: 4,
+                is_rgb: rgb,
+                is_interleaved: rgb,
+                ..Default::default()
+            };
+            for (key, scale) in [
+                ("PhysicalSizeX", 0.25),
+                ("PhysicalSizeY", 0.5),
+                ("PhysicalSizeZ", 2.0),
+            ] {
+                meta.series_metadata
+                    .insert(key.into(), MetadataValue::Float(scale));
+            }
+            if let Some(dt) = interval {
+                meta.series_metadata
+                    .insert("TimeIncrement".into(), MetadataValue::Float(dt));
+            }
+            let mut writer = IcsWriter::new();
+            writer.set_metadata(&meta).unwrap();
+            writer.set_id(&path).unwrap();
+            for plane in 0..4 {
+                writer
+                    .save_bytes(plane, &[1, 2, 3][..meta.size_c as usize])
+                    .unwrap();
+            }
+            writer.close().unwrap();
+            let mut reader = IcsReader::new();
+            reader.set_id(&path).unwrap();
+            let ome = reader.ome_metadata().unwrap();
+            let image = &ome.images[0];
+            assert_eq!(image.physical_size_x, Some(0.25));
+            assert_eq!(image.physical_size_y, Some(0.5));
+            assert_eq!(image.physical_size_z, Some(2.0));
+            assert_eq!(image.time_increment, interval);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_writer_preserves_partial_spatial_calibration() {
+        let dir = tmp_dir("partial_calibration");
+        for rgb in [false, true] {
+            let path = dir.join(if rgb { "color.ics" } else { "scalar.ids" });
+            let mut meta = ImageMetadata {
+                size_x: 1,
+                size_y: 1,
+                size_c: if rgb { 3 } else { 1 },
+                is_rgb: rgb,
+                is_interleaved: rgb,
+                ..Default::default()
+            };
+            meta.series_metadata
+                .insert("PhysicalSizeY".into(), MetadataValue::Float(1.0));
+            let mut writer = IcsWriter::new();
+            writer.set_metadata(&meta).unwrap();
+            writer.set_id(&path).unwrap();
+            writer
+                .save_bytes(0, &[1, 2, 3][..meta.size_c as usize])
+                .unwrap();
+            writer.close().unwrap();
+            let mut reader = IcsReader::new();
+            reader.set_id(&path).unwrap();
+            let ome = reader.ome_metadata().unwrap();
+            let image = &ome.images[0];
+            assert_eq!(image.physical_size_x, None);
+            assert_eq!(image.physical_size_y, Some(1.0));
+            assert_eq!(image.physical_size_z, None);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_writer_keeps_the_open_header_and_planes_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = dir.path().join("stack.ids");
+        let other = dir.path().join("other.ics");
+        let meta = ImageMetadata {
+            size_x: 2,
+            size_y: 1,
+            size_t: 2,
+            image_count: 2,
+            ..Default::default()
+        };
+        let mut writer = IcsWriter::new();
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&pixels).unwrap();
+        assert!(matches!(
+            bytes_as_little_endian(&meta, &[1, 2]),
+            Cow::Borrowed(_)
+        ));
+        writer.save_bytes(0, &[1, 2]).unwrap();
+        assert!(writer.close().is_err());
+        assert!(writer.set_metadata(&ImageMetadata::default()).is_err());
+        assert!(writer.set_id(&other).is_err());
+        assert!(!other.exists());
+        writer.save_bytes(1, &[3, 4]).unwrap();
+        writer.close().unwrap();
+        assert_eq!(std::fs::read(&pixels).unwrap(), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn ics_writer_preserves_header_on_failed_pixel_open_and_can_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = dir.path().join("stack.ids");
+        let header = pixels.with_extension("ics");
+        std::fs::write(&header, b"existing").unwrap();
+        std::fs::create_dir(&pixels).unwrap();
+        let mut writer = IcsWriter::new();
+        writer
+            .set_metadata(&ImageMetadata {
+                size_x: 2,
+                size_y: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(writer.set_id(&pixels).is_err());
+        assert_eq!(std::fs::read(&header).unwrap(), b"existing");
+        std::fs::remove_dir(&pixels).unwrap();
+        std::fs::write(&pixels, b"longer previous pixels").unwrap();
+        std::fs::remove_file(&header).unwrap();
+        std::fs::create_dir(&header).unwrap();
+        assert!(writer.set_id(&pixels).is_err());
+        assert_eq!(std::fs::read(&pixels).unwrap(), b"longer previous pixels");
+        std::fs::remove_dir(&header).unwrap();
+        writer.set_id(&pixels).unwrap();
+        writer.save_bytes(0, &[3, 4]).unwrap();
+        writer.close().unwrap();
+        assert_eq!(std::fs::read(&pixels).unwrap(), [3, 4]);
+        let mut reader = IcsReader::new();
+        reader.set_id(&header).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [3, 4]);
+    }
+
+    #[test]
+    fn ics_writer_checks_plane_size_and_count_before_creating_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let pixels = dir.path().join("stack.ids");
+        let header = pixels.with_extension("ics");
+        std::fs::write(&header, b"existing").unwrap();
+        let mut writer = IcsWriter::new();
+        for meta in [
+            // Both the plane and the count fit individually, but their
+            // product cannot be represented as a file offset.
+            ImageMetadata {
+                size_x: 65536,
+                size_y: 65536,
+                pixel_type: PixelType::Uint16,
+                size_t: 1 << 31,
+                ..Default::default()
+            },
+            ImageMetadata {
+                size_x: 1 << 31,
+                size_y: 1 << 31,
+                pixel_type: PixelType::Uint32,
+                ..Default::default()
+            },
+            ImageMetadata {
+                size_x: 2,
+                size_y: 1,
+                size_z: 1 << 31,
+                size_t: 2,
+                ..Default::default()
+            },
+        ] {
+            writer.set_metadata(&meta).unwrap();
+            assert!(writer.set_id(&pixels).is_err());
+            assert_eq!(std::fs::read(&header).unwrap(), b"existing");
+            assert!(!pixels.exists());
+        }
+    }
+
+    #[test]
+    fn ics_writer_pairs_mixed_case_ids_with_matching_header() {
+        let dir = tmp_dir("mixed_case_writer");
+        let pixels = dir.join("stack.iDs");
+        let header = dir.join("stack.iCs");
+        let mut writer = IcsWriter::new();
+        writer
+            .set_metadata(&ImageMetadata {
+                size_x: 2,
+                size_y: 1,
+                ..Default::default()
+            })
+            .unwrap();
+        writer.set_id(&pixels).unwrap();
+        writer.save_bytes(0, &[42, 43]).unwrap();
+        writer.close().unwrap();
+        for path in [&header, &pixels] {
+            let mut reader = crate::registry::open_reader(path).unwrap();
+            assert_eq!(reader.open_bytes(0).unwrap(), [42, 43]);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn ics_writer_interleaves_planar_rgb_words() {
         let dir = tmp_dir("rgb_words");
         for name in ["words.ics", "paired.ids"] {
@@ -2094,6 +2316,79 @@ mod tests {
                 [2, 0, 12, 0, 22, 0]
             );
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_gzip_y_fast_crop_reads_columns_in_file_order() {
+        let dir = tmp_dir("y_fast");
+        let path = dir.join("columns.ics");
+        let mut bytes = b"ics_version\t2.0\nlayout\torder\tbits y x\nlayout\tsizes\t8 524288 4\nrepresentation\tcompression\tgzip\nend\n".to_vec();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for col in 0..4 {
+            let mut data = vec![0; 524288];
+            data[1] = col + 1;
+            data[2] = col + 5;
+            gzip.write_all(&data).unwrap();
+        }
+        bytes.extend(gzip.finish().unwrap());
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 0, 1, 4, 2).unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        // Both rows of the third and fourth columns share the second
+        // decoder window, which starts at the first requested Y sample.
+        let window = reader.pixels.as_ref().unwrap().window.as_ref().unwrap();
+        assert_eq!(window.start, 1024 * 1024 + 1);
+        reader.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_gzip_y_fast_strided_channels_keep_forward_window() {
+        let dir = tmp_dir("y_strided");
+        let path = dir.join("columns.ics");
+        let mut bytes = b"ics_version\t2.0\nlayout\torder\tbits z y ch x\nlayout\tsizes\t8 2 262144 2 2\nrepresentation\tcompression\tgzip\nend\n".to_vec();
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        for run in 0..4 {
+            let mut data = vec![0; 524288];
+            data[3] = run + 1;
+            data[5] = run + 5;
+            gzip.write_all(&data).unwrap();
+        }
+        bytes.extend(gzip.finish().unwrap());
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(1, 0, 1, 2, 2).unwrap(),
+            [1, 2, 3, 4, 5, 6, 7, 8]
+        );
+        let window = reader.pixels.as_ref().unwrap().window.as_ref().unwrap();
+        assert_eq!(window.start, 1024 * 1024 + 3);
+        reader.close().unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ics_y_fast_mixed_channel_axes_scatter_whole_samples() {
+        let dir = tmp_dir("y_mixed");
+        let path = dir.join("columns.ics");
+        let mut bytes =
+            b"ics_version\t2.0\nlayout\torder\tbits z p y ch x\nlayout\tsizes\t16 2 2 2 2 2\nend\n"
+                .to_vec();
+        bytes.extend(0u8..64);
+        std::fs::write(&path, bytes).unwrap();
+        let mut reader = IcsReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(
+            reader.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
+            [34, 35, 38, 39, 50, 51, 54, 55, 42, 43, 46, 47, 58, 59, 62, 63]
+        );
+        reader.close().unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -2179,10 +2474,44 @@ mod tests {
             "unexpected error: {err}"
         );
         assert_eq!(reader.metadata().size_x, 0);
+        assert_eq!(reader.series_count(), 0);
+        assert!(matches!(
+            reader.set_series(0),
+            Err(BioFormatsError::NotInitialized)
+        ));
         assert!(reader.ome_metadata().is_none());
-        assert!(reader.open_bytes(0).is_err());
+        assert!(matches!(
+            reader.open_bytes(0),
+            Err(BioFormatsError::NotInitialized)
+        ));
+        assert!(matches!(
+            reader.open_bytes_region(0, 0, 0, 1, 1),
+            Err(BioFormatsError::NotInitialized)
+        ));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ics1_resolves_wrapped_companions_from_either_side() {
+        let dir = tmp_dir("wrapped_pair");
+        let ics = dir.join("stack.Ics.Gz");
+        let ids = dir.join("stack.IDS.Bz2");
+        let mut header = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        header.write_all(b"ics_version\t1.0\nlayout\torder\tbits x y\nlayout\tsizes\t8 2 2\nrepresentation\tformat\tinteger\nrepresentation\tsign\tunsigned\nrepresentation\tcompression\tuncompressed\n").unwrap();
+        std::fs::write(&ics, header.finish().unwrap()).unwrap();
+        // Raw pixels start with TIFF magic. The registry must prefer the ICS pair.
+        let mut pixels = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        pixels.write_all(b"II*\0").unwrap();
+        std::fs::write(&ids, pixels.finish().unwrap()).unwrap();
+        for path in [&ics, &ids] {
+            let mut reader = crate::registry::open_reader(path).unwrap();
+            assert_eq!(reader.open_bytes(0).unwrap(), b"II*\0");
+            let mut cached = crate::registry::detect_reader_without_set_id(path).unwrap();
+            cached.set_id(path).unwrap();
+            assert_eq!(cached.open_bytes_region(0, 0, 1, 2, 1).unwrap(), b"*\0");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -2453,7 +2782,10 @@ mod tests {
         );
         assert_eq!(
             find_key_value(&t("history acquisition acquire.foo 3"), HISTORY_KEYS),
-            ("history acquisition acquire.foo".to_string(), "3".to_string())
+            (
+                "history acquisition acquire.foo".to_string(),
+                "3".to_string()
+            )
         );
         // Unknown keys fall back to the category token.
         assert_eq!(
@@ -2488,7 +2820,10 @@ mod tests {
         assert_eq!(image.channels[0].detector_settings_gain, Some(2.5));
         assert_eq!(image.planes.len(), 4);
         for plane in &image.planes {
-            assert_eq!((plane.position_x, plane.position_y, plane.position_z), (Some(1.5), Some(2.5), Some(3.5)));
+            assert_eq!(
+                (plane.position_x, plane.position_y, plane.position_z),
+                (Some(1.5), Some(2.5), Some(3.5))
+            );
             assert_eq!(plane.position_x_unit.as_deref(), Some("reference frame"));
             assert_eq!(plane.exposure_time, Some(0.25));
         }
@@ -2614,16 +2949,16 @@ fn ics_xyztc_index(meta: &ImageMetadata, z: u32, c: u32, t: u32) -> usize {
     ((c * size_t + t) * size_z + z) as usize
 }
 
-fn bytes_as_little_endian(meta: &ImageMetadata, data: &[u8]) -> Vec<u8> {
+fn bytes_as_little_endian<'a>(meta: &ImageMetadata, data: &'a [u8]) -> Cow<'a, [u8]> {
     let bps = meta.pixel_type.bytes_per_sample();
     if meta.is_little_endian || bps <= 1 {
-        return data.to_vec();
+        return Cow::Borrowed(data);
     }
     let mut out = data.to_vec();
     for chunk in out.chunks_exact_mut(bps) {
         chunk.reverse();
     }
-    out
+    Cow::Owned(out)
 }
 
 fn ics_writer_byte_order(meta: &ImageMetadata) -> String {
@@ -2651,43 +2986,47 @@ fn metadata_f64(meta: &ImageMetadata, key: &str) -> Option<f64> {
 }
 
 fn ics_parameter_scale_and_units(meta: &ImageMetadata) -> (String, String) {
-    let physical_x = metadata_f64(meta, "PhysicalSizeX").unwrap_or(1.0);
-    let physical_y = metadata_f64(meta, "PhysicalSizeY").unwrap_or(1.0);
-    let physical_z = metadata_f64(meta, "PhysicalSizeZ").unwrap_or(1.0);
+    let physical_x = metadata_f64(meta, "PhysicalSizeX");
+    let physical_y = metadata_f64(meta, "PhysicalSizeY");
+    let physical_z = metadata_f64(meta, "PhysicalSizeZ");
     let time_increment = metadata_f64(meta, "TimeIncrement");
 
-    // Java ICSWriter emits one leading bits scale, then values in its fixed
-    // outputOrder ("XYZTC"), even when RGB layout has a leading "ch" axis.
-    let scales = [
+    // Both ICSReader implementations pair scales with layout axes by
+    // position. Move the channel scale with the leading RGB channel axis.
+    let mut scales = [
         "1".to_string(),
-        physical_x.to_string(),
-        physical_y.to_string(),
-        physical_z.to_string(),
+        physical_x.unwrap_or(1.0).to_string(),
+        physical_y.unwrap_or(1.0).to_string(),
+        physical_z.unwrap_or(1.0).to_string(),
         time_increment.unwrap_or(1.0).to_string(),
         "1".to_string(),
     ];
-    let mut units = vec![
-        "bits".to_string(),
-        "micrometers".to_string(),
-        "micrometers".to_string(),
-        "micrometers".to_string(),
-    ];
-    if time_increment.is_some() {
-        units.push("seconds".to_string());
-    }
-    (
-        scales.into_iter().collect::<Vec<_>>().join(" "),
-        units.join(" "),
-    )
-}
-
-fn ics_metadata_path_for_ids(path: &Path) -> PathBuf {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some(ext) if ext.chars().next().is_some_and(|c| c.is_ascii_uppercase()) => {
-            path.with_extension("ICS")
+    // Both readers interpret absent units as micrometers or milliseconds.
+    // Distinguish placeholder scales from explicit 1 µm or 1 s measurements.
+    let spatial_unit = |value: Option<f64>| {
+        if value.is_some() {
+            "micrometers"
+        } else {
+            "undefined"
         }
-        _ => path.with_extension("ics"),
+    };
+    let mut units = [
+        "bits",
+        spatial_unit(physical_x),
+        spatial_unit(physical_y),
+        spatial_unit(physical_z),
+        if time_increment.is_some() {
+            "seconds"
+        } else {
+            "undefined"
+        },
+        "channels",
+    ];
+    if meta.is_rgb {
+        scales[1..].rotate_right(1);
+        units[1..].rotate_right(1);
     }
+    (scales.join(" "), units.join(" "))
 }
 
 impl FormatWriter for IcsWriter {
@@ -2699,30 +3038,41 @@ impl FormatWriter for IcsWriter {
     }
 
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
+        if self.pixels.is_some() {
+            return Err(BioFormatsError::Format(
+                "ICS: close the current file first".into(),
+            ));
+        }
         self.meta = Some(meta.clone());
         Ok(())
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        if self.pixels.is_some() {
+            return Err(BioFormatsError::Format(
+                "ICS: close the current file first".into(),
+            ));
+        }
         let meta = self
             .meta
             .as_ref()
             .ok_or_else(|| BioFormatsError::Format("set_metadata first".into()))?;
-        crate::formats::stack_writer::expected_plane_len("ICS", meta)?;
+        let plane_len = crate::formats::stack_writer::expected_plane_len("ICS", meta)?;
+        let plane_count = crate::formats::stack_writer::expected_plane_count("ICS", meta)?;
         let write_ics1_pair = path
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.eq_ignore_ascii_case("ids"))
             .unwrap_or(false);
         let metadata_path = if write_ics1_pair {
-            ics_metadata_path_for_ids(path)
+            crate::common::io::companion_path(path, "ics")
         } else {
             path.to_path_buf()
         };
 
-        // Java setId(): write the header up front; an ICS1 request writes
-        // .ics metadata plus a sibling .ids pixel file.
-        let mut f = File::create(&metadata_path)?;
+        // Build the header first so the final file size can be validated
+        // before opening either destination.
+        let mut f = Vec::new();
 
         let bps = meta.pixel_type.bytes_per_sample() * 8;
         let (format_str, sign_str) = match meta.pixel_type {
@@ -2804,11 +3154,27 @@ impl FormatWriter for IcsWriter {
         writeln!(f, "end").map_err(BioFormatsError::Io)?;
 
         // Java: pixelOffset = out.getFilePointer() (ICS2) or 0 (.ids).
-        let (pixels, pixel_offset) = if write_ics1_pair {
-            (File::create(path)?, 0)
+        let pixel_offset = if write_ics1_pair { 0 } else { f.len() as u64 };
+        (plane_len as u64)
+            .checked_mul(u64::from(plane_count))
+            .and_then(|n| n.checked_add(pixel_offset))
+            .filter(|&n| n <= i64::MAX as u64)
+            .ok_or_else(|| BioFormatsError::Format("ICS: output file size overflows".into()))?;
+        let pixels = if write_ics1_pair {
+            // Opening the second member can fail independently. Preserve
+            // existing contents until both handles are available.
+            let mut options = File::options();
+            options.write(true).create(true).truncate(false);
+            let mut header = options.open(metadata_path)?;
+            let pixels = options.open(path)?;
+            header.set_len(0)?;
+            header.write_all(&f)?;
+            pixels.set_len(0)?;
+            pixels
         } else {
-            let offset = f.stream_position()?;
-            (f, offset)
+            let mut pixels = File::create(metadata_path)?;
+            pixels.write_all(&f)?;
+            pixels
         };
         self.pixels = Some(pixels);
         self.pixel_offset = pixel_offset;
@@ -2826,7 +3192,10 @@ impl FormatWriter for IcsWriter {
             data.len(),
         )?;
         let plane_size = data.len();
-        let pixels = self.pixels.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let pixels = self
+            .pixels
+            .as_mut()
+            .ok_or(BioFormatsError::NotInitialized)?;
 
         // Java: realIndex = getIndex(outputOrder="XYZTC", getZCTCoords(order, no)).
         let (z, c, t) = ics_plane_coords(meta, idx);
@@ -2846,7 +3215,7 @@ impl FormatWriter for IcsWriter {
                     }
                 }
             }
-            interleaved
+            Cow::Owned(interleaved)
         } else {
             bytes_as_little_endian(meta, data)
         };

@@ -7,8 +7,9 @@
 //! Archive discovery groups native fluorescence, phase and auxiliary Seed
 //! streams separately so bit depths and stored pyramids remain unchanged.
 
+use crate::common::io::InputFile;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -398,7 +399,7 @@ impl Source {
 }
 
 fn inspect(path: &Path) -> Result<Source> {
-    let mut parser = TiffParser::new(BufReader::new(File::open(path)?))?;
+    let mut parser = TiffParser::new(BufReader::new(InputFile::open(path)?))?;
     let le = parser.little_endian;
     let mut offset = parser.first_ifd_offset;
     let mut dirs = Vec::<(u64, Ifd)>::new();
@@ -494,7 +495,7 @@ fn inspect(path: &Path) -> Result<Source> {
 /// Incucyte Software prefix (the supplied files say SnTiffDll.dll).
 pub(crate) fn is_incucyte_tiff(path: &Path) -> bool {
     let probe = || -> Result<bool> {
-        let mut parser = TiffParser::new(BufReader::new(File::open(path)?))?;
+        let mut parser = TiffParser::new(BufReader::new(InputFile::open(path)?))?;
         let mut offset = parser.first_ifd_offset;
         let (first, _) = parser.read_ifd(offset)?;
         if let Some(pointer) = first.get_u64(POINTER).filter(|&p| p != 0) {
@@ -859,10 +860,10 @@ impl FormatReader for IncucyteReader {
         let root;
         let mut paths = Vec::new();
         if archive {
-            if fs::metadata(&path)?.len() > MAX_XML {
+            if crate::common::io::input_len(&path)? > MAX_XML {
                 return Err(invalid("oversized archive marker"));
             }
-            let text = fs::read_to_string(&path)?;
+            let text = crate::common::io::read_to_string(&path)?;
             validate_archive_marker(&text)?;
             root = path
                 .parent()

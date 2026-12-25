@@ -7,10 +7,7 @@ pub(crate) fn expected_plane_len(format_name: &str, meta: &ImageMetadata) -> Res
             "{format_name} writer: image dimensions must be positive (non-zero)"
         )));
     }
-    let samples_per_pixel = if meta.is_rgb { meta.size_c.max(1) } else { 1 };
-    let bytes_per_sample = meta.pixel_type.bytes_per_sample() as u64;
-    let len = meta.size_x as u64 * meta.size_y as u64 * samples_per_pixel as u64 * bytes_per_sample;
-    usize::try_from(len).map_err(|_| {
+    crate::common::writer::expected_plane_len(meta).map_err(|_| {
         BioFormatsError::Format(format!(
             "{format_name} writer: expected plane byte count overflows usize"
         ))

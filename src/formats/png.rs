@@ -3,7 +3,6 @@ use crate::common::metadata::{DimensionOrder, ImageMetadata, LookupTable};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
 use crate::common::region::crop_full_plane;
-use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -43,7 +42,10 @@ fn load_png(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
     }
 
     use image::GenericImageView;
-    let img = image::open(path).map_err(|e| BioFormatsError::Format(e.to_string()))?;
+    let img = image::ImageReader::new(std::io::BufReader::new(crate::common::io::InputFile::open(path)?))
+        .with_guessed_format()?
+        .decode()
+        .map_err(|e| BioFormatsError::Format(e.to_string()))?;
     let (w, h) = img.dimensions();
 
     let (pixel_type, is_rgb, spp, raw) = match img {
@@ -119,7 +121,7 @@ struct ApngFrame {
 }
 
 fn load_apng(path: &Path) -> Result<Option<(ImageMetadata, Vec<Vec<u8>>)>> {
-    let bytes = fs::read(path)?;
+    let bytes = crate::common::io::read(path)?;
     let Some(mut offset) = bytes
         .strip_prefix(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         .map(|_| 8usize)
@@ -532,7 +534,7 @@ fn decode_png_filtered_scanlines(
 }
 
 fn load_indexed_png(path: &Path) -> Result<Option<(ImageMetadata, Vec<u8>)>> {
-    let bytes = fs::read(path)?;
+    let bytes = crate::common::io::read(path)?;
     let Some(mut offset) = bytes
         .strip_prefix(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         .map(|_| 8usize)
@@ -644,7 +646,7 @@ fn load_indexed_png(path: &Path) -> Result<Option<(ImageMetadata, Vec<u8>)>> {
 }
 
 fn load_subbyte_grayscale_png(path: &Path) -> Result<Option<(ImageMetadata, Vec<u8>)>> {
-    let bytes = fs::read(path)?;
+    let bytes = crate::common::io::read(path)?;
     let Some(mut offset) = bytes
         .strip_prefix(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         .map(|_| 8usize)
@@ -908,7 +910,7 @@ fn paeth_predictor(left: u8, up: u8, up_left: u8) -> u8 {
 }
 
 fn contains_apng_animation_control(path: &Path) -> Result<bool> {
-    let bytes = fs::read(path)?;
+    let bytes = crate::common::io::read(path)?;
     let Some(mut offset) = bytes
         .strip_prefix(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
         .map(|_| 8usize)

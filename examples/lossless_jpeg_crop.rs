@@ -225,11 +225,8 @@ mod tests {
         assert_eq!(extracted, compressed, "JPEG bytes must be copied unchanged");
         assert_eq!(offset, 134);
 
-        let mut decoder = jpeg_decoder::Decoder::new(extracted.as_slice());
-        let decoded = decoder.decode().unwrap();
-        let info = decoder.info().unwrap();
-        assert_eq!((info.width, info.height), (2, 2));
-        assert!(!decoded.is_empty());
+        let decoded = image::load_from_memory(&extracted).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (2, 2));
 
         let _ = std::fs::remove_file(input);
         let _ = std::fs::remove_file(output);

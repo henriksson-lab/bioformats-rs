@@ -5,7 +5,7 @@
 
 use flate2::read::ZlibDecoder;
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -78,7 +78,7 @@ impl Default for SimfcsReader {
 // Keep small images in memory. For larger streams, count the remaining
 // decoded bytes without retaining them and use a forward decoder for reads.
 fn simfcs_source(mut file: File, ext: &str) -> Result<(ImageSource, u64)> {
-    let len = file.metadata()?.len();
+    let len = file.len()?;
     if ext != "b64" && len >= 2 {
         let mut header = [0; 2];
         file.read_exact(&mut header)?;

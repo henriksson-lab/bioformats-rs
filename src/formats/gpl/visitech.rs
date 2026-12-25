@@ -9,6 +9,7 @@
 //! to a fixed stride. This is a faithful (if partial) port of the upstream Java
 //! `VisitechReader`.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -331,8 +332,8 @@ fn find_pixels_offset(
     plane_size: u64,
     plane_count: u64,
 ) -> Result<u64> {
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-    let len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut f = InputFile::open(path)?;
+    let len = f.len()?;
 
     // Java: s.findString(false, HEADER_MARKER) -- a streaming scan that leaves
     // the pointer just past the marker. Scan in bounded blocks instead of
@@ -425,12 +426,12 @@ impl FormatReader for VisitechReader {
         let html_path = find_html(path);
         let vmeta = match &html_path {
             Some(hp) => {
-                let html = std::fs::read_to_string(hp).map_err(BioFormatsError::Io)?;
+                let html = crate::common::io::read_to_string(hp)?;
                 parse_html(&html)?
             }
             None => {
                 // No report; fall back to scanning the entry for textual dims.
-                let raw = std::fs::read(path).map_err(BioFormatsError::Io)?;
+                let raw = crate::common::io::read(path)?;
                 let text = String::from_utf8_lossy(&raw[..raw.len().min(4096)]).to_string();
                 parse_html(&text)?
             }
@@ -602,8 +603,8 @@ impl FormatReader for VisitechReader {
         }
 
         let path = self.files[file_index].clone();
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(&path)?;
+        let file_len = f.len()?;
         let base = self.pixel_offsets[file_index];
 
         // padding between planes (Java: (length - fp - div*plane) / (div-1)).

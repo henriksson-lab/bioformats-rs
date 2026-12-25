@@ -2745,14 +2745,10 @@ fn streaming_stack_writers_write_planes_before_close() {
         writer.save_bytes(1, &vec![9u8; plane_len]).unwrap();
         writer.close().unwrap();
 
-        // The bundled QtReader reads "raw " as RGB, so grayscale QuickTime
-        // read-back is covered by the Java parity harness instead.
-        if name != "QuickTime" {
-            let mut reader = ImageReader::open(&path).unwrap();
-            assert_eq!(reader.metadata().size_x, 256, "{name}");
-            let p1 = reader.open_bytes(reader.metadata().image_count - 1).unwrap();
-            assert!(p1.iter().all(|&b| b == 9), "{name}: last plane mismatch");
-        }
+        let mut reader = ImageReader::open(&path).unwrap();
+        assert_eq!(reader.metadata().size_x, 256, "{name}");
+        let p1 = reader.open_bytes(reader.metadata().image_count - 1).unwrap();
+        assert!(p1.iter().all(|&b| b == 9), "{name}: last plane mismatch");
         let _ = std::fs::remove_file(&path);
     }
 }
@@ -2803,4 +2799,56 @@ fn ome_xml_writer_keeps_supplied_and_series_physical_sizes() {
     let xml = std::fs::read_to_string(&path).unwrap();
     assert!(xml.contains(r#"PhysicalSizeX="0.75""#), "{xml}");
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn avi_rgb_aligns_row_bytes_and_reads_legacy_pixel_padding() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("odd.avi");
+    for width in [33u32, 34, 35] {
+        let meta = ImageMetadata {
+            size_x: width,
+            size_y: 3,
+            size_c: 3,
+            image_count: 1,
+            is_rgb: true,
+            is_interleaved: true,
+            ..ImageMetadata::default()
+        };
+        let row = width as usize * 3;
+        let pixels: Vec<u8> = (0..row * 3).map(|i| (i % 251) as u8).collect();
+        ImageWriter::save(&path, &meta, std::slice::from_ref(&pixels)).unwrap();
+        let data = std::fs::read(&path).unwrap();
+        let chunk = data.windows(4).position(|w| w == b"movi").unwrap() + 4;
+        let stride = row.next_multiple_of(4);
+        let index = chunk + 8 + stride * 3;
+        assert_eq!(&data[index..index + 4], b"idx1");
+        assert_eq!(&data[index + 4..index + 8], &16u32.to_le_bytes());
+        assert_eq!(&data[index + 8..index + 12], b"00db");
+        assert_eq!(&data[index + 12..index + 16], &16u32.to_le_bytes());
+        assert_eq!(&data[index + 16..index + 20], &4u32.to_le_bytes());
+        assert_eq!(&data[index + 20..], &((stride * 3) as u32).to_le_bytes());
+        let data = &data[..index];
+        assert_eq!(
+            ImageReader::open(&path).unwrap().open_bytes(0).unwrap(),
+            pixels
+        );
+
+        // Files written by earlier releases padded the width to 36 pixels.
+        let mut legacy = data[..chunk + 8].to_vec();
+        for line in data[chunk + 8..].chunks_exact(stride) {
+            legacy.extend_from_slice(&line[..row]);
+            legacy.resize(legacy.len() + 108 - row, 0);
+        }
+        let riff_size = legacy.len() as u32 - 8;
+        let movi = legacy.windows(4).position(|w| w == b"movi").unwrap();
+        legacy[4..8].copy_from_slice(&riff_size.to_le_bytes());
+        legacy[movi - 4..movi].copy_from_slice(&(4u32 + 8 + 324).to_le_bytes());
+        legacy[chunk + 4..chunk + 8].copy_from_slice(&324u32.to_le_bytes());
+        std::fs::write(&path, legacy).unwrap();
+        assert_eq!(
+            ImageReader::open(&path).unwrap().open_bytes(0).unwrap(),
+            pixels
+        );
+    }
 }

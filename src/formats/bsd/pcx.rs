@@ -6,7 +6,7 @@
 //! version-5 256-entry palette/LUT is read for single-plane images.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -129,7 +129,7 @@ fn read_run_row(
 
 fn load_pcx(path: &Path) -> Result<(ImageMetadata, PcxRaster)> {
     let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-    let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let file_len = f.len()?;
 
     let mut header = [0u8; 128];
     f.read_exact(&mut header)?;

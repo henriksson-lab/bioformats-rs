@@ -4,7 +4,7 @@
 //! Magic: int16 at offset 54 == 12345
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -278,7 +278,7 @@ fn read_notes(
     if f.seek(SeekFrom::Start(notes_start)).is_err() {
         return result;
     }
-    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let file_len = f.len().unwrap_or(0);
 
     // Each note: level(i16), notesFlag(i32), num(i16), status(i16), type(i16),
     // x(i16), y(i16), text(80 bytes) = 16 + 80 bytes.
@@ -366,7 +366,7 @@ fn read_lookup_tables(
     if notes.broken_notes {
         return None;
     }
-    let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let file_len = f.len().unwrap_or(0);
 
     let mut lut: Vec<ChannelLut> = Vec::new();
     let mut channel = 0usize;
@@ -523,7 +523,7 @@ fn apply_biorad_lse_xml(
     size_t: u32,
     image_count: u32,
 ) {
-    let Ok(xml) = std::fs::read_to_string(path) else {
+    let Ok(xml) = crate::common::io::read_to_string(path) else {
         return;
     };
     use quick_xml::events::Event;
@@ -920,7 +920,7 @@ impl FormatReader for BioRadReader {
         let required_len = HEADER_SIZE.checked_add(pixel_bytes).ok_or_else(|| {
             BioFormatsError::Format("Bio-Rad PIC payload offset overflows".into())
         })?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         if file_len < required_len {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "Bio-Rad PIC pixel payload is shorter than declared: need {required_len} bytes, found {file_len}"
@@ -1042,7 +1042,7 @@ impl FormatReader for BioRadReader {
         // initFile/FilePattern path). Order by name (Arrays.sort(picFiles)).
         let mut pics: Vec<PathBuf> = companion.pics;
         if multiple_files {
-            if let Ok(this_len) = std::fs::metadata(&path).map(|m| m.len()) {
+            if let Ok(this_len) = crate::common::io::input_len(&path) {
                 if let Ok(pattern) = crate::stitcher::FilePattern::from_file(&path) {
                     for file in pattern.filenames() {
                         let is_pic = file
@@ -1051,8 +1051,8 @@ impl FormatReader for BioRadReader {
                             .map(|e| e.eq_ignore_ascii_case("pic"))
                             .unwrap_or(false);
                         if is_pic
-                            && std::fs::metadata(&file)
-                                .map(|m| m.len() == this_len)
+                            && crate::common::io::input_len(&file)
+                                .map(|len| len == this_len)
                                 .unwrap_or(false)
                         {
                             pics.push(file);

@@ -525,7 +525,7 @@ fn resolve_bdv_paths(path: &Path) -> Result<(PathBuf, Option<PathBuf>, Option<St
             .unwrap_or("");
         let candidate = parent.join(format!("{base}.xml"));
         let (xml_path, xml_str) = if candidate.exists() {
-            let xml = std::fs::read_to_string(&candidate).ok();
+            let xml = crate::common::io::read_to_string(&candidate).ok();
             (Some(candidate), xml)
         } else {
             (None, None)
@@ -535,7 +535,7 @@ fn resolve_bdv_paths(path: &Path) -> Result<(PathBuf, Option<PathBuf>, Option<St
 
     // Opening the .xml: the HDF5 location is taken from <hdf5>.
     let xml_path = path.to_path_buf();
-    let xml = std::fs::read_to_string(&xml_path).map_err(BioFormatsError::Io)?;
+    let xml = crate::common::io::read_to_string(&xml_path)?;
 
     // The Java handler reads <hdf5> and resolves it relative to the XML dir.
     let hdf5 = inner_text_with_attrs(&xml, "hdf5")

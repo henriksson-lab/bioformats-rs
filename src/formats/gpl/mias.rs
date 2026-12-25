@@ -5,6 +5,7 @@
 //! - OxfordInstrumentsReader: Oxford Instruments SEM/AFM (.top)
 //! - FeiSerReader: FEI SER electron-microscopy series (.ser)
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -515,7 +516,7 @@ fn htd_bool(value: &str) -> bool {
 /// is delimited from the value by the literal `",` sequence (matching the Java
 /// `line.indexOf("\",")` logic).
 fn parse_htd(path: &Path) -> Result<HtdInfo> {
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let bytes = crate::common::io::read(path)?;
     let content = String::from_utf8_lossy(&bytes);
 
     let mut x_wells = 0usize;
@@ -742,7 +743,7 @@ fn parse_plate_log(plate_log: &Path, htd: &Path) -> PlateLogInfo {
     let mut serial_number = None;
     let mut z_map_file = None;
 
-    if let Ok(content) = std::fs::read_to_string(plate_log) {
+    if let Ok(content) = crate::common::io::read_to_string(plate_log) {
         for line in content.split('\n') {
             let trimmed = line.trim();
             if trimmed.starts_with("Z Map File") {
@@ -776,7 +777,7 @@ fn parse_plate_log(plate_log: &Path, htd: &Path) -> PlateLogInfo {
 /// series metadata. Faithful to the `addSeriesMeta(key, value)` call applied to
 /// each colon-delimited line in Java `CellWorxReader.parseWellLogFile`.
 fn parse_well_log(log_file: &Path, md: &mut HashMap<String, MetadataValue>) {
-    let content = match std::fs::read_to_string(log_file) {
+    let content = match crate::common::io::read_to_string(log_file) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -1622,7 +1623,7 @@ const AL3D_MAGIC_STRING: &str = "Alicona";
 const AL3D_FULL_MAGIC_STRING: &str = "AliconaImaging";
 
 pub struct AliconaReader {
-    file: Option<std::io::BufReader<std::fs::File>>,
+    file: Option<std::io::BufReader<InputFile>>,
     meta: Option<ImageMetadata>,
     texture_offset: u64,
     num_bytes: usize,
@@ -1695,8 +1696,8 @@ fn al3d_string(field: &[u8]) -> String {
         .to_owned()
 }
 
-fn parse_al3d(data: &mut std::io::BufReader<std::fs::File>) -> Result<Al3dParseResult> {
-    let len = data.get_ref().metadata()?.len();
+fn parse_al3d(data: &mut std::io::BufReader<InputFile>) -> Result<Al3dParseResult> {
+    let len = data.get_ref().len()?;
     let mut magic = [0; 17];
     if len < 17 {
         return Err(BioFormatsError::UnsupportedFormat(
@@ -1899,7 +1900,7 @@ impl FormatReader for AliconaReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut file = std::io::BufReader::new(InputFile::open(path)?);
         let parsed = parse_al3d(&mut file)?;
         self.file = Some(file);
         self.texture_offset = parsed.texture_offset;
@@ -2171,7 +2172,7 @@ mod alicona_tests {
 /// FEI SER format: electron-microscopy image series from TEM/STEM systems.
 /// Series identifier 0x0197 follows the byte-order marker.
 pub struct FeiSerReader {
-    file: Option<std::fs::File>,
+    file: Option<InputFile>,
     meta: Option<ImageMetadata>,
     data_offsets: Vec<u64>,
 }
@@ -2194,7 +2195,7 @@ impl Default for FeiSerReader {
 
 #[derive(Debug)]
 struct SerParseResult {
-    file: std::fs::File,
+    file: InputFile,
     meta: ImageMetadata,
     data_offsets: Vec<u64>,
 }
@@ -2221,8 +2222,8 @@ fn ser_pixel_type(dtype: u16) -> Result<PixelType> {
 }
 
 fn parse_ser(path: &Path) -> Result<SerParseResult> {
-    let mut file = std::fs::File::open(path)?;
-    let len = file.metadata()?.len();
+    let mut file = InputFile::open(path)?;
+    let len = file.len()?;
     if len < 28 {
         return Err(BioFormatsError::UnsupportedFormat(
             "FEI SER header is too short".into(),
@@ -2245,7 +2246,7 @@ fn parse_ser(path: &Path) -> Result<SerParseResult> {
 }
 
 fn read_ser<E: byteorder::ByteOrder>(
-    mut file: std::fs::File,
+    mut file: InputFile,
     len: u64,
     little_endian: bool,
 ) -> Result<SerParseResult> {
@@ -2573,7 +2574,7 @@ fn read_u32_le_at(data: &[u8], offset: usize, label: &str) -> Result<u32> {
 }
 
 fn parse_oxford(path: &Path) -> Result<OxfordParseResult> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let data = crate::common::io::read(path)?;
     if data.len() < OXFORD_LUT_SIZE_OFFSET + 4 {
         return Err(BioFormatsError::UnsupportedFormat(
             "Oxford TOP header is too short for safe image decoding".to_string(),
@@ -2681,7 +2682,7 @@ impl FormatReader for OxfordInstrumentsReader {
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?
             .clone();
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         f.seek(SeekFrom::Start(self.header_size))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -3137,7 +3138,7 @@ fn mias_well_from_analysis_name(name: &str) -> i64 {
 }
 
 fn parse_mias_template_file(path: &Path) -> Option<MiasTemplateMetadata> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = crate::common::io::read_to_string(path).ok()?;
     let mut template = MiasTemplateMetadata::default();
     let mut date = None;
     for raw in content.split(['\n', '\r']) {
@@ -3403,7 +3404,7 @@ fn mias_next_roi_index(md: &HashMap<String, MetadataValue>) -> usize {
 
 fn mias_masks_from_overlay(file: &Path) -> Vec<Option<Vec<u8>>> {
     let mut data = Vec::new();
-    if std::fs::File::open(file)
+    if InputFile::open(file)
         .and_then(|mut file| file.read_to_end(&mut data))
         .is_err()
     {
@@ -3548,7 +3549,7 @@ fn mias_pack_mask_bits(plane: &[u8]) -> Option<Vec<u8>> {
 
 fn mias_channel_color_from_overlay(file: &Path) -> Option<i32> {
     let mut data = Vec::new();
-    std::fs::File::open(file)
+    InputFile::open(file)
         .ok()?
         .read_to_end(&mut data)
         .ok()?;
@@ -3589,7 +3590,7 @@ fn add_mias_detail_rois(
     detail_file: &Path,
     first_roi: usize,
 ) -> usize {
-    let content = match std::fs::read_to_string(detail_file) {
+    let content = match crate::common::io::read_to_string(detail_file) {
         Ok(content) => content,
         Err(_) => return 0,
     };
@@ -3774,7 +3775,7 @@ impl MiasReader {
             .last()
             .map(|af| af.filename.clone());
         if let Some(result_file) = result_file {
-            let analysis_results = std::fs::read(&result_file)
+            let analysis_results = crate::common::io::read(&result_file)
                 .map(|b| String::from_utf8_lossy(&b).into_owned())
                 .map_err(BioFormatsError::Io)?;
             let mut cols: Option<Vec<String>> = None;

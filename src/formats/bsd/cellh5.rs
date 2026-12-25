@@ -787,7 +787,6 @@ fn cellh5_8bit_lookup_table(channel: usize) -> LookupTable {
 // Writer
 // =====================================================================
 
-use crate::common::metadata::DimensionOrder as MetaDimensionOrder;
 use crate::common::writer::FormatWriter;
 use hdf5_pure_rust::WritableFile;
 
@@ -806,13 +805,19 @@ use hdf5_pure_rust::WritableFile;
 /// dataset in one `write()` call on `close()`. The on-disk layout is identical.
 ///
 /// Supported pixel types mirror Java `getPixelTypes`: UINT8, UINT16, INT32.
+/// Input samples follow `ImageMetadata::is_little_endian`. Set it to false
+/// for the big-endian buffers expected by Java's CellH5Writer.
 pub struct CellH5Writer {
     path: Option<PathBuf>,
+    // A failed final write consumes the planes. A repeated close must
+    // not report success until the caller starts a new dataset.
+    failed_close: bool,
     meta: Option<ImageMetadata>,
     /// `bpp` (bytes per pixel): 1, 2, or 4, as in the Java field.
     bpp: usize,
     /// Buffered plane bytes indexed by the incoming `plane_index`.
-    planes: Vec<Option<Vec<u8>>>,
+    planes: HashMap<u32, Vec<u8>>,
+    count: u32,
     /// Default CellH5 plate / well / site coordinates (Java defaults).
     plate: String,
     well: String,
@@ -823,9 +828,11 @@ impl CellH5Writer {
     pub fn new() -> Self {
         CellH5Writer {
             path: None,
+            failed_close: false,
             meta: None,
             bpp: 0,
-            planes: Vec::new(),
+            planes: HashMap::new(),
+            count: 0,
             plate: "PLATE_00".to_string(),
             well: "WELL_00".to_string(),
             site: 1,
@@ -848,44 +855,6 @@ impl Default for CellH5Writer {
     }
 }
 
-/// Decompose a plane index into (c, t, z), porting the dimension-order logic of
-/// Java `CellH5Writer.saveBytes()`. The Java implementation handles XYCZT,
-/// XYCTZ, and XYZTC explicitly; other orders are an error there too.
-fn cellh5_ctz_coords(
-    order: MetaDimensionOrder,
-    size_c: u32,
-    size_z: u32,
-    size_t: u32,
-    no: u32,
-) -> Result<(u32, u32, u32)> {
-    let size_c = size_c.max(1);
-    let size_z = size_z.max(1);
-    let size_t = size_t.max(1);
-    match order {
-        MetaDimensionOrder::XYCZT => {
-            let c = no % size_c;
-            let z = ((no - c) / size_c) % size_z;
-            let t = ((no - c) / size_c) / size_z;
-            Ok((c, t, z))
-        }
-        MetaDimensionOrder::XYCTZ => {
-            let c = no % size_c;
-            let t = ((no - c) / size_c) % size_t;
-            let z = ((no - c) / size_c) / size_t;
-            Ok((c, t, z))
-        }
-        MetaDimensionOrder::XYZTC => {
-            let z = no % size_z;
-            let t = ((no - z) / size_z) % size_t;
-            let c = ((no - z) / size_z) / size_t;
-            Ok((c, t, z))
-        }
-        other => Err(BioFormatsError::Format(format!(
-            "CellH5Writer: dimension order not understood: {other:?}"
-        ))),
-    }
-}
-
 impl FormatWriter for CellH5Writer {
     fn is_this_type(&self, path: &Path) -> bool {
         path.extension()
@@ -895,6 +864,16 @@ impl FormatWriter for CellH5Writer {
     }
 
     fn set_metadata(&mut self, meta: &ImageMetadata) -> Result<()> {
+        if self.path.is_some() {
+            return Err(BioFormatsError::Format(
+                "CellH5Writer: close the current file first".into(),
+            ));
+        }
+        if meta.is_rgb || meta.size_x == 0 || meta.size_y == 0 {
+            return Err(BioFormatsError::Format(
+                "CellH5Writer: expected nonempty single-sample planes".into(),
+            ));
+        }
         // Java getPixelTypes: UINT8, UINT16, INT32. bpp derived from type.
         let bpp = match meta.pixel_type {
             PixelType::Uint8 => 1,
@@ -912,6 +891,11 @@ impl FormatWriter for CellH5Writer {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
+        if self.path.is_some() {
+            return Err(BioFormatsError::Format(
+                "CellH5Writer: close the current file first".into(),
+            ));
+        }
         let meta = self
             .meta
             .as_ref()
@@ -923,14 +907,24 @@ impl FormatWriter for CellH5Writer {
             .checked_mul(meta.size_t.max(1))
             .and_then(|v| v.checked_mul(meta.size_z.max(1)))
             .ok_or_else(|| BioFormatsError::Format("CellH5Writer: plane count overflows".into()))?;
+        (meta.size_x as usize)
+            .checked_mul(meta.size_y as usize)
+            .and_then(|n| n.checked_mul(self.bpp))
+            .and_then(|n| n.checked_mul(count as usize))
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or_else(|| BioFormatsError::Format("CellH5Writer: volume size overflows".into()))?;
         self.path = Some(path.to_path_buf());
-        self.planes = (0..count as usize).map(|_| None).collect();
+        self.failed_close = false;
+        self.count = count;
         Ok(())
     }
 
     fn save_bytes(&mut self, plane_index: u32, data: &[u8]) -> Result<()> {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        if plane_index as usize >= self.planes.len() {
+        if self.path.is_none() {
+            return Err(BioFormatsError::NotInitialized);
+        }
+        if plane_index >= self.count {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let expected = meta.size_x as usize * meta.size_y as usize * self.bpp;
@@ -940,11 +934,25 @@ impl FormatWriter for CellH5Writer {
                 data.len()
             )));
         }
-        self.planes[plane_index as usize] = Some(data.to_vec());
+        self.planes.insert(plane_index, data.to_vec());
         Ok(())
     }
 
     fn close(&mut self) -> Result<()> {
+        if self.failed_close {
+            return Err(BioFormatsError::Format(
+                "CellH5Writer: previous write failed, start a new dataset".into(),
+            ));
+        }
+        // Validate before creating the destination, preserving pending writes for retry.
+        if self.path.is_some() && self.planes.len() != self.count as usize {
+            let no = (0..self.count)
+                .find(|no| !self.planes.contains_key(no))
+                .unwrap();
+            return Err(BioFormatsError::Format(format!(
+                "CellH5Writer: missing plane {no}"
+            )));
+        }
         let path = match self.path.take() {
             Some(p) => p,
             None => {
@@ -954,6 +962,10 @@ impl FormatWriter for CellH5Writer {
             }
         };
         let meta = self.meta.take().ok_or(BioFormatsError::NotInitialized)?;
+        // Once the file is detached, its planes must leave the writer too.
+        // Failure while creating groups must not seed a later dataset.
+        self.failed_close = true;
+        let planes = std::mem::take(&mut self.planes);
 
         let size_x = meta.size_x.max(1) as usize;
         let size_y = meta.size_y.max(1) as usize;
@@ -977,22 +989,19 @@ impl FormatWriter for CellH5Writer {
         macro_rules! assemble {
             ($ty:ty, $from_le:expr) => {{
                 let mut vol = vec![<$ty>::default(); total_pixels];
-                for (no, slot) in self.planes.iter().enumerate() {
-                    let buf = slot.as_ref().ok_or_else(|| {
-                        BioFormatsError::Format(format!("CellH5Writer: missing plane {no}"))
-                    })?;
-                    let (c, t, z) = cellh5_ctz_coords(
+                for (no, buf) in planes {
+                    let (z, c, t) = crate::common::ome_metadata::zct_coords_from_order(
                         meta.dimension_order,
-                        meta.size_c,
-                        meta.size_z,
-                        meta.size_t,
-                        no as u32,
-                    )?;
+                        size_z as u32,
+                        size_c as u32,
+                        size_t as u32,
+                        no,
+                    );
                     let base =
                         c as usize * stride_c + t as usize * stride_t + z as usize * stride_z;
                     let conv = $from_le;
                     for p in 0..plane_pixels {
-                        vol[base + p] = conv(buf, p);
+                        vol[base + p] = conv(&buf, p);
                     }
                 }
                 vol
@@ -1008,9 +1017,19 @@ impl FormatWriter for CellH5Writer {
                 BioFormatsError::Format(format!("CellH5Writer: create /definition: {e}"))
             })?;
             for sub in ["object", "feature", "image"] {
-                def.create_group(sub).map_err(|e| {
+                let mut group = def.create_group(sub).map_err(|e| {
                     BioFormatsError::Format(format!("CellH5Writer: create /definition/{sub}: {e}"))
                 })?;
+                // hdf5-pure-rs skips group and link info for childless groups
+                // without attributes. A title makes libhdf5 recognize the
+                // group while keeping the list of definitions empty.
+                group
+                    .add_fixed_ascii_attr("TITLE", sub, sub.len())
+                    .map_err(|e| {
+                        BioFormatsError::Format(format!(
+                            "CellH5Writer: title /definition/{sub}: {e}"
+                        ))
+                    })?;
             }
         }
 
@@ -1064,9 +1083,12 @@ impl FormatWriter for CellH5Writer {
                     .write::<u8>(&vol)
             }
             2 => {
-                // Java uses ByteBuffer.wrap(buf).asShortBuffer(), whose byte
-                // order is big-endian unless explicitly changed.
-                let vol = assemble!(u16, |buf: &[u8], p: usize| u16::from_be_bytes([
+                let decode = if meta.is_little_endian {
+                    u16::from_le_bytes
+                } else {
+                    u16::from_be_bytes
+                };
+                let vol = assemble!(u16, |buf: &[u8], p: usize| decode([
                     buf[p * 2],
                     buf[p * 2 + 1]
                 ]));
@@ -1077,9 +1099,12 @@ impl FormatWriter for CellH5Writer {
             }
             // bpp is validated to 1/2/4 in set_metadata; 4 is the only remaining case.
             _ => {
-                // Java uses ByteBuffer.wrap(buf).asIntBuffer(), also
-                // big-endian by default.
-                let vol = assemble!(i32, |buf: &[u8], p: usize| i32::from_be_bytes([
+                let decode = if meta.is_little_endian {
+                    i32::from_le_bytes
+                } else {
+                    i32::from_be_bytes
+                };
+                let vol = assemble!(i32, |buf: &[u8], p: usize| decode([
                     buf[p * 4],
                     buf[p * 4 + 1],
                     buf[p * 4 + 2],
@@ -1098,8 +1123,7 @@ impl FormatWriter for CellH5Writer {
         file.close().map_err(|e| {
             BioFormatsError::Format(format!("CellH5Writer: finalize {path:?}: {e}"))
         })?;
-
-        self.planes.clear();
+        self.failed_close = false;
         Ok(())
     }
 
@@ -1318,8 +1342,86 @@ mod writer_tests {
     }
 
     #[test]
-    fn cellh5_writer_round_trip_uint16() {
+    fn cellh5_image_writer_does_not_report_success_after_failed_finalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/volume.ch5");
+        let mut writer = crate::ImageWriter::open(&path, &base_meta()).unwrap();
+        for no in 0..4 {
+            writer.save_bytes(no, &[1; 24]).unwrap();
+        }
+        assert!(writer.close().is_err());
+        assert!(writer.close().is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn cellh5_failed_create_does_not_reuse_planes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = CellH5Writer::new();
         let meta = base_meta();
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(dir.path()).unwrap();
+        for no in 0..4 {
+            writer.save_bytes(no, &[99; 24]).unwrap();
+        }
+        assert!(writer.close().is_err());
+        assert!(writer.close().is_err());
+
+        let path = dir.path().join("fresh.ch5");
+        writer.set_metadata(&meta).unwrap();
+        writer.set_id(&path).unwrap();
+        assert!(writer.close().is_err());
+        assert!(!path.exists());
+        for no in 0..4 {
+            writer.save_bytes(no, &[42; 24]).unwrap();
+        }
+        writer.close().unwrap();
+    }
+
+    #[test]
+    fn cellh5_writer_preserves_destination_and_can_finish_all_orders() {
+        use DimensionOrder::*;
+        for (order, indices) in [
+            (XYZTC, [0, 1, 2, 3, 4, 5, 6, 7]),
+            (XYZCT, [0, 1, 4, 5, 2, 3, 6, 7]),
+            (XYCZT, [0, 2, 4, 6, 1, 3, 5, 7]),
+            (XYCTZ, [0, 4, 2, 6, 1, 5, 3, 7]),
+            (XYTCZ, [0, 4, 1, 5, 2, 6, 3, 7]),
+            (XYTZC, [0, 2, 1, 3, 4, 6, 5, 7]),
+        ] {
+            let path = temp_path("orders");
+            std::fs::write(&path, b"existing").unwrap();
+            let meta = ImageMetadata {
+                size_x: 1,
+                size_y: 1,
+                size_t: 2,
+                image_count: 8,
+                dimension_order: order,
+                ..base_meta()
+            };
+            let mut writer = CellH5Writer::new();
+            writer.set_metadata(&meta).unwrap();
+            writer.set_id(&path).unwrap();
+            for i in (1..8).rev() {
+                writer.save_bytes(i, &(i as u16).to_le_bytes()).unwrap();
+            }
+            assert!(writer.close().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+            writer.save_bytes(0, &[0, 0]).unwrap();
+            writer.close().unwrap();
+            let file = hdf5_pure_rust::File::open(&path).unwrap();
+            let ds = file.dataset(&writer.output_path()).unwrap();
+            assert_eq!(ds.read::<u16>().unwrap(), indices);
+            drop(ds);
+            drop(file);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn cellh5_writer_round_trip_uint16() {
+        let mut meta = base_meta();
+        meta.is_little_endian = false;
         let path = temp_path("rt16");
 
         // Tag each plane's first pixel with the plane index so we can verify
@@ -1386,6 +1488,7 @@ mod writer_tests {
     #[test]
     fn cellh5_writer_interprets_int32_input_big_endian_like_java() {
         let mut meta = base_meta();
+        meta.is_little_endian = false;
         meta.pixel_type = PixelType::Int32;
         meta.bits_per_pixel = 32;
         meta.size_x = 2;
@@ -1425,6 +1528,29 @@ mod writer_tests {
         );
         r.close().unwrap();
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn cellh5_writer_preserves_little_endian_samples() {
+        for pixel_type in [PixelType::Uint16, PixelType::Int32] {
+            let mut meta = base_meta();
+            meta.pixel_type = pixel_type;
+            meta.bits_per_pixel = (8 * pixel_type.bytes_per_sample()) as u16;
+            meta.is_little_endian = true;
+            meta.size_z = 1;
+            meta.size_c = 1;
+            meta.image_count = 1;
+            let path = temp_path("writer_le");
+            let plane: Vec<_> = (0..12 * pixel_type.bytes_per_sample())
+                .map(|i| (i * 37) as u8)
+                .collect();
+            crate::ImageWriter::save(&path, &meta, std::slice::from_ref(&plane)).unwrap();
+            let mut reader = crate::ImageReader::open(&path).unwrap();
+            assert!(reader.metadata().is_little_endian);
+            assert_eq!(reader.open_bytes(0).unwrap(), plane);
+            drop(reader);
+            std::fs::remove_file(path).unwrap();
+        }
     }
 
     #[test]

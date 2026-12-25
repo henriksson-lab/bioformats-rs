@@ -9,6 +9,7 @@
 //! lookup table is parsed. Multiple bands are exposed as Z planes
 //! (`sizeZ = imageCount`).
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -38,7 +39,7 @@ struct ViffParsed {
     offset: u64,
 }
 
-fn parse_khoros(f: &mut std::fs::File, file_len: u64) -> Result<ViffParsed> {
+fn parse_khoros(f: &mut InputFile, file_len: u64) -> Result<ViffParsed> {
     // Java reads the fixed 1024-byte header (and the LUT, when present)
     // through a RandomAccessInputStream; never buffer the pixel payload.
     let mut data = vec![0u8; file_len.min(1024) as usize];
@@ -277,8 +278,8 @@ impl FormatReader for KhorosReader {
         self.path = None;
         self.meta = None;
         self.data_offset = 1024;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(path)?;
+        let file_len = f.len()?;
         let parsed = parse_khoros(&mut f, file_len)?;
         self.path = Some(path.to_path_buf());
         self.data_offset = parsed.offset;
@@ -348,7 +349,7 @@ impl FormatReader for KhorosReader {
             return Ok(out);
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         for (c, dst) in out.chunks_exact_mut(out_plane).enumerate() {
             let start = plane_start
                 + c as u64 * channel_plane

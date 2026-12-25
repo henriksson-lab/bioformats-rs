@@ -79,6 +79,13 @@ let planes: Vec<Vec<u8>> = (0..10).map(|_| vec![0u8; 512 * 512 * 2]).collect();
 ImageWriter::save(Path::new("output.tif"), &meta, &planes)?;
 ```
 
+For gzip or bzip2 input, pass the original path, such as `image.tif.gz`
+or `image.tif.bz2`. Readers using the shared input stream decompress on
+demand and resolve companion files in the original directory. A length
+query can require a full decompression pass, and a backward read can
+restart the decoder. Libraries that require a physical file, including
+the HDF5 backend, cannot read through this stream.
+
 Readers that provide anatomical orientation metadata expose it through
 `FormatReader::axis_orientations()` and `ImageReader::axis_orientations()`.
 The result contains five optional `Orientation` values. The vocabulary and

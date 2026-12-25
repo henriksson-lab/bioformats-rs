@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 /// Whether a level can expose source lossy-compressed blocks.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +109,76 @@ pub enum CompressedBytes {
     Planes {
         planes: Vec<CompressedPlane>,
     },
+}
+
+impl CompressedBytes {
+    /// Reuse an open decoder when extracting successive frames. Opening
+    /// each range separately would inflate all preceding frames again.
+    pub(crate) fn from_open_input_range(
+        file: &mut crate::common::io::InputFile,
+        path: &Path,
+        offset: u64,
+        length: u64,
+    ) -> std::io::Result<Self> {
+        if !file.is_compressed() {
+            return Ok(Self::FileRange {
+                path: path.to_owned(),
+                offset,
+                length,
+            });
+        }
+        Self::read_ranges(file, std::iter::once((offset, length)))
+    }
+
+    /// FileRange offsets must address physical bytes. Offsets in a gzip
+    /// or bzip2 stream address its decoded contents instead. Materialize
+    /// only the requested block, preserving its original inner codec.
+    #[cfg(any(feature = "gpl", test))]
+    pub(crate) fn from_input_range(path: &Path, offset: u64, length: u64) -> std::io::Result<Self> {
+        Self::from_input_ranges(path, std::iter::once((offset, length)))
+    }
+
+    pub(crate) fn from_input_ranges(
+        path: &Path,
+        mut ranges: impl ExactSizeIterator<Item = (u64, u64)>,
+    ) -> std::io::Result<Self> {
+        if !crate::common::io::is_compressed_input(path)? {
+            if ranges.len() == 1 {
+                let (offset, length) = ranges.next().unwrap();
+                return Ok(Self::FileRange {
+                    path: path.to_owned(),
+                    offset,
+                    length,
+                });
+            }
+            return Ok(Self::FileRanges {
+                ranges: ranges
+                    .map(|(offset, length)| CompressedFileRange {
+                        path: path.to_owned(),
+                        offset,
+                        length,
+                    })
+                    .collect(),
+            });
+        }
+        let mut file = crate::common::io::InputFile::open(path)?;
+        Self::read_ranges(&mut file, ranges)
+    }
+
+    pub(crate) fn read_ranges(
+        file: &mut (impl Read + Seek),
+        ranges: impl Iterator<Item = (u64, u64)>,
+    ) -> std::io::Result<Self> {
+        let mut bytes = Vec::new();
+        for (offset, length) in ranges {
+            file.seek(SeekFrom::Start(offset))?;
+            let n = file.by_ref().take(length).read_to_end(&mut bytes)?;
+            if n as u64 != length {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        Ok(Self::Owned(bytes))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -224,5 +295,40 @@ impl TileGrid {
                 self.first.height
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn fragmented_ranges_use_logical_offsets_only_for_wrapped_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = b"AAabBBBcd";
+        let ranges = [(2, 2), (7, 2)];
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(data).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(data).unwrap();
+        for (suffix, bytes) in [("gz", gz.finish().unwrap()), ("bz2", bz.finish().unwrap())] {
+            let path = dir.path().join(format!("frames.dcm.{suffix}"));
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                CompressedBytes::from_input_ranges(&path, ranges.into_iter()).unwrap(),
+                CompressedBytes::Owned(b"abcd".to_vec())
+            );
+            assert_eq!(
+                CompressedBytes::from_input_range(&path, 7, 3)
+                    .unwrap_err()
+                    .kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+        }
+        let path = dir.path().join("plain.gz");
+        std::fs::write(&path, data).unwrap();
+        let bytes = CompressedBytes::from_input_ranges(&path, ranges.into_iter()).unwrap();
+        assert!(matches!(bytes, CompressedBytes::FileRanges { ranges } if ranges.len() == 2));
     }
 }

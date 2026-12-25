@@ -1,5 +1,6 @@
 //! Volocity (.mvd2) and Nikon NIS (.nif) format readers.
 
+use crate::common::io::InputFile;
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{BioFormatsError, Result};
@@ -1127,7 +1128,7 @@ fn volocity_get_stream(row: &VolocitySampleRow, data_dir: Option<&Path>) -> Opti
     match (external, data_dir) {
         (Some(file_link), Some(dir)) => {
             let path = dir.join(format!("{file_link}.dat"));
-            std::fs::read(&path).ok()
+            crate::common::io::read(&path).ok()
         }
         // No external link (or no known data dir) → inline sampleData.
         _ => row.inline_data.clone(),
@@ -1148,8 +1149,8 @@ fn volocity_get_stream_head(
     match (external, data_dir) {
         (Some(file_link), Some(dir)) => {
             let path = dir.join(format!("{file_link}.dat"));
-            let file = std::fs::File::open(&path).ok()?;
-            let len = file.metadata().ok()?.len() as usize;
+            let file = InputFile::open(&path).ok()?;
+            let len = file.len().ok()? as usize;
             let mut head = Vec::with_capacity(max.min(len));
             file.take(max as u64).read_to_end(&mut head).ok()?;
             Some((head, len))
@@ -1661,9 +1662,7 @@ impl VolocityPixels {
     /// Java `RandomAccessInputStream.length()`.
     fn len(&self) -> Result<u64> {
         match self {
-            VolocityPixels::File(path) => Ok(std::fs::metadata(path)
-                .map_err(BioFormatsError::Io)?
-                .len()),
+            VolocityPixels::File(path) => Ok(crate::common::io::input_len(path)?),
             VolocityPixels::Embedded(bytes) => Ok(bytes.len() as u64),
         }
     }
@@ -1674,7 +1673,7 @@ impl VolocityPixels {
         match self {
             VolocityPixels::File(path) => {
                 use std::io::{Read, Seek, SeekFrom};
-                let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+                let mut f = InputFile::open(path)?;
                 f.seek(SeekFrom::Start(offset)).map_err(BioFormatsError::Io)?;
                 let mut out = Vec::with_capacity(len);
                 f.take(len as u64)
@@ -1930,7 +1929,7 @@ fn volocity_split_channels(stacks: &mut Vec<VolocityStack>) {
             .pixels_files
             .first()
             .and_then(|p| match p {
-                VolocityPixels::File(path) => std::fs::metadata(path).ok().map(|m| m.len()),
+                VolocityPixels::File(path) => crate::common::io::input_len(path).ok(),
                 VolocityPixels::Embedded(bytes) => Some(bytes.len() as u64),
             })
             .unwrap_or(0);
@@ -1944,7 +1943,7 @@ fn volocity_split_channels(stacks: &mut Vec<VolocityStack>) {
             }
             let length = match pix {
                 VolocityPixels::File(path) => {
-                    std::fs::metadata(path).ok().map(|m| m.len()).unwrap_or(0)
+                    crate::common::io::input_len(path).ok().unwrap_or(0)
                 }
                 VolocityPixels::Embedded(bytes) => bytes.len() as u64,
             };
@@ -1991,7 +1990,7 @@ fn volocity_init_core_metadata(stack: &mut VolocityStack) -> Result<()> {
 
     // Timestamp file → sizeT (Java lines 553-579).
     if let Some(ts) = &stack.timestamp_file {
-        if let Ok(bytes) = std::fs::read(ts) {
+        if let Ok(bytes) = crate::common::io::read(ts) {
             if bytes.first().copied() != Some(b'I') {
                 stack.little_endian = false;
             }
@@ -2532,7 +2531,7 @@ impl FormatReader for VolocityReader {
         self.series_meta.clear();
         self.current_series = 0;
         if root.exists() {
-            let bytes = std::fs::read(&root).map_err(BioFormatsError::Io)?;
+            let bytes = crate::common::io::read(&root)?;
             if let Some((meta, layout)) = parse_volocity_blind_layout(&bytes)? {
                 self.path = Some(root);
                 self.meta = Some(meta);

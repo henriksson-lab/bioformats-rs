@@ -11,6 +11,7 @@
 //!
 //! Does NOT support Deflated Explicit VR Little Endian transfer syntax.
 
+use crate::common::io::InputFile;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -18,7 +19,7 @@ use std::path::{Path, PathBuf};
 
 use crate::common::compressed::{
     mode_allowed, CompressedBytes, CompressedExtractionConstraint, CompressedExtractionSupport,
-    CompressedFileRange, CompressedLevelInfo, CompressedTile, CompressedTileMode,
+    CompressedLevelInfo, CompressedTile, CompressedTileMode,
     Jpeg2000Container, JpegColorSpace, JpegSubsampling, LossyCodec,
 };
 use crate::common::error::{BioFormatsError, Result};
@@ -1092,11 +1093,11 @@ fn skip_undefined_length_sequence(
 // A compressed frame consists only of item values. Using the offset of
 // the next frame or EOF would include item headers and trailing elements.
 fn read_fragment_values<'a>(
-    file: &mut File,
+    file: &mut InputFile,
     fragments: &[PixelFragment],
     destination: impl FnOnce(usize) -> Result<&'a mut [u8]>,
 ) -> Result<usize> {
-    let end = file.metadata()?.len();
+    let end = file.len()?;
     let mut total = 0usize;
     for fragment in fragments {
         if fragment.offset > end || fragment.length > end - fragment.offset {
@@ -1250,12 +1251,12 @@ fn parse_encapsulated_pixel_data(
 }
 
 fn parse_dicom(path: &Path) -> Result<DicomAttrs> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let f = InputFile::open(path)?;
     // File length is used to bound element-value allocations: a corrupt or
     // malicious `length` field must never trigger a multi-GB allocation. The
     // Java reader streams/skips through the file, so an element value can never
     // exceed the bytes physically present.
-    let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let file_len = f.len()?;
     let mut r = BufReader::new(f);
 
     let mut attrs = DicomAttrs {
@@ -2083,7 +2084,7 @@ fn build_dicom_file_list(
 
 /// Read the first 132 bytes of a candidate file for the DICM magic probe.
 fn read_dicom_probe_header(path: &Path) -> Option<Vec<u8>> {
-    let mut f = File::open(path).ok()?;
+    let mut f = InputFile::open(path).ok()?;
     let mut buf = vec![0u8; 132];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
@@ -2096,8 +2097,8 @@ fn read_dicom_probe_header(path: &Path) -> Option<Vec<u8>> {
 /// Java visits the record sequence's children. Unlike Java, untyped references
 /// are used when the directory has no IMAGE records.
 fn dicomdir_referenced_files(path: &Path) -> Result<BTreeMap<i32, Vec<PathBuf>>> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
-    let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let f = InputFile::open(path)?;
+    let file_len = f.len()?;
     let mut r = BufReader::new(f);
     let mut preamble = [0u8; 132];
     let n = r.read(&mut preamble).map_err(BioFormatsError::Io)?;
@@ -2397,13 +2398,13 @@ fn binary_frame_bits(width: u32, height: u32, samples: u16) -> Result<u64> {
 }
 
 /// Return a frame starting in bit zero, excluding bits belonging to its neighbors.
-fn read_binary_frame(file: &mut File, base: u64, index: u32, bits: u64) -> Result<Vec<u8>> {
+fn read_binary_frame(file: &mut InputFile, base: u64, index: u32, bits: u64) -> Result<Vec<u8>> {
     let overflow = || BioFormatsError::Format("DICOM binary frame offset overflow".into());
     let first = bits.checked_mul(u64::from(index)).ok_or_else(overflow)?;
     let skip = first % 8;
     let offset = base.checked_add(first / 8).ok_or_else(overflow)?;
     let size = bits.checked_add(skip).ok_or_else(overflow)?.div_ceil(8);
-    if offset.checked_add(size).ok_or_else(overflow)? > file.metadata()?.len() {
+    if offset.checked_add(size).ok_or_else(overflow)? > file.len()? {
         return Err(BioFormatsError::InvalidData(
             "Truncated DICOM binary frame".into(),
         ));
@@ -3266,7 +3267,7 @@ impl DicomReader {
         let samples = self.source_samples_per_pixel;
         let source = if self.bits_allocated == 1 {
             read_binary_frame(
-                &mut File::open(path)?,
+                &mut InputFile::open(path)?,
                 self.pixel_data_offset,
                 plane_index,
                 binary_frame_bits(w, h, samples)?,
@@ -3283,7 +3284,7 @@ impl DicomReader {
                 .checked_mul(size as u64)
                 .and_then(|n| self.pixel_data_offset.checked_add(n))
                 .ok_or_else(overflow)?;
-            let mut file = File::open(path)?;
+            let mut file = InputFile::open(path)?;
             let mut source =
                 vec![0; source_pixel_bytes_for_dims(w, h, samples, self.bits_allocated)?];
             if w == meta.size_x && h == meta.size_y && self.ow_swapped {
@@ -3359,7 +3360,7 @@ impl DicomReader {
 
     fn read_encapsulated_frame_as_pixels(
         &self,
-        file: &mut File,
+        file: &mut InputFile,
         frame_index: u32,
         frame_meta: &ImageMetadata,
     ) -> Result<Vec<u8>> {
@@ -3512,7 +3513,7 @@ impl DicomReader {
 
     fn read_native_frame_as_tile(
         &self,
-        file: &mut File,
+        file: &mut InputFile,
         mut frame_index: u32,
         tile_meta: &ImageMetadata,
     ) -> Result<Vec<u8>> {
@@ -3527,7 +3528,7 @@ impl DicomReader {
                 return self.with_file(path, |reader| {
                     let path = reader.path.clone().ok_or(BioFormatsError::NotInitialized)?;
                     reader.read_native_frame_as_tile(
-                        &mut File::open(path)?,
+                        &mut InputFile::open(path)?,
                         frame_index - first,
                         tile_meta,
                     )
@@ -3603,7 +3604,7 @@ impl DicomReader {
         let meta = self.meta.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         crate::common::region::validate_region("DICOM", meta.size_x, meta.size_y, x, y, w, h)?;
-        let mut file = File::open(path)?;
+        let mut file = InputFile::open(path)?;
         let tile_meta = ImageMetadata {
             size_x: self.source_tile_width,
             size_y: self.source_tile_height,
@@ -3722,7 +3723,7 @@ impl DicomReader {
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         if !self.encapsulated && self.bits_allocated == 1 {
             let frame = read_binary_frame(
-                &mut File::open(path)?,
+                &mut InputFile::open(path)?,
                 self.pixel_data_offset,
                 index,
                 binary_frame_bits(
@@ -3758,7 +3759,7 @@ impl DicomReader {
             }];
             &native
         };
-        let size = read_fragment_values(&mut File::open(path)?, fragments, destination)?;
+        let size = read_fragment_values(&mut InputFile::open(path)?, fragments, destination)?;
         Ok((size != 0).then_some(size))
     }
 
@@ -4264,26 +4265,10 @@ impl FormatReader for DicomReader {
         let frame = frame
             .ok_or_else(|| BioFormatsError::Format("DICOM: missing pixel fragments".into()))?;
         let path = path.ok_or(BioFormatsError::NotInitialized)?;
-        let bytes = if frame.fragments.len() == 1 {
-            let fragment = &frame.fragments[0];
-            CompressedBytes::FileRange {
-                path: path.clone(),
-                offset: fragment.offset,
-                length: fragment.length,
-            }
-        } else {
-            CompressedBytes::FileRanges {
-                ranges: frame
-                    .fragments
-                    .iter()
-                    .map(|fragment| CompressedFileRange {
-                        path: path.clone(),
-                        offset: fragment.offset,
-                        length: fragment.length,
-                    })
-                    .collect(),
-            }
-        };
+        let bytes = CompressedBytes::from_input_ranges(
+            path,
+            frame.fragments.iter().map(|f| (f.offset, f.length)),
+        )?;
         let (origin_x, origin_y, width, height, nominal_tile_width, nominal_tile_height) =
             if self.is_tiled_wsi() {
                 let origin_x = col * self.source_tile_width as u64;
@@ -4341,7 +4326,7 @@ impl FormatReader for DicomReader {
 
         if self.encapsulated {
             return self.read_encapsulated_frame_as_pixels(
-                &mut File::open(path)?,
+                &mut InputFile::open(path)?,
                 plane_index,
                 meta,
             );
@@ -4827,7 +4812,7 @@ impl DicomWriter {
                 "Expected DICOM JSON before set_id".into(),
             ));
         }
-        let bytes = std::fs::read(path)?;
+        let bytes = crate::common::io::read(path)?;
         let root = serde_json::from_slice(&bytes).map_err(|e| {
             BioFormatsError::Format(format!("Invalid DICOM JSON in {}: {e}", path.display()))
         })?;

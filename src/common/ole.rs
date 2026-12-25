@@ -6,8 +6,8 @@ use crate::common::error::{BioFormatsError, Result};
 
 /// POIService-like wrapper around the `cfb` crate for OLE2/Compound File Binary
 /// containers.
-pub struct OleFile {
-    inner: cfb::CompoundFile<File>,
+pub struct OleFile<F = File> {
+    inner: cfb::CompoundFile<F>,
 }
 
 impl OleFile {
@@ -18,7 +18,22 @@ impl OleFile {
         })?;
         Ok(Self { inner })
     }
+}
 
+pub(crate) type OleInput = OleFile<crate::common::io::InputFile>;
+
+impl OleInput {
+    pub(crate) fn open_input(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = crate::common::io::InputFile::open(path)?;
+        let inner = cfb::CompoundFile::open(file).map_err(|e| {
+            BioFormatsError::Format(format!("OLE2 CFB open {}: {e}", path.display()))
+        })?;
+        Ok(Self { inner })
+    }
+}
+
+impl<F: Read + std::io::Seek> OleFile<F> {
     pub fn document_list(&self) -> Vec<String> {
         self.inner
             .walk()
@@ -33,7 +48,7 @@ impl OleFile {
             .find_map(|candidate| self.inner.entry(candidate).ok().map(|entry| entry.len()))
     }
 
-    pub fn open_document_stream(&mut self, path: &str) -> Result<cfb::Stream<File>> {
+    pub fn open_document_stream(&mut self, path: &str) -> Result<cfb::Stream<F>> {
         self.open_stream_with_root_fallback(path)
             .map_err(|e| BioFormatsError::Format(format!("OLE2 stream {path}: {e}")))
     }
@@ -58,7 +73,7 @@ impl OleFile {
         Ok(bytes)
     }
 
-    fn open_stream_with_root_fallback(&mut self, path: &str) -> std::io::Result<cfb::Stream<File>> {
+    fn open_stream_with_root_fallback(&mut self, path: &str) -> std::io::Result<cfb::Stream<F>> {
         let mut last_error = None;
         for candidate in candidate_paths(path) {
             match self.inner.open_stream(&candidate) {

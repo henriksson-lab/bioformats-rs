@@ -4,6 +4,7 @@
 //! ISQ files have magic "CTDATA-HEADER_V1" and a 512-byte header.
 //! AIM files use extension-only detection.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ impl Default for AimReader {
 
 /// Read a NUL-terminated string starting at the current file position,
 /// returning the string and the position immediately after the NUL.
-fn read_cstring(f: &mut std::fs::File) -> Result<(String, u64)> {
+fn read_cstring(f: &mut InputFile) -> Result<(String, u64)> {
     let mut bytes = Vec::new();
     let mut byte = [0u8; 1];
     loop {
@@ -62,13 +63,13 @@ fn read_cstring(f: &mut std::fs::File) -> Result<(String, u64)> {
     Ok((String::from_utf8_lossy(&bytes).into_owned(), pos))
 }
 
-fn read_i32_le(f: &mut std::fs::File) -> Result<i32> {
+fn read_i32_le(f: &mut InputFile) -> Result<i32> {
     let mut b = [0u8; 4];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(i32::from_le_bytes(b))
 }
 
-fn read_i64_le(f: &mut std::fs::File) -> Result<i64> {
+fn read_i64_le(f: &mut InputFile) -> Result<i64> {
     let mut b = [0u8; 8];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(i64::from_le_bytes(b))
@@ -82,8 +83,8 @@ struct AimHeader {
 }
 
 fn load_aim_header(path: &Path) -> Result<AimHeader> {
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-    let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let mut f = InputFile::open(path)?;
+    let file_len = f.len()?;
 
     // Peek the first 16 bytes to determine the format flavour.
     let mut version = [0u8; 16];
@@ -357,8 +358,8 @@ impl FormatReader for AimReader {
         let plane_bytes = meta.size_x as usize * meta.size_y as usize * bps;
         let file_offset = self.data_offset + plane_index as u64 * plane_bytes as u64;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(path)?;
+        let file_len = f.len()?;
         let mut buf = vec![0u8; plane_bytes];
         if file_offset >= file_len {
             return Ok(buf);

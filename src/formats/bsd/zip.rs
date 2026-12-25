@@ -7,6 +7,7 @@
 //! starts with the archive's base name, else the first entry), and that entry
 //! is delegated to the auto-detecting image reader.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Seek};
 use std::path::{Path, PathBuf};
@@ -197,7 +198,7 @@ impl FormatReader for ZipReader {
         let mut first_entry: Option<String> = None;
         let mut primary_entry: Option<String> = None;
 
-        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         match zip::ZipArchive::new(file) {
             Ok(mut archive) => {
                 let mut entries = Vec::with_capacity(archive.len());
@@ -229,8 +230,8 @@ impl FormatReader for ZipReader {
                 }
             }
             Err(_) => {
-                let mut archive = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-                let archive_len = archive.metadata().map_err(BioFormatsError::Io)?.len();
+                let mut archive = InputFile::open(path)?;
+                let archive_len = archive.len()?;
                 let mut entry_index = 0usize;
 
                 loop {

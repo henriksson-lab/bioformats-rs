@@ -511,7 +511,7 @@ impl FlexReader {
                 .map(|e| e.eq_ignore_ascii_case("mea"))
                 .unwrap_or(false)
             {
-                if let Ok(text) = std::fs::read_to_string(m) {
+                if let Ok(text) = crate::common::io::read_to_string(m) {
                     let dir = flex_entry.parent().unwrap_or_else(|| Path::new("."));
                     for rel in parse_mea_flex_names(&text) {
                         // Match by file name within the .flex directory.
@@ -619,7 +619,7 @@ impl FlexReader {
     /// Port of `FlexReader.parseResFile`: read the plate acquisition start time
     /// from a `.res` file.
     fn parse_res_file(&mut self, res_path: &Path) {
-        if let Ok(text) = std::fs::read_to_string(res_path) {
+        if let Ok(text) = crate::common::io::read_to_string(res_path) {
             if let Some(d) = parse_res_date(&text) {
                 self.plate_acq_start_time = Some(d);
             }

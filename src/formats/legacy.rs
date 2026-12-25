@@ -3,6 +3,7 @@
 //! - KodakReader: Kodak thermal camera (.bip)
 //! - PictReader: Apple PICT format (.pict, .pct), bounded bitmap/pixmap support
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -172,8 +173,8 @@ fn kodak_add_file_info_metadata<R: Read + Seek>(
 }
 
 fn parse_kodak_bip(path: &Path) -> Result<(ImageMetadata, u64)> {
-    let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-    let length = file.metadata().map_err(BioFormatsError::Io)?.len();
+    let file = InputFile::open(path)?;
+    let length = file.len()?;
     let mut input = std::io::BufReader::new(file);
 
     const DIMENSIONS_STRING: &[u8] = b"GBiH";
@@ -298,7 +299,7 @@ impl FormatReader for KodakReader {
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?
             .clone();
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         f.seek(SeekFrom::Start(self.pixel_offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -503,7 +504,7 @@ fn parse_fuji(inf_file: &Path) -> Result<(ImageMetadata, FujiHeader)> {
         ));
     }
 
-    let text = std::fs::read_to_string(inf_file).map_err(BioFormatsError::Io)?;
+    let text = crate::common::io::read_to_string(inf_file)?;
     let lines = fuji_split_lines(&text);
 
     // Java indexes lines[5..13] directly; guard the highest index it touches.
@@ -680,7 +681,7 @@ impl FormatReader for FujiReader {
             .as_ref()
             .ok_or(BioFormatsError::NotInitialized)?
             .clone();
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         let mut buf = vec![0u8; plane_bytes];
         f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
         Ok(buf)
@@ -897,7 +898,7 @@ fn decode_pict_jpeg(
 }
 
 fn parse_pict(path: &Path) -> Result<PictDecoded> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let data = crate::common::io::read(path)?;
     parse_pict_bytes(&data)
 }
 

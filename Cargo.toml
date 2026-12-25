@@ -44,7 +44,6 @@ hdf5-pure-rust = { version = "0.3.11", git = "https://github.com/henriksson-lab/
 zip          = { version = "9", default-features = false, features = ["deflate", "deflate64", "lzma", "aes-crypto", "time"] }
 flate2       = "1"
 weezl        = "0.2"
-jpeg-decoder = "0.3"
 zune-jpeg    = "0.5"
 zune-core    = "0.5"
 zstd-pure-rs = "0.1"

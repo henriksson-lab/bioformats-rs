@@ -264,6 +264,16 @@ impl ImageReader {
         }
         self.inner.as_deref().map(FormatReader::series).unwrap_or(0)
     }
+    /// Java `ImageReader.isThumbnailSeries()`: delegates to the selected reader.
+    pub fn is_thumbnail_series(&self) -> bool {
+        if let Some(state) = &self.closed {
+            return state.metadata.thumbnail;
+        }
+        self.inner
+            .as_deref()
+            .map(FormatReader::is_thumbnail_series)
+            .unwrap_or(false)
+    }
     pub fn axis_orientations(&self) -> [Option<crate::common::orientation::Orientation>; 5] {
         if let Some(state) = &self.closed {
             return state.axes;
@@ -409,8 +419,18 @@ pub(crate) fn open_reader_with_options_and_metadata(
     options: ImageReaderOptions,
     metadata_options: Option<&MetadataOptions>,
 ) -> Result<Box<dyn FormatReader>> {
+    // Select by the inner suffix, but always give readers the real path
+    // so they see the original filename, directory and companion files.
+    let logical = crate::common::io::logical_path(path)?;
+    let name = logical.as_ref();
+    #[cfg(feature = "gpl")]
+    if crate::formats::gpl::nifti::has_paired_header(path, name) {
+        let mut reader = boxed_reader(crate::formats::gpl::nifti::NiftiReader::new());
+        set_reader_id(&mut reader, path, &options, metadata_options)?;
+        return Ok(reader);
+    }
     // Incucyte archive markers are entry points, not containers of pixels.
-    if path
+    if name
         .extension()
         .and_then(|s| s.to_str())
         .is_some_and(|s| s.eq_ignore_ascii_case("icarch"))
@@ -422,7 +442,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // Java readers.txt lists FilePatternReader first and its suffix is
     // sufficient, so a `.pattern` path is terminally a pattern file even if the
     // text happens to begin with image/container magic bytes.
-    if has_pattern_extension(path) {
+    if has_pattern_extension(name) {
         let mut r = boxed_reader(crate::formats::misc4::FilePatternReader::new());
         set_reader_id(&mut r, path, &options, metadata_options)?;
         return Ok(r);
@@ -431,7 +451,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // KLB has no magic bytes and Java marks its `.klb` suffix as sufficient.
     // Dispatch it before the Java-order suffix fallback so FilePatternReader
     // cannot claim Keller Lab Block filenames as filename patterns first.
-    if has_klb_extension(path) {
+    if has_klb_extension(name) {
         let mut r = boxed_reader(crate::formats::misc4::KlbReader::new());
         set_reader_id(&mut r, path, &options, metadata_options)?;
         return Ok(r);
@@ -440,7 +460,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // ICS1 datasets are a text `.ics` header plus raw `.ids` pixels. The raw
     // companion has no ICS magic and can accidentally match unrelated byte
     // probes, but Java ICSReader accepts either side by suffix.
-    if has_ics_extension(path) || (has_ids_extension(path) && ics_header_sibling_exists(path)) {
+    if is_ics_entry(path, name) {
         let mut r = boxed_reader(crate::formats::bsd::ics::IcsReader::new());
         set_reader_id(&mut r, path, &options, metadata_options)?;
         return Ok(r);
@@ -450,7 +470,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // Java accepts them by suffix via CV7000Reader before later XML/HCS readers.
     #[cfg(feature = "gpl")]
     {
-        if has_wpi_extension(path) {
+        if has_wpi_extension(name) {
             let mut r = boxed_reader(crate::formats::extended::CV7000Reader::new());
             set_reader_id(&mut r, path, &options, metadata_options)?;
             return Ok(r);
@@ -462,7 +482,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // companion entry points behave like opening the LEI file.
     #[cfg(feature = "gpl")]
     {
-        if has_raw_extension(path) && has_lei_sibling(path) {
+        if has_raw_extension(name) && has_lei_sibling(path) {
             let mut r = boxed_reader(crate::formats::gpl::leica::LeicaReader::new());
             set_reader_id(&mut r, path, &options, metadata_options)?;
             return Ok(r);
@@ -484,7 +504,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
 
     let header = peek_header(path, DETECTION_HEADER_BYTES)?;
     #[cfg(feature = "gpl")]
-    if let Some(mut reader) = camera_or_xrm_reader(path, &header) {
+    if let Some(mut reader) = camera_or_xrm_reader(name, &header) {
         set_reader_id(&mut reader, path, &options, metadata_options)?;
         return Ok(reader);
     }
@@ -500,7 +520,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // JPEG2000Reader magic probe can claim the file as a plain JP2 pyramid.
     #[cfg(feature = "gpl")]
     {
-        if path
+        if name
             .extension()
             .and_then(|ext| ext.to_str())
             .is_some_and(|ext| ext.eq_ignore_ascii_case("nd2"))
@@ -521,20 +541,20 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // route straight to the HDF5 Imaris reader before any TIFF-based handling.
     #[cfg(feature = "gpl")]
     {
-        if has_ims_extension(path) && is_hdf5_header(&header) {
+        if has_ims_extension(name) && is_hdf5_header(&header) {
             let mut r = boxed_reader(crate::formats::gpl::imaris_hdf::ImarisHdfReader::new());
             set_reader_id(&mut r, path, &options, metadata_options)?;
             return Ok(r);
         }
     }
 
-    if has_h5_extension(path) && is_hdf5_header(&header) && has_bdv_xml_sibling(path) {
+    if has_h5_extension(name) && is_hdf5_header(&header) && has_bdv_xml_sibling(path) {
         let mut r = boxed_reader(crate::formats::bsd::bdv::BdvReader::new());
         set_reader_id(&mut r, path, &options, metadata_options)?;
         return Ok(r);
     }
 
-    if has_ch5_extension(path) && is_hdf5_header(&header) {
+    if has_ch5_extension(name) && is_hdf5_header(&header) {
         let mut r = boxed_reader(crate::formats::bsd::cellh5::CellH5Reader::new());
         set_reader_id(&mut r, path, &options, metadata_options)?;
         return Ok(r);
@@ -542,7 +562,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
 
     #[cfg(feature = "gpl")]
     {
-        if has_tiff_extension(path)
+        if has_tiff_extension(name)
             && is_tiff_header(&header)
             && has_columbus_measurement_index_sibling(path)
         {
@@ -558,7 +578,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // streams before rejecting the file.
     #[cfg(feature = "gpl")]
     {
-        if has_zvi_extension(path) {
+        if has_zvi_extension(name) {
             let mut r = boxed_reader(crate::formats::gpl::zeiss_zvi::ZeissZviReader::new());
             match set_reader_id(&mut r, path, &options, metadata_options) {
                 Ok(()) => return Ok(r),
@@ -605,7 +625,7 @@ pub(crate) fn open_reader_with_options_and_metadata(
         // calibration. A recognized malformed archive must surface its error.
         // NDPI files over 4 GiB store a truncated 32-bit first-IFD offset, so
         // a 32-bit probe would parse garbage until the IFD value budget runs out.
-        let ndpi = path
+        let ndpi = name
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("ndpi"));
@@ -622,19 +642,19 @@ pub(crate) fn open_reader_with_options_and_metadata(
                 Err(err) => remember_set_id_error(&mut best_error, err),
             }
         }
-        if had_tiff_wrappers && has_ndpi_extension(path) {
+        if had_tiff_wrappers && has_ndpi_extension(name) {
             return Err(best_error.unwrap_or_else(|| {
                 BioFormatsError::UnsupportedFormat("NDPI TIFF could not be initialized".into())
             }));
         }
-        if has_ndpi_extension(path) {
+        if has_ndpi_extension(name) {
             let mut r = boxed_reader(crate::tiff::TiffReader::new());
             return match set_reader_id(&mut r, path, &options, metadata_options) {
                 Ok(()) => Ok(r),
                 Err(err) => Err(err),
             };
         }
-        if has_tiff_extension(path) {
+        if has_tiff_extension(name) {
             let mut tiff = crate::tiff::TiffReader::new();
             tiff.set_thumbnail_ifds_hidden(true);
             let mut r = boxed_reader(tiff);
@@ -663,14 +683,14 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // only get a stream check when the suffix matches)
     for mut r in all_readers() {
         if r.is_this_type_by_bytes(&header)
-            && (!r.suffix_necessary() || r.is_this_type_by_name(path))
+            && (!r.suffix_necessary() || r.is_this_type_by_name(name))
         {
             match set_reader_id(&mut r, path, &options, metadata_options) {
                 Ok(()) => return Ok(r),
                 Err(err @ BioFormatsError::UnsupportedFormat(_))
                     if unsupported_magic_error_is_terminal(&err) =>
                 {
-                    if has_fake_extension(path) && terminal_magic_allows_fake_fallback(&err) {
+                    if has_fake_extension(name) && terminal_magic_allows_fake_fallback(&err) {
                         remember_set_id_error(&mut best_error, err);
                         continue;
                     }
@@ -684,14 +704,14 @@ pub(crate) fn open_reader_with_options_and_metadata(
     // 2. Extension fallback
     let mut replacing_magic_error = best_error.is_some();
     for mut r in all_readers() {
-        if r.is_this_type_by_name(path) {
+        if r.is_this_type_by_name(name) {
             match set_reader_id(&mut r, path, &options, metadata_options) {
                 Ok(()) => return Ok(r),
                 Err(err) => {
                     if replacing_magic_error {
                         best_error = Some(err);
                         replacing_magic_error = false;
-                    } else if terminal_extension_error(path, &err) {
+                    } else if terminal_extension_error(name, &err) {
                         return Err(err);
                     } else {
                         remember_set_id_error(&mut best_error, err);
@@ -726,6 +746,12 @@ fn has_klb_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+fn is_ics_entry(path: &Path, name: &Path) -> bool {
+    has_ics_extension(name)
+        || (has_ids_extension(name)
+            && crate::formats::bsd::ics::IcsReader::paired_header(path, name).is_some())
+}
+
 fn has_ics_extension(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -738,18 +764,6 @@ fn has_ids_extension(path: &Path) -> bool {
         .and_then(|ext| ext.to_str())
         .map(|ext| ext.eq_ignore_ascii_case("ids"))
         .unwrap_or(false)
-}
-
-fn ics_header_sibling_exists(path: &Path) -> bool {
-    let Some(ext) = path.extension().and_then(|ext| ext.to_str()) else {
-        return false;
-    };
-    let ics_ext = if ext.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-        "ICS"
-    } else {
-        "ics"
-    };
-    path.with_extension(ics_ext).exists()
 }
 
 #[cfg(feature = "gpl")]
@@ -844,42 +858,51 @@ fn terminal_text_companion_error(path: &Path, header: &[u8]) -> Option<BioFormat
 /// then extension fallbacks. If a magic-byte candidate later fails during lazy
 /// pixel access, `Memoizer` falls back to the full `open_reader` path.
 pub(crate) fn detect_reader_without_set_id(path: &Path) -> Result<Box<dyn FormatReader>> {
-    if has_pattern_extension(path) {
+    let logical = crate::common::io::logical_path(path)?;
+    let name = logical.as_ref();
+    #[cfg(feature = "gpl")]
+    if crate::formats::gpl::nifti::has_paired_header(path, name) {
+        return Ok(boxed_reader(crate::formats::gpl::nifti::NiftiReader::new()));
+    }
+    if is_ics_entry(path, name) {
+        return Ok(boxed_reader(crate::formats::bsd::ics::IcsReader::new()));
+    }
+    if has_pattern_extension(name) {
         return Ok(boxed_reader(crate::formats::misc4::FilePatternReader::new()));
     }
 
-    if has_klb_extension(path) {
+    if has_klb_extension(name) {
         return Ok(boxed_reader(crate::formats::misc4::KlbReader::new()));
     }
 
     let header = peek_header(path, DETECTION_HEADER_BYTES)?;
     #[cfg(feature = "gpl")]
-    if let Some(reader) = camera_or_xrm_reader(path, &header) {
+    if let Some(reader) = camera_or_xrm_reader(name, &header) {
         return Ok(reader);
     }
 
     #[cfg(feature = "gpl")]
-    if has_ims_extension(path) && is_hdf5_header(&header) {
+    if has_ims_extension(name) && is_hdf5_header(&header) {
         return Ok(boxed_reader(
             crate::formats::gpl::imaris_hdf::ImarisHdfReader::new(),
         ));
     }
 
-    if has_ch5_extension(path) && is_hdf5_header(&header) {
+    if has_ch5_extension(name) && is_hdf5_header(&header) {
         return Ok(boxed_reader(
             crate::formats::bsd::cellh5::CellH5Reader::new(),
         ));
     }
 
     #[cfg(feature = "gpl")]
-    if has_zvi_extension(path) {
+    if has_zvi_extension(name) {
         return Ok(boxed_reader(
             crate::formats::gpl::zeiss_zvi::ZeissZviReader::new(),
         ));
     }
 
     #[cfg(feature = "gpl")]
-    if has_wpi_extension(path) {
+    if has_wpi_extension(name) {
         return Ok(boxed_reader(crate::formats::extended::CV7000Reader::new()));
     }
 
@@ -908,14 +931,14 @@ pub(crate) fn detect_reader_without_set_id(path: &Path) -> Result<Box<dyn Format
 
     for r in all_readers() {
         if r.is_this_type_by_bytes(&header)
-            && (!r.suffix_necessary() || r.is_this_type_by_name(path))
+            && (!r.suffix_necessary() || r.is_this_type_by_name(name))
         {
             return Ok(r);
         }
     }
 
     for r in all_readers() {
-        if r.is_this_type_by_name(path) {
+        if r.is_this_type_by_name(name) {
             return Ok(r);
         }
     }
@@ -1010,7 +1033,8 @@ fn is_tiff_header(header: &[u8]) -> bool {
 fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn FormatReader>> {
     #[cfg(not(feature = "gpl"))]
     let _ = header;
-    let ext = path
+    let logical = crate::common::io::logical_path(path).ok();
+    let ext = logical.as_deref().unwrap_or(path)
         .extension()
         .and_then(|e| e.to_str())
         .map(|e| e.to_ascii_lowercase());
@@ -1056,7 +1080,7 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
             // TIFF-based Nikon RAW files are distributed with a .DNG suffix and
             // must still route through NikonReader rather than the thumbnail
             // IFD path in DNGReader.
-            if tiff_first_ifd_is_nikon_raw(path) {
+            if tiff_first_ifd_is_nikon_raw(tiff_first_ifd(path).as_ref()) {
                 readers.push(boxed_reader(
                     crate::formats::gpl::camera2::NikonReader::new(),
                 ));
@@ -1109,10 +1133,14 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
         // otherwise accept by extension and delegate to TiffReader, which would
         // steal ordinary TIFF files from explicit generic TIFF handling.
         Some("tif") | Some("tiff") => {
+            // Share the directory across probes. Finding its offsets may
+            // require scanning the entire compressed stream for its length.
+            let first = tiff_first_ifd(path);
+            let ifd = first.as_ref();
             #[cfg(feature = "gpl")]
-            let description = tiff_image_description(path);
+            let description = ifd.and_then(|d| d.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION));
             #[cfg(feature = "gpl")]
-            let software = tiff_software_tag(path);
+            let software = ifd.and_then(|d| d.get_str(crate::tiff::ifd::tag::SOFTWARE));
 
             let mut readers = Vec::new();
             // Java readers.txt probes FV1000Reader before OMETiffReader and the
@@ -1133,7 +1161,7 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
             // TIFF wrapper. Rust's TiffReader is the OME-TIFF implementation,
             // so give valid-looking OME-XML comments the same early slot before
             // vendor text such as "Molecular Devices" can steal the file.
-            if tiff_first_ifd_has_ome_xml_description(path) {
+            if tiff_first_ifd_has_ome_xml_description(ifd) {
                 readers.push(boxed_reader(crate::tiff::TiffReader::new()));
             }
             #[cfg(feature = "gpl")]
@@ -1141,7 +1169,6 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                 // Faas-format pyramid TIFFs are identified by a SOFTWARE tag
                 // containing "Faas" (mirrors Java PyramidTiffReader.isThisType).
                 if software
-                    .as_deref()
                     .map(|software| software.contains("Faas"))
                     .unwrap_or(false)
                 {
@@ -1167,15 +1194,14 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
 
                 // Java readers.txt probes NikonReader before the other generic
                 // `.tif` wrappers and before the final generic TIFF reader.
-                if tiff_first_ifd_is_nikon_raw(path) {
+                if tiff_first_ifd_is_nikon_raw(ifd) {
                     readers.push(boxed_reader(
                         crate::formats::gpl::camera2::NikonReader::new(),
                     ));
                 }
 
                 if description
-                    .as_deref()
-                    .map(|description| tiff_first_ifd_matches_fluoview(path, description))
+                    .map(|description| tiff_first_ifd_matches_fluoview(ifd, description))
                     .unwrap_or(false)
                 {
                     readers.push(boxed_reader(
@@ -1191,7 +1217,7 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                 // Nikon EZ-C1 confocal TIFFs are plain TIFFs identified only by a
                 // SOFTWARE tag containing "EZ-C1". Gate on that tag (mirroring the
                 // ImageDescription gating below) so ordinary TIFFs are untouched.
-                if let Some(software) = software.as_deref() {
+                if let Some(software) = software {
                     // Classic MetaMorph/STK can also use .tif/.tiff. Java
                     // MetamorphReader.isThisType checks the SOFTWARE tag before
                     // the later MetamorphTiffReader XML-comment reader gets a turn.
@@ -1208,7 +1234,7 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
 
                 // Java also accepts classic MetaMorph TIFFs by UIC tags even when
                 // SOFTWARE is absent: UIC1 + UIC3 + UIC4 on the first IFD.
-                if tiff_first_ifd_has_all_tags(path, &[33628, 33630, 33631]) {
+                if tiff_first_ifd_has_all_tags(ifd, &[33628, 33630, 33631]) {
                     readers.push(boxed_reader(
                         crate::formats::gpl::metamorph::MetamorphReader::new(),
                     ));
@@ -1218,7 +1244,7 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                         crate::formats::gpl::metamorph::MetamorphReader::new(),
                     ));
                 }
-                if let Some(description) = description.as_deref() {
+                if let Some(description) = description {
                     if description.contains("Improvision") {
                         readers.push(boxed_reader(
                             crate::formats::gpl::tiff_wrappers::ImprovisionTiffReader::new(),
@@ -1232,7 +1258,6 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                     }
                 }
                 if software
-                    .as_deref()
                     .map(|software| software.contains("EZ-C1"))
                     .unwrap_or(false)
                 {
@@ -1240,44 +1265,44 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                         crate::formats::gpl::tiff_wrappers::NikonTiffReader::new(),
                     ));
                 }
-                if tiff_first_ifd_has_all_tags(path, &[50457]) {
+                if tiff_first_ifd_has_all_tags(ifd, &[50457]) {
                     readers.push(boxed_reader(
                         crate::formats::gpl::camera2::ImaconReader::new(),
                     ));
                 }
-                if tiff_first_ifd_has_all_tags(path, &[37724]) {
+                if tiff_first_ifd_has_all_tags(ifd, &[37724]) {
                     readers.push(boxed_reader(
                         crate::formats::gpl::camera2::PhotoshopTiffReader::new(),
                     ));
                 }
-                if tiff_first_ifd_has_any_tag(path, &[34680, 34682, 34683]) {
+                if tiff_first_ifd_has_any_tag(ifd, &[34680, 34682, 34683]) {
                     readers.push(boxed_reader(
                         crate::formats::gpl::tiff_wrappers::FeiTiffReader::new(),
                     ));
                 }
-                if tiff_first_ifd_has_any_tag(path, &[34118]) {
+                if tiff_first_ifd_has_any_tag(ifd, &[34118]) {
                     readers.push(boxed_reader(crate::formats::gpl::sem::LeoReader::new()));
                 }
-                if let Some(description) = description.as_deref() {
+                if let Some(description) = description {
                     readers.extend(simplepci_tiff_wrappers_for_description(description));
                 }
-                if tiff_first_ifd_has_all_tags(path, &[65332]) {
+                if tiff_first_ifd_has_all_tags(ifd, &[65332]) {
                     readers.push(boxed_reader(
                         crate::formats::gpl::tiff_wrappers::NikonElementsTiffReader::new(),
                     ));
                 }
-                if tiff_first_ifd_copyright_contains(path, "Trestle Corp.") {
+                if tiff_first_ifd_copyright_contains(ifd, "Trestle Corp.") {
                     readers.push(boxed_reader(crate::formats::gpl::hcs2::TrestleReader::new()));
                 }
-                if tiff_first_ifd_matches_sis(path) {
+                if tiff_first_ifd_matches_sis(ifd) {
                     readers.push(boxed_reader(
                         crate::formats::gpl::tiff_wrappers::SisReader::new(),
                     ));
                 }
-                if tiff_first_ifd_matches_dng(path) {
+                if tiff_first_ifd_matches_dng(ifd) {
                     readers.push(boxed_reader(crate::formats::extended::DNGReader::new()));
                 }
-                if let Some(software) = software.as_deref() {
+                if let Some(software) = software {
                     if software.starts_with("PerkinElmer-QPI") {
                         readers.push(boxed_reader(crate::formats::extended::VectraReader::new()));
                     }
@@ -1293,9 +1318,9 @@ fn tiff_wrapper_readers_for_extension(path: &Path, header: &[u8]) -> Vec<Box<dyn
                     ));
                 }
 
-                if let Some(description) = description.as_deref() {
+                if let Some(description) = description {
                     readers.extend(remaining_generic_tiff_wrappers_for_description(
-                        path,
+                        ifd,
                         ext.as_deref().unwrap_or_default(),
                         description,
                     ));
@@ -1452,18 +1477,8 @@ fn has_raw_extension(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// First IFD's ImageDescription, as Java wrapper `isThisType` checks read it
-/// (`TiffParser.getFirstIFD().getComment()`): only the first IFD is parsed,
-/// never a full TiffReader open.
-#[cfg(feature = "gpl")]
-fn tiff_image_description(path: &Path) -> Option<String> {
-    tiff_first_ifd(path)?
-        .get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION)
-        .map(str::to_string)
-}
-
-fn tiff_first_ifd_has_ome_xml_description(path: &Path) -> bool {
-    let Some(ifd) = tiff_first_ifd(path) else {
+fn tiff_first_ifd_has_ome_xml_description(ifd: Option<&crate::tiff::ifd::Ifd>) -> bool {
+    let Some(ifd) = ifd else {
         return false;
     };
     let Some(description) = ifd.get_str(crate::tiff::ifd::tag::IMAGE_DESCRIPTION) else {
@@ -1479,36 +1494,25 @@ fn tiff_first_ifd_has_ome_xml_description(path: &Path) -> bool {
             || trimmed.contains("<ome:OME "))
 }
 
-/// Read the first IFD's SOFTWARE (tag 305) value from a TIFF, if present
-/// (Java `ifd.getIFDTextValue(IFD.SOFTWARE)` on `TiffParser.getFirstIFD()`).
-/// Follows the first-IFD offset wherever it lies in the file: MetaMorph
-/// writes the IFD and its text values after the pixel data.
 #[cfg(feature = "gpl")]
-fn tiff_software_tag(path: &Path) -> Option<String> {
-    tiff_first_ifd(path)?
-        .get_str(crate::tiff::ifd::tag::SOFTWARE)
-        .map(str::to_string)
-}
-
-#[cfg(feature = "gpl")]
-fn tiff_first_ifd_has_all_tags(path: &Path, tags: &[u16]) -> bool {
-    let Some(ifd) = tiff_first_ifd(path) else {
+fn tiff_first_ifd_has_all_tags(ifd: Option<&crate::tiff::ifd::Ifd>, tags: &[u16]) -> bool {
+    let Some(ifd) = ifd else {
         return false;
     };
     tags.iter().all(|tag| ifd.get(*tag).is_some())
 }
 
 #[cfg(feature = "gpl")]
-fn tiff_first_ifd_has_any_tag(path: &Path, tags: &[u16]) -> bool {
-    let Some(ifd) = tiff_first_ifd(path) else {
+fn tiff_first_ifd_has_any_tag(ifd: Option<&crate::tiff::ifd::Ifd>, tags: &[u16]) -> bool {
+    let Some(ifd) = ifd else {
         return false;
     };
     tags.iter().any(|tag| ifd.get(*tag).is_some())
 }
 
 #[cfg(feature = "gpl")]
-fn tiff_first_ifd_matches_sis(path: &Path) -> bool {
-    let Some(ifd) = tiff_first_ifd(path) else {
+fn tiff_first_ifd_matches_sis(ifd: Option<&crate::tiff::ifd::Ifd>) -> bool {
+    let Some(ifd) = ifd else {
         return false;
     };
     let software = ifd.get_str(crate::tiff::ifd::tag::SOFTWARE);
@@ -1518,8 +1522,8 @@ fn tiff_first_ifd_matches_sis(path: &Path) -> bool {
 }
 
 #[cfg(feature = "gpl")]
-fn tiff_first_ifd_matches_fluoview(path: &Path, description: &str) -> bool {
-    let Some(ifd) = tiff_first_ifd(path) else {
+fn tiff_first_ifd_matches_fluoview(ifd: Option<&crate::tiff::ifd::Ifd>, description: &str) -> bool {
+    let Some(ifd) = ifd else {
         return false;
     };
     (description.contains("FLUOVIEW") && ifd.get(34361).is_some())
@@ -1528,8 +1532,8 @@ fn tiff_first_ifd_matches_fluoview(path: &Path, description: &str) -> bool {
 }
 
 #[cfg(feature = "gpl")]
-fn tiff_first_ifd_is_nikon_raw(path: &Path) -> bool {
-    let Some(ifd) = tiff_first_ifd(path) else {
+fn tiff_first_ifd_is_nikon_raw(ifd: Option<&crate::tiff::ifd::Ifd>) -> bool {
+    let Some(ifd) = ifd else {
         return false;
     };
     if ifd.get(37398).is_some() {
@@ -1539,8 +1543,8 @@ fn tiff_first_ifd_is_nikon_raw(path: &Path) -> bool {
 }
 
 #[cfg(feature = "gpl")]
-fn tiff_first_ifd_matches_dng(path: &Path) -> bool {
-    let Some(ifd) = tiff_first_ifd(path) else {
+fn tiff_first_ifd_matches_dng(ifd: Option<&crate::tiff::ifd::Ifd>) -> bool {
+    let Some(ifd) = ifd else {
         return false;
     };
     if ifd.get_u16(crate::tiff::ifd::tag::PHOTOMETRIC_INTERPRETATION) == Some(32803) {
@@ -1557,10 +1561,9 @@ fn tiff_first_ifd_matches_dng(path: &Path) -> bool {
 }
 
 #[cfg(feature = "gpl")]
-fn tiff_first_ifd_copyright_contains(path: &Path, needle: &str) -> bool {
+fn tiff_first_ifd_copyright_contains(ifd: Option<&crate::tiff::ifd::Ifd>, needle: &str) -> bool {
     const COPYRIGHT: u16 = 33432;
-    tiff_first_ifd(path)
-        .and_then(|ifd| ifd.get_str(COPYRIGHT).map(str::to_string))
+    ifd.and_then(|ifd| ifd.get_str(COPYRIGHT))
         .map(|value| value.contains(needle))
         .unwrap_or(false)
 }
@@ -1573,7 +1576,7 @@ fn zeiss_tiff_meta_xml_exists(path: &Path) -> bool {
 }
 
 fn tiff_first_ifd(path: &Path) -> Option<crate::tiff::ifd::Ifd> {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::common::io::InputFile::open(path) else {
         return None;
     };
     // Bounded reads: only the header, the first IFD's entry table and its
@@ -1602,7 +1605,7 @@ fn simplepci_tiff_wrappers_for_description(description: &str) -> Vec<Box<dyn For
 
 #[cfg(feature = "gpl")]
 fn remaining_generic_tiff_wrappers_for_description(
-    path: &Path,
+    ifd: Option<&crate::tiff::ifd::Ifd>,
     ext: &str,
     description: &str,
 ) -> Vec<Box<dyn FormatReader>> {
@@ -1612,7 +1615,7 @@ fn remaining_generic_tiff_wrappers_for_description(
         "tif" => {
             readers.extend(hcs_tiff_wrappers_for_description(description));
 
-            if tiff_first_ifd_matches_fluoview(path, description) {
+            if tiff_first_ifd_matches_fluoview(ifd, description) {
                 readers.push(boxed_reader(
                     crate::formats::gpl::tiff_wrappers::FluoviewReader::new(),
                 ));
@@ -2175,7 +2178,7 @@ mod tests {
         let path = temp_path("canon_dng_as_tif.tif");
         write_minimal_dng_cfa_tiff(&path);
 
-        assert!(super::tiff_first_ifd_matches_dng(&path));
+        assert!(super::tiff_first_ifd_matches_dng(super::tiff_first_ifd(&path).as_ref()));
         let mut direct = crate::formats::extended::DNGReader::new();
         direct.set_id(&path).expect("direct DNG reader failed");
         assert!(matches!(

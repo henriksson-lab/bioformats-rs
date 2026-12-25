@@ -11,7 +11,7 @@
 //!   off 56: 4-char ASCII type string ("REAL"=float32, "INTG"=uint16, "PACK"=uint8)
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufReader, Read};
 use std::path::Path;
 
@@ -141,7 +141,7 @@ impl FormatReader for ImagicReader {
         let hed_path = companion(path, "hed");
         let img_path = companion(path, "img");
         let f = File::open(&hed_path)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         if file_len < HDR_RECORD_BYTES as u64 {
             return Err(BioFormatsError::Format(
                 "IMAGIC header file is shorter than one record".into(),
@@ -182,7 +182,7 @@ impl FormatReader for ImagicReader {
             .checked_mul(u64::from(num_images))
             .ok_or_else(|| BioFormatsError::Format("IMAGIC pixel byte count overflows".into()))?;
         let pixels = File::open(&img_path)?;
-        let img_len = pixels.metadata()?.len();
+        let img_len = pixels.len()?;
         if img_len < required_img_len {
             return Err(BioFormatsError::Format(format!(
                 "IMAGIC pixel payload is truncated: need {required_img_len} bytes, found {img_len}"

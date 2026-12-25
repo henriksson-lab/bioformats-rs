@@ -11,7 +11,7 @@
 //! binary header for older files or when a descriptor omits these fields.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -1313,7 +1313,7 @@ fn has_xml_opening(file: &mut File, offset: u64) -> Result<bool> {
 
 /// Read the SPE 3.0 trailing XML footer starting at `offset` to EOF.
 fn read_xml_footer(f: &mut File, offset: u64) -> Result<String> {
-    let len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let len = f.len()?;
     if offset >= len {
         return Ok(String::new());
     }
@@ -1552,7 +1552,7 @@ impl FormatReader for SpeReader {
             count
         };
         let mut layout = FrameLayout::default();
-        let mut pixel_end = f.metadata()?.len();
+        let mut pixel_end = f.len()?;
         // Pre-3 files can contain reserved bytes at 678. A footer cannot
         // start inside the fixed header or beyond the end of the file.
         let mut footer = u64::try_from(xml_offset)

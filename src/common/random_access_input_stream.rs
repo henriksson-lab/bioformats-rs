@@ -32,6 +32,16 @@
 //!
 //! The file handle reads through a 64 KiB window buffer, so files are never
 //! held in memory; reads of at least one window bypass the buffer.
+//!
+//! `new` chooses the handle like `Location.getHandle(id, false, true)`: a
+//! name ending in `.gz` whose first two bytes are the gzip magic opens a
+//! `GZipHandle`, and a name ending in `.bz2` that starts with `BZ` a
+//! `BZip2Handle` (`ZipHandle` is not modelled). Both are `StreamHandle`s: the
+//! stream is decompressed on the fly, `length()` is the decompressed length
+//! (found by one full decompression pass at open, as Java does), seeking
+//! forward skips decompressed bytes and seeking backward restarts the
+//! decompressor from the start of the file (`resetStream`). Their
+//! end-of-file behaviour is treated as the file handle's.
 
 use crate::common::error::{BioFormatsError, Result};
 use std::fs::File;
@@ -48,11 +58,278 @@ pub(crate) const DEFAULT_BLOCK_SIZE: i32 = 256 * 1024;
 /// `RandomAccessInputStream.MAX_SEARCH_SIZE` (512 MiB).
 const MAX_SEARCH_SIZE: i64 = 512 * 1024 * 1024;
 
+/// Which `StreamHandle` subclass a [`StreamHandle`] decompresses as.
+#[derive(Clone, Copy)]
+enum StreamKind {
+    /// `GZipHandle` (`java.util.zip.GZIPInputStream`, which reads every
+    /// concatenated gzip member).
+    GZip,
+    /// `BZip2Handle` (`CBZip2InputStream`).
+    BZip2,
+}
+
+/// `loci.common.StreamHandle` over a compressed file (`GZipHandle`,
+/// `BZip2Handle`): forward-only decompression with `resetStream` on a
+/// backward seek.
+struct StreamHandle {
+    file: std::path::PathBuf,
+    kind: StreamKind,
+    stream: Box<dyn Read + Send + Sync>,
+    // Separate the requested position from the decoder cursor. A length
+    // probe can seek to EOF and back without consuming the stream twice.
+    fp: u64,
+    decoded: u64,
+    // A failed skip may have consumed an unknown number of decoded bytes.
+    restart_required: bool,
+    // Absolute seeks discard BufReader's read-ahead. Retain the last
+    // small read so successive row offsets can reuse it without decoding
+    // from byte zero for each row.
+    replay: Vec<u8>,
+    length: std::sync::OnceLock<u64>,
+}
+
+impl StreamKind {
+    fn open(self, file: &Path) -> std::io::Result<Box<dyn Read + Send + Sync>> {
+        let f = std::io::BufReader::with_capacity(1 << 20, File::open(file)?);
+        Ok(match self {
+            Self::GZip => Box::new(flate2::bufread::MultiGzDecoder::new(f)),
+            Self::BZip2 => Box::new(bzip2::bufread::MultiBzDecoder::new(f)),
+        })
+    }
+}
+
+impl StreamHandle {
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(len) = self.length.get() {
+            return Ok(*len);
+        }
+        let len = std::io::copy(&mut self.kind.open(&self.file)?, &mut std::io::sink())?;
+        let _ = self.length.set(len);
+        Ok(len)
+    }
+}
+
+/// Shared input for readers using Rust's Read + Seek interfaces. Probing a
+/// header never requires a length scan. Only seek-from-end and len need it.
+pub(crate) struct InputFile(Input);
+
+enum Input {
+    Plain(File),
+    Compressed(Box<StreamHandle>),
+}
+
+impl std::fmt::Debug for InputFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.0 {
+            Input::Plain(file) => file.fmt(f),
+            Input::Compressed(stream) => f.debug_tuple("Compressed").field(&stream.file).finish(),
+        }
+    }
+}
+
+impl From<File> for InputFile {
+    fn from(file: File) -> Self {
+        Self(Input::Plain(file))
+    }
+}
+
+impl InputFile {
+    pub(crate) fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let path = path.as_ref();
+        Ok(Self(match compressed_stream_kind(path)? {
+            Some(kind) => Input::Compressed(Box::new(StreamHandle {
+                file: path.to_owned(),
+                kind,
+                stream: kind.open(path)?,
+                fp: 0,
+                decoded: 0,
+                restart_required: false,
+                replay: Vec::new(),
+                length: Default::default(),
+            })),
+            None => Input::Plain(File::open(path)?),
+        }))
+    }
+
+    pub(crate) fn is_compressed(&self) -> bool {
+        matches!(&self.0, Input::Compressed(_))
+    }
+
+    pub(crate) fn len(&self) -> std::io::Result<u64> {
+        match &self.0 {
+            Input::Plain(file) => Ok(file.metadata()?.len()),
+            Input::Compressed(stream) => stream.len(),
+        }
+    }
+
+    pub(crate) fn try_clone(&self) -> std::io::Result<Self> {
+        match &self.0 {
+            Input::Plain(file) => Ok(Self(Input::Plain(file.try_clone()?))),
+            Input::Compressed(stream) => {
+                let mut copy = Self::open(&stream.file)?;
+                if let Input::Compressed(clone) = &mut copy.0 {
+                    clone.length = stream.length.clone();
+                }
+                copy.seek(SeekFrom::Start(stream.fp))?;
+                Ok(copy)
+            }
+        }
+    }
+}
+
+impl Read for InputFile {
+    fn read_to_end(&mut self, buf: &mut Vec<u8>) -> std::io::Result<usize> {
+        match &mut self.0 {
+            Input::Plain(file) => file.read_to_end(buf),
+            Input::Compressed(stream) => stream.read_to_end(buf),
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match &mut self.0 {
+            Input::Plain(file) => file.read(buf),
+            Input::Compressed(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Seek for InputFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        match &mut self.0 {
+            Input::Plain(file) => file.seek(pos),
+            Input::Compressed(stream) => stream.seek(pos),
+        }
+    }
+}
+
+impl Read for StreamHandle {
+    fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        let result = self.read_at_cursor(b);
+        if result.is_err() {
+            // Some decoders report EOF on the read following a checksum
+            // error. Never cache that as a successful length probe.
+            self.restart_required = true;
+        }
+        result
+    }
+}
+
+impl StreamHandle {
+    fn read_at_cursor(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+        if b.is_empty() || self.length.get().is_some_and(|&len| self.fp >= len) {
+            return Ok(0);
+        }
+        if self.restart_required || self.fp < self.decoded {
+            let back = self.decoded.saturating_sub(self.fp);
+            if !self.restart_required && back <= self.replay.len() as u64 {
+                let start = self.replay.len() - back as usize;
+                let n = b.len().min(back as usize);
+                b[..n].copy_from_slice(&self.replay[start..start + n]);
+                self.fp += n as u64;
+                return Ok(n);
+            }
+            self.stream = self.kind.open(&self.file)?;
+            self.restart_required = false;
+            self.replay.clear();
+            self.decoded = 0;
+        }
+        if self.fp > self.decoded {
+            self.replay.clear();
+            let skip = self.fp - self.decoded;
+            self.decoded +=
+                std::io::copy(&mut self.stream.by_ref().take(skip), &mut std::io::sink())?;
+            if self.decoded < self.fp {
+                let _ = self.length.set(self.decoded);
+                return Ok(0);
+            }
+        }
+        let n = self.stream.read(b)?;
+        if n == 0 {
+            let _ = self.length.set(self.decoded);
+        }
+        if n > 0 {
+            self.replay.clear();
+            if n <= BUFFER_SIZE {
+                self.replay.extend_from_slice(&b[..n]);
+            }
+        }
+        self.fp += n as u64;
+        self.decoded = self.fp;
+        Ok(n)
+    }
+}
+
+impl Seek for StreamHandle {
+    /// Defer skipping or restarting until the next nonempty read.
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let pos = match pos {
+            SeekFrom::Start(pos) => Some(pos),
+            SeekFrom::Current(delta) => self.fp.checked_add_signed(delta),
+            SeekFrom::End(delta) => self.len()?.checked_add_signed(delta),
+        }
+        .ok_or(std::io::ErrorKind::InvalidInput)?;
+        self.fp = pos;
+        Ok(self.fp)
+    }
+}
+
+/// `GZipHandle.isGZipFile` / `BZip2Handle.isBZip2File`: the lower-cased name
+/// ends in `.gz` (`.bz2`) and the first two bytes are `0x1f 0x8b` (`BZ`).
+fn compressed_stream_kind(file: &Path) -> std::io::Result<Option<StreamKind>> {
+    let name = file
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
+    let kind = if name.eq_ignore_ascii_case("gz") {
+        StreamKind::GZip
+    } else if name.eq_ignore_ascii_case("bz2") {
+        StreamKind::BZip2
+    } else {
+        return Ok(None);
+    };
+    let mut b = [0u8; 2];
+    let mut f = File::open(file)?;
+    if let Err(err) = f.read_exact(&mut b) {
+        if err.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    Ok(match kind {
+        StreamKind::GZip if b == [0x1f, 0x8b] => Some(kind),
+        StreamKind::BZip2 if &b == b"BZ" => Some(kind),
+        _ => None,
+    })
+}
+
+pub(crate) fn is_compressed_input(path: &Path) -> std::io::Result<bool> {
+    Ok(compressed_stream_kind(path)?.is_some())
+}
+
+/// Return the length in the same address space as the reader's seek offsets.
+pub(crate) fn input_len(path: impl AsRef<Path>) -> std::io::Result<u64> {
+    let path = path.as_ref();
+    match compressed_stream_kind(path)? {
+        Some(kind) => std::io::copy(&mut kind.open(path)?, &mut std::io::sink()),
+        None => Ok(path.metadata()?.len()),
+    }
+}
+
+/// Use only for suffix checks and companion names. Open the original path.
+pub(crate) fn logical_path(path: &Path) -> std::io::Result<std::borrow::Cow<'_, Path>> {
+    Ok(if is_compressed_input(path)? {
+        std::borrow::Cow::Owned(path.with_extension(""))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    })
+}
+
 /// `IRandomAccess` implementations backing the stream.
 enum Handle {
-    /// `NIOFileHandle`, read through a window buffer.
+    /// `NIOFileHandle` (or a `GZipHandle`/`BZip2Handle` [`StreamHandle`]),
+    /// read through a window buffer.
     File {
-        file: File,
+        file: InputFile,
         buf: Vec<u8>,
         buf_start: u64,
     },
@@ -80,11 +357,11 @@ fn eof() -> BioFormatsError {
 
 #[allow(dead_code)]
 impl RandomAccessInputStream {
-    /// `new RandomAccessInputStream(String file)` (`NIOFileHandle`):
-    /// big-endian by default.
+    /// `new RandomAccessInputStream(String file)` (`Location.getHandle`:
+    /// `GZipHandle`, `BZip2Handle` or `NIOFileHandle`): big-endian by default.
     pub(crate) fn new(path: &Path) -> Result<Self> {
-        let file = File::open(path).map_err(BioFormatsError::Io)?;
-        let length = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let file = InputFile::open(path)?;
+        let length = file.len()?;
         Ok(RandomAccessInputStream {
             handle: Handle::File {
                 file,
@@ -251,7 +528,7 @@ impl RandomAccessInputStream {
                 while done < b.len() {
                     let buf_end = *buf_start + buf.len() as u64;
                     if self.fp < *buf_start || self.fp >= buf_end {
-                        let remaining = (self.length - self.fp) as usize;
+                        let remaining = self.length - self.fp;
                         let wanted = b.len() - done;
                         if wanted >= BUFFER_SIZE {
                             // Large reads (pixel planes) bypass the window.
@@ -262,12 +539,15 @@ impl RandomAccessInputStream {
                             self.fp += wanted as u64;
                             return Ok(());
                         }
-                        let fill = BUFFER_SIZE.min(remaining);
-                        buf.resize(fill, 0);
-                        *buf_start = self.fp;
+                        let fill = remaining.min(BUFFER_SIZE as u64) as usize;
                         file.seek(SeekFrom::Start(self.fp))
                             .map_err(BioFormatsError::Io)?;
-                        file.read_exact(buf).map_err(BioFormatsError::Io)?;
+                        buf.resize(fill, 0);
+                        if let Err(err) = file.read_exact(buf) {
+                            buf.clear();
+                            return Err(BioFormatsError::Io(err));
+                        }
+                        *buf_start = self.fp;
                     }
                     let off = (self.fp - *buf_start) as usize;
                     let n = (b.len() - done).min(buf.len() - off);
@@ -643,6 +923,132 @@ mod tests {
         // skipBytes is clamped to length(), not to the bytes remaining
         s.seek(10).unwrap();
         assert_eq!(s.skip_bytes(i64::MAX), data.len() as i64);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_compressed_skip_does_not_cache_false_eof() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("broken.gz");
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(b"prefix").unwrap();
+        let mut data = encoder.finish().unwrap();
+        let crc = data.len() - 8;
+        data[crc] ^= 1;
+        std::fs::write(&path, data).unwrap();
+        let mut file = InputFile::open(&path).unwrap();
+        file.seek(SeekFrom::Start(7)).unwrap();
+        assert!(file.read(&mut [0]).is_err());
+        assert!(file.read(&mut [0]).is_err());
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let mut prefix = [0; 6];
+        file.read_exact(&mut prefix).unwrap();
+        assert_eq!(&prefix, b"prefix");
+        assert!(file.read(&mut [0]).is_err());
+        assert!(file.len().is_err());
+    }
+
+    #[test]
+    fn failed_window_fill_is_not_replayed_as_pixels() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let mut stream = RandomAccessInputStream::new(&path).unwrap();
+        std::fs::write(&path, b"a").unwrap();
+        assert!(stream.read_byte().is_err());
+        stream.seek(0).unwrap();
+        assert!(stream.read_byte().is_err());
+        std::fs::write(&path, b"xyz").unwrap();
+        stream.seek(0).unwrap();
+        assert_eq!(stream.read_byte().unwrap(), b'x' as i8);
+    }
+
+    #[test]
+    fn gzip_and_bzip2_files_open_as_stream_handles() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("bf-rais-gz-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut data = vec![0u8; 3 * BUFFER_SIZE + 11];
+        for (i, v) in data.iter_mut().enumerate() {
+            *v = (i * 7) as u8;
+        }
+        let gz = dir.join("x.bin.GZ");
+        // The large read below crosses gzip member boundaries.
+        let mut members = Vec::new();
+        for chunk in data.chunks(BUFFER_SIZE) {
+            let mut e = flate2::write::GzEncoder::new(&mut members, flate2::Compression::fast());
+            e.write_all(chunk).unwrap();
+            e.finish().unwrap();
+        }
+        std::fs::write(&gz, members).unwrap();
+        let bz = dir.join("x.bin.bz2");
+        let mut members = Vec::new();
+        for chunk in data.chunks(BUFFER_SIZE) {
+            let mut e = bzip2::write::BzEncoder::new(&mut members, bzip2::Compression::fast());
+            e.write_all(chunk).unwrap();
+            e.finish().unwrap();
+        }
+        std::fs::write(&bz, members).unwrap();
+        // A `.gz` name without gzip magic is a plain file (isGZipFile false).
+        let fake = dir.join("plain.gz");
+        std::fs::write(&fake, b"abcd").unwrap();
+        for path in [&gz, &bz] {
+            let mut file = InputFile::open(path).unwrap();
+            let mut sample = [0; 5];
+            file.read_exact(&mut sample).unwrap();
+            let Input::Compressed(handle) = &file.0 else {
+                panic!("expected stream");
+            };
+            assert!(handle.length.get().is_none());
+            file.seek(SeekFrom::End(-5)).unwrap();
+            file.read_exact(&mut sample).unwrap();
+            assert_eq!(sample, data[data.len() - 5..]);
+            file.seek(SeekFrom::Current(9)).unwrap();
+            assert_eq!(file.read(&mut sample).unwrap(), 0);
+            file.seek(SeekFrom::Current(-(data.len() as i64) - 9))
+                .unwrap();
+            assert!(file.seek(SeekFrom::Current(-1)).is_err());
+            file.read_exact(&mut sample).unwrap();
+            assert_eq!(sample, data[..5]);
+
+            let mut rows = std::io::BufReader::with_capacity(4096, file.try_clone().unwrap());
+            for offset in [5, 37, 76, 1000] {
+                rows.seek(SeekFrom::Start(offset)).unwrap();
+                rows.read_exact(&mut sample).unwrap();
+                assert_eq!(sample, data[offset as usize..][..5]);
+                let Input::Compressed(handle) = &rows.get_ref().0 else {
+                    panic!("expected stream");
+                };
+                assert_eq!(handle.decoded, 4101);
+                assert_eq!(handle.length.get(), Some(&(data.len() as u64)));
+            }
+            rows.seek(SeekFrom::Start(4100)).unwrap();
+            rows.read_exact(&mut sample).unwrap();
+            assert_eq!(sample, data[4100..4105]);
+
+            let mut s = RandomAccessInputStream::new(path).unwrap();
+            assert_eq!(s.length(), data.len() as i64);
+            s.seek(2 * BUFFER_SIZE as i64 + 3).unwrap();
+            let mut b = [0u8; 8];
+            s.read_fully(&mut b).unwrap();
+            assert_eq!(&b, &data[2 * BUFFER_SIZE + 3..2 * BUFFER_SIZE + 11]);
+            // backward seek restarts the decompressor (resetStream)
+            s.seek(1).unwrap();
+            let mut big = vec![0u8; BUFFER_SIZE + 5];
+            s.read_fully(&mut big).unwrap();
+            assert_eq!(&big[..], &data[1..BUFFER_SIZE + 6]);
+            let mut out = Vec::new();
+            assert_eq!(
+                std::io::copy(&mut InputFile::open(path).unwrap(), &mut out).unwrap(),
+                data.len() as u64
+            );
+            assert_eq!(out, data);
+        }
+        let mut s = RandomAccessInputStream::new(&fake).unwrap();
+        assert_eq!(s.length(), 4);
+        assert_eq!(s.read_int().unwrap(), i32::from_be_bytes(*b"abcd"));
+        assert_eq!(logical_path(&fake).unwrap(), fake);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

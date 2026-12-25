@@ -3,6 +3,7 @@
 //! Includes three binary readers with partial metadata parsing (PcoRawReader,
 //! BioRadGelReader, L2dReader) and several extension-only placeholder readers.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -473,7 +474,7 @@ impl PcoRawReader {
         path: &Path,
         rec: &mut PcoRecStore,
     ) -> Result<HashMap<String, MetadataValue>> {
-        let text = String::from_utf8_lossy(&std::fs::read(path)?).into_owned();
+        let text = String::from_utf8_lossy(&crate::common::io::read(path)?).into_owned();
         let lines: Vec<&str> = text.split('\n').collect();
         let mut values = HashMap::new();
         for (i, line) in lines.iter().enumerate() {
@@ -549,7 +550,7 @@ impl FormatReader for PcoRawReader {
 
         // Java: files >= 4 GiB still record 32-bit strip offsets, so restore
         // the high word whenever an offset wraps below its predecessor.
-        if std::fs::metadata(&image_file)?.len() >= 1 << 32 {
+        if crate::common::io::input_len(&image_file)? >= 1 << 32 {
             use crate::tiff::ifd::{tag, IfdValue};
             let mut add = 0u64;
             let mut prev_offset = 0u64;
@@ -723,7 +724,7 @@ impl FormatReader for PcoRawReader {
 /// PCO Camware Appendix A uses a PCO- signature, variable-length header
 /// and 32-bit dimensions. Also accept legacy 216-byte headers.
 pub struct PcoB16Reader {
-    file: Option<std::fs::File>,
+    file: Option<InputFile>,
     offset: u64,
     meta: Option<ImageMetadata>,
 }
@@ -763,8 +764,8 @@ impl FormatReader for PcoB16Reader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_size = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(path)?;
+        let file_size = f.len()?;
         if file_size < 24 {
             return Err(BioFormatsError::UnsupportedFormat(
                 "PCO B16 header is too short to contain dimensions".into(),
@@ -936,7 +937,7 @@ impl BioRadGelReader {
     /// Compute the seek position for the pixel data, mirroring openBytes() in
     /// BioRadGelReader.java. Returns None when no special offset applies and the
     /// caller should fall back to (file_len - plane_size).
-    fn pixel_seek(&self, f: &mut std::fs::File, plane_size: u64, file_len: u64) -> Result<u64> {
+    fn pixel_seek(&self, f: &mut InputFile, plane_size: u64, file_len: u64) -> Result<u64> {
         if BRG_PIXEL_OFFSET + plane_size < file_len {
             if self.diff < 0 {
                 let mut pos = 0x379d1u64;
@@ -988,7 +989,7 @@ impl BioRadGelReader {
     }
 }
 
-fn read_i16(f: &mut std::fs::File, little_endian: bool) -> Result<i16> {
+fn read_i16(f: &mut InputFile, little_endian: bool) -> Result<i16> {
     let mut b = [0u8; 2];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(if little_endian {
@@ -998,7 +999,7 @@ fn read_i16(f: &mut std::fs::File, little_endian: bool) -> Result<i16> {
     })
 }
 
-fn read_i32(f: &mut std::fs::File, little_endian: bool) -> Result<i32> {
+fn read_i32(f: &mut InputFile, little_endian: bool) -> Result<i32> {
     let mut b = [0u8; 4];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(if little_endian {
@@ -1008,7 +1009,7 @@ fn read_i32(f: &mut std::fs::File, little_endian: bool) -> Result<i32> {
     })
 }
 
-fn read_c_string(f: &mut std::fs::File, max_len: usize) -> Result<String> {
+fn read_c_string(f: &mut InputFile, max_len: usize) -> Result<String> {
     let mut bytes = Vec::new();
     for _ in 0..max_len {
         let mut b = [0u8; 1];
@@ -1045,8 +1046,8 @@ impl FormatReader for BioRadGelReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_size = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(path)?;
+        let file_size = f.len()?;
 
         // Reject files too small to hold the 48-byte header and the metadata
         // chunk table that begins at START_OFFSET, instead of leaking an Io EOF.
@@ -1284,8 +1285,8 @@ impl FormatReader for BioRadGelReader {
         let plane_size = (pixel * w * h) as u64;
 
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(path)?;
+        let file_len = f.len()?;
 
         let seek_pos = self.pixel_seek(&mut f, plane_size, file_len)?;
         f.seek(SeekFrom::Start(seek_pos))
@@ -1430,7 +1431,7 @@ impl L2dReader {
     }
 
     fn set_l2d_id(&mut self, path: &Path) -> Result<()> {
-        let text = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+        let text = crate::common::io::read_to_string(path)?;
         if !text.contains(Self::LICOR_MAGIC) {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Li-Cor L2D file is missing LI-COR LI2D marker".into(),
@@ -1458,7 +1459,7 @@ impl L2dReader {
                 continue;
             }
             let scan_path = scan_dir.join(format!("{scan}.scn"));
-            let scan_text = std::fs::read_to_string(&scan_path).map_err(BioFormatsError::Io)?;
+            let scan_text = crate::common::io::read_to_string(&scan_path)?;
             let scan_meta = Self::parse_key_value_lines(&scan_text);
             let image_names = scan_meta
                 .get("ImageNames")
@@ -1732,7 +1733,7 @@ impl CanonRawReader {
     /// Decode the legacy CRW interleaved RGB plane (port of initFile + the
     /// channel split in openBytes from `CanonRawReader.java`).
     fn decode_legacy_plane(path: &Path) -> Result<Vec<u8>> {
-        let mut buf = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let mut buf = crate::common::io::read(path)?;
         if buf.len() < Self::FILE_LENGTH as usize {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Canon CRW: file shorter than expected fixed length".into(),
@@ -1812,7 +1813,7 @@ impl FormatReader for CanonRawReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         // Legacy detection: exact fixed file length (CanonRawReader.java).
-        let len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let len = crate::common::io::input_len(path).unwrap_or(0);
         if Self::is_legacy_file_length(len) {
             let mut meta = placeholder_meta_u16();
             meta.size_x = Self::SIZE_X as u32;
@@ -2091,6 +2092,9 @@ impl FormatReader for ImaconReader {
             .enumerate()
             .map(|(i, series)| {
                 let mut meta = series.metadata.clone();
+                // initStandardMetadata builds each core as `new CoreMetadata()`,
+                // so thumbnail stays false even for reduced-resolution IFDs.
+                meta.thumbnail = false;
                 meta.series_metadata
                     .insert("format".into(), MetadataValue::String("Imacon".into()));
                 if let Some(xml) = xml.as_deref() {
@@ -2268,8 +2272,8 @@ impl FormatReader for SbigReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut f = InputFile::open(path)?;
+        let file_len = f.len()?;
         if file_len < Self::HEADER_SIZE {
             return Err(BioFormatsError::UnsupportedFormat(
                 "SBIG file is too short".into(),
@@ -2447,7 +2451,7 @@ impl FormatReader for SbigReader {
             return Err(BioFormatsError::PlaneOutOfRange(p));
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(Self::HEADER_SIZE))
             .map_err(BioFormatsError::Io)?;
         let width_bytes = meta.size_x as usize * 2;
@@ -2503,7 +2507,7 @@ impl FormatReader for SbigReader {
     }
 }
 
-fn read_u16_from(f: &mut std::fs::File, little_endian: bool) -> Result<u16> {
+fn read_u16_from(f: &mut InputFile, little_endian: bool) -> Result<u16> {
     let mut b = [0u8; 2];
     f.read_exact(&mut b).map_err(BioFormatsError::Io)?;
     Ok(if little_endian {
@@ -2559,7 +2563,7 @@ impl IpwReader {
     fn open_embedded_tiff(&self, stream_path: &str) -> Result<crate::tiff::TiffReader> {
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         let mut comp =
-            cfb::open(path).map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
+            cfb::CompoundFile::open(InputFile::open(path)?).map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
         let mut stream = comp
             .open_stream(stream_path)
             .map_err(|e| BioFormatsError::Format(format!("IPW stream {stream_path}: {e}")))?;
@@ -2635,7 +2639,7 @@ impl FormatReader for IpwReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         let mut comp =
-            cfb::open(path).map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
+            cfb::CompoundFile::open(InputFile::open(path)?).map_err(|e| BioFormatsError::Format(format!("IPW CFB open: {e}")))?;
 
         // Enumerate streams. ImageTIFF streams hold pixels; the numeric
         // storage just above the stream is the plane index (Java parses it
@@ -3244,6 +3248,12 @@ impl FormatReader for PhotoshopTiffReader {
             }
             None => self.metas = vec![self.inner.metadata().clone()],
         }
+        // Java never sets CoreMetadata.thumbnail here: MinimalTiffReader moves
+        // NewSubfileType == 1 IFDs to `thumbnailIFDs`, and the layer cores are
+        // new CoreMetadata objects.
+        for meta in &mut self.metas {
+            meta.thumbnail = false;
+        }
         Ok(())
     }
 
@@ -3445,7 +3455,7 @@ impl NikonReader {
     /// compression-option extractor.
     fn read_white_balance(path: &Path) -> Result<Option<[f64; 3]>> {
         use crate::tiff::ifd::IfdValue;
-        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         let mut parser = match crate::tiff::parser::TiffParser::new(std::io::BufReader::new(file)) {
             Ok(p) => p,
             Err(_) => return Ok(None),
@@ -3580,7 +3590,7 @@ impl NikonReader {
         }
 
         // Read and (optionally) decompress every strip into one buffer.
-        let mut file = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut file = InputFile::open(&path)?;
         let mut src: Vec<u8> = Vec::new();
         for (i, &count) in byte_counts.iter().enumerate() {
             let mut t = vec![0u8; count as usize];
@@ -3740,6 +3750,12 @@ impl FormatReader for NikonReader {
         if first.samples_per_pixel() == 1 {
             meta.is_interleaved = true;
         }
+        // MinimalTiffReader never sets CoreMetadata.thumbnail (thumbnail IFDs
+        // go to `thumbnailIFDs`, and `ifds.get(0)` here is the merged
+        // full-resolution SubIFD), so the core stays non-thumbnail. The Rust
+        // TIFF series built from a reduced-resolution IFD 0 must not leak its
+        // NewSubfileType flag.
+        meta.thumbnail = false;
         if let Some(value) =
             Self::physical_size_from_ifd(first, crate::tiff::ifd::tag::X_RESOLUTION)
         {
@@ -3761,7 +3777,7 @@ impl FormatReader for NikonReader {
 
         // Extract the Nikon maker-note compression options (tag 150) using the
         // existing crate codec helper. Build a parser over the file for it.
-        let file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let file = InputFile::open(path)?;
         let mut parser = crate::tiff::parser::TiffParser::new(std::io::BufReader::new(file))?;
         let main_ifds = parser.read_ifds()?;
         self.compression_options = crate::tiff::nikon::extract_compression_options(
@@ -4173,7 +4189,9 @@ mod tests {
             b"0\n1\n2\n3\nAda Lovelace\n5\nScan\n7\n20240102\n9\n030405+0000\0".len() as u32;
         let xml_len =
             b"prefix <root><key>Camera</key><value>Imacon 949</value></root>\0".len() as u32;
-        data.extend_from_slice(&11u16.to_le_bytes());
+        data.extend_from_slice(&12u16.to_le_bytes());
+        // Mark the last IFD as reduced resolution.
+        push_tiff_entry(data, 254, 4, 1, u32::from(next_ifd == 0));
         push_tiff_entry(data, 256, 4, 1, 1);
         push_tiff_entry(data, 257, 4, 1, 1);
         push_tiff_entry(data, 258, 3, 1, 8);
@@ -4195,7 +4213,7 @@ mod tests {
     }
 
     fn write_two_ifd_imacon(path: &Path) {
-        let ifd_len = 2 + 11 * 12 + 4;
+        let ifd_len = 2 + 12 * 12 + 4;
         let ifd1_offset = 8u32;
         let ifd2_offset = ifd1_offset + ifd_len;
         let data_offset = ifd2_offset + ifd_len;
@@ -4269,6 +4287,7 @@ mod tests {
         assert!(matches!(md0.get("Camera"), Some(MetadataValue::String(v)) if v == "Imacon 949"));
 
         reader.set_series(1).unwrap();
+        assert!(!reader.is_thumbnail_series());
         assert_eq!(reader.metadata().image_count, 1);
         assert_eq!(reader.open_bytes(0).unwrap(), vec![22]);
         assert!(matches!(
@@ -4479,6 +4498,7 @@ mod tests {
         tiff.extend_from_slice(&42u16.to_le_bytes());
         tiff.extend_from_slice(&8u32.to_le_bytes());
         tiff.extend_from_slice(&11u16.to_le_bytes());
+        push_tiff_entry(&mut tiff, 254, 4, 1, 1);
         push_tiff_entry(&mut tiff, 256, 4, 1, 1);
         push_tiff_entry(&mut tiff, 257, 4, 1, 1);
         push_tiff_entry(&mut tiff, 258, 3, 1, 8);
@@ -4488,7 +4508,6 @@ mod tests {
         push_tiff_entry(&mut tiff, 277, 3, 1, 1);
         push_tiff_entry(&mut tiff, 278, 4, 1, 1);
         push_tiff_entry(&mut tiff, 279, 4, 1, 1);
-        push_tiff_entry(&mut tiff, 284, 3, 1, 1);
         push_tiff_entry(&mut tiff, PHOTOSHOP_IMAGE_SOURCE_DATA, 7, payload.len() as u32, 150);
         tiff.extend_from_slice(&0u32.to_le_bytes());
         tiff.extend_from_slice(&[9, 0, 0, 0]); // pixel at 146, pad to 150
@@ -4502,6 +4521,7 @@ mod tests {
         let mut reader = PhotoshopTiffReader::new();
         reader.set_id(&path).unwrap();
         assert_eq!(reader.series_count(), 1);
+        assert!(!reader.is_thumbnail_series());
         assert_eq!(reader.open_bytes(0).unwrap(), vec![9]);
         fs::remove_dir_all(root).unwrap();
     }

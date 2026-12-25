@@ -4,6 +4,7 @@
 //! layouts. Formats without a decoded native layout require explicit strict raw
 //! fixtures instead of heuristic dimensions.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1546,7 +1547,7 @@ impl FormatReader for PicoQuantReader {
         self.meta = None;
         self.pixels = None;
         self.reconstruction_error = None;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let (tags, data_offset) = Self::parse_unified_tags(&data)?;
         let histogram_acquisition = Self::is_histogram_acquisition(&tags);
         let histogram_bins = if histogram_acquisition {
@@ -2288,7 +2289,7 @@ fn parse_strict_spm_raw(
     magic: &[u8],
     format_name: &str,
 ) -> Result<(ImageMetadata, SpmStrictRawLayout)> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let data = crate::common::io::read(path)?;
     if !data.starts_with(magic) {
         return Err(unsupported_raw_spm(format_name));
     }
@@ -2398,7 +2399,7 @@ fn read_strict_spm_raw_plane(
                 })?,
         )
         .ok_or_else(|| BioFormatsError::Format("SPM strict plane offset overflows".into()))?;
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let mut f = InputFile::open(path)?;
     f.seek(SeekFrom::Start(offset))
         .map_err(BioFormatsError::Io)?;
     let mut buf = vec![0u8; layout.plane_bytes as usize];
@@ -2506,7 +2507,7 @@ impl FormatReader for RhkReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         if data.len() < Self::HEADER_SIZE as usize {
             return Err(BioFormatsError::UnsupportedFormat(
                 "RHK SPM file is shorter than the 512-byte page header".into(),
@@ -2726,7 +2727,7 @@ impl FormatReader for RhkReader {
             .ok_or_else(|| BioFormatsError::Format("RHK SPM plane size overflows".into()))?;
 
         let path = self.path.clone().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(&path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(&path)?;
         f.seek(SeekFrom::Start(self.pixel_offset))
             .map_err(BioFormatsError::Io)?;
         let mut plane = vec![0u8; n_bytes];
@@ -2840,7 +2841,7 @@ impl QuesantReader {
     }
 
     fn parse_native(path: &Path) -> Result<(ImageMetadata, QuesantLayout)> {
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         if data.len() < 10 {
             return Err(unsupported_raw_spm("Quesant AFM"));
         }
@@ -3040,7 +3041,7 @@ impl FormatReader for QuesantReader {
         self.path = None;
         self.meta = None;
         self.layout = None;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let (meta, layout) = if data.starts_with(Self::STRICT_RAW_MAGIC) {
             let (meta, layout) = parse_strict_spm_raw(path, Self::STRICT_RAW_MAGIC, "Quesant AFM")?;
             (meta, QuesantLayout::Strict(layout))
@@ -3107,7 +3108,7 @@ impl FormatReader for QuesantReader {
                     .ok_or_else(|| {
                         BioFormatsError::Format("Quesant AFM plane offset overflows".into())
                     })?;
-                let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+                let mut f = InputFile::open(path)?;
                 f.seek(SeekFrom::Start(offset))
                     .map_err(BioFormatsError::Io)?;
                 let n_bytes = usize::try_from(plane_bytes).map_err(|_| {
@@ -3506,8 +3507,8 @@ impl FormatReader for WatopReader {
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
         // Only the fixed header is parsed; don't load the pixel payload.
-        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut data = Vec::with_capacity(Self::HEADER_SIZE);
         (&mut file)
             .take(Self::HEADER_SIZE as u64)
@@ -3655,7 +3656,7 @@ impl FormatReader for WatopReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(Self::HEADER_SIZE as u64))
             .map_err(BioFormatsError::Io)?;
         let n_bytes = meta.size_x as usize * meta.size_y as usize * 2;
@@ -3798,7 +3799,7 @@ impl FormatReader for VgSamReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         if data.len() < Self::PIXEL_OFFSET {
             return Err(BioFormatsError::UnsupportedFormat(
                 "VG SAM file is shorter than the 368-byte header".into(),
@@ -3898,7 +3899,7 @@ impl FormatReader for VgSamReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(Self::PIXEL_OFFSET as u64))
             .map_err(BioFormatsError::Io)?;
         let mut buf =
@@ -4009,7 +4010,7 @@ impl FormatReader for UbmReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         if data.len() < Self::HEADER_SIZE {
             return Err(BioFormatsError::UnsupportedFormat(
                 "UBM file is shorter than the 128-byte header".into(),
@@ -4133,7 +4134,7 @@ impl FormatReader for UbmReader {
         }
         crate::common::region::validate_region("UBM", meta.size_x, meta.size_y, _x, _y, w, h)?;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         let row_stride = (meta.size_x as usize + self.padding_pixels)
             .checked_mul(4)
             .ok_or_else(|| BioFormatsError::Format("UBM row stride overflows".into()))?;
@@ -4237,7 +4238,7 @@ impl FormatReader for SeikoReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         if data.len() < Self::HEADER_SIZE {
             return Err(BioFormatsError::UnsupportedFormat(
                 "Seiko SPM file is shorter than the 2944-byte header".into(),
@@ -4353,7 +4354,7 @@ impl FormatReader for SeikoReader {
             return Err(BioFormatsError::PlaneOutOfRange(plane_index));
         }
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(Self::HEADER_SIZE as u64))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; meta.size_x as usize * meta.size_y as usize * 2];
@@ -4616,8 +4617,8 @@ impl PqBinReader {
     /// Mirrors Java `initFile(String)`: parses the header and builds metadata.
     /// Read the 20-byte header and the file length without loading the cube.
     fn read_header(path: &Path) -> Result<(Vec<u8>, u64)> {
-        let mut file = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut data = Vec::with_capacity(Self::HEADER_SIZE);
         (&mut file)
             .take(Self::HEADER_SIZE as u64)
@@ -4761,7 +4762,7 @@ impl PqBinReader {
             }
             let store_length = (time_bins - block * block_length).min(block_length);
             let mut f = std::io::BufReader::new(
-                std::fs::File::open(path).map_err(BioFormatsError::Io)?,
+                InputFile::open(path)?,
             );
             f.seek(SeekFrom::Start(Self::HEADER_SIZE as u64))
                 .map_err(BioFormatsError::Io)?;

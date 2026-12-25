@@ -26,37 +26,15 @@ pub enum JpegColor {
 
 /// Decode a JPEG payload, honouring `color` for the YCbCr↔RGB transform.
 pub(crate) fn decompress_jpeg_color(data: &[u8], color: JpegColor) -> Result<Vec<u8>> {
-    match color {
-        JpegColor::Default => decompress_jpeg(data),
-        JpegColor::YCbCr => {
-            // PhotometricInterpretation YCbCr fixes the colour space whatever
-            // the JPEG markers say: libtiff (JPEGCOLORMODE_RGB) converts, and
-            // Java TiffParser's codecOptions.ycbcr converts the components
-            // that ImageIO's marker rules leave untouched.
-            let payload = crate::common::codec::jpeg_payload(data);
-            if let Some(out) = decompress_jpeg_libjpeg(payload, true) {
-                return Ok(out);
-            }
-            let mut decoder = jpeg_decoder::Decoder::new(payload);
-            if decoder.read_info().is_ok()
-                && decoder
-                    .info()
-                    .is_some_and(|info| {
-                        info.pixel_format == jpeg_decoder::PixelFormat::RGB24
-                            && info.coding_process != jpeg_decoder::CodingProcess::Lossless
-                    })
-            {
-                if let Some(out) = try_decompress_jpeg_zune(payload, true) {
-                    return Ok(out);
-                }
-                decoder.set_color_transform(jpeg_decoder::ColorTransform::YCbCr);
-                return decoder
-                    .decode()
-                    .map_err(|e| BioFormatsError::Codec(e.to_string()));
-            }
-            // Lossless (SOF3) tiles go through decompress_jpeg, which routes
-            // them to the standard-conformant lossless decoder.
-            decompress_jpeg(data)
+    decode_jpeg(data, 1, color == JpegColor::YCbCr)
+}
+
+/// Sequential 12-bit and lossless high-precision JPEG decoders emit
+/// little-endian u16 samples regardless of the TIFF directory byte order.
+pub(crate) fn jpeg_sample_order(data: &mut [u8], bits: u16, little_endian: bool) {
+    if !little_endian && (9..=16).contains(&bits) {
+        for word in data.as_chunks_mut::<2>().0 {
+            word.swap(0, 1);
         }
     }
 }
@@ -102,12 +80,14 @@ pub fn decompress_with_jpeg2000_reduce(
             // the abbreviated quantization/Huffman tables in the JPEGTables tag
             // (347), spliced ahead of each tile/strip's entropy-coded scan. Mirror
             // Java TiffParser.getTile: tile = jpegTable[..len-2] + scan[2..].
-            if let Some(tables) = jpeg_tables {
+            let mut pixels = if let Some(tables) = jpeg_tables {
                 let combined = merge_jpeg_tables(tables, data);
                 decompress_jpeg_color(&combined, jpeg_color)?
             } else {
                 decompress_jpeg_color(data, jpeg_color)?
-            }
+            };
+            jpeg_sample_order(&mut pixels, bits_per_sample, little_endian);
+            pixels
         }
         Compression::Zstd => decompress_zstd(data)?,
         Compression::Jpeg2000 => {

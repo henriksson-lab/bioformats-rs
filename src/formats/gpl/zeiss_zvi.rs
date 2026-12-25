@@ -10,7 +10,7 @@
 //!   /Image/Item(N)/Tags/CONTENTS — per-plane z/c/t indices
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -1376,7 +1376,7 @@ fn parse_zvi(
     cfb::CompoundFile<File>,
 )> {
     let mut comp =
-        cfb::open(path).map_err(|e| BioFormatsError::Format(format!("ZVI CFB open error: {e}")))?;
+        cfb::CompoundFile::open(File::open(path)?).map_err(|e| BioFormatsError::Format(format!("ZVI CFB open error: {e}")))?;
 
     // ── Enumerate image item streams ─────────────────────────────────────────
     // ZeissZVIReader matches stream names case-insensitively: it uppercases the

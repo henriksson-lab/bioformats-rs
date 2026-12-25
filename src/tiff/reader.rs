@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -86,14 +86,31 @@ struct IfdInfo {
     /// `markers[k]` is the byte offset just after the k-th `RSTn` marker, and
     /// `markers[0]` is the scan start. See `jpeg_restart::decode_rows_ndpi`.
     ndpi_restart_markers: Option<Vec<u64>>,
+    // The active physical layout owns only this strip's index. Cache the
+    // absence of restarts too, so subsequent crops skip the probe.
+    jpeg_index: std::sync::OnceLock<Option<Arc<jpeg_restart::JpegRestartIndex>>>,
 }
 
 impl IfdInfo {
-    // The JPEG 2000 codec returns native 8, 16 or 32-bit integer samples,
-    // already sign-extended. Other codecs preserve TIFF's packed row layout.
+    // JPEG 2000 has already sign-extended its signed samples. The other
+    // decoders preserve the original sign bit, even in a wider container.
+    fn sample_precision(&self) -> u16 {
+        if self.compression == Compression::Jpeg2000 && self.sample_format == 2 {
+            self.decoded_bits()
+        } else {
+            self.bits_per_sample
+        }
+    }
+
+    // Both JPEG 2000 and high-precision JPEG return unpacked samples.
+    // The stored precision still determines the photometric inversion range.
     fn decoded_bits(&self) -> u16 {
         if self.compression == Compression::Jpeg2000 && self.sample_format != 3 {
             (self.pixel_type.bytes_per_sample() * 8) as u16
+        } else if matches!(self.compression, Compression::Jpeg | Compression::JpegNew)
+            && (9..=16).contains(&self.bits_per_sample)
+        {
+            16
         } else {
             self.bits_per_sample
         }
@@ -160,7 +177,7 @@ impl TiffStream {
     /// Java `RandomAccessInputStream.length()`.
     fn length(&self) -> Result<u64> {
         Ok(match self {
-            TiffStream::File(r) => r.get_ref().metadata()?.len(),
+            TiffStream::File(r) => r.get_ref().len()?,
             TiffStream::Bytes(c) => c.get_ref().len() as u64,
         })
     }
@@ -223,6 +240,8 @@ struct TiffFile {
     parser: TiffParser<TiffStream>,
     ifds: Vec<Ifd>,
     sub_indices: HashMap<u64, usize>,
+    // Validate exported physical ranges without a metadata call per tile.
+    range_file_len: Option<u64>,
 }
 
 impl TiffFile {
@@ -236,6 +255,7 @@ impl TiffFile {
             parser,
             ifds,
             sub_indices: HashMap::new(),
+            range_file_len: None,
         })
     }
 
@@ -476,6 +496,7 @@ impl TiffReader {
             parser,
             ifds: vec![ifd],
             sub_indices: HashMap::new(),
+            range_file_len: None,
         });
         Ok(reader)
     }
@@ -564,6 +585,8 @@ impl TiffReader {
 
     /// Access the series list mutably (for enriching metadata in wrappers).
     pub fn series_list_mut(&mut self) -> &mut [TiffSeries] {
+        // Vendor wrappers can remap the logical plane to a different IFD.
+        self.ndpi_strip = Mutex::new(None);
         if let Some(cache) = self.described_series.take() {
             if let Some(series) = cache.into_inner() {
                 self.series = series;
@@ -833,6 +856,7 @@ impl TiffReader {
     /// need to regroup the IFD chain into resolution levels of a single series).
     /// Resets the current series/resolution to 0.
     pub fn replace_series(&mut self, mut series: Vec<TiffSeries>) {
+        self.ndpi_strip = Mutex::new(None);
         self.described_series = None;
         // Java global metadata outlives a vendor re-layout of the series.
         if self.base_tiff_metadata {
@@ -861,6 +885,7 @@ impl TiffReader {
     /// SCN, NDPI) call this so their flattened series count and per-series
     /// dimensions match Java's reference output.
     pub fn flatten_resolutions_into_series(&mut self) -> Result<()> {
+        self.ndpi_strip = Mutex::new(None);
         self.select_description(0);
         if let Some(cache) = &mut self.described_series {
             cache.take();
@@ -1788,7 +1813,7 @@ impl TiffReader {
 
         // JPEG tables (tag 347)
         let jpeg_tables = ifd.get(tag::JPEG_TABLES).and_then(|v| match v {
-            super::ifd::IfdValue::Undefined(b) => Some(b.clone()),
+            IfdValue::Undefined(b) | IfdValue::Byte(b) => Some(b.clone()),
             _ => None,
         });
 
@@ -1897,6 +1922,7 @@ impl TiffReader {
             nikon_compression_options: None,
             jpeg2000_reduce: 0,
             ndpi_restart_markers,
+            jpeg_index: Default::default(),
         })
     }
 
@@ -3271,7 +3297,7 @@ impl TiffReader {
     }
 
     fn compressed_tile_for_ifd(
-        &self,
+        &mut self,
         ifd_index: usize,
         plane_index: u32,
         level: u32,
@@ -3321,25 +3347,46 @@ impl TiffReader {
                 "requested compressed tile modes are not available for this TIFF block".into(),
             ));
         };
-        let bytes = match mode {
-            CompressedTileMode::OriginalBytes => CompressedBytes::FileRange {
+        let file = self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
+        let stream = &mut file.parser.reader;
+        if offset == 0 || length == 0 {
+            // Sparse blocks decode as blank pixels but have no source
+            // codestream. In particular JPEGTables alone is not a tile.
+            return Err(BioFormatsError::UnsupportedFormat(
+                "TIFF block has no stored compressed bytes".into(),
+            ));
+        }
+        let plain = matches!(stream, TiffStream::File(r) if !r.get_ref().is_compressed());
+        let bytes = if mode == CompressedTileMode::OriginalBytes && plain {
+            let file_len = match file.range_file_len {
+                Some(len) => len,
+                None => *file.range_file_len.insert(stream.length()?),
+            };
+            if offset.checked_add(length).is_none_or(|end| end > file_len) {
+                return Err(BioFormatsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            CompressedBytes::FileRange {
                 path,
                 offset,
                 length,
-            },
-            CompressedTileMode::DerivedLosslessJpeg => {
+            }
+        } else {
+            // Reuse the parser's decoder for consecutive strips. Reopening
+            // gzip/bzip2 here would inflate every preceding strip again.
+            stream.seek(SeekFrom::Start(offset))?;
+            let mut data = Vec::new();
+            if stream.by_ref().take(length).read_to_end(&mut data)? as u64 != length {
+                return Err(BioFormatsError::Io(std::io::ErrorKind::UnexpectedEof.into()));
+            }
+            if mode == CompressedTileMode::DerivedLosslessJpeg {
                 let tables = info.jpeg_tables.as_deref().ok_or_else(|| {
                     BioFormatsError::UnsupportedFormat(
                         "TIFF derived standalone JPEG requires JPEGTables".into(),
                     )
                 })?;
-                let mut f = File::open(&path).map_err(BioFormatsError::Io)?;
-                f.seek(SeekFrom::Start(offset))
-                    .map_err(BioFormatsError::Io)?;
-                let mut data = vec![0u8; length as usize];
-                f.read_exact(&mut data).map_err(BioFormatsError::Io)?;
-                CompressedBytes::Owned(merge_jpeg_tables(tables, &data))
+                data = merge_jpeg_tables(tables, &data);
             }
+            CompressedBytes::Owned(data)
         };
         Ok(CompressedTile {
             plane_index,
@@ -3460,7 +3507,12 @@ impl TiffReader {
         };
         // Predictors and cropping operate on stored samples. Widen only once,
         // after assembling the requested region in its final channel order.
-        match (info.decoded_bits(), info.sample_format) {
+        let bits = if info.sample_format == 2 {
+            info.sample_precision()
+        } else {
+            info.decoded_bits()
+        };
+        match (bits, info.sample_format) {
             (16, 3) | (17..=24, _) => widen_samples(data, &info, little_endian),
             (bits, 2) if bits > 1 && bits % 8 != 0 => {
                 // Packed signed samples use two's complement at the declared
@@ -3624,10 +3676,13 @@ impl TiffReader {
             return Ok(out);
         }
 
-        // We assemble the full plane row-by-row, then crop to [x, y, w, h].
-        let requested_rows_bytes = checked_mul_usize(h as usize, row_bytes, "TIFF crop row bytes")?;
-        let mut plane_rows: Vec<u8> =
-            checked_vec_with_capacity(requested_rows_bytes, "TIFF crop rows")?;
+        // A restart window can return a narrow crop directly. Defer the
+        // full-width row allocation until we know it is actually needed.
+        let allocate_rows = |stride: usize| -> Result<Vec<u8>> {
+            let len = checked_mul_usize(h as usize, stride, "TIFF crop row bytes")?;
+            checked_vec_with_capacity(len, "TIFF crop rows")
+        };
+        let mut plane_rows = Vec::new();
         // For subsampled YCbCr, RGB is accumulated per-plane (R then G then B) as
         // strips are decoded, so partial-row reads (a strip overlapping only part of
         // the requested y range) work like Java's per-block unpacking.
@@ -3650,215 +3705,139 @@ impl TiffReader {
         // dedicated TIFF tag, so we can window WITHOUT reading the whole strip —
         // only the JPEG header and the requested band's intervals are read from
         // disk. This is the only path that keeps the >4 GB level bounded.
-        if !used_window
-            && matches!(info.compression, Compression::Jpeg | Compression::JpegNew)
-            && !ycbcr
-            && info.strip_offsets.len() == 1
-            && info.strip_byte_counts.len() == 1
-            && info.rows_per_strip >= info.height
-        {
-            if let Some(markers) = info.ndpi_restart_markers.as_deref() {
-                let decoded = jpeg_restart::decode_rows_ndpi(
-                    &mut file.parser.reader,
-                    info.strip_offsets[0],
-                    info.strip_byte_counts[0],
-                    markers,
-                    info.jpeg_tables.as_deref(),
-                    info.width,
-                    info.height,
-                    x,
-                    y,
-                    w,
-                    h,
-                    jpeg_color_for(info),
-                );
-                if let Some(result) = decoded {
-                    let band = result?;
-                    let channels = band
-                        .pixels
-                        .len()
-                        .checked_div(band.band_width as usize * band.band_height.max(1) as usize)
-                        .filter(|&c| c > 0)
-                        .unwrap_or(effective_spp as usize);
-                    if info.decoded_bits() == 8
-                        && !packed_row_layout
-                        && !subbyte_samples
-                        && !matches!(
-                            info.photometric,
-                            Photometric::MinIsWhite | Photometric::Cmyk
-                        )
-                        && x >= band.band_x0
-                        && x.checked_add(w)
-                            .is_some_and(|end| end <= band.band_x0 + band.band_width)
-                        && y >= band.band_y0
-                        && y_end <= band.band_y0 + band.band_height
-                    {
-                        let src_x = (x - band.band_x0) as usize;
-                        let src_y = (y - band.band_y0) as usize;
-                        let band_stride = band.band_width as usize * channels;
-                        let row_len = w as usize * channels;
-                        let mut out = checked_vec_with_capacity(
-                            h as usize * row_len,
-                            "TIFF NDPI cropped band",
-                        )?;
-                        for row in 0..h as usize {
-                            let src = (src_y + row) * band_stride + src_x * channels;
-                            let end = src.checked_add(row_len).ok_or_else(|| {
-                                BioFormatsError::Format(
-                                    "TIFF NDPI cropped band row overflows".into(),
-                                )
-                            })?;
-                            out.extend_from_slice(band.pixels.get(src..end).ok_or_else(|| {
-                                BioFormatsError::InvalidData(
-                                    "TIFF NDPI cropped band row is outside decoded data".into(),
-                                )
-                            })?);
-                        }
-                        return finish_get_samples(
-                            out,
-                            w,
-                            h,
-                            channels as u32,
-                            1,
-                            planarize_rgb,
-                            "TIFF NDPI cropped band",
-                        );
-                    }
-                    // The band is a sub-rectangle [band_x0, band_x0+band_width) ×
-                    // [band_y0, band_y0+band_height) that fully contains the
-                    // requested [x,x+w) columns. Emit `h` FULL-WIDTH rows (with the
-                    // band's columns placed at `band_x0`, the rest left zero) so the
-                    // shared apply_photometric + column-crop below produce exactly
-                    // the same output as the generic path. Only the [x,x+w) columns
-                    // — which lie inside the band — survive the crop.
-                    let band_stride = band.band_width as usize * channels;
-                    let dst_off = band.band_x0 as usize * channels;
-                    let copy_len = band_stride.min(row_bytes.saturating_sub(dst_off));
-                    for out_row in 0..h as usize {
-                        let img_row = y as usize + out_row;
-                        let band_row = img_row.saturating_sub(band.band_y0 as usize);
-                        let mut full = vec![0u8; row_bytes];
-                        let rs = checked_mul_usize(band_row, band_stride, "TIFF NDPI band row")?;
-                        if let Some(src) = band.pixels.get(rs..rs + copy_len) {
-                            full[dst_off..dst_off + copy_len].copy_from_slice(src);
-                        }
-                        plane_rows.extend_from_slice(&full);
-                    }
-                    used_window = true;
-                }
-            }
-        }
-        // Cap the compressed-strip read used for windowing/indexing. A real
-        // whole-slide JPEG level compresses to at most a few hundred MB; a strip
-        // byte-count of multiple GB means a garbage >4 GB-NDPI offset table (it
-        // clamps to "rest of file"). Don't read it — let the safety valve below
-        // refuse the level cleanly instead of allocating gigabytes here.
-        const MAX_STRIP_READ: u64 = 2 << 30; // 2 GiB
+        // Predictors depend on earlier samples in the row. Preserve the
+        // normal strip predictor pass for those files.
         if matches!(info.compression, Compression::Jpeg | Compression::JpegNew)
+            && info.predictor == 1
             && !ycbcr
             && info.strip_offsets.len() == 1
             && info.strip_byte_counts.len() == 1
             && info.rows_per_strip >= info.height
-            && info.strip_byte_counts[0] <= MAX_STRIP_READ
         {
             let offset = info.strip_offsets[0];
-            let byte_count = info.strip_byte_counts[0] as usize;
-            let mut compressed =
-                get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?
-                    .unwrap_or_default();
-            apply_fill_order(&mut compressed, info.fill_order, info.compression);
-            let merged = match info.jpeg_tables.as_deref() {
-                Some(tables) => merge_jpeg_tables(tables, &compressed),
-                None => compressed,
-            };
-            let indexed = jpeg_restart::index(&merged);
-            if std::env::var("BF_JR_DEBUG").is_ok() {
-                eprintln!(
-                    "[jpeg_restart] single-strip JPEG {}x{}: index={}",
-                    info.width,
-                    info.height,
-                    if indexed.is_some() {
-                        "Some(has restart markers)"
-                    } else {
-                        "None (no DRI/restart markers)"
+            let length = info.strip_byte_counts[0];
+            let decoded = info
+                .ndpi_restart_markers
+                .as_deref()
+                .and_then(|markers| {
+                    jpeg_restart::decode_rows_ndpi(
+                        &mut file.parser.reader,
+                        offset,
+                        length,
+                        markers,
+                        info.jpeg_tables.as_deref(),
+                        info.width,
+                        info.height,
+                        x,
+                        y,
+                        w,
+                        h,
+                        jpeg_color_for(info),
+                    )
+                })
+                .or_else(|| {
+                    // TIFFs without an NDPI marker table still have a restart
+                    // structure in the JPEG itself. Scan it once, bounded by the
+                    // strip length, then read the requested intervals directly.
+                    let index = info
+                        .jpeg_index
+                        .get_or_init(|| {
+                            if length > 2 << 30 || offset >= file_len {
+                                return None;
+                            }
+                            jpeg_restart::index_strip(
+                                &mut file.parser.reader,
+                                offset,
+                                length.min(file_len - offset),
+                                info.jpeg_tables.as_deref(),
+                            )
+                            .filter(|index| index.dimensions() == (info.width, info.height))
+                            .map(Arc::new)
+                        })
+                        .as_ref()?;
+                    index.decode_region_from(
+                        &mut file.parser.reader,
+                        offset,
+                        x,
+                        y,
+                        w,
+                        h,
+                        jpeg_color_for(info),
+                    )
+                });
+            if let Some(result) = decoded {
+                let band = result?;
+                let pixel_bytes = band
+                    .pixels
+                    .len()
+                    .checked_div(band.band_width as usize * band.band_height.max(1) as usize)
+                    .filter(|&c| c > 0)
+                    .unwrap_or(effective_spp as usize);
+                if matches!(info.decoded_bits(), 8 | 16)
+                    && pixel_bytes % bytes_per_sample as usize == 0
+                    && !packed_row_layout
+                    && !subbyte_samples
+                    && x >= band.band_x0
+                    && x.checked_add(w)
+                        .is_some_and(|end| end <= band.band_x0 + band.band_width)
+                    && y >= band.band_y0
+                    && y_end <= band.band_y0 + band.band_height
+                {
+                    let src_x = (x - band.band_x0) as usize;
+                    let src_y = (y - band.band_y0) as usize;
+                    let band_stride = band.band_width as usize * pixel_bytes;
+                    let row_len = w as usize * pixel_bytes;
+                    let mut out =
+                        checked_vec_with_capacity(h as usize * row_len, "TIFF JPEG cropped band")?;
+                    for row in 0..h as usize {
+                        let src = (src_y + row) * band_stride + src_x * pixel_bytes;
+                        let end = src.checked_add(row_len).ok_or_else(|| {
+                            BioFormatsError::Format("TIFF JPEG cropped band row overflows".into())
+                        })?;
+                        out.extend_from_slice(band.pixels.get(src..end).ok_or_else(|| {
+                            BioFormatsError::InvalidData(
+                                "TIFF JPEG cropped band row is outside decoded data".into(),
+                            )
+                        })?);
                     }
-                );
-            }
-            if let Some(idx) = indexed {
-                let decoded = idx.decode_rows(&merged, y, h, jpeg_color_for(info));
-                if decoded.is_none() && std::env::var("BF_JR_DEBUG").is_ok() {
-                    eprintln!(
-                        "[jpeg_restart] decode_rows=None (restart intervals not row-aligned)"
+                    super::compression::jpeg_sample_order(
+                        &mut out,
+                        info.bits_per_sample,
+                        file.parser.little_endian,
+                    );
+                    apply_photometric(&mut out, info, file.parser.little_endian);
+                    return finish_get_samples(
+                        out,
+                        w,
+                        h,
+                        pixel_bytes as u32 / bytes_per_sample,
+                        bytes_per_sample,
+                        planarize_rgb,
+                        "TIFF JPEG cropped band",
                     );
                 }
-                if let Some(result) = decoded {
-                    let band = result?;
-                    let channels = band
-                        .pixels
-                        .len()
-                        .checked_div(band.band_width as usize * band.band_height.max(1) as usize)
-                        .filter(|&c| c > 0)
-                        .unwrap_or(effective_spp as usize);
-                    if info.decoded_bits() == 8
-                        && !packed_row_layout
-                        && !subbyte_samples
-                        && !matches!(
-                            info.photometric,
-                            Photometric::MinIsWhite | Photometric::Cmyk
-                        )
-                        && x.checked_add(w).is_some_and(|end| end <= band.band_width)
-                        && y >= band.band_y0
-                        && y_end <= band.band_y0 + band.band_height
-                    {
-                        let src_y = (y - band.band_y0) as usize;
-                        let src_x = x as usize;
-                        let band_stride = band.band_width as usize * channels;
-                        let row_len = w as usize * channels;
-                        let mut out = checked_vec_with_capacity(
-                            h as usize * row_len,
-                            "TIFF JPEG cropped band",
-                        )?;
-                        for row in 0..h as usize {
-                            let src = (src_y + row) * band_stride + src_x * channels;
-                            let end = src.checked_add(row_len).ok_or_else(|| {
-                                BioFormatsError::Format(
-                                    "TIFF JPEG cropped band row overflows".into(),
-                                )
-                            })?;
-                            out.extend_from_slice(band.pixels.get(src..end).ok_or_else(|| {
-                                BioFormatsError::InvalidData(
-                                    "TIFF JPEG cropped band row is outside decoded data".into(),
-                                )
-                            })?);
-                        }
-                        return finish_get_samples(
-                            out,
-                            w,
-                            h,
-                            channels as u32,
-                            1,
-                            planarize_rgb,
-                            "TIFF JPEG cropped band",
-                        );
+                // The band is a sub-rectangle [band_x0, band_x0+band_width) ×
+                // [band_y0, band_y0+band_height) that fully contains the
+                // requested [x,x+w) columns. Emit `h` FULL-WIDTH rows (with the
+                // band's columns placed at `band_x0`, the rest left zero) so the
+                // shared apply_photometric + column-crop below produce exactly
+                // the same output as the generic path. Only the [x,x+w) columns
+                // — which lie inside the band — survive the crop.
+                let band_stride = band.band_width as usize * pixel_bytes;
+                plane_rows = allocate_rows(row_bytes)?;
+                let dst_off = band.band_x0 as usize * pixel_bytes;
+                let copy_len = band_stride.min(row_bytes.saturating_sub(dst_off));
+                for out_row in 0..h as usize {
+                    let img_row = y as usize + out_row;
+                    let band_row = img_row.saturating_sub(band.band_y0 as usize);
+                    let mut full = vec![0u8; row_bytes];
+                    let rs = checked_mul_usize(band_row, band_stride, "TIFF JPEG band row")?;
+                    if let Some(src) = band.pixels.get(rs..rs + copy_len) {
+                        full[dst_off..dst_off + copy_len].copy_from_slice(src);
                     }
-                    // Crop [y, y_end) rows from the band, exactly like the generic
-                    // path crops within a strip (band_y0 plays strip_start_row).
-                    let row_start = y.saturating_sub(band.band_y0) as usize;
-                    let row_end = y_end.saturating_sub(band.band_y0).min(band.band_height) as usize;
-                    for row in row_start..row_end {
-                        let rs = checked_mul_usize(row, row_bytes, "TIFF JPEG band row offset")?;
-                        let re = rs.checked_add(row_bytes).ok_or_else(|| {
-                            BioFormatsError::Format("TIFF JPEG band row range overflows".into())
-                        })?;
-                        let row_data = band.pixels.get(rs..re).ok_or_else(|| {
-                            BioFormatsError::InvalidData(
-                                "TIFF JPEG band row is outside decoded data".into(),
-                            )
-                        })?;
-                        plane_rows.extend_from_slice(row_data);
-                    }
-                    used_window = true;
+                    plane_rows.extend_from_slice(&full);
                 }
+                used_window = true;
             }
         }
 
@@ -3891,6 +3870,13 @@ impl TiffReader {
             }
         }
 
+        if !used_window {
+            plane_rows = allocate_rows(if jpeg2000_window {
+                checked_row_bytes(w, effective_spp, bytes_per_sample)?
+            } else {
+                row_bytes
+            })?;
+        }
         let strips = strip_window(y, y_end, rows_per_strip, info.strip_offsets.len());
         for strip_idx in strips.take_while(|_| !used_window) {
             let strip_start_row = checked_strip_start_row(strip_idx, rows_per_strip)?;
@@ -3931,10 +3917,22 @@ impl TiffReader {
             let window = jpeg2000_window
                 .then_some((x, row_start as u32, w, (row_end - row_start) as u32));
 
-            let strip_data = if let Some(mut compressed) =
-                get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?
-            {
-                apply_fill_order(&mut compressed, info.fill_order, info.compression);
+            if matches!(info.compression, Compression::Jpeg | Compression::JpegNew) {
+                // A stale NDPI strip count can cover gigabytes beyond EOF.
+                // Padding compressed bytes to that count cannot restore JPEG data.
+                byte_count = byte_count.min(file_len.saturating_sub(offset) as usize);
+                if byte_count > 2 << 30 {
+                    return Err(BioFormatsError::UnsupportedFormat(
+                        "JPEG strip is too large to decode without restart windows".into(),
+                    ));
+                }
+            }
+            let mut block = get_tile_bytes_or_zero(&mut file.parser.reader, offset, byte_count)?;
+            if let Some(bytes) = &mut block {
+                apply_fill_order(bytes, info.fill_order, info.compression);
+            }
+            let tables = info.jpeg_tables.as_deref();
+            let strip_data = if let Some(compressed) = block {
                 let mut decoded = decompress_with_jpeg2000_reduce(
                     &compressed,
                     info.compression,
@@ -3945,7 +3943,7 @@ impl TiffReader {
                     info.width,
                     strip_rows,
                     file.parser.little_endian,
-                    info.jpeg_tables.as_deref(),
+                    tables,
                     info.nikon_compression_options.as_ref(),
                     jpeg_color_for(info),
                     info.jpeg2000_reduce,
@@ -4191,8 +4189,13 @@ impl TiffReader {
         let jpeg2000_window = info.compression == Compression::Jpeg2000 && !packed_samples;
 
         for channel in 0..info.samples_per_pixel as usize {
+            let stored_stride = if jpeg2000_window {
+                x_len
+            } else {
+                channel_row_bytes
+            };
             let channel_capacity =
-                checked_mul_usize(h as usize, channel_row_bytes, "TIFF channel row bytes")?;
+                checked_mul_usize(h as usize, stored_stride, "TIFF channel row bytes")?;
             let mut channel_rows =
                 checked_vec_with_capacity(channel_capacity, "TIFF channel rows")?;
             for strip in strip_window(y, y_end, rows_per_strip, strips_per_channel as usize) {
@@ -4703,6 +4706,7 @@ impl TiffReader {
         let little_endian = parser.little_endian;
         let mut tf = TiffFile {
             sub_indices: HashMap::new(),
+            range_file_len: None,
             parser,
             ifds: Vec::new(),
         };
@@ -6104,7 +6108,7 @@ fn read_metadata_companion(path: &Path) -> Result<String> {
                 BioFormatsError::Format("metadata OME-TIFF has no ImageDescription".into())
             })
     } else {
-        std::fs::read_to_string(path).map_err(BioFormatsError::Io)
+        crate::common::io::read_to_string(path).map_err(BioFormatsError::Io)
     }
 }
 
@@ -6456,11 +6460,7 @@ fn apply_photometric(data: &mut [u8], info: &IfdInfo, little_endian: bool) {
     let photometric = info.photometric;
     // Invert signed codec output through the sign extension. For unsigned
     // samples the maximum still comes from the declared precision.
-    let bits_per_sample = if info.sample_format == 2 {
-        info.decoded_bits()
-    } else {
-        info.bits_per_sample
-    };
+    let bits_per_sample = info.sample_precision();
     if photometric != Photometric::MinIsWhite && photometric != Photometric::Cmyk {
         return;
     }
@@ -6527,7 +6527,7 @@ fn ycbcr_decoded_by_jpeg(info: &IfdInfo) -> bool {
 ///
 /// Java reads Aperio/Leica TIFF JPEG tiles whose `PhotometricInterpretation` is
 /// RGB (2) WITHOUT applying the YCbCr→RGB transform (ImageIO emits the stored
-/// components as-is); libjpeg/`jpeg_decoder` would otherwise assume YCbCr and
+/// components as-is); libjpeg would otherwise assume YCbCr and
 /// corrupt the pixels. YCbCr-photometric JPEGs keep the default conversion.
 // TiffParser.getTile: `codecOptions.ycbcr = photometric == Y_CB_CR && ...`.
 fn jpeg_color_for(info: &IfdInfo) -> JpegColor {
@@ -6570,6 +6570,11 @@ fn tiff_lossy_codec(info: &IfdInfo) -> Option<LossyCodec> {
 }
 
 fn tiff_compressed_modes(info: &IfdInfo) -> Vec<CompressedTileMode> {
+    // Each separate sample has its own block. The single-stream extraction
+    // below would silently return just the first channel as a complete tile.
+    if info.planar_config == 2 && info.samples_per_pixel > 1 {
+        return Vec::new();
+    }
     match info.compression {
         Compression::Jpeg | Compression::JpegNew if info.jpeg_tables.is_some() => {
             vec![CompressedTileMode::DerivedLosslessJpeg]
@@ -6595,12 +6600,10 @@ fn tiff_compressed_grid(info: &IfdInfo) -> Result<(u32, u32, u64, u64)> {
             u64::from(info.height).div_ceil(u64::from(info.tile_height)),
         ))
     } else {
-        let rows_per_strip = info.rows_per_strip.max(1);
-        let rows = if !info.strip_offsets.is_empty() {
-            info.strip_offsets.len() as u64
-        } else {
-            u64::from(info.height).div_ceil(u64::from(rows_per_strip))
-        };
+        // Writers may pad offset arrays. Match the physical image grid,
+        // including a single strip declared with RowsPerStrip = u32::MAX.
+        let rows_per_strip = info.rows_per_strip.max(1).min(info.height);
+        let rows = u64::from(info.height).div_ceil(u64::from(rows_per_strip));
         Ok((info.width, rows_per_strip, 1, rows))
     }
 }
@@ -6855,7 +6858,7 @@ impl crate::common::reader::FormatReader for TiffReader {
         // not itself a TIFF, so open the first referenced companion TIFF to get
         // the IFD chain and read external planes from there.
         if mapped.is_none() && has_companion_ome_suffix(path) {
-            let xml = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+            let xml = crate::common::io::read_to_string(path).map_err(BioFormatsError::Io)?;
             return self.init_from_external_ome_xml(&xml, base_dir);
         }
 
@@ -6871,6 +6874,7 @@ impl crate::common::reader::FormatReader for TiffReader {
         // We need to read IFDs. Move parser into a temporary to call read_ifds.
         let mut tf = TiffFile {
             sub_indices: HashMap::new(),
+            range_file_len: None,
             parser,
             ifds: Vec::new(),
         };
@@ -7969,6 +7973,23 @@ mod tests {
     }
 
     #[test]
+    fn narrow_strip_window_allocates_only_requested_columns() {
+        // A missing JPEG 2000 strip is zero-filled at window size. A full
+        // row buffer here would exceed the 2 GiB allocation limit.
+        let mut reader = TiffReader::new();
+        reader
+            .set_id_from_bytes(
+                Path::new("wide.tif"),
+                synthetic_jpeg2000_tiff(&[], 1_000_000, 3000),
+            )
+            .unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 123, 0, 2, 3000).unwrap(),
+            vec![0; 6000]
+        );
+    }
+
+    #[test]
     fn odd_jpeg2000_tiff_retains_native_edges_and_block_boundaries() {
         assert_eq!(reduced_grid(131, 131, 3, 1), (65, 65));
         assert_eq!(reduced_grid(18, 9, 0, 1), (10, 5));
@@ -8459,6 +8480,326 @@ mod tests {
             [0xff, 0xd8, 0xff, 0xd9]
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn ndpi_cached_grid_follows_remapped_physical_ifds() {
+        // Two NDPI levels with different restart intervals. Only the
+        // physical headers are needed to obtain compressed tile geometry.
+        let mut header = vec![
+            0xff, 0xd8, 0xff, 0xc0, 0, 11, 8, 0, 0, 0, 0, 1, 1, 0x11, 0, 0xff, 0xdd, 0, 4, 0, 128,
+            0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0,
+        ];
+        let scan = header.len() as u32;
+        header.extend([0x3f, 0xff, 0xd0, 0x3f, 0xff, 0xd9]);
+        let mut bytes = synthetic_jpeg2000_tiff(&header, 4096, 4096);
+        bytes[54..56].copy_from_slice(&7u16.to_le_bytes());
+        let next_offset = bytes.len() as u32;
+        header[19..21].copy_from_slice(&256u16.to_be_bytes());
+        bytes.extend(header);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("levels.tif");
+        fs::write(&path, bytes).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        let first = reader.ifd_mut(0).unwrap();
+        first
+            .entries
+            .insert(65426, IfdValue::Long(vec![scan, scan + 3]));
+        let mut second = first.clone();
+        second
+            .entries
+            .insert(tag::STRIP_OFFSETS, IfdValue::Long(vec![next_offset]));
+        reader.file.as_mut().unwrap().ifds.push(second);
+
+        assert_eq!(reader.tile_grid(0).unwrap().columns, 4);
+        reader.series_list_mut()[0].ifd_indices[0] = 1;
+        assert_eq!(reader.tile_grid(0).unwrap().columns, 2);
+        let mut replacement = reader.series_list().to_vec();
+        replacement[0].ifd_indices[0] = 0;
+        reader.replace_series(replacement);
+        assert_eq!(reader.tile_grid(0).unwrap().columns, 4);
+    }
+
+    #[test]
+    fn jpeg_12bit_tiff_strips_are_already_unpacked_in_both_byte_orders() {
+        for restart in [false, true] {
+            // Four zero-DC 12-bit SOF1 blocks decode to 2048 per sample.
+            let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+            jpeg.extend([1; 64]);
+            jpeg.extend([0xff, 0xc1, 0, 11, 12, 0, 16, 0, 16, 1, 1, 0x11, 0]);
+            jpeg.extend([0xff, 0xc4, 0, 38, 0, 1]);
+            jpeg.extend([0; 16]);
+            jpeg.extend([0x10, 1]);
+            jpeg.extend([0; 16]);
+            if restart {
+                jpeg.extend([0xff, 0xdd, 0, 4, 0, 1]);
+            }
+            jpeg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]);
+            if restart {
+                jpeg.extend([0x3f, 0xff, 0xd0, 0x3f, 0xff, 0xd1, 0x3f, 0xff, 0xd2, 0x3f]);
+            } else {
+                jpeg.push(0);
+            }
+            jpeg.extend([0xff, 0xd9]);
+            let mut bytes = synthetic_jpeg2000_tiff(&jpeg, 16, 16);
+            bytes[42..44].copy_from_slice(&12u16.to_le_bytes());
+            bytes[54..56].copy_from_slice(&7u16.to_le_bytes());
+            for little in [true, false] {
+                if !little {
+                    bytes[..2].copy_from_slice(b"MM");
+                    bytes[2..4].reverse();
+                    bytes[4..8].reverse();
+                    bytes[8..10].reverse();
+                    for entry in bytes[10..130].as_chunks_mut::<12>().0 {
+                        let short = entry[2] == 3;
+                        entry[..2].reverse();
+                        entry[2..4].reverse();
+                        entry[4..8].reverse();
+                        if short {
+                            entry[8..10].reverse();
+                        } else {
+                            entry[8..12].reverse();
+                        }
+                    }
+                }
+                let mut reader = TiffReader::new();
+                reader
+                    .set_id_from_bytes(Path::new("jpeg12.tif"), bytes.clone())
+                    .unwrap();
+                let sample = if little { [0, 8] } else { [8, 0] };
+                assert_eq!(
+                    reader.open_bytes_region(0, 9, 8, 3, 5).unwrap(),
+                    sample.repeat(15)
+                );
+                assert_eq!(reader.open_bytes(0).unwrap(), sample.repeat(256));
+
+                // Reinterpret the same physical JPEG as a single tile.
+                // Both paths must agree on storage width and sign extension.
+                for tiled in [false, true] {
+                    let entries = &mut reader.ifd_mut(0).unwrap().entries;
+                    if tiled {
+                        let offset = entries.remove(&tag::STRIP_OFFSETS).unwrap();
+                        let count = entries.remove(&tag::STRIP_BYTE_COUNTS).unwrap();
+                        entries.remove(&tag::ROWS_PER_STRIP);
+                        entries.insert(tag::TILE_OFFSETS, offset);
+                        entries.insert(tag::TILE_BYTE_COUNTS, count);
+                        entries.insert(tag::TILE_WIDTH, IfdValue::Long(vec![16]));
+                        entries.insert(tag::TILE_LENGTH, IfdValue::Long(vec![16]));
+                    }
+                    entries.insert(tag::SAMPLE_FORMAT, IfdValue::Short(vec![2]));
+                    entries.insert(tag::PHOTOMETRIC_INTERPRETATION, IfdValue::Short(vec![1]));
+                    let negative = if little { [0, 0xf8] } else { [0xf8, 0] };
+                    assert_eq!(
+                        reader.open_bytes_region(0, 7, 7, 2, 2).unwrap(),
+                        negative.repeat(4)
+                    );
+                    assert_eq!(reader.open_bytes(0).unwrap(), negative.repeat(256));
+
+                    // WhiteIsZero inverts the 12 significant bits: 0x800 → 0x7ff.
+                    reader
+                        .ifd_mut(0)
+                        .unwrap()
+                        .entries
+                        .insert(tag::PHOTOMETRIC_INTERPRETATION, IfdValue::Short(vec![0]));
+                    let positive = if little { [0xff, 7] } else { [7, 0xff] };
+                    assert_eq!(reader.open_bytes_region(0, 9, 9, 1, 1).unwrap(), positive);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stripped_jpeg_reuses_index_and_inverts_cropped_white_is_zero() {
+        // Four 8x8 grayscale MCUs in two rows, one MCU per restart interval.
+        let mut jpeg = vec![0xff, 0xd8, 0xff, 0xdb, 0, 67, 0];
+        jpeg.extend([1; 64]);
+        jpeg.extend([0xff, 0xc0, 0, 11, 8, 0, 16, 0, 16, 1, 1, 0x11, 0]);
+        jpeg.extend([0xff, 0xc4, 0, 38, 0, 1]);
+        jpeg.extend([0; 16]);
+        jpeg.extend([0x10, 1]);
+        jpeg.extend([0; 16]);
+        jpeg.extend([0xff, 0xdd, 0, 4, 0, 1]);
+        jpeg.extend([0xff, 0xda, 0, 8, 1, 1, 0, 0, 63, 0]);
+        jpeg.extend([
+            0x3f, 0xff, 0xd0, 0x3f, 0xff, 0xd1, 0x3f, 0xff, 0xd2, 0x3f, 0xff, 0xd9,
+        ]);
+        let mut bytes = synthetic_jpeg2000_tiff(&jpeg, 16, 16);
+        // Keep the fixture's single grayscale strip, changing compression
+        // and photometric interpretation only.
+        bytes[54..56].copy_from_slice(&7u16.to_le_bytes());
+        bytes[66..68].copy_from_slice(&0u16.to_le_bytes());
+        let mut reader = TiffReader::new();
+        reader
+            .set_id_from_bytes(Path::new("restart.tif"), bytes.clone())
+            .unwrap();
+        assert_eq!(reader.open_bytes_region(0, 10, 9, 3, 5).unwrap(), [127; 15]);
+        let layout = reader.physical_layout(0).unwrap();
+        let index = layout.jpeg_index.get().unwrap().as_ref().unwrap();
+        assert_eq!(reader.open_bytes_region(0, 1, 1, 2, 3).unwrap(), [127; 6]);
+        let again = reader.physical_layout(0).unwrap();
+        assert!(Arc::ptr_eq(
+            index,
+            again.jpeg_index.get().unwrap().as_ref().unwrap()
+        ));
+
+        // A BYTE table carries the same JPEG data as UNDEFINED. The
+        // abbreviated strip begins at SOF, with its own physical offsets.
+        let mut abbreviated = synthetic_jpeg2000_tiff(&jpeg[71..], 16, 16);
+        abbreviated[54..56].copy_from_slice(&7u16.to_le_bytes());
+        reader
+            .set_id_from_bytes(Path::new("tables.tif"), abbreviated)
+            .unwrap();
+        let mut tables = jpeg[..71].to_vec();
+        tables.extend([0xff, 0xd9]);
+        reader
+            .ifd_mut(0)
+            .unwrap()
+            .entries
+            .insert(tag::JPEG_TABLES, IfdValue::Byte(tables));
+        assert_eq!(reader.open_bytes_region(0, 11, 11, 2, 1).unwrap(), [128; 2]);
+        let changed = reader.physical_layout(0).unwrap();
+        assert!(!Arc::ptr_eq(
+            index,
+            changed.jpeg_index.get().unwrap().as_ref().unwrap()
+        ));
+
+        // Replace the default planar configuration tag with Predictor=2.
+        // Undifferencing 128s gives 128, 0, ... before inversion.
+        bytes[118..120].copy_from_slice(&tag::PREDICTOR.to_le_bytes());
+        bytes[126..128].copy_from_slice(&2u16.to_le_bytes());
+        reader
+            .set_id_from_bytes(Path::new("predicted.tif"), bytes)
+            .unwrap();
+        assert_eq!(
+            reader.open_bytes_region(0, 9, 8, 3, 1).unwrap(),
+            [255, 127, 255]
+        );
+    }
+
+    #[test]
+    fn compressed_api_returns_jpeg_strip_bytes_from_wrapped_tiffs() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let data = synthetic_jpeg_stripped_tiff();
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&data).unwrap();
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&data).unwrap();
+        for (suffix, bytes) in [("gz", gz.finish().unwrap()), ("BZ2", bz.finish().unwrap())] {
+            let path = dir.path().join(format!("preview.tif.{suffix}"));
+            fs::write(&path, bytes).unwrap();
+            let mut reader = TiffReader::new();
+            reader.set_id(&path).unwrap();
+            reader.file.as_mut().unwrap().parser.reader.rewind().unwrap();
+            let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+            assert_eq!(tile.mode, CompressedTileMode::OriginalBytes);
+            assert_eq!(tile.bytes, CompressedBytes::Owned(data[134..138].to_vec()));
+            let stream = &mut reader.file.as_mut().unwrap().parser.reader;
+            assert_eq!(stream.stream_position().unwrap(), 138);
+            stream.rewind().unwrap();
+            let tables = vec![0xff, 0xd8, 0xff, 0xfe, 0, 2, 0xff, 0xd9];
+            reader
+                .ifd_mut(0)
+                .unwrap()
+                .entries
+                .insert(tag::JPEG_TABLES, IfdValue::Undefined(tables.clone()));
+            let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+            assert_eq!(tile.mode, CompressedTileMode::DerivedLosslessJpeg);
+            assert_eq!(tile.bytes, CompressedBytes::Owned(tables));
+            let stream = &mut reader.file.as_mut().unwrap().parser.reader;
+            assert_eq!(stream.stream_position().unwrap(), 138);
+        }
+    }
+
+    #[test]
+    fn compressed_api_never_exposes_only_red_for_planar_rgb() {
+        use image::{codecs::jpeg::JpegEncoder, ColorType};
+
+        let mut data = synthetic_jpeg_stripped_tiff();
+        data.truncate(134);
+        // Store a separate JPEG for each sample of this 2x2 RGB image.
+        for entry in data[10..130].as_chunks_mut::<12>().0 {
+            let offset = match u16::from_le_bytes([entry[0], entry[1]]) {
+                tag::PLANAR_CONFIGURATION => {
+                    entry[8..10].copy_from_slice(&2u16.to_le_bytes());
+                    continue;
+                }
+                tag::STRIP_OFFSETS => 134u32,
+                tag::STRIP_BYTE_COUNTS => 146u32,
+                _ => continue,
+            };
+            entry[4..8].copy_from_slice(&3u32.to_le_bytes());
+            entry[8..12].copy_from_slice(&offset.to_le_bytes());
+        }
+        data.resize(158, 0);
+        for (i, value) in [16, 96, 224].into_iter().enumerate() {
+            let start = data.len();
+            JpegEncoder::new_with_quality(&mut data, 100)
+                .encode(&[value; 4], 2, 2, ColorType::L8.into())
+                .unwrap();
+            let size = (data.len() - start) as u32;
+            let pos = 134 + 4 * i;
+            data[pos..pos + 4].copy_from_slice(&(start as u32).to_le_bytes());
+            data[pos + 12..pos + 16].copy_from_slice(&size.to_le_bytes());
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("planar.tif");
+        fs::write(&path, data).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap().len(), 12);
+        assert!(matches!(
+            reader.compressed_level_info(0, 0).unwrap(),
+            CompressedExtractionSupport::NotSupported { .. }
+        ));
+        assert!(reader.read_compressed_tile(0, 0, 0, 0, &[]).is_err());
+        assert!(reader.open_compressed_bytes(0, 0, 0).is_err());
+    }
+
+    #[test]
+    fn compressed_strip_grid_ignores_padding_and_clamps_single_strip_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("padded.tif");
+        fs::write(&path, synthetic_jpeg_stripped_tiff()).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        let entries = &mut reader.ifd_mut(0).unwrap().entries;
+        entries.insert(tag::STRIP_OFFSETS, IfdValue::Long(vec![134, 134]));
+        entries.insert(tag::STRIP_BYTE_COUNTS, IfdValue::Long(vec![4, 4]));
+        entries.insert(tag::ROWS_PER_STRIP, IfdValue::Long(vec![u32::MAX]));
+        let CompressedExtractionSupport::Supported(info) =
+            reader.compressed_level_info(0, 0).unwrap()
+        else {
+            panic!("expected JPEG strip support");
+        };
+        assert_eq!((info.tile_height, info.tiles_down), (2, 1));
+        assert_eq!(reader.tile_grid(0).unwrap().rows, 1);
+        let tile = reader.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+        assert_eq!((tile.height, tile.nominal_tile_height), (2, 2));
+        assert!(reader.read_compressed_tile(0, 0, 0, 1, &[]).is_err());
+    }
+
+    #[test]
+    fn compressed_tiff_rejects_missing_ranges_and_table_only_tiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sparse.tif");
+        fs::write(&path, synthetic_jpeg_stripped_tiff()).unwrap();
+        let mut reader = TiffReader::new();
+        reader.set_id(&path).unwrap();
+        for (offset, length) in [(134, 5), (0, 4), (0, 0)] {
+            let entries = &mut reader.ifd_mut(0).unwrap().entries;
+            entries.insert(tag::STRIP_OFFSETS, IfdValue::Long(vec![offset]));
+            entries.insert(tag::STRIP_BYTE_COUNTS, IfdValue::Long(vec![length]));
+            assert!(reader.read_compressed_tile(0, 0, 0, 0, &[]).is_err());
+        }
+        reader.ifd_mut(0).unwrap().entries.insert(
+            tag::JPEG_TABLES,
+            IfdValue::Undefined(vec![0xff, 0xd8, 0xff, 0xd9]),
+        );
+        assert!(reader.read_compressed_tile(0, 0, 0, 0, &[]).is_err());
+        assert!(reader.open_compressed_bytes(0, 0, 0).unwrap().is_none());
+        assert_eq!(reader.open_bytes(0).unwrap(), [0; 12]);
     }
 
     #[test]

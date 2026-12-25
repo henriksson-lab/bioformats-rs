@@ -1,6 +1,8 @@
 //! Amira Mesh (.am / .amiramesh) and Spider EM (.spi / .xmp) format readers.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -59,7 +61,7 @@ struct AmiraHeader {
 ///   `BINARY-LITTLE-ENDIAN` -> little-endian
 ///   `ASCII`                -> ASCII-encoded numbers
 fn parse_amira_header(path: &Path) -> Result<AmiraHeader> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let f = InputFile::open(path)?;
     let mut reader = BufReader::new(f);
 
     let mut nx = 0u32;
@@ -298,7 +300,7 @@ pub struct AmiraReader {
     unit: Option<String>,
     /// Java `HxZip.decompressor` / `currentNo`: the open inflater and the next
     /// plane it will produce (re-initialised when seeking backwards).
-    hx_zip: Option<(u32, flate2::read::ZlibDecoder<BufReader<File>>)>,
+    hx_zip: Option<(u32, flate2::read::ZlibDecoder<BufReader<InputFile>>)>,
     /// Java `HxRLE.offsets`: decoder state at the start of each decoded plane
     /// (file offset of the next code plus any run spanning the boundary).
     hx_rle_offsets: Vec<HxRleState>,
@@ -328,7 +330,7 @@ impl AmiraReader {
     fn read_hx_zip_plane(&mut self, no: u32, buf: &mut [u8]) -> Result<()> {
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
         if self.hx_zip.as_ref().is_none_or(|(current_no, _)| no < *current_no) {
-            let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+            let mut f = InputFile::open(path)?;
             f.seek(SeekFrom::Start(self.data_offset))
                 .map_err(BioFormatsError::Io)?;
             self.hx_zip = Some((0, flate2::read::ZlibDecoder::new(BufReader::new(f))));
@@ -362,7 +364,7 @@ impl AmiraReader {
         }
         let first = (no as usize).min(self.hx_rle_offsets.len() - 1);
         let mut state = self.hx_rle_offsets[first];
-        let mut input = BufReader::new(File::open(path).map_err(BioFormatsError::Io)?);
+        let mut input = BufReader::new(InputFile::open(path)?);
         input
             .seek(SeekFrom::Start(state.offset))
             .map_err(BioFormatsError::Io)?;
@@ -422,7 +424,7 @@ impl AmiraReader {
             / bps;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
 
-        let f = File::open(path).map_err(BioFormatsError::Io)?;
+        let f = InputFile::open(path)?;
         let mut reader = BufReader::new(f);
         let first = (plane_index as usize).min(self.ascii_offsets.len() - 1);
         reader.seek(SeekFrom::Start(self.ascii_offsets[first]))?;
@@ -593,9 +595,9 @@ impl FormatReader for AmiraReader {
                 .ok_or_else(|| {
                     BioFormatsError::Format("Amira Mesh: channel size overflow".into())
                 })?;
-            let mut file = File::open(path)?;
+            let mut file = InputFile::open(path)?;
             let mut offset = hdr.data_offset;
-            let file_len = file.metadata()?.len();
+            let file_len = file.len()?;
             let minimum = channel_bytes
                 .checked_mul(u64::from(hdr.channels))
                 .and_then(|n| offset.checked_add(n))
@@ -707,7 +709,7 @@ impl FormatReader for AmiraReader {
         let offset = self.stream_offsets[(plane_index / meta.size_z) as usize]
             + u64::from(plane_index % meta.size_z) * plane_bytes as u64;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -740,7 +742,7 @@ impl FormatReader for AmiraReader {
                 let row = w as usize * bpp;
                 let mut out = vec![0; row * h as usize];
                 let mut file =
-                    File::open(self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?)?;
+                    InputFile::open(self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?)?;
                 crate::common::io::read_raw_rows(&mut file, start, stride, row, &mut out)?;
                 return Ok(out);
             }
@@ -967,11 +969,7 @@ fn spider_type_matches_stream_len(header: &[u8], stream_len: u64) -> bool {
 }
 
 pub(crate) fn is_spider_file(path: &Path) -> bool {
-    let stream_len = match std::fs::metadata(path) {
-        Ok(metadata) => metadata.len(),
-        Err(_) => return false,
-    };
-    let mut f = match File::open(path) {
+    let mut f = match InputFile::open(path) {
         Ok(file) => file,
         Err(_) => return false,
     };
@@ -979,11 +977,13 @@ pub(crate) fn is_spider_file(path: &Path) -> bool {
     if f.read_exact(&mut header).is_err() {
         return false;
     }
-    spider_type_matches_stream_len(&header, stream_len)
+    // Reject unrelated headers before scanning for decompressed length.
+    parse_spider_header(&header, 0).is_ok()
+        && f.len().is_ok_and(|len| spider_type_matches_stream_len(&header, len))
 }
 
 pub struct SpiderReader {
-    file: Option<File>,
+    file: Option<InputFile>,
     index_size: u64,
     meta: Option<ImageMetadata>,
     data_offset: u64,
@@ -1029,8 +1029,8 @@ impl FormatReader for SpiderReader {
         self.meta = None;
         self.data_offset = 0;
         self.planes_per_header = None;
-        let mut file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         let mut hdr = [0; 1024];
         file.read_exact(&mut hdr[..104])?;
         let SpiderLayout {

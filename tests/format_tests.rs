@@ -9604,6 +9604,22 @@ fn ics1_can_be_opened_from_ids_companion() {
 
     let mut reader = ImageReader::open(&companion).unwrap();
     assert_eq!(reader.open_bytes(0).unwrap(), vec![5, 6, 7, 8]);
+
+    // Keep an uncompressed sibling with different pixels. Opening the
+    // compressed entry point must still use that exact file.
+    let gz = ics.with_extension("ics.gz");
+    let ids_bz = companion.with_extension("ids.bz2");
+    {
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&std::fs::read(&ics).unwrap()).unwrap();
+        std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        enc.write_all(&[1, 2, 3, 4]).unwrap();
+        std::fs::write(&ids_bz, enc.finish().unwrap()).unwrap();
+    }
+    assert_eq!(ImageReader::open(&gz).unwrap().open_bytes(0).unwrap(), [5, 6, 7, 8]);
+    assert_eq!(ImageReader::open(&ids_bz).unwrap().open_bytes(0).unwrap(), [1, 2, 3, 4]);
 }
 
 #[test]
@@ -17234,10 +17250,9 @@ fn quicktime_decodes_mjpeg_samples_with_stsc_chunk_table() {
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg1, 100)
         .encode(&rgb1, 2, 1, image::ColorType::Rgb8.into())
         .unwrap();
-    let mut dec0 = jpeg_decoder::Decoder::new(jpeg0.as_slice());
-    let expected0 = dec0.decode().unwrap();
-    let mut dec1 = jpeg_decoder::Decoder::new(jpeg1.as_slice());
-    let expected1 = dec1.decode().unwrap();
+    // Bio-Formats 9 JPEGReader samples, interleaved for QuickTime.
+    let expected0 = [254, 0, 0, 0, 255, 1];
+    let expected1 = [0, 0, 254, 255, 255, 0];
     let mov = quicktime_test_movie(b"mjpg", 2, 1, &[&jpeg0, &jpeg1], true);
     std::fs::write(&path, mov).unwrap();
 
@@ -17300,13 +17315,14 @@ fn quicktime_decodes_png_samples() {
 }
 
 #[test]
-fn quicktime_rpza_preserves_java_zero_buffer_behavior() {
+fn quicktime_rpza_returns_decoded_pixels_and_carries_skipped_blocks() {
     let path = tmp("rpza_codec.mov");
     let rpza = [
         0xe1, 0x00, 0x00, 0x07, // chunk marker and length
         0xa0, 0x7c, 0x00, // one RGB555 red 4x4 block
     ];
-    let mov = quicktime_test_movie(b"rpza", 4, 4, &[&rpza], false);
+    let skip = [0xe1, 0, 0, 5, 0x80];
+    let mov = quicktime_test_movie(b"rpza", 4, 4, &[&rpza, &skip], false);
     std::fs::write(&path, mov).unwrap();
 
     let mut reader = ImageReader::open(&path).unwrap();
@@ -17317,10 +17333,13 @@ fn quicktime_rpza_preserves_java_zero_buffer_behavior() {
         reader.metadata().series_metadata.get("quicktime.codec"),
         Some(MetadataValue::String(codec)) if codec == "rpza"
     ));
-    assert_eq!(reader.open_bytes(0).unwrap(), vec![0; 4 * 4 * 3]);
+    let red = [255, 0, 0].repeat(16);
+    for plane in [1, 0, 1] {
+        assert_eq!(reader.open_bytes(plane).unwrap(), red);
+    }
     assert_eq!(
         reader.open_bytes_region(0, 1, 1, 2, 2).unwrap(),
-        vec![0; 2 * 2 * 3]
+        [255, 0, 0].repeat(4)
     );
     let _ = std::fs::remove_file(path);
 }
@@ -17987,4 +18006,79 @@ fn prairie_odd_bit_depth_and_ome_plane_metadata() {
     assert_eq!(img.planes[1].delta_t, Some(1.0));
     assert_eq!(img.planes[1].position_z, Some(4.0));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Java `Location.getHandle` opens `*.gz` / `*.bz2` files through
+/// `GZipHandle` / `BZip2Handle` and `FormatHandler.checkSuffix` accepts every
+/// suffix followed by `.gz` / `.bz2`, so `ImageReader` reads `x.tif.gz` as the
+/// TIFF inside it.
+#[test]
+fn gzip_and_bzip2_compressed_tiff_reads_like_decompressed_file() {
+    use std::io::Write;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    let plain = dir.join("plane.tif");
+    let mut meta = ImageMetadata::default();
+    meta.size_x = 300;
+    meta.size_y = 200;
+    meta.pixel_type = PixelType::Uint16;
+    meta.bits_per_pixel = 16;
+    meta.image_count = 1;
+    meta.is_little_endian = true;
+    let pixels: Vec<u8> = (0..300 * 200 * 2).map(|i| (i * 31 % 251) as u8).collect();
+    ImageWriter::save(&plain, &meta, std::slice::from_ref(&pixels)).unwrap();
+    let tiff = std::fs::read(&plain).unwrap();
+
+    let gz = dir.join("plane.tif.gz");
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    enc.write_all(&tiff).unwrap();
+    std::fs::write(&gz, enc.finish().unwrap()).unwrap();
+    let bz = dir.join("plane.TIF.BZ2");
+    let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    enc.write_all(&tiff).unwrap();
+    std::fs::write(&bz, enc.finish().unwrap()).unwrap();
+
+    let mut expected = ImageReader::open(&plain).unwrap();
+    let expected_plane = expected.open_bytes(0).unwrap();
+    assert_eq!(expected_plane, pixels);
+    for path in [&gz, &bz] {
+        let mut reader = ImageReader::open(path)
+            .unwrap_or_else(|err| panic!("failed to open {}: {err}", path.display()));
+        assert_eq!(reader.series_count(), 1);
+        let m = reader.metadata();
+        assert_eq!((m.size_x, m.size_y, m.image_count), (300, 200, 1));
+        assert_eq!(m.pixel_type, PixelType::Uint16);
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(matches!(
+            m.series_metadata.get("image_name"),
+            Some(MetadataValue::String(s)) if s == name
+        ));
+        assert_eq!(
+            reader.ome_metadata().unwrap().images[0].name.as_deref(),
+            Some(name)
+        );
+        assert_eq!(reader.open_bytes(0).unwrap(), expected_plane);
+        assert_eq!(
+            reader.open_bytes_region(0, 10, 20, 5, 3).unwrap(),
+            expected.open_bytes_region(0, 10, 20, 5, 3).unwrap()
+        );
+        // reopen_file re-runs detection on the compressed file
+        reader.close_file().unwrap();
+        reader.reopen_file().unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), expected_plane);
+        drop(reader);
+        // First open populates the memo, second open resolves pixels lazily.
+        drop(bioformats::Memoizer::open(path).unwrap());
+        let mut memo = bioformats::Memoizer::open(path).unwrap();
+        assert_eq!(memo.open_bytes(0).unwrap(), expected_plane);
+    }
+
+    // A `.gz` name without gzip magic is not a GZipHandle (isGZipFile false).
+    let fake = dir.join("fake.tif.gz");
+    std::fs::write(&fake, b"not gzip").unwrap();
+    assert!(ImageReader::open(&fake).is_err());
+    std::fs::write(&fake, [0x1f, 0x8b, 8]).unwrap();
+    assert!(ImageReader::open(&fake).is_err());
+    let mut boxed = ImageReader::open(&gz).unwrap().into_inner().unwrap();
+    assert!(boxed.set_id(Path::new("x")).is_err());
 }

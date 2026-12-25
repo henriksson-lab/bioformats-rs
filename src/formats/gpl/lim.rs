@@ -1,12 +1,13 @@
 //! LIM (Laboratory Imaging) and TillVision format readers.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use crate::common::error::{BioFormatsError, Result};
 use crate::common::metadata::{DimensionOrder, ImageMetadata, MetadataValue};
-use crate::common::ole::{is_ole2_header, OleFile};
+use crate::common::ole::{is_ole2_header, OleInput};
 use crate::common::pixel_type::PixelType;
 use crate::common::reader::FormatReader;
 
@@ -38,7 +39,7 @@ impl Default for LimReader {
 const LIM_PIXELS_OFFSET: u64 = 0x94b;
 
 fn load_lim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let mut f = InputFile::open(path)?;
     let mut header = [0u8; 8];
     f.read_exact(&mut header).map_err(BioFormatsError::Io)?;
 
@@ -104,7 +105,7 @@ fn load_lim_header(path: &Path) -> Result<(ImageMetadata, u64)> {
     let required_len = LIM_PIXELS_OFFSET
         .checked_add(plane_bytes)
         .ok_or_else(|| BioFormatsError::Format("LIM file size overflows".to_string()))?;
-    let actual_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let actual_len = f.len()?;
     if actual_len < required_len {
         return Err(BioFormatsError::UnsupportedFormat(format!(
             "LIM pixel payload is shorter than declared ({actual_len} < {required_len})"
@@ -200,7 +201,7 @@ impl FormatReader for LimReader {
         // LIM always reads from the fixed PIXELS_OFFSET (single image plane).
         let file_offset = self.data_offset;
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(file_offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];
@@ -466,7 +467,7 @@ impl FormatReader for TillVisionReader {
                 let offset = data_offset.checked_add(plane_offset).ok_or_else(|| {
                     BioFormatsError::Format("TillVision plane offset overflows".into())
                 })?;
-                let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+                let mut f = InputFile::open(path)?;
                 f.seek(SeekFrom::Start(offset))
                     .map_err(BioFormatsError::Io)?;
                 f.read_exact(&mut buf).map_err(BioFormatsError::Io)?;
@@ -712,9 +713,7 @@ fn load_tillvision_series(path: &Path) -> Result<Vec<TillVisionSeries>> {
         let expected = plane_bytes
             .checked_mul(meta.image_count as usize)
             .ok_or_else(|| BioFormatsError::Format("TillVision pixel size overflows".into()))?;
-        let actual = std::fs::metadata(&pixel_path)
-            .map_err(BioFormatsError::Io)?
-            .len() as usize;
+        let actual = crate::common::io::input_len(&pixel_path)? as usize;
         if actual < expected {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "TillVision PST pixel payload is shorter than declared ({actual} < {expected})"
@@ -804,13 +803,13 @@ struct TillVisionVwsContentsMetadata {
 /// series by index, mirroring Java's populateMetadataStore (imageNames.get(i)).
 fn load_tillvision_vws_contents_metadata(path: &Path) -> Result<TillVisionVwsContentsMetadata> {
     let mut header = [0u8; 8];
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let mut f = InputFile::open(path)?;
     let n = f.read(&mut header).map_err(BioFormatsError::Io)?;
     if !is_ole2_header(&header[..n]) {
         return Ok(TillVisionVwsContentsMetadata::default());
     }
 
-    let mut ole = OleFile::open(path)?;
+    let mut ole = OleInput::open_input(path)?;
     if !ole
         .document_list()
         .iter()
@@ -937,7 +936,7 @@ fn tillvision_find_next_offset_marker(s: &[u8], fp: usize, marker: &[u8]) -> Opt
 }
 
 fn load_tillvision_inf(path: &Path) -> Result<ImageMetadata> {
-    let text = std::fs::read_to_string(path).map_err(BioFormatsError::Io)?;
+    let text = crate::common::io::read_to_string(path)?;
     let mut values = HashMap::new();
     for line in text.lines() {
         let line = line.trim();
@@ -1074,7 +1073,7 @@ fn tillvision_strict_raw_pixel_type(code: u16) -> Result<PixelType> {
 }
 
 fn load_tillvision_embedded_strict_raw(path: &Path) -> Result<Option<TillVisionSeries>> {
-    let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let data = crate::common::io::read(path)?;
     if data.len() < TILLVISION_VWS_STRICT_RAW_MAGIC.len() {
         return Ok(None);
     }
@@ -1179,13 +1178,13 @@ fn load_tillvision_embedded_strict_raw(path: &Path) -> Result<Option<TillVisionS
 
 fn load_tillvision_embedded_native_vws(path: &Path) -> Result<Option<Vec<TillVisionSeries>>> {
     let mut header = [0u8; 8];
-    let mut f = std::fs::File::open(path).map_err(BioFormatsError::Io)?;
+    let mut f = InputFile::open(path)?;
     let n = f.read(&mut header).map_err(BioFormatsError::Io)?;
     if !is_ole2_header(&header[..n]) {
         return Ok(None);
     }
 
-    let mut ole = OleFile::open(path)?;
+    let mut ole = OleInput::open_input(path)?;
     let documents = ole.document_list();
     if !documents
         .iter()

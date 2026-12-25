@@ -15,13 +15,94 @@ pub fn read_cstring(data: &[u8]) -> String {
     String::from_utf8_lossy(&data[..end]).into_owned()
 }
 
+pub(crate) use super::random_access_input_stream::{
+    input_len, is_compressed_input, logical_path, InputFile,
+};
+
+/// Preserve the case pattern of the original extension (e.g. .Ics to
+/// .Ids), including on non-UTF-8 paths. Use the same rule for new pairs.
+pub(crate) fn companion_path(logical: &std::path::Path, extension: &str) -> std::path::PathBuf {
+    let old = logical.extension().unwrap_or_default().as_encoded_bytes();
+    let preferred: String = extension
+        .chars()
+        .enumerate()
+        .map(|(i, c)| {
+            if old.get(i).is_some_and(u8::is_ascii_uppercase) {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect();
+    logical.with_extension(preferred)
+}
+
+/// Find the companion in the same wrapper first, then try plain and
+/// other supported wrappers.
+pub(crate) fn find_companion(
+    path: &std::path::Path,
+    logical: &std::path::Path,
+    extension: &str,
+) -> Option<std::path::PathBuf> {
+    logical.extension()?;
+    let mut candidates = vec![companion_path(logical, extension)];
+    let mut title = extension.to_owned();
+    if let Some(first) = title.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    for ext in [extension.to_owned(), extension.to_ascii_uppercase(), title] {
+        let candidate = logical.with_extension(ext);
+        if !candidates.contains(&candidate) {
+            candidates.push(candidate);
+        }
+    }
+    let wrapper = if path != logical {
+        path.extension()
+    } else {
+        None
+    };
+    let alternatives =
+        ["gz", "bz2", "GZ", "BZ2", "Gz", "gZ", "Bz2", "bZ2"].map(std::ffi::OsStr::new);
+    let suffixes = wrapper
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None))
+        .chain(alternatives.into_iter().map(Some).filter(|&s| s != wrapper));
+    for suffix in suffixes {
+        for base in &candidates {
+            let mut candidate = base.clone();
+            if let Some(suffix) = suffix {
+                candidate.as_mut_os_string().push(".");
+                candidate.as_mut_os_string().push(suffix);
+            }
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// For readers that already load a whole payload, decode directly into
+/// their destination buffer without staging a second copy.
+pub(crate) fn read(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    InputFile::open(path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn read_to_string(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    let mut text = String::new();
+    InputFile::open(path)?.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 /// Peek at the first N bytes of a file without consuming a reader.
 pub fn peek_header(path: &std::path::Path, n: usize) -> Result<Vec<u8>> {
-    use std::fs::File;
-    let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-    let mut buf = vec![0u8; n];
-    let read = f.read(&mut buf).map_err(BioFormatsError::Io)?;
-    buf.truncate(read);
+    let mut buf = Vec::new();
+    InputFile::open(path)?
+        .take(n as u64)
+        .read_to_end(&mut buf)?;
     Ok(buf)
 }
 

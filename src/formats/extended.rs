@@ -18,6 +18,8 @@ use crate::common::region::crop_full_plane;
 #[cfg(feature = "gpl")]
 use crate::common::compressed::{CompressedExtractionSupport, CompressedTile, CompressedTileMode};
 #[cfg(feature = "gpl")]
+use crate::common::io::InputFile;
+#[cfg(feature = "gpl")]
 use crate::common::metadata::{MetadataLevel, MetadataOptions, MetadataValue};
 #[cfg(feature = "gpl")]
 use crate::common::ome_metadata::{
@@ -26,8 +28,6 @@ use crate::common::ome_metadata::{
 };
 #[cfg(feature = "gpl")]
 use crate::tiff::jpeg_restart;
-#[cfg(feature = "gpl")]
-use std::fs::File;
 #[cfg(feature = "gpl")]
 use std::io::{Seek, SeekFrom};
 
@@ -434,7 +434,7 @@ impl DNGReader {
     fn decode_cfa(cfa: &DngCfa) -> Result<Vec<u8>> {
         use crate::formats::gpl::camera2::cfa as cfahelp;
 
-        let file = std::fs::read(&cfa.path).map_err(BioFormatsError::Io)?;
+        let file = crate::common::io::read(&cfa.path)?;
         let size_x = cfa.meta.size_x as usize;
         let size_y = cfa.meta.size_y as usize;
         let little = cfa.meta.is_little_endian;
@@ -4164,6 +4164,7 @@ fn hamamatsu_vms_pyramid_tile_value(
 #[derive(Default)]
 #[cfg(feature = "gpl")]
 struct HamamatsuVmsJpegMarkerMetadata {
+    dimensions: Option<(u32, u32)>,
     sof_marker: Option<u8>,
     precision: Option<u8>,
     components: Option<u8>,
@@ -4269,7 +4270,7 @@ impl HamamatsuVmsJpegMarkerMetadata {
 }
 
 #[cfg(feature = "gpl")]
-fn hamamatsu_vms_read_marker_byte(file: &mut File) -> Result<Option<u8>> {
+fn hamamatsu_vms_read_marker_byte(file: &mut InputFile) -> Result<Option<u8>> {
     let mut byte = [0u8; 1];
     loop {
         match file.read_exact(&mut byte) {
@@ -4292,7 +4293,7 @@ fn hamamatsu_vms_read_marker_byte(file: &mut File) -> Result<Option<u8>> {
 
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_parse_jpeg_marker_metadata(path: &Path) -> Result<HamamatsuVmsJpegMarkerMetadata> {
-    let mut file = File::open(path).map_err(BioFormatsError::Io)?;
+    let mut file = InputFile::open(path)?;
     let mut soi = [0u8; 2];
     file.read_exact(&mut soi).map_err(BioFormatsError::Io)?;
     if soi != [0xff, 0xd8] {
@@ -4330,6 +4331,10 @@ fn hamamatsu_vms_parse_jpeg_marker_metadata(path: &Path) -> Result<HamamatsuVmsJ
                 let mut payload = vec![0u8; payload_len];
                 file.read_exact(&mut payload).map_err(BioFormatsError::Io)?;
                 if payload.len() >= 6 {
+                    meta.dimensions = Some((
+                        u16::from_be_bytes([payload[3], payload[4]]) as u32,
+                        u16::from_be_bytes([payload[1], payload[2]]) as u32,
+                    ));
                     meta.sof_marker = Some(marker);
                     meta.precision = Some(payload[0]);
                     meta.components = Some(payload[5]);
@@ -4572,7 +4577,7 @@ fn hamamatsu_vms_insert_capability_diagnostics(
 
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_parse_optional_index(path: &Path) -> Result<HashMap<String, String>> {
-    let bytes = match std::fs::read(path) {
+    let bytes = match crate::common::io::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
         Err(err) => return Err(BioFormatsError::Io(err)),
@@ -4605,88 +4610,54 @@ fn hamamatsu_vms_parse_optional_index(path: &Path) -> Result<HashMap<String, Str
 
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_decode_jpeg(path: &Path, scale_denom: u32) -> Result<(u32, u32, Vec<u8>)> {
-    // Full resolution: Java reads the tile through JPEGReader (ImageIO) or
-    // libjpeg-turbo, whose ISLOW samples `decompress_jpeg` reproduces. The
-    // 1/scale_denom levels have no Java counterpart (HamamatsuVMSReader
-    // exposes no pyramid) and keep jpeg-decoder's DCT-domain scaling.
-    if scale_denom <= 1 {
-        let (width, height) = hamamatsu_vms_jpeg_dimensions(path)?;
-        let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
-        let data = crate::common::codec::decompress_jpeg(&bytes).map_err(|err| {
-            BioFormatsError::UnsupportedFormat(format!(
-                "Hamamatsu VMS JPEG tile decode failed for {}: {err}",
-                path.display()
-            ))
-        })?;
-        let rgb = hamamatsu_vms_jpeg_pixels_to_rgb(data, width, height, path)?;
-        return Ok((width, height, rgb));
+    let bytes = crate::common::io::read(path)?;
+    let info = crate::common::codec::jpeg_info(&bytes)?;
+    let (width, height) = (u32::from(info.width), u32::from(info.height));
+    if !matches!(scale_denom, 1 | 2 | 4 | 8)
+        || width % scale_denom != 0
+        || height % scale_denom != 0
+    {
+        return Err(BioFormatsError::UnsupportedFormat(format!(
+            "Hamamatsu VMS JPEG tile cannot be decoded at exact 1/{scale_denom} scale: {}",
+            path.display()
+        )));
     }
-    let file = File::open(path).map_err(BioFormatsError::Io)?;
-    let mut decoder = jpeg_decoder::Decoder::new(file);
-    if scale_denom > 1 {
-        let (width, height) = hamamatsu_vms_jpeg_dimensions(path)?;
-        if width % scale_denom != 0 || height % scale_denom != 0 {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "Hamamatsu VMS JPEG tile dimensions are not divisible by {scale_denom}: {}",
-                path.display()
-            )));
-        }
-        let requested_width = (width / scale_denom) as u16;
-        let requested_height = (height / scale_denom) as u16;
-        let (scaled_width, scaled_height) = decoder
-            .scale(requested_width, requested_height)
-            .map_err(|err| {
-                BioFormatsError::UnsupportedFormat(format!(
-                    "Hamamatsu VMS JPEG tile scaled header decode failed for {}: {err}",
-                    path.display()
-                ))
-            })?;
-        if scaled_width != requested_width || scaled_height != requested_height {
-            return Err(BioFormatsError::UnsupportedFormat(format!(
-                "Hamamatsu VMS JPEG tile cannot be decoded at exact 1/{scale_denom} scale: {}",
-                path.display()
-            )));
-        }
+    if info.precision > 8 {
+        return Err(hamamatsu_vms_unsupported_jpeg_pixel_format_error(
+            "L16", path,
+        ));
     }
-    let data = decoder.decode().map_err(|err| {
+    // Tiny tiles can reach the same requested dimensions with a smaller
+    // transform. Match the old decoder's choice of the smallest exact block.
+    let scale = if scale_denom == 1 {
+        1
+    } else {
+        [8, 4, 2]
+            .into_iter()
+            .find(|&d| {
+                width.div_ceil(d) == width / scale_denom
+                    && height.div_ceil(d) == height / scale_denom
+            })
+            .unwrap_or(scale_denom)
+    };
+    let data = crate::common::codec::decode_jpeg(&bytes, scale as usize, false).map_err(|err| {
         BioFormatsError::UnsupportedFormat(format!(
             "Hamamatsu VMS JPEG tile decode failed for {}: {err}",
             path.display()
         ))
     })?;
-    let info = decoder.info().ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "Hamamatsu VMS JPEG tile has no image info: {}",
-            path.display()
-        ))
-    })?;
-
-    let rgb = match info.pixel_format {
-        jpeg_decoder::PixelFormat::RGB24 => data,
-        jpeg_decoder::PixelFormat::L8 => {
-            let mut out = Vec::with_capacity(data.len() * 3);
-            for v in data {
-                out.extend_from_slice(&[v, v, v]);
-            }
-            out
-        }
-        jpeg_decoder::PixelFormat::CMYK32 => hamamatsu_vms_cmyk_to_rgb(&data),
-        other => {
-            return Err(hamamatsu_vms_unsupported_jpeg_pixel_format_error(
-                other, path,
-            ));
-        }
-    };
-    Ok((info.width as u32, info.height as u32, rgb))
+    let (width, height) = (width / scale_denom, height / scale_denom);
+    let rgb = hamamatsu_vms_jpeg_pixels_to_rgb(data, width, height, path)?;
+    Ok((width, height, rgb))
 }
 
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_unsupported_jpeg_pixel_format_error(
-    pixel_format: jpeg_decoder::PixelFormat,
+    pixel_format: &str,
     path: &Path,
 ) -> BioFormatsError {
     BioFormatsError::UnsupportedFormat(format!(
-        "Hamamatsu VMS JPEG tile pixel format {pixel_format:?} is unsupported for RGB output; \
+        "Hamamatsu VMS JPEG tile pixel format {pixel_format} is unsupported for RGB output; \
          supported decoder pixel formats are RGB24, L8 expanded to RGB, and CMYK32 converted to RGB; \
          ICC/profile transforms are preserved as metadata only and are not applied: {}",
         path.display()
@@ -4697,6 +4668,8 @@ fn hamamatsu_vms_unsupported_jpeg_pixel_format_error(
 struct HamamatsuVmsDecodedJpegBand {
     width: u32,
     height: u32,
+    x: u32,
+    columns: u32,
     y: u32,
     rows: u32,
     rgb: Vec<u8>,
@@ -4711,10 +4684,12 @@ struct HamamatsuVmsDecodedJpegBand {
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_decode_jpeg_rows(
     restart_markers: &mut HashMap<PathBuf, Option<jpeg_restart::JpegRestartIndex>>,
-    initialized_file: &mut Option<(PathBuf, File)>,
+    initialized_file: &mut Option<(PathBuf, InputFile)>,
     path: &Path,
     scale_denom: u32,
+    x: u32,
     y: u32,
+    w: u32,
     h: u32,
 ) -> Result<HamamatsuVmsDecodedJpegBand> {
     if scale_denom == 1 && h > 0 {
@@ -4722,19 +4697,18 @@ fn hamamatsu_vms_decode_jpeg_rows(
             // service.close(); new RandomAccessInputStream(file)
             *initialized_file = Some((
                 path.to_path_buf(),
-                File::open(path).map_err(BioFormatsError::Io)?,
+                InputFile::open(path)?,
             ));
         }
         let (_, file) = initialized_file.as_mut().ok_or(BioFormatsError::NotInitialized)?;
         if !restart_markers.contains_key(path) {
             // restartMarkers.put(file, service.getRestartMarkers())
-            let mut data = Vec::new();
-            file.seek(SeekFrom::Start(0)).map_err(BioFormatsError::Io)?;
-            file.read_to_end(&mut data).map_err(BioFormatsError::Io)?;
-            restart_markers.insert(path.to_path_buf(), jpeg_restart::index(&data));
+            file.seek(SeekFrom::Start(0))?;
+            let index = jpeg_restart::index_from(&mut std::io::BufReader::new(&mut *file))?;
+            restart_markers.insert(path.to_path_buf(), index);
         }
         if let Some(Some(index)) = restart_markers.get(path) {
-            if let Some(decoded) = index.decode_rows_default_from(file, y, h) {
+            if let Some(decoded) = index.decode_rows_default_from(file, x, y, w, h) {
                 let band = decoded?;
                 let rgb = hamamatsu_vms_jpeg_pixels_to_rgb(
                     band.pixels,
@@ -4742,9 +4716,12 @@ fn hamamatsu_vms_decode_jpeg_rows(
                     band.band_height,
                     path,
                 )?;
+                let (width, height) = index.dimensions();
                 return Ok(HamamatsuVmsDecodedJpegBand {
-                    width: band.band_width,
-                    height: index.height(),
+                    width,
+                    height,
+                    x: band.band_x0,
+                    columns: band.band_width,
                     y: band.band_y0,
                     rows: band.band_height,
                     rgb,
@@ -4757,6 +4734,8 @@ fn hamamatsu_vms_decode_jpeg_rows(
     Ok(HamamatsuVmsDecodedJpegBand {
         width,
         height,
+        x: 0,
+        columns: width,
         y: 0,
         rows: height,
         rgb,
@@ -4817,37 +4796,15 @@ fn hamamatsu_vms_cmyk_to_rgb(data: &[u8]) -> Vec<u8> {
 
 #[cfg(feature = "gpl")]
 fn hamamatsu_vms_jpeg_dimensions(path: &Path) -> Result<(u32, u32)> {
-    let file = File::open(path).map_err(BioFormatsError::Io)?;
-    let mut decoder = jpeg_decoder::Decoder::new(file);
-    if decoder.read_info().is_err() {
-        return hamamatsu_vms_jpeg_dimensions_from_decode(path);
-    }
-    let info = decoder.info().ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "Hamamatsu VMS JPEG tile has no image info: {}",
-            path.display()
-        ))
-    })?;
-    Ok((info.width as u32, info.height as u32))
-}
-
-#[cfg(feature = "gpl")]
-fn hamamatsu_vms_jpeg_dimensions_from_decode(path: &Path) -> Result<(u32, u32)> {
-    let file = File::open(path).map_err(BioFormatsError::Io)?;
-    let mut decoder = jpeg_decoder::Decoder::new(file);
-    decoder.decode().map_err(|err| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "Hamamatsu VMS JPEG tile header decode failed for {}: {err}",
-            path.display()
-        ))
-    })?;
-    let info = decoder.info().ok_or_else(|| {
-        BioFormatsError::UnsupportedFormat(format!(
-            "Hamamatsu VMS JPEG tile has no image info: {}",
-            path.display()
-        ))
-    })?;
-    Ok((info.width as u32, info.height as u32))
+    hamamatsu_vms_parse_jpeg_marker_metadata(path)?
+        .dimensions
+        .filter(|&(w, h)| w != 0 && h != 0)
+        .ok_or_else(|| {
+            BioFormatsError::UnsupportedFormat(format!(
+                "Hamamatsu VMS JPEG tile has no image dimensions: {}",
+                path.display()
+            ))
+        })
 }
 
 #[derive(Clone)]
@@ -5032,7 +4989,7 @@ pub struct HamamatsuVMSReader {
     /// when the JPEG cannot be windowed).
     restart_markers: HashMap<PathBuf, Option<jpeg_restart::JpegRestartIndex>>,
     /// Java `initializedFile` and the stream the JPEG service holds open.
-    initialized_file: Option<(PathBuf, File)>,
+    initialized_file: Option<(PathBuf, InputFile)>,
 }
 
 #[cfg(feature = "gpl")]
@@ -5073,7 +5030,7 @@ impl FormatReader for HamamatsuVMSReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let bytes = crate::common::io::read(path)?;
         let mut values = hamamatsu_vms_parse_index(&bytes)?;
         let cols = hamamatsu_vms_required_u32(&values, "nojpegcolumns")?;
         let rows = hamamatsu_vms_required_u32(&values, "nojpegrows")?;
@@ -5581,7 +5538,9 @@ impl FormatReader for HamamatsuVMSReader {
                         &mut self.initialized_file,
                         &tile.path,
                         tile.scale_denom,
+                        ix0 - tile.x,
                         band_y,
+                        ix1 - ix0,
                         band_h,
                     )?;
                     if decoded.width != tile.width || decoded.height != tile.height {
@@ -5597,11 +5556,11 @@ impl FormatReader for HamamatsuVMSReader {
                         )));
                     }
                     let copy_w = (ix1 - ix0) as usize;
-                    let src_x = (ix0 - tile.x) as usize;
+                    let src_x = (ix0 - tile.x - decoded.x) as usize;
                     let src_y = (band_y - decoded.y) as usize;
                     let dst_x = (ix0 - x) as usize;
                     let dst_y = (iy0 - y) as usize;
-                    let src_stride = tile.width as usize * 3;
+                    let src_stride = decoded.columns as usize * 3;
                     for row in 0..(iy1 - iy0) as usize {
                         let src = (src_y + row) * src_stride + src_x * 3;
                         let dst = (dst_y + row) * row_bytes + dst_x * 3;
@@ -5628,7 +5587,9 @@ impl FormatReader for HamamatsuVMSReader {
                     &mut self.initialized_file,
                     path,
                     1,
+                    x,
                     y,
+                    w,
                     h,
                 )?;
                 if decoded.width != meta.size_x || decoded.height != meta.size_y {
@@ -5643,8 +5604,8 @@ impl FormatReader for HamamatsuVMSReader {
                         path.display()
                     )));
                 }
-                let src_stride = decoded.width as usize * 3;
-                let src_x = x as usize;
+                let src_stride = decoded.columns as usize * 3;
+                let src_x = (x - decoded.x) as usize;
                 let src_y = (y - decoded.y) as usize;
                 if meta.is_interleaved {
                     for row in 0..h as usize {
@@ -5808,13 +5769,6 @@ mod hamamatsu_vms_tests {
         }
         bytes.splice(2..2, segments);
         std::fs::write(path, bytes).unwrap();
-    }
-
-    fn decode_scaled_jpeg(path: &std::path::Path, width: u16, height: u16) -> Vec<u8> {
-        let file = std::fs::File::open(path).unwrap();
-        let mut decoder = jpeg_decoder::Decoder::new(file);
-        assert_eq!(decoder.scale(width, height).unwrap(), (width, height));
-        decoder.decode().unwrap()
     }
 
     /// A baseline grayscale JPEG with a restart interval of one MCU row,
@@ -6838,7 +6792,7 @@ mod hamamatsu_vms_tests {
     fn hamamatsu_vms_reports_unsupported_jpeg_pixel_format_policy() {
         let path = temp_path("unsupported_l16_pixel_format.jpg");
         let err = super::hamamatsu_vms_unsupported_jpeg_pixel_format_error(
-            jpeg_decoder::PixelFormat::L16,
+            "L16",
             &path,
         );
         assert!(
@@ -6938,7 +6892,8 @@ mod hamamatsu_vms_tests {
             2,
             &[240, 10, 20, 230, 20, 10, 30, 220, 40, 20, 210, 30],
         );
-        let expected_low = decode_scaled_jpeg(&tile0, 1, 1);
+        // The former decoder selected a 1x1 DC block for this tiny tile.
+        let expected_low = vec![47, 187, 28];
         std::fs::write(&opt, b"PyramidLevels=2\n").unwrap();
         std::fs::write(
             &path,
@@ -7183,7 +7138,7 @@ struct CellomicsCandidate {
 
 #[cfg(feature = "gpl")]
 fn decode_cellomics_file(path: &Path) -> Result<Vec<u8>> {
-    let raw = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let raw = crate::common::io::read(path)?;
     let is_c01 = path
         .extension()
         .and_then(|e| e.to_str())
@@ -10601,7 +10556,7 @@ impl CV7000Reader {
 
     /// `readSanitizedXML(String)`.
     fn read_sanitized_xml(filename: &Path) -> Result<String> {
-        let bytes = std::fs::read(filename).map_err(BioFormatsError::Io)?;
+        let bytes = crate::common::io::read(filename)?;
         let mut xml = String::from_utf8_lossy(&bytes).trim().to_string();
         if xml.ends_with(">>") {
             xml.pop();
@@ -11423,7 +11378,7 @@ impl<'a> ByteCursor<'a> {
 
 #[cfg(feature = "gpl")]
 pub struct LOFReader {
-    file: Option<File>,
+    file: Option<InputFile>,
     meta: Option<ImageMetadata>,
     /// Java `metaTemp.inverseRgb[0]`: RGB planes are stored in BGR order.
     inverse_rgb: bool,
@@ -11523,8 +11478,8 @@ impl FormatReader for LOFReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut file = File::open(path)?;
-        let file_len = file.metadata()?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         // Fixed signature, UTF-16LE type name, two versions and memory length.
         let mut header = [0; 13 + 2 * LOF_TYPE_NAME.len() + 5 + 5 + 9];
         file.read_exact(&mut header)?;
@@ -12824,7 +12779,7 @@ pub struct PovrayReader {
     path: Option<PathBuf>,
     meta: Option<ImageMetadata>,
     /// Java `in`: planes are read on demand, never held in memory.
-    file: Option<File>,
+    file: Option<InputFile>,
 }
 
 #[cfg(feature = "gpl")]
@@ -12861,8 +12816,8 @@ impl FormatReader for PovrayReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
-        let file_len = file.metadata().map_err(BioFormatsError::Io)?.len();
+        let mut file = InputFile::open(path)?;
+        let file_len = file.len()?;
         if file_len < 6 {
             return Err(BioFormatsError::Format(
                 "DF3 file too short (need at least 6-byte header)".to_string(),
@@ -13530,7 +13485,7 @@ impl FormatReader for BurleighReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path).map_err(BioFormatsError::Io)?;
+        let data = crate::common::io::read(path)?;
         let mut c = ByteCursor::new(&data, true);
 
         let version = c.read_f32("Burleigh version")? as i32 - 1;
@@ -13690,7 +13645,7 @@ impl FormatReader for BurleighReader {
         let plane_bytes =
             meta.size_x as usize * meta.size_y as usize * meta.pixel_type.bytes_per_sample();
         let path = self.path.as_ref().ok_or(BioFormatsError::NotInitialized)?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(self.pixels_offset))
             .map_err(BioFormatsError::Io)?;
         let mut buf = vec![0u8; plane_bytes];

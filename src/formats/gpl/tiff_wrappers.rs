@@ -260,12 +260,12 @@ const NDPI_METADATA_TAG: u16 = 65449;
 const NDPI_WAVELENGTH: u16 = 65451;
 
 pub(crate) fn ndpi_has_hamamatsu_tags(path: &Path) -> bool {
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = crate::common::io::InputFile::open(path) else {
         return false;
     };
     let use_64bit = file
-        .metadata()
-        .map(|m| m.len() >= (1u64 << 32))
+        .len()
+        .map(|len| len >= (1u64 << 32))
         .unwrap_or(false);
     if use_64bit {
         ndpi_has_hamamatsu_tags_in_large_file(file)
@@ -1133,7 +1133,7 @@ impl FormatReader for NdpiReader {
         // mod 2^32 and lands on garbage, so the inner parser must be told to use
         // the NDPI 64-bit layout BEFORE it reads the IFDs. Mirrors Java
         // NDPIReader.initFile + TiffParser.setUse64BitOffsets(true).
-        let file_len = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let file_len = crate::common::io::input_len(path).unwrap_or(0);
         self.use_64bit = file_len >= (1u64 << 32);
         self.inner.set_ndpi_64bit(self.use_64bit);
         // Java: this reader extends BaseTiffReader.
@@ -6417,7 +6417,7 @@ impl SisReader {
     }
 
     fn parse_sis_tag(&mut self, metadata_pointer: u64) -> Result<()> {
-        let bytes = std::fs::read(self.inner_path_for_error()?)?;
+        let bytes = crate::common::io::read(self.inner_path_for_error()?)?;
         let little = self.inner.is_little_endian();
         let base = usize::try_from(metadata_pointer)
             .map_err(|_| BioFormatsError::Format("SIS metadata offset overflows".into()))?;
@@ -6483,7 +6483,7 @@ impl SisReader {
     }
 
     fn parse_sis_tag_2(&mut self, pointer: u64) -> Result<()> {
-        let bytes = std::fs::read(self.inner_path_for_error()?)?;
+        let bytes = crate::common::io::read(self.inner_path_for_error()?)?;
         let little = self.inner.is_little_endian();
         let mut pos = usize::try_from(pointer)
             .map_err(|_| BioFormatsError::Format("SIS tag 2 offset overflows".into()))?;
@@ -10384,7 +10384,7 @@ fn metaxpress_htd_bool(value: &str) -> bool {
 /// is delimited from the value by the literal `",` sequence (matching Java's
 /// `CellWorxReader.parseHTD` / `line.indexOf("\",")`).
 fn metaxpress_parse_htd(path: &std::path::Path) -> Result<MetaxpressHtdInfo> {
-    let bytes = std::fs::read(path).map_err(BioFormatsError::Io)?;
+    let bytes = crate::common::io::read(path)?;
     let content = String::from_utf8_lossy(&bytes);
 
     let mut x_wells = 0usize;

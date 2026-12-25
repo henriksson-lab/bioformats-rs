@@ -1,12 +1,12 @@
 //! NIfTI-1 and Analyze 7.5 format reader (neuroimaging).
 //!
 //! Supports:
-//! - NIfTI-1 single file (.nii, .nii.gz)
+//! - NIfTI-1 single file (.nii, .nii.gz, .nii.bz2)
 //! - NIfTI-1 paired files (.hdr + .img)
 //! - Analyze 7.5 paired files (.hdr + .img)
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
-use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -172,10 +172,7 @@ fn parse_header(buf: &[u8]) -> Result<NiftiHeader> {
 
     let magic: [u8; 4] = [buf[344], buf[345], buf[346], buf[347]];
 
-    let descrip = std::str::from_utf8(&buf[148..228])
-        .unwrap_or("")
-        .trim_end_matches('\0')
-        .to_string();
+    let descrip = crate::common::io::read_cstring(&buf[148..228]);
 
     Ok(NiftiHeader {
         ndim,
@@ -192,7 +189,7 @@ fn parse_header(buf: &[u8]) -> Result<NiftiHeader> {
 }
 
 fn is_nifti_magic(magic: &[u8; 4]) -> bool {
-    magic == b"n+1\0" || magic == b"ni1\0"
+    magic.starts_with(b"n+1") || magic.starts_with(b"ni1")
 }
 
 fn voxel_offset(vox_offset: f32, paired: bool) -> Result<u64> {
@@ -367,54 +364,34 @@ fn optional_dim(value: i16, label: &str) -> Result<u32> {
 
 // ── Reader ────────────────────────────────────────────────────────────────────
 
-enum PixelStream {
-    Raw(BufReader<File>),
-    Gzip {
-        decoder: Box<flate2::read::MultiGzDecoder<BufReader<File>>>,
-        position: u64,
-    },
+// Prefer the same wrapper as the file the caller selected, then a
+// plain sibling, then the other supported wrappers. Keep the original
+// stem (including non-UTF-8 names) and the caller's extension case.
+fn paired_path(path: &Path, logical: &Path, extension: &str) -> PathBuf {
+    crate::common::io::find_companion(path, logical, extension)
+        .unwrap_or_else(|| logical.with_extension(extension))
 }
 
-impl PixelStream {
-    fn open(path: &Path, gz: bool) -> Result<Self> {
-        let file = BufReader::new(File::open(path)?);
-        if gz {
-            Ok(Self::Gzip {
-                decoder: Box::new(flate2::read::MultiGzDecoder::new(file)),
-                position: 0,
-            })
-        } else {
-            Ok(Self::Raw(file))
-        }
-    }
-
-    fn read_at(&mut self, offset: u64, count: u64, out: &mut Vec<u8>) -> Result<()> {
-        let source: &mut dyn Read = match self {
-            Self::Raw(file) => {
-                file.seek(SeekFrom::Start(offset))?;
-                file
-            }
-            Self::Gzip { decoder, position } => {
-                let skip = offset - *position;
-                if skip > 0
-                    && std::io::copy(&mut decoder.by_ref().take(skip), &mut std::io::sink())?
-                        != skip
-                {
-                    return Err(BioFormatsError::InvalidData(
-                        "Truncated NIfTI gzip stream".into(),
-                    ));
-                }
-                *position = offset + count;
-                decoder
-            }
-        };
-        // Grow with actual input so a truncated file cannot force allocation
-        // of a large declared plane before any pixels have been read.
-        if source.take(count).read_to_end(out)? as u64 != count {
-            return Err(BioFormatsError::InvalidData("Truncated NIfTI plane".into()));
-        }
-        Ok(())
-    }
+// The .img side contains raw pixels and may resemble another format.
+// AnalyzeReader checks sizeof_hdr in either byte order and requires a pair.
+// Keep this separate from NIfTI's signature-only byte probe.
+pub(crate) fn has_paired_header(path: &Path, logical: &Path) -> bool {
+    let Some(ext) = logical.extension() else {
+        return false;
+    };
+    let header = if ext.eq_ignore_ascii_case("img") {
+        paired_path(path, logical, "hdr")
+    } else if ext.eq_ignore_ascii_case("hdr") && paired_path(path, logical, "img").is_file() {
+        path.to_owned()
+    } else {
+        return false;
+    };
+    crate::common::io::peek_header(&header, HDR_SIZE).is_ok_and(|bytes| {
+        bytes.len() == HDR_SIZE
+            && (NiftiReader::new().is_this_type_by_bytes(&bytes)
+                || bytes.starts_with(&(HDR_SIZE as u32).to_le_bytes())
+                || bytes.starts_with(&(HDR_SIZE as u32).to_be_bytes()))
+    })
 }
 
 pub struct NiftiReader {
@@ -423,8 +400,7 @@ pub struct NiftiReader {
     meta: Option<ImageMetadata>,
     data_path: Option<PathBuf>,
     data_offset: u64,
-    stream: Option<PixelStream>,
-    is_gz: bool,
+    stream: Option<BufReader<InputFile>>,
 }
 
 impl NiftiReader {
@@ -436,7 +412,6 @@ impl NiftiReader {
             data_path: None,
             data_offset: 0,
             stream: None,
-            is_gz: false,
         }
     }
 
@@ -469,18 +444,31 @@ impl NiftiReader {
             .ok_or(BioFormatsError::NotInitialized)?;
         // Return a decoder to the cache only after a successful read.
         let mut stream = match self.stream.take() {
-            Some(PixelStream::Gzip { position, .. }) if position > start => {
-                PixelStream::open(path, true)?
-            }
             Some(stream) => stream,
-            None => PixelStream::open(path, self.is_gz)?,
+            None => BufReader::new(InputFile::open(path)?),
         };
         let mut out = Vec::new();
-        if row == stride {
-            stream.read_at(start, row * u64::from(h), &mut out)?;
+        let (rows, count) = if row == stride {
+            (1, row * u64::from(h))
         } else {
-            for dy in 0..u64::from(h) {
-                stream.read_at(start + dy * stride, row, &mut out)?;
+            (u64::from(h), row)
+        };
+        // An absolute seek discards BufReader's read-ahead. For a compressed
+        // stream that can force a decoder restart even on forward reads.
+        let current = stream.stream_position()?;
+        if let Ok(delta) = i64::try_from(i128::from(start) - i128::from(current)) {
+            stream.seek_relative(delta)?;
+        } else {
+            stream.seek(SeekFrom::Start(start))?;
+        }
+        for dy in 0..rows {
+            if dy != 0 {
+                stream.seek_relative((stride - row) as i64)?;
+            }
+            // Grow with actual input so a truncated file cannot force
+            // allocation of a large declared plane.
+            if stream.by_ref().take(count).read_to_end(&mut out)? as u64 != count {
+                return Err(BioFormatsError::InvalidData("Truncated NIfTI plane".into()));
             }
         }
         self.stream = Some(stream);
@@ -505,7 +493,7 @@ impl FormatReader for NiftiReader {
         // alone; ".nii.gz" follows FormatHandler.checkSuffix's compressed
         // suffix handling. Paired ".hdr"/".img" files require opening/probing
         // the header, so name-only detection must not claim them.
-        name.ends_with(".nii") || name.ends_with(".nii.gz")
+        name.ends_with(".nii") || name.ends_with(".nii.gz") || name.ends_with(".nii.bz2")
     }
 
     fn is_this_type_by_bytes(&self, header: &[u8]) -> bool {
@@ -515,39 +503,57 @@ impl FormatReader for NiftiReader {
     }
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
-        let path_str = path.to_string_lossy().to_ascii_lowercase();
+        self.close()?;
+        let logical = crate::common::io::logical_path(path)?;
+        let path_str = logical.to_string_lossy().to_ascii_lowercase();
 
         // The paired dataset has two files; we want the one ending in '.hdr'.
         // Java NiftiReader.initFile redirects a '.img' argument to its sibling
         // '.hdr' and re-inits (erroring if the header is missing).
         if path_str.ends_with(".img") {
-            let header = path.with_extension("hdr");
+            let header = paired_path(path, &logical, "hdr");
             if header.exists() {
-                return self.set_id(&header);
+                // An explicit .img entry point must still exist on reopen.
+                // Keep the handle so a sibling with another wrapper cannot
+                // silently replace the file the caller selected.
+                let pixels = InputFile::open(path)?;
+                self.set_id(&header)?;
+                self.data_path = Some(path.to_owned());
+                self.stream = Some(BufReader::new(pixels));
+                return Ok(());
             }
             return Err(BioFormatsError::Format(
                 "NIfTI/Analyze: header (.hdr) file not found for .img".into(),
             ));
         }
 
-        let is_gz = path_str.ends_with(".nii.gz");
-
-        // Read and parse header
         let mut hdr_bytes = vec![0u8; HDR_SIZE];
-        if is_gz {
-            let f = File::open(path).map_err(BioFormatsError::Io)?;
-            let mut dec = flate2::read::GzDecoder::new(BufReader::new(f));
-            dec.read_exact(&mut hdr_bytes)
-                .map_err(BioFormatsError::Io)?;
-        } else {
-            let mut f = File::open(path).map_err(BioFormatsError::Io)?;
-            f.read_exact(&mut hdr_bytes).map_err(BioFormatsError::Io)?;
-        }
+        InputFile::open(path)?.read_exact(&mut hdr_bytes)?;
 
-        let hdr = parse_header(&hdr_bytes)?;
+        let mut hdr = parse_header(&hdr_bytes)?;
+        let analyze = path_str.ends_with(".hdr") && !is_nifti_magic(&hdr.magic);
+        if analyze {
+            // In Analyze, byte 123 is part of funused3 and the final four
+            // bytes are smin. Neither field describes units or orientation.
+            hdr.xyzt_units = UNITS_MM | UNITS_MSEC;
+        }
         let mut meta = build_metadata(&hdr)?;
+        if analyze {
+            if !meta.is_rgb {
+                meta.dimension_order = DimensionOrder::XYZTC;
+            }
+            // AnalyzeReader.initFile uses the 18-byte db_name as the OME
+            // image name. Keep the filename fallback for empty fields.
+            let name = crate::common::io::read_cstring(&hdr_bytes[14..32]);
+            if !name.trim().is_empty() {
+                meta.series_metadata.insert(
+                    "Database name".into(),
+                    MetadataValue::String(name.trim_end().to_owned()),
+                );
+            }
+        }
         use crate::common::orientation::{AnatomicalOrientation::*, Orientation, OrientationType};
-        let terms = if hdr.magic == [0; 4] {
+        let terms = if analyze {
             let (description, terms) = match hdr_bytes[252] {
                 0 => (
                     "transverse unflipped",
@@ -578,7 +584,6 @@ impl FormatReader for NiftiReader {
                         "Orientation".into(),
                         MetadataValue::String(value.to_string()),
                     );
-                    self.axes = [None; 5];
                     ("", [RightToLeft, PosteriorToAnterior, InferiorToSuperior])
                 }
             };
@@ -592,7 +597,7 @@ impl FormatReader for NiftiReader {
         } else {
             Some([LeftToRight, PosteriorToAnterior, InferiorToSuperior])
         };
-        self.axes = [None; 5];
+        let mut axes = [None; 5];
         if let Some(terms) = terms {
             let z_axis = if meta.dimension_order == DimensionOrder::XYZTC {
                 2
@@ -601,12 +606,10 @@ impl FormatReader for NiftiReader {
             };
             for (i, position) in [0, 1, z_axis].into_iter().enumerate() {
                 let mut axis = Orientation::new(OrientationType::Anatomical, terms[i]);
-                if hdr.magic != [0; 4]
-                    && read_f32(&hdr_bytes, 280 + i * 20, hdr.little_endian) < 0.0
-                {
+                if !analyze && read_f32(&hdr_bytes, 280 + i * 20, hdr.little_endian) < 0.0 {
                     axis = axis.flip();
                 }
-                self.axes[position] = Some(axis);
+                axes[position] = Some(axis);
             }
         }
 
@@ -616,25 +619,24 @@ impl FormatReader for NiftiReader {
         let data_path = if is_hdr {
             // Java routes any '.hdr' input to a similarly named '.img' file and
             // still applies the header's vox_offset when reading planes.
-            let stem = path.file_stem().unwrap_or_default();
-            path.with_file_name(format!("{}.img", stem.to_string_lossy()))
-        } else if is_gz || path_str.ends_with(".nii") {
+            paired_path(path, &logical, "img")
+        } else if path_str.ends_with(".nii") {
             // Java uses the input file for '.nii' and '.nii.gz' regardless of
             // the NIfTI magic string.
             path.to_path_buf()
         } else {
             return Err(BioFormatsError::Format(
-                "File does not have one of the required NIfTI extensions (.img, .hdr, .nii, .nii.gz)"
+                "File does not have one of the required NIfTI extensions (.img, .hdr, .nii, .nii.gz, .nii.bz2)"
                     .into(),
             ));
         };
 
+        self.axes = axes;
         self.meta = Some(meta);
         self.hdr_path = Some(path.to_path_buf());
         self.data_path = Some(data_path);
         self.data_offset = data_offset;
         self.stream = None;
-        self.is_gz = is_gz;
         Ok(())
     }
 
@@ -643,15 +645,19 @@ impl FormatReader for NiftiReader {
         self.hdr_path = None;
         self.meta = None;
         self.data_path = None;
+        self.data_offset = 0;
         self.stream = None;
         Ok(())
     }
 
     fn series_count(&self) -> usize {
-        1
+        usize::from(self.meta.is_some())
     }
 
     fn set_series(&mut self, s: usize) -> Result<()> {
+        if self.meta.is_none() {
+            return Err(BioFormatsError::NotInitialized);
+        }
         if s != 0 {
             Err(BioFormatsError::SeriesOutOfRange(s))
         } else {
@@ -731,8 +737,9 @@ impl FormatReader for NiftiReader {
         if let Some(MetadataValue::String(d)) = meta.series_metadata.get("description") {
             img.description = Some(d.clone());
         }
-        // Java leaves the default image name (the file name).
-        if let Some(p) = self.hdr_path.as_ref() {
+        if let Some(MetadataValue::String(name)) = meta.series_metadata.get("Database name") {
+            img.name = Some(name.clone());
+        } else if let Some(p) = self.hdr_path.as_ref() {
             img.name = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -887,6 +894,55 @@ mod tests {
     }
 
     #[test]
+    fn nifti_reopen_of_missing_pixel_entry_can_be_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("pair.hdr");
+        let pixels = dir.path().join("pair.img");
+        let mut bytes = synthetic_header(0);
+        bytes[344..348].copy_from_slice(b"ni1\0");
+        std::fs::write(&header, bytes).unwrap();
+        std::fs::write(&pixels, [17; 48]).unwrap();
+        let mut reader = crate::ImageReader::open(&pixels).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [17; 48]);
+        reader.close_file().unwrap();
+        std::fs::remove_file(&pixels).unwrap();
+        assert!(reader.reopen_file().is_err());
+        assert_eq!(reader.metadata().size_x, 8);
+        assert!(matches!(
+            reader.open_bytes(0),
+            Err(BioFormatsError::NotInitialized)
+        ));
+        std::fs::write(&pixels, [42; 48]).unwrap();
+        reader.reopen_file().unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [42; 48]);
+    }
+
+    #[test]
+    fn nifti_failed_pair_reopen_drops_previous_pixels_and_axes() {
+        let dir = tempfile::tempdir().unwrap();
+        let header = dir.path().join("pair.hdr");
+        let pixels = dir.path().join("pair.img");
+        let mut bytes = synthetic_header(0);
+        bytes[344..348].fill(0);
+        std::fs::write(&header, &bytes).unwrap();
+        std::fs::write(&pixels, [17; 48]).unwrap();
+        let mut reader = NiftiReader::new();
+        reader.set_id(&pixels).unwrap();
+        assert_eq!(reader.open_bytes(0).unwrap(), [17; 48]);
+        bytes[252] = 4;
+        bytes[108..112].copy_from_slice(&f32::NAN.to_le_bytes());
+        std::fs::write(&header, bytes).unwrap();
+        assert!(reader.set_id(&pixels).is_err());
+        assert_eq!(reader.series_count(), 0);
+        assert!(matches!(
+            reader.open_bytes(0),
+            Err(BioFormatsError::NotInitialized)
+        ));
+        assert_eq!(reader.axis_orientations(), [None; 5]);
+        assert!(reader.ome_metadata().is_none());
+    }
+
+    #[test]
     fn analyze_orientation_uses_header_code() {
         use crate::common::orientation::AnatomicalOrientation::*;
         let path = tmp_path("analyze_orientation.hdr");
@@ -901,12 +957,50 @@ mod tests {
             [
                 Some(PosteriorToAnterior),
                 Some(SuperiorToInferior),
-                None,
                 Some(RightToLeft),
+                None,
                 None
             ]
         );
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn analyze_wrapped_pair_uses_size_signature_and_analyze_units() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let hdr = dir.path().join("scan.Hdr.Gz");
+        let img = dir.path().join("scan.Img.Bz2");
+        let mut header = synthetic_header(0);
+        header[344..348].copy_from_slice(&(-7i32).to_le_bytes());
+        header[252] = 1;
+        header[14..23].copy_from_slice(b"Test scan");
+        header[148..154].copy_from_slice(b"brain\0");
+        header[154] = 0xff; // padding after the terminator
+        header[108..112].copy_from_slice(&0f32.to_le_bytes());
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&header).unwrap();
+        std::fs::write(&hdr, enc.finish().unwrap()).unwrap();
+        let pixels = b"II*\0".repeat(96);
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        enc.write_all(&pixels).unwrap();
+        std::fs::write(&img, enc.finish().unwrap()).unwrap();
+        for path in [&hdr, &img] {
+            let mut reader = crate::registry::open_reader(path).unwrap();
+            assert_eq!(reader.open_bytes(7).unwrap(), pixels[336..]);
+            assert_eq!(reader.metadata().dimension_order, DimensionOrder::XYZTC);
+            assert!(
+                matches!(reader.metadata().series_metadata.get("Orientation"),Some(MetadataValue::String(v)) if v=="coronal unflipped")
+            );
+            let ome = reader.ome_metadata().unwrap();
+            assert_eq!(ome.images[0].name.as_deref(), Some("Test scan"));
+            assert_eq!(ome.images[0].description.as_deref(), Some("brain"));
+            assert_eq!(ome.images[0].physical_size_x_unit.as_deref(), Some("mm"));
+            assert_eq!(ome.images[0].time_increment, Some(0.0045));
+            let mut cached = crate::registry::detect_reader_without_set_id(path).unwrap();
+            cached.set_id(path).unwrap();
+            assert_eq!(cached.open_bytes(0).unwrap(), pixels[..48]);
+        }
     }
 
     #[test]
@@ -971,6 +1065,41 @@ mod tests {
     }
 
     #[test]
+    fn compressed_pair_resolves_both_entry_points_and_preserves_read_ahead() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let mut header = synthetic_header(0);
+        for (i, d) in [3i16, 8, 64, 2, 1, 1].into_iter().enumerate() {
+            header[40 + 2 * i..42 + 2 * i].copy_from_slice(&d.to_le_bytes());
+        }
+        header[108..112].copy_from_slice(&4f32.to_le_bytes());
+        header[344..348].copy_from_slice(b"ni1\0");
+        let pixels: Vec<u8> = (0..1028).map(|i| i as u8).collect();
+        let hdr = dir.path().join("series.1.HDR.gz");
+        let img = dir.path().join("series.1.IMG.bz2");
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(&header).unwrap();
+        std::fs::write(&hdr, enc.finish().unwrap()).unwrap();
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        enc.write_all(&pixels).unwrap();
+        std::fs::write(&img, enc.finish().unwrap()).unwrap();
+        for entry in [&hdr, &img] {
+            let mut r = crate::ImageReader::open(entry).unwrap();
+            assert_eq!(r.open_bytes(1).unwrap(), pixels[516..]);
+            assert_eq!(
+                r.open_bytes_region(0, 3, 0, 1, 64).unwrap(),
+                (0..64).map(|i| pixels[7 + i * 8]).collect::<Vec<_>>()
+            );
+        }
+        let mut r = NiftiReader::new();
+        r.set_id(&img).unwrap();
+        r.open_bytes_region(0, 3, 0, 1, 64).unwrap();
+        let stream = r.stream.as_mut().unwrap();
+        assert_eq!(stream.stream_position().unwrap(), 512);
+        assert_eq!(stream.buffer().len(), 516);
+    }
+
+    #[test]
     fn single_nii_never_reads_pixels_from_header() {
         let path = tmp_path("zero_offset.nii");
         let mut bytes = synthetic_header(0);
@@ -1027,12 +1156,7 @@ mod tests {
                 r.open_bytes_region(1, 1, 0, 1, 2).unwrap(),
                 [21, 22, 23, 30, 31, 32]
             );
-            if gz {
-                assert!(matches!(
-                    r.stream,
-                    Some(PixelStream::Gzip { position: 385, .. })
-                ));
-            }
+            assert_eq!(r.stream.as_mut().unwrap().stream_position().unwrap(), 385);
             assert_eq!(r.open_bytes(7).unwrap(), (126u8..144).collect::<Vec<_>>());
             assert_eq!(r.open_bytes_region(0, 0, 1, 1, 1).unwrap(), [9, 10, 11]);
             assert!(r.open_bytes_region(0, 3, 0, 1, 1).is_err());

@@ -18,11 +18,7 @@
 //!      bytes against our source within a documented tolerance.
 //!
 //! Proving Java reads OUR files with the SAME metadata + pixels demonstrates the
-//! writers emit correct, interoperable files. A genuine divergence is a real
-//! writer bug and fails the test (rather than being papered over) — unless the
-//! case is annotated with `known_bug`, in which case the divergence is reported
-//! loudly in the summary but kept non-fatal so the regression stays documented
-//! and visible until the writer is fixed (see the ICS case).
+//! writers emit correct, interoperable files. Any divergence fails the test.
 //!
 //! Gating (so plain `cargo test` is unaffected on machines without a JVM):
 //!   - Skips if `bioformats_package.jar`, `java`, or `javac` are absent.
@@ -590,11 +586,6 @@ struct Case {
     lossy: bool,
     /// Also hard-assert sizeZ/C/T + dimensionOrder (formats with explicit dims).
     strict_dims: bool,
-    /// If set, this case exercises a KNOWN, documented writer bug: any
-    /// divergence is reported loudly (not papered over) but does not fail the
-    /// suite, so the regression stays visible without blocking CI. Clear this
-    /// once the underlying writer is fixed.
-    known_bug: Option<&'static str>,
 }
 
 impl Case {
@@ -658,7 +649,6 @@ fn case(label: &'static str, file: &'static str, meta: ImageMetadata) -> Case {
         write: WriteKind::Image,
         lossy: false,
         strict_dims: false,
-        known_bug: None,
     }
 }
 
@@ -690,15 +680,13 @@ fn rgb8_t(t: u32) -> ImageMetadata {
 /// into separate non-RGB BinData planes, which this per-plane model does not
 /// describe).
 fn extra_cases() -> Vec<Case> {
+    let mut odd_rgb = rgb8_t(2);
+    odd_rgb.size_x = 33;
+    odd_rgb.size_y = 17;
     let mut jpeg_gray = case("JPEG uint8 gray (lossy)", "jpeg_u8.jpg", gray_single(PixelType::Uint8));
     jpeg_gray.lossy = true;
-    let cellh5_bug = "hdf5-pure-rs leaves childless groups (/definition/object, ...) \
-        with an empty object header (no Link Info/Group Info message), so libhdf5 \
-        cannot open them: 'not a group'";
-    let mut ch5_u8 = case("CellH5 uint8 Z2C2T2", "ch5_u8.ch5", tzc(PixelType::Uint8, 2, 2, 2));
-    ch5_u8.known_bug = Some(cellh5_bug);
-    let mut ch5_u16 = case("CellH5 uint16", "ch5_u16.ch5", tzc(PixelType::Uint16, 1, 1, 1));
-    ch5_u16.known_bug = Some(cellh5_bug);
+    let ch5_u8 = case("CellH5 uint8 Z2C2T2", "ch5_u8.ch5", tzc(PixelType::Uint8, 2, 2, 2));
+    let ch5_u16 = case("CellH5 uint16", "ch5_u16.ch5", tzc(PixelType::Uint16, 1, 1, 1));
     vec![
         // ICSWriter stores planes in its fixed XYZTC output order; pixels are
         // compared through Z/C/T coordinates, so dims are informational.
@@ -709,6 +697,7 @@ fn extra_cases() -> Vec<Case> {
         strict(case("OME-XML uint16 C2T2", "omexml_u16.ome", tzc(PixelType::Uint16, 1, 2, 2))),
         strict(case("OME-XML float64", "omexml_f64.ome", tzc(PixelType::Float64, 1, 1, 1))),
         case("AVI uint8 gray T=3", "avi_u8.avi", tzc(PixelType::Uint8, 1, 1, 3)),
+        case("AVI rgb8 odd row stride", "avi_odd.avi", odd_rgb),
         case("AVI rgb8 T=2", "avi_rgb8.avi", rgb8_t(2)),
         case("QT uint8 gray T=3", "qt_u8.mov", tzc(PixelType::Uint8, 1, 1, 3)),
         case("QT rgb8 T=2", "qt_rgb8.mov", rgb8_t(2)),
@@ -746,7 +735,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         Case {
             label: "TIFF uint16 gray",
@@ -755,7 +743,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         Case {
             label: "TIFF rgb8",
@@ -764,7 +751,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         // ---- OME-TIFF (explicit dimension metadata) ----
         Case {
@@ -774,7 +760,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::OmeTiff,
             lossy: false,
             strict_dims: true,
-            known_bug: None,
         },
         Case {
             label: "OME-TIFF uint16 C=2",
@@ -783,7 +768,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::OmeTiff,
             lossy: false,
             strict_dims: true,
-            known_bug: None,
         },
         // ---- OME-XML standalone (inline BinData; explicit dims) ----
         Case {
@@ -793,7 +777,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: true,
-            known_bug: None,
         },
         // ---- DICOM (multiframe; axis assignment is format-dependent) ----
         Case {
@@ -803,7 +786,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         Case {
             label: "DICOM uint16 single",
@@ -812,7 +794,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         Case {
             label: "DICOM uint8 Z=3",
@@ -821,7 +802,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         // ---- PNG ----
         Case {
@@ -831,7 +811,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         Case {
             label: "PNG uint16 gray",
@@ -840,7 +819,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         Case {
             label: "PNG rgb8",
@@ -849,7 +827,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         // ---- BMP (writer is RGB-Uint8 only; grayscale is rejected up front,
         //      a validated limitation — not exercised here) ----
@@ -860,7 +837,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         // ---- ICS (raw/stack writer) ----
         // The IcsWriter header has two distinct line-ending requirements that took
@@ -880,7 +856,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: false,
             strict_dims: false,
-            known_bug: None,
         },
         // ---- JPEG (lossy; tolerant check on a smooth gradient) ----
         Case {
@@ -890,7 +865,6 @@ fn base_cases() -> Vec<Case> {
             write: WriteKind::Image,
             lossy: true,
             strict_dims: false,
-            known_bug: None,
         },
     ]
 }
@@ -908,38 +882,20 @@ fn write_case(case: &Case, path: &Path) -> Result<(), String> {
     }
 }
 
-/// Assemble the case result, demoting any failures to reported "known bug"
-/// lines (so a documented, still-unfixed writer bug stays loudly visible
-/// without blocking the suite). Returns (hard_failures, info, known_bugs).
-fn finish(
-    case: &Case,
-    fails: Vec<String>,
-    info: Vec<String>,
-) -> (Vec<String>, Vec<String>, Vec<String>) {
-    if let (Some(note), false) = (case.known_bug, fails.is_empty()) {
-        let known: Vec<String> = fails
-            .into_iter()
-            .map(|f| format!("{f}  [KNOWN BUG: {note}]"))
-            .collect();
-        return (Vec::new(), info, known);
-    }
-    (fails, info, Vec::new())
-}
-
-/// Returns (hard_failures, info_lines, known_bug_lines) for one case.
-fn verify_case(cp: &str, case: &Case) -> (Vec<String>, Vec<String>, Vec<String>) {
+/// Returns failures and informational lines for one case.
+fn verify_case(cp: &str, case: &Case) -> (Vec<String>, Vec<String>) {
     let mut fails = Vec::new();
     let mut info = Vec::new();
     let path = temp_path(case.file);
 
     if let Err(e) = write_case(case, &path) {
         fails.push(format!("{}: WRITE failed: {e}", case.label));
-        return finish(case, fails, info);
+        return (fails, info);
     }
 
     let Some(j) = run_oracle(cp, &path) else {
         fails.push(format!("{}: oracle produced no output", case.label));
-        return finish(case, fails, info);
+        return (fails, info);
     };
     if j.get("ok").and_then(Json::as_bool) != Some(true) {
         fails.push(format!(
@@ -948,7 +904,7 @@ fn verify_case(cp: &str, case: &Case) -> (Vec<String>, Vec<String>, Vec<String>)
             j.get("error").and_then(Json::as_str).unwrap_or("?")
         ));
         let _ = std::fs::remove_file(&path);
-        return finish(case, fails, info);
+        return (fails, info);
     }
 
     let js = match j
@@ -960,7 +916,7 @@ fn verify_case(cp: &str, case: &Case) -> (Vec<String>, Vec<String>, Vec<String>)
         None => {
             fails.push(format!("{}: oracle returned no series", case.label));
             let _ = std::fs::remove_file(&path);
-            return finish(case, fails, info);
+            return (fails, info);
         }
     };
 
@@ -1147,7 +1103,7 @@ fn verify_case(cp: &str, case: &Case) -> (Vec<String>, Vec<String>, Vec<String>)
     }
 
     let _ = std::fs::remove_file(&path);
-    finish(case, fails, info)
+    (fails, info)
 }
 
 #[test]
@@ -1160,14 +1116,11 @@ fn java_writer_parity() {
 
     let mut all_fails: Vec<String> = Vec::new();
     let mut all_info: Vec<String> = Vec::new();
-    let mut all_known: Vec<String> = Vec::new();
 
     for case in cases() {
-        let (fails, info, known) = verify_case(cp, &case);
+        let (fails, info) = verify_case(cp, &case);
         let status = if !fails.is_empty() {
             "BAD"
-        } else if !known.is_empty() {
-            "BUG"
         } else {
             "ok "
         };
@@ -1175,27 +1128,16 @@ fn java_writer_parity() {
         for line in &info {
             println!("   . {line}");
         }
-        for line in &known {
-            println!("   ! {line}");
-        }
         for line in &fails {
             println!("   X {line}");
         }
         all_info.extend(info);
-        all_known.extend(known);
         all_fails.extend(fails);
     }
 
     println!("\n========== WRITER PARITY SUMMARY ==========");
     println!("info lines        : {}", all_info.len());
-    println!("known writer bugs : {}", all_known.len());
     println!("hard failures     : {}", all_fails.len());
-    if !all_known.is_empty() {
-        println!("-- known writer bugs (reported, not fatal) --");
-        for line in &all_known {
-            println!("  ! {line}");
-        }
-    }
     println!("===========================================");
 
     if !all_fails.is_empty() {

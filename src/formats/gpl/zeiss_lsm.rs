@@ -4,7 +4,9 @@
 //! The CZ_LSMInfo block provides the true Z/C/T dimensions.
 //! Every other IFD is a thumbnail; only even-indexed IFDs contain full-res data.
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -1928,12 +1930,12 @@ const LSM_MAX_BLOCK_LEN: u64 = 16 << 20;
 /// Adapter for Java's `in.seek(offset)` + sequential reads on the LSM file:
 /// returns the bytes from `offset` (at most `max_len`, clamped to EOF), so the
 /// sub-block parsers can index them from 0. `None` when the offset is unset.
-fn read_lsm_block(file: &mut File, offset: u32, max_len: u64) -> Option<Vec<u8>> {
+fn read_lsm_block(file: &mut InputFile, offset: u32, max_len: u64) -> Option<Vec<u8>> {
     use std::io::{Read, Seek, SeekFrom};
     if offset == 0 {
         return None;
     }
-    let file_len = file.metadata().ok()?.len();
+    let file_len = file.len().ok()?;
     let len = file_len.checked_sub(u64::from(offset))?.min(max_len);
     file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
     let mut block = Vec::new();
@@ -1945,7 +1947,7 @@ fn read_lsm_block(file: &mut File, offset: u32, max_len: u64) -> Option<Vec<u8>>
 /// an i32 element count at `count_at`, followed by `count` fixed-size
 /// elements: loads exactly the table Java iterates.
 fn read_lsm_counted_block(
-    file: &mut File,
+    file: &mut InputFile,
     offset: u32,
     count_at: usize,
     header_len: usize,
@@ -1962,7 +1964,7 @@ fn read_lsm_counted_block(
 }
 
 fn read_lsm_info_from_file(path: &Path) -> Result<(LsmInfo, bool)> {
-    let f = File::open(path).map_err(BioFormatsError::Io)?;
+    let f = InputFile::open(path)?;
     let buf = BufReader::new(f);
     let mut parser = TiffParser::new(buf)?;
     let le = parser.little_endian;
@@ -1994,7 +1996,7 @@ fn read_lsm_info_from_file(path: &Path) -> Result<(LsmInfo, bool)> {
         || info.event_list_offset != 0
         || info.overlay_offsets.iter().any(|&offset| offset != 0)
     {
-        let mut file = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut file = InputFile::open(path)?;
         let event_list = read_lsm_block(&mut file, info.event_list_offset, LSM_MAX_BLOCK_LEN);
         let application_tags =
             read_lsm_block(&mut file, info.application_tag_offset, LSM_MAX_BLOCK_LEN);
@@ -3343,7 +3345,7 @@ mod tests {
         }
         drop(file);
 
-        let mut file = File::open(&path).unwrap();
+        let mut file = InputFile::open(&path).unwrap();
         let table = read_lsm_counted_block(&mut file, offset, 4, 8, 8, true).unwrap();
         assert_eq!(table.len(), 8 + 3 * 8);
         assert_eq!(parse_lsm_timestamps(&table, 0, true), vec![1.0, 2.5, 4.0]);

@@ -14,7 +14,7 @@
 //! This is a faithful (if partial) port of the upstream Java `LeicaReader`.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 

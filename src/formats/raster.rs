@@ -31,7 +31,10 @@ fn load_image(path: &Path, behavior: RasterBehavior) -> Result<(ImageMetadata, V
         RasterBehavior::Still => {}
     }
 
-    let img = image::open(path).map_err(|e| BioFormatsError::Format(e.to_string()))?;
+    let img = image::ImageReader::new(std::io::BufReader::new(crate::common::io::InputFile::open(path)?))
+        .with_guessed_format()?
+        .decode()
+        .map_err(|e| BioFormatsError::Format(e.to_string()))?;
     let (w, h) = img.dimensions();
 
     let (pixel_type, spp, raw): (PixelType, u32, Vec<u8>) = match img {
@@ -1163,7 +1166,7 @@ impl FormatReader for TargaReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let data = std::fs::read(path)?;
+        let data = crate::common::io::read(path)?;
         let (state, meta, _identification) = targa_init_file(&data)?;
         self.path = Some(path.to_path_buf());
         self.data = data;
@@ -1328,7 +1331,7 @@ fn pnm_ascii_pixels(data: &[u8], pixel_type: PixelType) -> Vec<u8> {
 }
 
 fn load_pnm(path: &Path) -> Result<(ImageMetadata, Vec<u8>)> {
-    let data = std::fs::read(path)?;
+    let data = crate::common::io::read(path)?;
     if data.len() < 2 || data[0] != b'P' || !data[1].is_ascii_digit() {
         return Err(BioFormatsError::Format("Not a valid PNM file.".into()));
     }

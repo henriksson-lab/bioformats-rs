@@ -13,7 +13,9 @@
 //! same directory: each grouped file contributes one Z slice, while frames
 //! within a file are the T axis (dimension order `XYZCT`, `sizeC = 1`).
 
+use crate::common::io::InputFile;
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -143,7 +145,7 @@ impl DcimgReader {
     /// core metadata. Java reads from `headerSize` via the stream, so we do the
     /// same instead of assuming the full version-specific header was captured by
     /// the initial file probe.
-    fn parse_dcam_version1_header(&mut self, f: &mut File) -> Result<DcamHeader> {
+    fn parse_dcam_version1_header(&mut self, f: &mut InputFile) -> Result<DcamHeader> {
         let header_size = self.header_size;
         let mut v1 = [0u8; 128];
         f.seek(SeekFrom::Start(header_size))
@@ -192,7 +194,7 @@ impl DcimgReader {
     ///   dataOffset = readInt()     @ headerSize + 68
     ///   offsetToFooter = readLong()@ headerSize + 72
     /// ```
-    fn parse_dcam_version0_header(&mut self, f: &mut File, _hdr: &[u8]) -> Result<DcamHeader> {
+    fn parse_dcam_version0_header(&mut self, f: &mut InputFile, _hdr: &[u8]) -> Result<DcamHeader> {
         let header_size = self.header_size;
         let mut v0 = [0u8; 80];
         f.seek(SeekFrom::Start(header_size))
@@ -230,7 +232,7 @@ impl DcimgReader {
     /// original pixels: validates the footer version, follows the second footer
     /// offset, then reads `offsetToFourPixels`, `fourPixelOffsetInFrame`, and a
     /// `fourPixelSize` whose positivity enables the correction.
-    fn parse_dcam_version0_footer(&mut self, f: &mut File) -> Result<()> {
+    fn parse_dcam_version0_footer(&mut self, f: &mut InputFile) -> Result<()> {
         // Go to the first footer and find out where the second footer is.
         let footer_offset = self.header_size + self.offset_to_footer;
         f.seek(SeekFrom::Start(footer_offset))
@@ -336,7 +338,7 @@ impl DcimgReader {
         if !is_dcimg_ext {
             return Ok(());
         }
-        let mut stream = match File::open(file) {
+        let mut stream = match InputFile::open(file) {
             Ok(s) => s,
             Err(_) => return Ok(()),
         };
@@ -399,7 +401,7 @@ impl FormatReader for DcimgReader {
 
     fn set_id(&mut self, path: &Path) -> Result<()> {
         self.close()?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         let mut hdr = vec![0u8; 512];
         let n = f.read(&mut hdr).map_err(BioFormatsError::Io)?;
         hdr.truncate(n);
@@ -538,7 +540,7 @@ impl FormatReader for DcimgReader {
         let required_len = data_offset.checked_add(payload_bytes).ok_or_else(|| {
             BioFormatsError::Format("DCIMG pixel payload offset overflows".into())
         })?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         if file_len < required_len {
             return Err(BioFormatsError::UnsupportedFormat(format!(
                 "DCIMG pixel payload is shorter than declared: need {required_len} bytes, found {file_len}"
@@ -686,7 +688,7 @@ impl FormatReader for DcimgReader {
             .unique_files
             .get(zp)
             .ok_or(BioFormatsError::PlaneOutOfRange(plane_index))?;
-        let mut f = File::open(path).map_err(BioFormatsError::Io)?;
+        let mut f = InputFile::open(path)?;
         f.seek(SeekFrom::Start(offset))
             .map_err(BioFormatsError::Io)?;
         let mut raw = vec![0u8; plane_bytes];

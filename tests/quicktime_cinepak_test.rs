@@ -500,6 +500,132 @@ fn quicktime_dispatches_stsc_sample_description_codecs() {
 }
 
 #[test]
+fn quicktime_animation_seek_starts_at_last_sync_sample() {
+    let first = [0, 0, 0, 12, 0, 0, 1, 1, 1, 2, 3, 255];
+    let broken = [0, 0, 0, 12];
+    let key = [0, 0, 0, 12, 0, 0, 1, 1, 10, 20, 30, 255];
+    let repeat = [0, 0, 0, 7, 0, 0, 0];
+    let mut mov = quicktime_movie_samples(b"rle ", 1, 1, 24, &[&first, &broken, &key, &repeat]);
+    // The sample table follows mdat, so inserting stss leaves offsets intact.
+    let stss = atom(b"stss", &[0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 3]);
+    for kind in [b"moov", b"trak", b"mdia", b"minf", b"stbl"] {
+        let pos = mov.windows(4).position(|v| v == kind).unwrap() - 4;
+        let size = u32::from_be_bytes(mov[pos..pos + 4].try_into().unwrap());
+        mov[pos..pos + 4].copy_from_slice(&(size + stss.len() as u32).to_be_bytes());
+    }
+    let pos = mov.windows(4).position(|v| v == b"stsd").unwrap() - 4;
+    mov.splice(pos..pos, stss);
+    let path = tmp("animation_sync.mov");
+    std::fs::write(&path, mov).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(3).unwrap(), [10, 20, 30]);
+    assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3]);
+    assert!(reader.open_bytes(1).is_err());
+    assert_eq!(reader.open_bytes(2).unwrap(), [10, 20, 30]);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn quicktime_animation_full_height_skips_and_unchanged_packets_retain_pixels() {
+    // FFmpeg qtrle packets for a 4x2 RGB frame with only its first and
+    // last bytes changed, then a repeat of the updated frame.
+    let mut key = vec![0, 0, 0, 37, 0, 0, 1, 4];
+    key.extend(0..12);
+    key.extend([255, 1, 4]);
+    key.extend(12..24);
+    key.extend([255, 0]);
+    let update = [
+        0, 0, 0, 21, 0, 0, 1, 1, 230, 1, 2, 0, 4, 255, 4, 1, 21, 22, 234, 255, 0,
+    ];
+    let repeat = [0, 0, 0, 7, 0, 0, 0];
+    let path = tmp("animation_full_height_skips.mov");
+    let mov = quicktime_movie_samples(b"rle ", 4, 2, 24, &[&key, &update, &repeat]);
+    std::fs::write(&path, mov).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    let mut expected = (0..24).collect::<Vec<u8>>();
+    expected[0] = 230;
+    expected[23] = 234;
+    for no in [2, 1, 0, 1, 2] {
+        let plane = reader.open_bytes(no).unwrap();
+        if no == 0 {
+            assert_eq!(plane, (0..24).collect::<Vec<u8>>());
+        } else {
+            assert_eq!(plane, expected);
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn quicktime_animation_changed_line_header_can_cover_a_whole_keyframe() {
+    let path = tmp("full_height_window.mov");
+    let key = [
+        0, 0, 0, 20, 0, 8, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 10, 20, 30, 255,
+    ];
+    std::fs::write(&path, quicktime_movie(b"rle ", 1, 1, 24, &key)).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(0).unwrap(), [10, 20, 30]);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn quicktime_raw_crops_skip_padding_and_convert_packed_pixels() {
+    for (depth, sample, expected) in [
+        (
+            16,
+            vec![
+                0x7c, 0, 0x03, 0xe0, 0, 0x1f, 0, 0, 0, 0, 0x7f, 0xff, 0x7c, 0, 0, 0,
+            ],
+            vec![0, 255, 0, 0, 0, 255, 255, 255, 255, 255, 0, 0],
+        ),
+        (
+            32,
+            (1..=24).collect(),
+            vec![6, 7, 8, 10, 11, 12, 18, 19, 20, 22, 23, 24],
+        ),
+        (
+            40,
+            vec![255, 254, 253, 0, 252, 251, 250, 0],
+            vec![1, 2, 4, 5],
+        ),
+    ] {
+        let path = tmp(&format!("packed_{depth}.mov"));
+        std::fs::write(&path, quicktime_movie(b"raw ", 3, 2, depth, &sample)).unwrap();
+        let mut reader = ImageReader::open(&path).unwrap();
+        assert_eq!(reader.open_bytes_region(0, 1, 0, 2, 2).unwrap(), expected);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
+fn quicktime_raw_crop_does_not_read_unrequested_rows() {
+    let path = tmp("crop_truncated_tail.mov");
+    let mov = quicktime_movie(b"raw ", 2, 2, 24, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+    let first = mov.windows(4).position(|w| w == b"mdat").unwrap() + 4;
+    std::fs::write(&path, mov).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((first + 6) as u64)
+        .unwrap();
+    assert_eq!(reader.open_bytes_region(0, 1, 0, 1, 1).unwrap(), [4, 5, 6]);
+    assert!(reader.open_bytes(0).is_err());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn quicktime_reads_byte_aligned_rgb_rows() {
+    let path = tmp("raw_rgb_byte_aligned.mov");
+    let mov = quicktime_movie(b"raw ", 1, 2, 24, &[1, 2, 3, 0, 4, 5, 6, 0]);
+    std::fs::write(&path, mov).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(0).unwrap(), [1, 2, 3, 4, 5, 6]);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn quicktime_reads_padded_uncompressed_rgb_rows() {
     let path = tmp("raw_rgb_padded_rows.mov");
     let sample = [1u8, 2, 3, 0, 0, 0, 4, 5, 6, 0, 0, 0];
@@ -549,6 +675,24 @@ fn jpeg_sample(width: u32, height: u32, pixels: &[u8], color_type: image::ColorT
         .encode(pixels, width, height, color_type.into())
         .unwrap();
     jpeg
+}
+
+#[test]
+fn wrapped_quicktime_extracts_original_jpeg_samples_in_decode_order() {
+    use std::io::Write;
+    let path = tmp("jpeg_sequence.mov.bz2");
+    let a = jpeg_sample(2, 1, &[10, 20], image::ColorType::L8);
+    let b = jpeg_sample(2, 1, &[30, 40], image::ColorType::L8);
+    let movie = quicktime_movie_samples(b"jpeg", 2, 1, 8, &[&a, &b]);
+    let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    bz.write_all(&movie).unwrap();
+    std::fs::write(&path, bz.finish().unwrap()).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    for (no, sample) in [(0, &a), (1, &b), (0, &a)] {
+        let tile = reader.read_compressed_tile(no, 0, 0, 0, &[]).unwrap();
+        assert_eq!(tile.bytes, bioformats::CompressedBytes::Owned(sample.clone()));
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -734,11 +878,76 @@ fn quicktime_decodes_keyframe_cinepak_rgb_sample() {
 }
 
 #[test]
+fn quicktime_cinepak_independent_codebooks_can_start_a_movie() {
+    let path = tmp("independent_tables.mov");
+    let mut frame = cinepak_keyframe_4x4();
+    frame[0] = 1;
+    std::fs::write(&path, quicktime_movie(b"cvid", 4, 4, 24, &frame)).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(&reader.open_bytes(0).unwrap()[..3], &[30; 3]);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn quicktime_replays_each_sample_with_its_own_codec() {
+    let path = tmp("mixed_delta.mov");
+    let rgb = [11, 12, 13].repeat(16);
+    let unchanged = cinepak_frame(4, 4, 1, &[(0x3100, vec![0; 4])]);
+    let mov =
+        quicktime_movie_two_sample_descriptions(b"raw ", b"cvid", 4, 4, 24, &[&rgb, &unchanged]);
+    std::fs::write(&path, mov).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    for plane in [1, 0, 1] {
+        assert_eq!(reader.open_bytes(plane).unwrap(), rgb);
+    }
+    drop(reader);
+
+    // Reversing the descriptions must not change the first sample probe.
+    let mut mov =
+        quicktime_movie_two_sample_descriptions(b"cvid", b"raw ", 4, 4, 24, &[&rgb, &unchanged]);
+    let stsc = mov.windows(4).position(|w| w == b"stsc").unwrap();
+    mov[stsc + 20..stsc + 24].copy_from_slice(&2u32.to_be_bytes());
+    mov[stsc + 32..stsc + 36].copy_from_slice(&1u32.to_be_bytes());
+    std::fs::write(&path, mov).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(1).unwrap(), rgb);
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn quicktime_wrapped_sequential_frames_keep_the_open_decoder() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stack.mov.gz");
+    let rgb = [11, 12, 13].repeat(16);
+    let unchanged = cinepak_frame(4, 4, 1, &[(0x3100, vec![0; 4])]);
+    let mov =
+        quicktime_movie_two_sample_descriptions(b"raw ", b"cvid", 4, 4, 24, &[&rgb, &unchanged]);
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc.write_all(&mov).unwrap();
+    std::fs::write(&path, enc.finish().unwrap()).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(0).unwrap(), rgb);
+    // Forward reads should need neither a new stream nor a new length scan.
+    std::fs::rename(&path, dir.path().join("moved.mov.gz")).unwrap();
+    assert_eq!(reader.open_bytes(1).unwrap(), rgb);
+}
+
+#[test]
+fn quicktime_rle_repeats_128_pixels() {
+    let path = tmp("rle128.mov");
+    let frame = [0, 0, 0, 12, 0, 0, 1, 0x80, 7, 8, 9, 0xff];
+    std::fs::write(&path, quicktime_movie(b"rle ", 128, 1, 24, &frame)).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(0).unwrap(), [7, 8, 9].repeat(128));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn quicktime_rejects_non_keyframe_cinepak_sample() {
     let path = tmp("delta.mov");
-    let v1 = vec![10u8, 20, 30, 40, 0, 0];
-    let vectors = vec![0u8];
-    let frame = cinepak_frame(4, 4, 1, &[(0x2100, v1), (0x3200, vectors)]);
+    // Inter-coded vectors skip this block, so a preceding image is required.
+    let frame = cinepak_frame(4, 4, 1, &[(0x3100, vec![0; 4])]);
     let mov = quicktime_movie(b"cvid", 4, 4, 24, &frame);
     std::fs::write(&path, mov).unwrap();
 
@@ -782,6 +991,21 @@ fn quicktime_decodes_cinepak_delta_sample_from_previous_frame() {
         region,
         vec![120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120, 120]
     );
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn quicktime_cinepak_reuses_prior_codebook_during_random_access() {
+    let path = tmp("delta_codebook.mov");
+    let key = cinepak_keyframe_4x4();
+    // Coded V4 block uses the last of the four existing entries throughout.
+    let delta = cinepak_frame(4, 4, 1, &[(0x3100, vec![0xc0, 0, 0, 0, 3, 3, 3, 3])]);
+    let mov = quicktime_movie_samples(b"cvid", 4, 4, 24, &[&key, &delta]);
+    std::fs::write(&path, mov).unwrap();
+    let mut reader = ImageReader::open(&path).unwrap();
+    assert_eq!(reader.open_bytes(1).unwrap(), [120; 48]);
+    assert_eq!(reader.open_bytes(0).unwrap()[0], 30);
+    assert_eq!(reader.open_bytes(1).unwrap(), [120; 48]);
     let _ = std::fs::remove_file(path);
 }
 

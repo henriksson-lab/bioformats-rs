@@ -1,7 +1,7 @@
 //! Norpix StreamPix SEQ, Image-Pro Sequence (SEQ), and IPLab format readers.
 
 use std::collections::HashMap;
-use std::fs::File;
+use crate::common::io::InputFile as File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -307,7 +307,7 @@ impl FormatReader for NorpixReader {
         // Build the per-frame offset table and read timestamps. For uncompressed
         // data frames are at fixed stride; for JPEG data each frame is stored as
         // a 4-byte little-endian size followed by the JPEG codestream.
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         let n_frames = if standard {
             let bytes = file_len.saturating_sub(data_start);
             if bytes == 0 || !bytes.is_multiple_of(frame_size as u64) {
@@ -629,15 +629,12 @@ impl FormatReader for NorpixReader {
                 }),
             },
             mode: CompressedTileMode::OriginalBytes,
-            bytes: CompressedBytes::FileRange {
-                path: self
-                    .path
-                    .as_ref()
-                    .ok_or(BioFormatsError::NotInitialized)?
-                    .clone(),
+            bytes: CompressedBytes::from_open_input_range(
+                self.file.as_mut().ok_or(BioFormatsError::NotInitialized)?,
+                self.path.as_deref().ok_or(BioFormatsError::NotInitialized)?,
                 offset,
-                length: length as u64,
-            },
+                length as u64,
+            )?,
         })
     }
 
@@ -663,23 +660,18 @@ impl FormatReader for NorpixReader {
                 .map_err(BioFormatsError::Io)?;
             let mut jpeg = vec![0u8; len];
             f.read_exact(&mut jpeg).map_err(BioFormatsError::Io)?;
-            let mut header = jpeg_decoder::Decoder::new(jpeg.as_slice());
-            header
-                .read_info()
-                .map_err(|e| BioFormatsError::Codec(e.to_string()))?;
-            let info = header
-                .info()
-                .ok_or_else(|| BioFormatsError::Codec("Norpix missing JPEG header".into()))?;
+            let info = crate::common::codec::jpeg_info(&jpeg)?;
             if u32::from(info.width) != meta.size_x
                 || u32::from(info.height) != meta.size_y
-                || info.pixel_format.pixel_bytes() != meta.size_c as usize * bps
+                || usize::from(info.components) * usize::from(info.precision).div_ceil(8)
+                    != meta.size_c as usize * bps
             {
                 return Err(BioFormatsError::InvalidData(
                     "Norpix JPEG frame layout differs from SEQ header".into(),
                 ));
             }
             let decoded = crate::common::codec::decompress_jpeg(&jpeg)?;
-            // jpeg-decoder returns interleaved samples in the natural order; for
+            // The JPEG codec returns interleaved samples in the natural order; for
             // BGR24 frames StreamPix stores blue-first, but the JPEG codec yields
             // RGB, so return as-is (matching the channel order of the decoder).
             return Ok(decoded);
@@ -853,7 +845,7 @@ fn read_iplab_tags(
 ) -> Result<IplabTags> {
     let mut out = IplabTags::default();
     let f = File::open(path).map_err(BioFormatsError::Io)?;
-    let length = f.metadata().map_err(BioFormatsError::Io)?.len();
+    let length = f.len()?;
     let mut f = std::io::BufReader::new(f);
     if offset + 4 > length {
         return Ok(out);
@@ -1267,7 +1259,7 @@ impl FormatReader for IplabReader {
         let pixel_bytes = plane_bytes
             .checked_mul(image_count as u64)
             .ok_or_else(|| BioFormatsError::Format("IPLab pixel byte count overflows".into()))?;
-        let file_len = f.metadata().map_err(BioFormatsError::Io)?.len();
+        let file_len = f.len()?;
         let required_len = data_offset
             .checked_add(pixel_bytes)
             .ok_or_else(|| BioFormatsError::Format("IPLab payload offset overflows".into()))?;
@@ -2169,6 +2161,21 @@ mod seq_tests {
         assert_eq!(r.ome_metadata().unwrap().images[0].planes[1].delta_t, None);
         r.close().unwrap();
         assert!(r.decoded_frame.is_none());
+        use std::io::Write;
+        let wrapped = path.with_extension("seq.gz");
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        let data = std::fs::read(&path).unwrap();
+        gz.write_all(&data).unwrap();
+        std::fs::write(&wrapped, gz.finish().unwrap()).unwrap();
+        r.set_id(&wrapped).unwrap();
+        r.file.as_mut().unwrap().rewind().unwrap();
+        let tile = r.read_compressed_tile(0, 0, 0, 0, &[]).unwrap();
+        let start = r.frame_offsets[0] as usize;
+        let end = start + r.frame_lengths[0];
+        assert_eq!(tile.bytes, CompressedBytes::Owned(data[start..end].to_vec()));
+        assert_eq!(r.file.as_mut().unwrap().stream_position().unwrap(), end as u64);
+        r.close().unwrap();
+        std::fs::remove_file(wrapped).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 
