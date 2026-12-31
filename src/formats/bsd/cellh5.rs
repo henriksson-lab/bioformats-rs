@@ -260,7 +260,7 @@ fn hdf5_attr_value(attr: &hdf5_pure_rust::Attribute) -> MetadataValue {
             } else if let Some(v) = attr.read_scalar_f64() {
                 MetadataValue::Float(v)
             } else {
-                MetadataValue::String(attr.read_string())
+                MetadataValue::String(attr.read_string().unwrap_or_default())
             }
         }
         DatatypeClass::FixedPoint => {
@@ -272,21 +272,21 @@ fn hdf5_attr_value(attr: &hdf5_pure_rust::Attribute) -> MetadataValue {
             } else if let Some(v) = attr.read_scalar_i64() {
                 MetadataValue::Int(v)
             } else {
-                MetadataValue::String(attr.read_string())
+                MetadataValue::String(attr.read_string().unwrap_or_default())
             }
         }
         DatatypeClass::String | DatatypeClass::VarLen => {
             if n_elems > 1 {
                 match attr.read_strings() {
                     Ok(v) => MetadataValue::String(v.join(",")),
-                    Err(_) => MetadataValue::String(attr.read_string()),
+                    Err(_) => MetadataValue::String(attr.read_string().unwrap_or_default()),
                 }
             } else {
-                let s = attr.read_string();
+                let s = attr.read_string().unwrap_or_default();
                 MetadataValue::String(s.trim_matches('\0').trim().to_string())
             }
         }
-        _ => MetadataValue::String(attr.read_string()),
+        _ => MetadataValue::String(attr.read_string().unwrap_or_default()),
     }
 }
 

@@ -5731,6 +5731,7 @@ impl FormatReader for MincReader {
                         // true => unsigned; anything else (the attribute is
                         // present but not "true...") => signed.
                         attr.read_string()
+                            .unwrap_or_default()
                             .trim_start_matches(['"', '\''])
                             .to_ascii_lowercase()
                             .starts_with("true")
@@ -5831,7 +5832,10 @@ impl FormatReader for MincReader {
         if is_minc2 {
             for (index, axis) in ["xspace", "yspace", "zspace"].into_iter().enumerate() {
                 if let Ok(dimension) = file.dataset(&format!("/minc-2.0/dimensions/{axis}")) {
-                    let units = dimension.attr("units").ok().map(|a| a.read_string());
+                    let units = dimension
+                        .attr("units")
+                        .ok()
+                        .map(|a| a.read_string().unwrap_or_default());
                     let start = dimension
                         .attr("start")
                         .ok()
@@ -5851,7 +5855,7 @@ impl FormatReader for MincReader {
                         let unit = dimension
                             .attr("units")
                             .ok()
-                            .map(|a| a.read_string())
+                            .map(|a| a.read_string().unwrap_or_default())
                             .unwrap_or_default();
                         if let Some((value, _)) = crate::common::ome_metadata::get_physical_size(
                             step.abs(),

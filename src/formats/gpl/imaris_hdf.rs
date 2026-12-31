@@ -943,7 +943,7 @@ fn read_str_attr(group: &hdf5_pure_rust::Group, attr: &str) -> Option<String> {
             }
         }
     }
-    let s = a.read_string();
+    let s = a.read_string().unwrap_or_default();
     if !s.is_empty() {
         return Some(s.trim_matches('\0').trim().to_string());
     }
@@ -1720,7 +1720,7 @@ fn attr_to_metadata_value(attr: &hdf5_pure_rust::Attribute) -> Option<MetadataVa
             }
         }
     }
-    let s = attr.read_string();
+    let s = attr.read_string().unwrap_or_default();
     if !s.is_empty() {
         let trimmed = s.trim_matches('\0').trim();
         if !trimmed.is_empty() {
