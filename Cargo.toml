@@ -40,7 +40,7 @@ exclude = ["bench"]
 thiserror    = "2"
 tempfile     = { version = "3", default-features = false }
 log          = "0.4"
-hdf5-pure-rust = { version = "0.3.12", git = "https://github.com/henriksson-lab/hdf5-pure-rs.git", rev = "6494be33e1300a0dfc4020b72e740224473d22ad", features = ["lz4"] }
+hdf5-pure-rust = { version = "0.3.12", git = "https://github.com/henriksson-lab/hdf5-pure-rs.git", rev = "5330db0015cd9d7e16e38bdbfe77c0717e2da5c5", features = ["lz4"] }
 zip          = { version = "9", default-features = false, features = ["deflate", "deflate64", "lzma", "aes-crypto", "time"] }
 flate2       = "1"
 weezl        = "0.2"
