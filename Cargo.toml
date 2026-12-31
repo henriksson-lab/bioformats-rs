@@ -46,7 +46,7 @@ flate2       = "1"
 weezl        = "0.2"
 zune-jpeg    = "0.5"
 zune-core    = "0.5"
-zstd-pure-rs = "0.1"
+zstd-pure-rs = { version = "0.3.0", git = "https://github.com/henriksson-lab/zstd-pure-rs", rev = "acea1c9e36a919d18f7dc7d9c672f45c5cee5c12" }
 quick-xml    = "0.40"
 encoding_rs  = "0.8"
 cfb          = "0.17"
