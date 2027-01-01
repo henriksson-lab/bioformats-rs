@@ -57,7 +57,7 @@ serde         = { version = "1", features = ["derive"] }
 bincode       = "1"
 jpegxr = { package = "jpegxr-pure-rs", git = "https://github.com/henriksson-lab/jpegxr-pure-rs", rev = "075023bd4a5a784ef2890a5baa9edb1944ef1bf2", optional = true }
 openslide-pure-rs = { git = "https://github.com/henriksson-lab/openslide-pure-rs", optional = true }
-mdbtools      = { package = "mdbtools-pure-rs", version = "0.1" }
+mdbtools      = { package = "mdbtools-pure-rs", version = "0.2" }
 bzip2 = "0.6"
 serde_json    = { version = "1", features = ["preserve_order"] }
 rusqlite      = { version = "0.44", features = ["bundled"], optional = true }
