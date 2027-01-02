@@ -3254,7 +3254,9 @@ mod tests {
             // so on fake data it rejects via the underlying TIFF parser
             // ("Not a TIFF file: bad byte-order mark") rather than fabricating metadata.
         ] {
-            let path = temp_path(name);
+            // Readers such as TillVision scan the entire directory for companion files.
+            let fixture = tempfile::tempdir().unwrap();
+            let path = fixture.path().join(name);
             if name == "sample.obf" || name == "sample.msr" {
                 let mut bytes = Vec::new();
                 bytes.extend_from_slice(b"OMAS_BF\n");
@@ -3281,7 +3283,6 @@ mod tests {
                 ),
                 "expected rejection message containing {expected:?}, got {err:?}"
             );
-            let _ = std::fs::remove_file(path);
         }
     }
 
